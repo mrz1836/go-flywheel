@@ -242,14 +242,7 @@ func closedChan() chan struct{} {
 // it kept ticking.
 func TestLeaseHeartbeatStopsOnClaimLoss(t *testing.T) {
 	t.Parallel()
-	// A WAL file DB (busy_timeout, _txlock=immediate — the production daemon's
-	// own config) rather than the shared-cache in-memory fixture: the heartbeat
-	// renews on one connection while the steal below writes on another, and
-	// shared-cache without a busy_timeout turns that overlap into an intermittent
-	// "database is locked" error on RetryJob/Dequeue. WAL + busy_timeout serializes
-	// the same writers instead of failing them, removing the flake without weakening
-	// what the test exercises.
-	db := newWALFileDB(t)
+	db := newDB(t)
 	driver := &countingRenewDriver{Driver: mustSQLiteDriver(t, db)}
 	ctx := t.Context()
 
@@ -401,8 +394,8 @@ func TestHeartbeatIntervalResolution(t *testing.T) {
 // dispatch path uses. If renewal ever held that connection across the worker
 // body — or waited on something the worker could only release after renewing —
 // this configuration would hang rather than fail, so it is asserted here
-// explicitly instead of being assumed from the shared-cache fixture the rest of
-// the package uses.
+// explicitly: the fixture the rest of the package uses gives each its own
+// connection.
 func TestLeaseHeartbeatOnSingleConnectionSQLite(t *testing.T) {
 	t.Parallel()
 	db := newSingleConnMemoryDB(t)

@@ -18,11 +18,12 @@ import (
 // host's Authorize checks its own sign-in, and decides per action: here every
 // signed-in caller may read.
 func ExampleNew() {
-	sqlDB, err := sql.Open("sqlite", "file:opsapi-example?mode=memory&cache=shared")
+	sqlDB, err := sql.Open("sqlite", ":memory:")
 	if err != nil {
 		panic(err)
 	}
 	defer func() { _ = sqlDB.Close() }()
+	sqlDB.SetMaxOpenConns(1) // each connection to :memory: is a database of its own
 	db := flywheel.WrapSQL(sqlDB)
 	if err = flywheel.Migrate(context.Background(), db); err != nil {
 		panic(err)
@@ -66,11 +67,12 @@ func ExampleNew() {
 // Authorize decides each write by its action: here the one operator may run
 // any of them.
 func ExampleNew_writes() {
-	sqlDB, err := sql.Open("sqlite", "file:opsapi-example-writes?mode=memory&cache=shared")
+	sqlDB, err := sql.Open("sqlite", ":memory:")
 	if err != nil {
 		panic(err)
 	}
 	defer func() { _ = sqlDB.Close() }()
+	sqlDB.SetMaxOpenConns(1) // each connection to :memory: is a database of its own
 	db := flywheel.WrapSQL(sqlDB)
 	ctx := context.Background()
 	if err = flywheel.Migrate(ctx, db); err != nil {

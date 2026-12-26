@@ -80,16 +80,18 @@ cfg := flywheel.RunnerConfig{
 
 Renewal stops once the attempt's outcome is recorded, however its worker ended, and it stops if the claim is
 lost. A renewal that fails is retried after a quarter of the interval (at least one second), so a
-runner takes its leases up again soon after the database returns.
+runner takes its leases up again soon after the database returns. On SQLite, where a renewal may wait for another
+writer, the new lease counts from when the renewal gets the file.
 
 **The fence keeps a lost claim from changing the job.** Renewal can still fail: the network drops, or the
 process pauses for longer than the lease and the grace. So every claim also stamps a token (`jobs.lease_token`),
-and both `Finalize` and renewal require it. An attempt whose job was reclaimed, cancelled, or retried underneath
-it therefore **advances nothing**: no state change, no follow-ups, no lease extension. Its `job_runs` row is
-still written, marked `superseded`, because the attempt did happen: what is discarded is its effect on the job,
-not the record of the work.
+which the attempt's start, each renewal and the finalize require. An attempt whose job was reclaimed, cancelled, or
+retried underneath it therefore **advances nothing**: no state change, no follow-ups, no lease extension. Its
+`job_runs` row is still written, marked `superseded`, because the attempt did happen: what is discarded is its effect on
+the job, not the record of the work. When the claim is gone before the attempt starts, the worker never runs, and there
+is no row.
 
-The runtime reports each such attempt:
+The runtime reports each superseded attempt:
 
 - `Observer.OnSupersede` fires in place of `OnFinish`, carrying the outcome that was discarded.
 - `observers.NewSlog` logs it at **warn**, as it does a failed attempt, rather than at the debug level of

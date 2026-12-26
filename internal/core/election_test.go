@@ -543,7 +543,7 @@ func TestLeaderScope(t *testing.T) {
 // leads, Tick fires a due definition and Sweep reclaims an expired lease.
 func TestTickAndSweepStayUngated(t *testing.T) {
 	t.Parallel()
-	db := newWALFileDB(t)
+	db := newDB(t)
 	cfg := SchedulerConfig{DB: db, Client: NewClient(db), TickInterval: time.Hour, SweepInterval: time.Hour}
 	leader, standby := newSchedulerCfg(t, cfg), newSchedulerCfg(t, cfg)
 	ctx, cancel := context.WithCancel(t.Context())
@@ -582,7 +582,7 @@ func TestTickAndSweepStayUngated(t *testing.T) {
 // election, each seen by its own statement hook, and neither takes a lease.
 func TestElectionOffRestoresTodaysBehavior(t *testing.T) {
 	t.Parallel()
-	db := newWALFileDB(t)
+	db := newDB(t)
 	seedJob(t, db, jobRow{
 		ID: ids.NewID(), Kind: "off.kind", Queue: "off-depth", State: string(StateAvailable),
 		ScheduledAt: time.Now().Add(-time.Minute),
@@ -621,7 +621,7 @@ func TestElectionOffRestoresTodaysBehavior(t *testing.T) {
 // then on.
 func TestStandbyTakesOverWhenTheLeaderResigns(t *testing.T) {
 	t.Parallel()
-	db := newWALFileDB(t)
+	db := newDB(t)
 	seedJob(t, db, jobRow{
 		ID: ids.NewID(), Kind: "resign.kind", Queue: "resign-depth", State: string(StateAvailable),
 		ScheduledAt: time.Now().Add(-time.Minute),

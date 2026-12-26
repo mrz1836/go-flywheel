@@ -383,8 +383,8 @@ func (l *statementLog) take() []string {
 
 // hotPathStatementSuite pins the statements each call on a job's way through a
 // runner sends, by their leading word, transactions included: one statement for
-// each write that needs no transaction, and the finalize, and the claim on
-// SQLite, in one transaction each.
+// each write that needs no transaction, and the finalize, and on SQLite the claim
+// and the renewal, in one transaction each.
 func hotPathStatementSuite(t *testing.T, open dbOpener) {
 	t.Helper()
 	db := open(t)
@@ -423,7 +423,7 @@ func hotPathStatementSuite(t *testing.T, open dbOpener) {
 	held, err := d.RenewLease(ctx, raw.ID, raw.LeaseToken, now.Add(time.Minute))
 	require.NoError(t, err)
 	require.True(t, held)
-	assert.Equal(t, []string{"UPDATE"}, log.take(), "lease renewal")
+	assert.Equal(t, both([]string{"UPDATE"}, []string{"BEGIN", "UPDATE", "COMMIT"}), log.take(), "lease renewal")
 
 	sink := newProgressSink()
 	sink.set(RunProgress{Message: "half"})

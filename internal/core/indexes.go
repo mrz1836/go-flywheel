@@ -128,8 +128,8 @@ type IndexOpts struct {
 	// PostgreSQL, which builds it without blocking the table's writers. A plain
 	// CREATE INDEX holds a SHARE lock for the whole build, and on a live jobs table
 	// that stalls every claim and finalize until it finishes — seconds at a million
-	// rows. It has no effect on SQLite, which has no concurrent build and a single
-	// writer anyway.
+	// rows. It has no effect on SQLite, which has no concurrent build and takes one
+	// write at a time anyway.
 	//
 	// A concurrent build cannot run inside a transaction, so db must not be one. A
 	// concurrent build that fails part-way — a deadlock, a cancelled deploy — leaves

@@ -14,14 +14,13 @@ new case belongs under the rule and when it is genuinely different.
 
 ## Error and log prefixes: `jobs:` and `flywheel:`
 
-Every error string and log message carries one of two prefixes, and which one is not a coin flip — it
-names *what kind of operation is speaking*.
+Every error string and log message, but for one error below, carries one of two prefixes, and which one is not
+a coin flip — it names *what kind of operation is speaking*.
 
 - **`jobs:`** is the hot runtime path a job travels: the driver's claim / enqueue / finalize, the
   runner's dispatch and its poll-backoff, limiter-gate, and heartbeat log lines, the scheduler's lease
   sweep, and the sentinels a job's own lifecycle raises (`ErrAlreadyEnqueued`, `ErrUnknownKind`,
-  `ErrMissingKind`, `ErrSQLiteConcurrency`, the runner/scheduler config-validation errors, the
-  worker-panic error).
+  `ErrMissingKind`, the runner/scheduler config-validation errors, the worker-panic error).
 - **`flywheel:`** is everything out of band of that path — the library and schema operations a host runs around the
   queue rather than through it, and a `Node`'s own lifecycle and registry: `Migrate` / `InstallIndexes` /
   `InstallStorageParameters`, the audit and health reads, `SeedRun`, `Replay*`, retention, the limiter's own
@@ -32,6 +31,11 @@ The dividing line is the operation, not the file: a file that does both (`intern
 `internal/core/scheduler.go`, `internal/core/driver_sqlite.go`) carries both prefixes, one per operation.
 When you add a message, ask which of the
 two an operator would `grep` for — a job stuck in the runtime, or a schema/admin task — and match it.
+
+**One error has neither, on purpose.** A write on SQLite that waited too long for another one of its own process
+fails with `database is locked (5) (SQLITE_BUSY): …` (`sqliteBusyError`). It reads as SQLite's own error does, text and
+code, so that a caller handles one case ([`COMPATIBILITY.md`](COMPATIBILITY.md#what-is-covered)). A call of the
+runtime that fails with it still puts its own prefix in front.
 
 **These strings are an observable contract, not decoration.** Tests match on the literal prefix and
 operators `grep` production logs by it. Change one deliberately, as you would any observable behavior —

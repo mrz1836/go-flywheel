@@ -35,7 +35,6 @@ func writeMetricsConfig(t *testing.T, dir, addr string) string {
   sqlite: %s/flywheel.db
 runtime:
   queues: [default, periodic]
-  concurrency: 1
   poll_interval: 30ms
   metrics_addr: %q
 log:

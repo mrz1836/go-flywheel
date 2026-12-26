@@ -16,8 +16,9 @@ The first section lists what you can rely on. The second lists what you must han
 
 **A claim is exclusive.** When a job is claimed, exactly one executor holds it. On PostgreSQL this is
 `SELECT … FOR UPDATE SKIP LOCKED`: concurrent claimants lock disjoint rows and skip what another already
-holds, so N runners polling the same queue never hand the same job to two workers. On SQLite the writer
-is serialized to the same end. You do not need your own "is anyone else working this?" check.
+holds, so N runners polling the same queue never hand the same job to two workers. On SQLite a claim holds the
+file's write lock from before it reads, so the next one, of this process or another, finds only what it left. You
+do not need your own "is anyone else working this?" check.
 
 **A lease bounds a claim, and a heartbeat holds it while the worker lives.** The claim carries a lease
 with an expiry. A live worker renews it on a heartbeat, pushing the expiry ahead for as long as it runs,
@@ -74,9 +75,20 @@ foreign-key target a side-effect row can reference. You always know an attempt h
 died. The sweep crashes only the run of the attempt it reclaimed: an older attempt that a retry with
 `AllowRunning` left running keeps its stub `started` until it returns, so one crash is recorded once.
 
+**A worker starts only if its attempt still holds the claim.** The stub is written under the finalize's fence. When the
+job was purged, cancelled or reclaimed between its claim and its start, there is no stub and the worker doesn't run.
+
 **An outcome, once recorded, survives shutdown.** The finalize transaction detaches from context
 cancellation (`context.WithoutCancel`), so a shutdown that cancels the runner's context mid-finalize does not
 roll back the outcome the worker already produced.
+
+**On SQLite, a finished job waits for a busy file.** When another program holds the file for longer than the
+connection's busy timeout, the runner tries the finalize again for about one `LeaseDuration`, and doesn't call the
+worker again. A finalize that is given up after that, or that fails for any other reason, leaves the job to the sweep,
+and it runs again ([What a runner runs](DATABASE.md#what-a-runner-runs)). So it does when the file stays busy until the
+claim has expired and the sweep gets to the file first: the late finalize is then superseded. With
+`github.com/mattn/go-sqlite3`, whose errors the runner can't tell apart, a finalize that meets a file held by another
+program is tried once.
 
 **A result that cannot be stored does not run the work again.** A follow-up fan-out over
 `DriverOpts.FollowUpLimit`, a barrier over `DriverOpts.BarrierMaxChildren` or with no children, a follow-up with
@@ -268,9 +280,9 @@ The guarantees, and what each rests on:
   unexpired. A pass that finds otherwise writes nothing and ends the leader's term at once. On PostgreSQL
   the check holds the row `FOR KEY SHARE` until the transaction ends, so a takeover waits for a pass in
   flight, and limits the transaction's idle time to one lease, so a leader frozen inside one has its
-  session ended by the server rather than blocking the takeover until it wakes. On SQLite, a transaction
-  begun with `_txlock=immediate` holds the file's write lock, so a takeover waits for it; a leader frozen
-  inside one holds that lock until it wakes.
+  session ended by the server rather than blocking the takeover until it wakes. On SQLite, the transaction
+  holds the file's write lock from its start, so a takeover waits for it; a leader frozen inside one holds
+  that lock until it wakes.
 - **What stays unfenced is idempotent.** Writes outside a transaction carry no fence: a fire's job insert
   collides on its bucket's unique key, and, with `OverlapSkip`, on the schedule's active key while a fire is
   live, so a deposed leader's fire can't make a second; a fire's cursor-only advance writes what a duplicate
@@ -305,11 +317,11 @@ The window above has one case the runtime can close outright: a worker whose eff
 database go-flywheel's tables live in, such as a state change, a ledger row or an aggregate. A worker that
 commits that write and then returns leaves the Runner to record the outcome in a second transaction, and a
 crash between the two commits makes the write again on the next attempt. `CompleteTx` puts both in one
-transaction, yours:
+transaction, yours. Begin it with the executor the runner has, which works the same on PostgreSQL and on SQLite:
 
 <!-- snippet:complete-tx -->
 ```go
-tx, err := pool.Begin(ctx)
+tx, err := db.(flywheel.Beginner).Begin(ctx) // db is flywheel.WrapSQL(sqlDB), or pgxexec.Wrap(pool)
 if err != nil {
     return flywheel.Result{}, err
 }
@@ -318,11 +330,15 @@ if _, err := tx.Exec(ctx, `UPDATE accounts SET balance = balance + $1 WHERE id =
     job.Args.Amount, job.Args.Account); err != nil {
     return flywheel.Result{}, err
 }
-if err := flywheel.CompleteTx(ctx, pgxexec.Wrap(tx), job, flywheel.Result{}); err != nil {
+if err := flywheel.CompleteTx(ctx, tx, job, flywheel.Result{}); err != nil {
     return flywheel.Result{}, err // ErrClaimLost: another attempt owns the job now
 }
 return flywheel.Result{}, tx.Commit(ctx)
 ```
+
+A pgx transaction of your own goes in as `pgxexec.Wrap(tx)`, and a `*sql.Tx` as `flywheel.WrapSQL(tx)`
+([Cookbook](COOKBOOK.md#5b-commit-a-database-write-and-the-jobs-completion-together--completetx)). On SQLite a `*sql.Tx`
+takes no turn among the writers ([Writers on SQLite](DATABASE.md#writers-on-sqlite)).
 
 **The guarantee.** `CompleteTx` writes on your transaction what the Runner's finalize writes for a success,
 through the same code: the job's state advance, `Result.FollowUps` and a `Barrier`, the barrier check of the
@@ -350,9 +366,9 @@ stands`) and ignores the `Result` returned with it. The job and your write are c
 
 **Call it last.** From its state advance until your commit, your transaction holds the job's row on
 PostgreSQL, and the database's write lock on SQLite, so the attempt's own lease renewal waits for the commit;
-a renewal that waits past its deadline logs `lease renewal failed` and retries. With a single-connection
-SQLite pool, claims and renewals wait for your transaction as well. Once the commit lands, the heartbeat
-stops quietly: a claim the attempt completed is not a lost one.
+a renewal that waits too long logs `lease renewal failed` and retries. On SQLite every other write to the file waits for
+your transaction as well. Once the commit lands, the heartbeat stops quietly: a claim the attempt completed is not a lost
+one.
 
 **The finish is your statement's time.** On PostgreSQL the job's and the run's finish are the start of
 `CompleteTx`'s own statement (`statement_timestamp()`), not the start of your transaction, which may have
@@ -402,8 +418,9 @@ differently from PostgreSQL.
 
 | Where | PostgreSQL | SQLite |
 |---|---|---|
-| `RunnerConfig.Concurrency` | any | 1: `NewRunner` returns `ErrSQLiteConcurrency` for more, because the claim has no `SKIP LOCKED` |
+| Writers | side by side: a transaction locks the rows it writes, and a claim skips those (`SKIP LOCKED`) | one at a time: a claim, a renewal, a finalize and each write of yours take turns at the file. The jobs run side by side all the same, as many as `RunnerConfig.Concurrency` says |
 | Wake-ups from another process (`WakeupsOpts.Listen`, `WakeupsOpts.Notify`) | through `LISTEN`/`NOTIFY` | not available: a hub wakes the runners of its own process, and others poll |
+| A power loss, or a crash of the operating system | keeps every commit, unless you turn `synchronous_commit` off | with `synchronous=NORMAL` it can undo the last commits, so that a job runs again or an enqueue is gone; `FULL` keeps them. A crash of the process undoes none |
 | Whose clock stamps and compares times | the database's `now()` | the process's clock: SQLite runs on one host |
 | `JobQuery.ArgsContains`, `JobQuery.MetadataContains` | match with `@>` | refused: `QueryJobs` and `CountJobs` return `ErrUnsupportedDialect` (after the same field checks, so a bad filter is a `*ValidationError` on both) |
 | `JobQuery.ErrorContains` | matches the latest attempt's error message with `ILIKE`, inside a created window of at most `MaxContainmentWindow` | refused the same way: `ErrUnsupportedDialect`, after the window checks |
@@ -411,8 +428,9 @@ differently from PostgreSQL.
 | `JobQuery.Tags` | served by `jobs_explore_tags`, a GIN index, when installed | read through `json_each` with no index; `ExplorerIndexSet("sqlite")` has no tags entry |
 | `ScheduledFrom`/`To`, `FinalizedFrom`/`To`, and the `scheduled` and `finished` sorts and their cursors | compare instants | compare the stored text, as `ListFinished` does, which sorts as the times do: every time is stored in UTC, whatever zone it was given in. Times an earlier release stored in another zone are converted by `Migrate`, and before a process first claims, sweeps or fires |
 
-Times read back in UTC on SQLite. The connection itself has rules of its own — WAL, the busy timeout, one
-writer: see the [Embedder SQLite checklist](RUNBOOK.md#embedder-sqlite-checklist).
+Times read back in UTC on SQLite. The connection has rules of its own, WAL and a busy timeout among them: see the
+[Embedder SQLite checklist](RUNBOOK.md#embedder-sqlite-checklist). [Writers on SQLite](DATABASE.md#writers-on-sqlite)
+says how writes take turns.
 
 <br>
 

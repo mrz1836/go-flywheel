@@ -250,10 +250,16 @@ type RunnerConfig struct {
 	// Concurrency is the maximum number of jobs this Runner runs at once — its
 	// pool size. The Runner claims to fill its free slots and dispatches each
 	// job independently, so a slow job occupies one slot rather than stalling
-	// the others. A SQLite driver requires 1.
+	// the others. Zero, or less, is 1, on PostgreSQL and on SQLite.
 	//
 	// At 1 the Runner dispatches inline on its own loop goroutine: one job in
-	// flight, sequential, no goroutine per job.
+	// flight, sequential, no goroutine per job. Above 1 workers run beside each
+	// other, so what they share must be safe for that.
+	//
+	// On SQLite the workers run side by side and the writes to the file take
+	// turns: the Runner's claims, renewals and finalizes, and the workers' own. So
+	// more slots help jobs that wait, on a request or a command, and jobs that
+	// compute. They do little for jobs that mostly write to the same file.
 	Concurrency int
 	// ClaimBatchSize caps how many jobs one Dequeue asks for. Zero (the default)
 	// claims exactly the number of free slots, which is right for almost every
@@ -398,10 +404,10 @@ type LeaseRenewal struct {
 	// RenewedAt is when the renewal was applied; ExpiresAt is the lease's new
 	// expiry. A host extending its own resource wants ExpiresAt, not an
 	// interval — the runtime renews to an absolute time so a stalled heartbeat
-	// cannot bank an ever-growing lease. With a built-in driver on PostgreSQL
-	// both are the database's: the now() the renewal was stamped with, and that
-	// plus the lease, as the job's row holds them. Elsewhere they are the
-	// runner's clock.
+	// cannot bank an ever-growing lease. With a built-in driver both are what the
+	// job's row holds: on PostgreSQL the database's now() and that plus the lease,
+	// on SQLite the runner's clock when the renewal got the file, and that plus the
+	// lease. With a Driver of your own they are the runner's clock before the call.
 	RenewedAt time.Time
 	ExpiresAt time.Time
 }
@@ -446,11 +452,6 @@ type Runner struct {
 // one for DB's dialect, whose own refusals it returns: ErrSQLitePragma for a
 // SQLite connection the driver cannot run on, and ErrUnsupportedDialect.
 //
-// It returns ErrSQLiteConcurrency when a SQLite driver, given or selected, is
-// wired with Concurrency greater than 1: the SQLite claim is a serialized
-// SELECT-then-UPDATE with no SKIP LOCKED, so it is only correct with a single
-// claimant.
-//
 // A Runner outlives any transaction and begins its own on every claim and
 // finalize, so cfg.DB must be able to begin one (a Beginner, such as a wrapped
 // pool), and so must the executor a built-in Driver was built on: an executor
@@ -490,9 +491,6 @@ func NewRunner(cfg RunnerConfig) (*Runner, error) {
 	}
 	if cfg.CancelOnLostClaim && cfg.HeartbeatInterval < 0 {
 		return nil, errRunnerCancelOnLostClaimNeedsHeartbeat
-	}
-	if _, isSQLite := builtinDriver(cfg.Driver).(*sqliteDriver); isSQLite && cfg.Concurrency > 1 {
-		return nil, ErrSQLiteConcurrency
 	}
 	chain, err := composeMiddleware(cfg.Middleware)
 	if err != nil {
@@ -613,9 +611,10 @@ func (r *Runner) stopping() bool {
 //
 // Dequeue, dispatch, and pendingCount deliberately take the caller's ctx instead.
 // Stop must not cancel work already running — that is Drain's whole contract —
-// and it must not cancel a Dequeue mid-transaction: on a one-connection SQLite
-// pool that makes database/sql discard the connection, which for a :memory:
-// database destroys the database.
+// and it must not cancel a Dequeue mid-transaction, whose claim is nearly done.
+// WrapSQL keeps the connection of a cancelled SQLite transaction, but an adapter
+// that begins with database/sql's BeginTx loses it, and a one-connection :memory:
+// database with it.
 func (r *Runner) loopContext(ctx context.Context) (context.Context, context.CancelFunc) {
 	loopCtx, cancel := context.WithCancel(ctx)
 	watching := make(chan struct{})
@@ -1593,7 +1592,7 @@ func (r *Runner) claimAndDispatch(ctx context.Context, queues []string, reserved
 		if i < grant.N {
 			release = func() { r.releasePermits(ctx, grant, 1) }
 		}
-		r.pool.start(func() error { return r.dispatch(ctx, raw, release) })
+		r.pool.start(func() error { return r.dispatch(ctx, raw, release, r.cfg.LeaseDuration) })
 	}
 	return len(batch), nil
 }
@@ -1608,24 +1607,32 @@ func (r *Runner) claimAndDispatch(ctx context.Context, queues []string, reserved
 // after the heartbeat stop and past every exit: the InsertRunStub failure, the
 // unknown-kind deferral or discard, a recovered panic, a timeout, and a
 // superseded finalize all return the permit.
-func (r *Runner) dispatch(ctx context.Context, raw RawJob, releasePermit func()) error {
+//
+// Its writes, and the read that confirms a completion, are tried again while the
+// SQLite database is busy, for as long as patience says (busyRetry). The permit
+// and the slot are held meanwhile, and the heartbeat goes on.
+func (r *Runner) dispatch(ctx context.Context, raw RawJob, releasePermit func(), patience time.Duration) error {
 	defer releasePermit()
 
 	runID := ids.NewID()
+	busy := busyRetry{logger: r.cfg.Logger, raw: raw, runID: runID, patience: patience}
 	// The stub's call is marked, so on PostgreSQL a built-in driver stamps the
 	// database's now() in place of startedAt, and hands back what it stored: the
 	// attempt's wait is then measured on one clock. startedAt stays the
 	// process's monotonic reading, which times the attempt.
-	stub := &runtimeCall{}
-	startedAt := processNow(ctx)
-
-	if err := r.cfg.Driver.InsertRunStub(
-		withRuntimeCall(ctx, stub), runID, raw, startedAt, r.cfg.ExecutorClass, r.executorID,
-	); err != nil {
+	var stub *runtimeCall
+	var startedAt time.Time
+	if err := busy.stub(ctx, time.Now(), func() error {
+		stub, startedAt = &runtimeCall{}, processNow(ctx)
+		return r.cfg.Driver.InsertRunStub(
+			withRuntimeCall(ctx, stub), runID, raw, startedAt, r.cfg.ExecutorClass, r.executorID,
+		)
+	}); err != nil {
 		if errors.Is(err, ErrClaimLost) {
-			// The job was purged between the claim and here. Nothing ran, so there is
-			// no attempt to report.
-			r.cfg.Logger.WarnContext(ctx, "jobs: claimed job is gone; not running it",
+			// The job was purged since the claim, or it is no longer this claim's: a
+			// stub that waited long for a busy file may come after the sweep. Nothing
+			// ran, so there is no attempt to report.
+			r.cfg.Logger.WarnContext(ctx, "jobs: claim lost before the job started; not running it",
 				slog.String("job_id", raw.ID), slog.String("kind", raw.Kind), slog.Int("attempt", raw.Attempt))
 			return nil
 		}
@@ -1645,7 +1652,7 @@ func (r *Runner) dispatch(ctx context.Context, raw RawJob, releasePermit func())
 
 	entry, known := r.cfg.Registry.lookup(raw.Kind)
 	if !known {
-		return r.finalizeUnknownKind(ctx, raw, runID, jobEv, at)
+		return r.finalizeUnknownKind(ctx, raw, runID, jobEv, at, busy)
 	}
 
 	// The attempt's fields, under the keys the slog observer's own lines use, so
@@ -1729,12 +1736,15 @@ func (r *Runner) dispatch(ctx context.Context, raw RawJob, releasePermit func())
 
 	result, workErr := r.runWork(workCtx, entry, in)
 	at.finished = processNow(ctx)
+	// From here on a renewal that finds the claim gone is not a lost claim: what
+	// follows ends the claim itself, or finds it lost and reports it.
+	attempt.completion.returned.Store(true)
 
 	// A worker whose CompleteTx succeeded may already have committed the job's
 	// completion with its own writes. When its run says so, there is nothing
 	// left to finalize: what the worker returned after it is not recorded.
 	if hooks.completion.done() {
-		confirmed, err := r.confirmCompletedInTx(ctx, raw, jobEv, hooks.completion, workErr, &at)
+		confirmed, err := r.confirmCompletedInTx(ctx, raw, jobEv, hooks.completion, workErr, &at, busy)
 		if err != nil || confirmed {
 			return err
 		}
@@ -1754,15 +1764,16 @@ func (r *Runner) dispatch(ctx context.Context, raw RawJob, releasePermit func())
 	// continuation wake their queues once the finalize commits.
 	finalizeCtx := withInsertClient(withKindRegistry(ctx, r.cfg.Registry), r.cfg.Client)
 	finalizeCtx = withDefaultWakeups(finalizeCtx, r.cfg.Wakeups)
-	out, err := r.finalize(finalizeCtx, raw, runID, result, finalErr, &at)
+	out, err := r.finalize(finalizeCtx, raw, runID, result, finalErr, &at, busy)
 	// The finalize rolled back, so the attempt still holds its claim, and another
 	// one records the refusal under the same fence. Left leased, the job would be
 	// swept as crashed and its finished work run again, to be refused again. Any
 	// other error is the database's, and the sweep recovers it. Two rounds settle
 	// any result: the follow-ups or the barrier may be refused, then the output.
+	// Each round is a write of its own to a busy database, tried again as the first.
 	for round := 0; round < 2 && isRefusedResult(err); round++ {
 		result, finalErr = refusedAttempt(result, finalErr, err)
-		out, err = r.finalize(finalizeCtx, raw, runID, result, finalErr, &at)
+		out, err = r.finalize(finalizeCtx, raw, runID, result, finalErr, &at, busy)
 	}
 	if err != nil {
 		// Nothing was persisted, so there is nothing to report. Emitting an event
@@ -1804,8 +1815,9 @@ type attemptTimes struct {
 	// started and finished are the process's readings around the attempt, on its
 	// monotonic clock: the attempt's duration is finished less started.
 	started, finished time.Time
-	// startedOn and finishedOn are the start and the finish the rows hold: the
-	// database's now() when its clock decided, else started and finished.
+	// startedOn and finishedOn are the start and the finish the rows hold: what the
+	// driver handed back on the call's mark, the database's now() or on SQLite the
+	// time the finalize got the file, else started and finished.
 	startedOn, finishedOn time.Time
 	// startedByDatabase is set when the database's clock stamped startedOn.
 	startedByDatabase bool
@@ -1816,21 +1828,27 @@ type attemptTimes struct {
 	finalizeDuration time.Duration
 }
 
-// finalize calls Driver.Finalize for one attempt with its call marked, so on
-// PostgreSQL a built-in driver stamps the database's now() in place of
-// at.finished and measures duration_ms from at.started, and fills in at's
-// finishedOn and finalizeDuration.
+// finalize calls Driver.Finalize for one attempt with its call marked, so a
+// built-in driver stamps the database's now(), or on SQLite the clock's once it has
+// the file, in place of at.finished, and measures duration_ms from at.started to
+// at.finished. It fills in at's finishedOn and finalizeDuration, which includes the
+// time it waited for a busy database.
 func (r *Runner) finalize(
-	ctx context.Context, raw RawJob, runID string, result Result, finalErr error, at *attemptTimes,
+	ctx context.Context, raw RawJob, runID string, result Result, finalErr error, at *attemptTimes, busy busyRetry,
 ) (FinalizeOutcome, error) {
-	call := &runtimeCall{started: at.started}
-	out, err := r.cfg.Driver.Finalize(withRuntimeCall(ctx, call), raw, runID, result, finalErr, at.finished)
+	var call *runtimeCall
+	var out FinalizeOutcome
+	err := busy.result(ctx, "finalize", func() (err error) {
+		call = &runtimeCall{started: at.started}
+		out, err = r.cfg.Driver.Finalize(withRuntimeCall(ctx, call), raw, runID, result, finalErr, at.finished)
+		return err
+	})
 	if err != nil {
 		return out, err
 	}
 	at.finalizeDuration = processNow(ctx).Sub(at.finished)
 	at.finishedOn = at.finished
-	if call.server {
+	if !call.at.IsZero() {
 		at.finishedOn = call.at
 	}
 	return out, nil
@@ -1858,7 +1876,7 @@ func (r *Runner) finalize(
 // clock the rows hold, so a runner whose own clock is off neither defers nor
 // discards early.
 func (r *Runner) finalizeUnknownKind(
-	ctx context.Context, raw RawJob, runID string, ev JobEvent, at attemptTimes,
+	ctx context.Context, raw RawJob, runID string, ev JobEvent, at attemptTimes, busy busyRetry,
 ) error {
 	at.finished = processNow(ctx)
 	grace := r.unknownKindGrace()
@@ -1877,7 +1895,7 @@ func (r *Runner) finalizeUnknownKind(
 	// A discard can end a parent's last pending child: the Client stamps the
 	// continuation that fires, and the hub wakes its queue.
 	finalizeCtx := withDefaultWakeups(withInsertClient(ctx, r.cfg.Client), r.cfg.Wakeups)
-	out, err := r.finalize(finalizeCtx, raw, runID, result, finalErr, &at)
+	out, err := r.finalize(finalizeCtx, raw, runID, result, finalErr, &at, busy)
 	if err != nil {
 		return err
 	}

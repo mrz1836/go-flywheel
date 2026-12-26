@@ -63,6 +63,17 @@ type Worker[A Args] = core.Worker[A]
 // args before Registry.Validate and Registry.Enqueue accept them.
 type ArgsValidator[A Args] = core.ArgsValidator[A]
 
+// Beginner is the optional Executor capability of a connection pool: it opens a
+// transaction. WrapSQL over a *sql.DB or a *sql.Conn has it, and so does
+// pgxexec.Wrap over a pool or a connection. An executor on a transaction must not,
+// so that a write handed the caller's transaction never commits on its own.
+//
+// On SQLite, an adapter's Begin must take the write lock as it begins, with BEGIN
+// IMMEDIATE: docs/DATABASE.md, "Writers on SQLite", says why. Nothing checks it at
+// run time. flywheeltest/executortest does, on a pool that can open a second
+// connection.
+type Beginner = core.Beginner
+
 // SchemaIncompatibleError is returned by Migrate, and by SchemaDiff, when the
 // runtime's tables differ from what it declares in a way Migrate does not change
 // in place. It names every difference and unwraps to ErrSchemaIncompatible.
@@ -80,7 +91,6 @@ type (
 	ActorType             = core.ActorType
 	AfterCommitter        = core.AfterCommitter
 	AlreadyEnqueuedError  = core.AlreadyEnqueuedError
-	Beginner              = core.Beginner
 	ConnPinner            = core.ConnPinner
 	PinnedConn            = core.PinnedConn
 	Notification          = core.Notification
@@ -428,7 +438,6 @@ var (
 	ErrRunAlreadyRecorded = core.ErrRunAlreadyRecorded
 	ErrRunNotFound        = core.ErrRunNotFound
 	ErrRunnerStopped      = core.ErrRunnerStopped
-	ErrSQLiteConcurrency  = core.ErrSQLiteConcurrency
 	ErrSQLitePragma       = core.ErrSQLitePragma
 	ErrSchemaIncompatible = core.ErrSchemaIncompatible
 	ErrSchemaOutdated     = core.ErrSchemaOutdated
@@ -726,6 +735,12 @@ func NewRunner(cfg RunnerConfig) (*Runner, error) {
 	return core.NewRunner(cfg)
 }
 
+// NewSQLiteDriver returns a Driver on a SQLite pool, with the default options. It
+// returns ErrSQLitePragma, naming what is wrong, for a database that is not set up
+// to claim jobs on: a file that is not in WAL, no busy timeout, an unsafe
+// synchronous level, or a database in memory on a pool that may open more than one
+// connection. An adapter's own Begin must also take the write lock (Beginner),
+// which the check cannot see.
 func NewSQLiteDriver(db Executor) (Driver, error) {
 	return core.NewSQLiteDriver(db)
 }
@@ -784,8 +799,20 @@ func PeriodicHistory(ctx context.Context, db Executor, slug string) ([]PeriodicF
 
 // WrapSQL adapts a *sql.DB, *sql.Tx or *sql.Conn as an Executor for the Exec
 // option of an insert, a batch or a seed. Over a *sql.DB or *sql.Conn it is
-// also a Beginner. On SQLite any driver works, with any DSN: the runtime
-// formats each time it binds itself.
+// also a Beginner.
+//
+// On SQLite any driver works, with any DSN: the runtime formats each time it
+// binds itself. A *sql.Conn or a *sql.Tx needs WithDialect(DialectSQLite): without
+// it, it is taken for PostgreSQL, and Begin takes no lock.
+//
+// Begin takes SQLite's write lock at once, even for a transaction that only reads,
+// and the end of its context rolls the transaction back. While the transaction is
+// open, run every statement on it. A write sent on the pool waits for the
+// transaction to end, and fails with "database is locked" after five seconds.
+//
+// The writes sent through it take turns at the file, the runtime's and yours. One sent
+// on the *sql.DB itself takes none, and slows the others down. docs/DATABASE.md,
+// "Writers on SQLite", has the details.
 func WrapSQL(conn SQLConn, opts ...SQLOption) Executor {
 	return core.WrapSQL(conn, opts...)
 }
@@ -1047,7 +1074,8 @@ func Insert[A Args](ctx context.Context, c *Client, args A, opts InsertOpts) (st
 }
 
 // CompleteTx completes a job as a success on the worker's own transaction, so
-// the completion commits or rolls back with the worker's writes.
+// the completion commits or rolls back with the worker's writes. On SQLite, begin
+// that transaction with the Runner's executor (Beginner).
 func CompleteTx[A Args](ctx context.Context, tx Executor, job *Job[A], result Result) error {
 	return core.CompleteTx[A](ctx, tx, job, result)
 }

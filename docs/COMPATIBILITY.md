@@ -48,7 +48,9 @@ than that, as set out below.
   names and attribute keys in `flywheelotel`.
 - **The [`jobs:` and `flywheel:` prefixes](CONVENTIONS.md#error-and-log-prefixes-jobs-and-flywheel)** of
   error and log messages, and the `Err` sentinels callers match with `errors.Is`. Operators `grep` for the
-  prefixes, and code branches on the sentinels.
+  prefixes, and code branches on the sentinels. One error has neither prefix nor sentinel: on SQLite, a write that waited
+  too long for another one of its process reads as SQLite's own, `database is locked`, and its `Code()` method returns
+  `SQLITE_BUSY`, so that code handles one case.
 
 <br>
 
@@ -77,7 +79,8 @@ satisfies with a value of its own: `Worker` and the optional interfaces a worker
 `Classifier`, `Defaults`, `Timeouter`, and the rest), `Observer`, `observers.MetricsRecorder`, `Limiter`,
 `HTTPDoer`, `Driver`, the `Executor` family, `SQLConn`, and `pgxexec.Querier`. A new method would break
 every implementation, so a new capability goes in a new optional interface, which
-the runtime detects with a type assertion: `DialectProvider` extends `Executor` that way.
+the runtime detects with a type assertion: `DialectProvider` extends `Executor` that way. What a method must do can
+change, as [a change that can't be staged](#a-change-that-cant-be-staged).
 
 **Types from other modules follow their own promise.** Some signatures carry types this module does not
 own: pgx's types, and `FakeHTTPDoer`, which is go-foundation's `testutil/httpfake.FakeHTTPDoer`
@@ -190,9 +193,10 @@ that nearly every signature takes. Such a change still ships in a minor release,
 - **an announcement in the previous minor release's notes,** so no host meets it unwarned.
 
 **Before v1, such a change may ship without a shim, a rewriting tool or an announcement release when its
-migration is a uniform edit that a tool names at each place: the compiler at a call site, or `flywheel doctor`
-at a field of the config file. It always ships with a migration guide and a BREAKING release note.** A breaking
-release that is already being made may also remove, under this rule, an API the runtime itself no longer uses.
+migration is a uniform edit that something names at each place: the compiler at a call site, `flywheel doctor`
+at a field of the config file, a constructor by refusing the database it is given, or the conformance suite
+(`flywheeltest/executortest`) in an adapter's tests. It always ships with a migration guide and a BREAKING release note.**
+A breaking release that is already being made may also remove, under this rule, an API the runtime itself no longer uses.
 
 **Example: the executor.** The first release after v0.45.0 made `flywheel.Executor` the database type in every
 signature that takes one, and dropped the database library those signatures had named from the module's
@@ -214,13 +218,21 @@ time. A release that only warned would have gone on storing it. It shipped with
 [the upgrade guide](UPGRADING.md#a-secret-written-in-a-schedule-is-refused) and a BREAKING release note, and
 without an announcement release.
 
-**Example: the release after v0.50.0.** `flywheeltest` folded `NewWALFileDB` into `NewDB`, lost the helpers that only
-this module's own tests needed, and gave a job's state as a `flywheel.JobState`. The helper that returned it as a string got
-a new name with the new type, `StateOf`: under the old one, a comparison with a string would have compiled and checked
-nothing. Only test code changes, each edit is a uniform one, and the compiler names every place, in the files it builds.
-What it misses fails when it runs: a test that writes beside an open transaction on a SQLite database, or writes a row that
-breaks a foreign key. It shipped with [the upgrade guide](UPGRADING.md#the-test-helpers) and a BREAKING release note, and
-without an announcement release.
+**Example: the release after v0.50.0.** It made two such changes, with [the upgrade guide](UPGRADING.md#from-v0500) and
+BREAKING release notes, and without an announcement release.
+
+- **A runner on SQLite ran several jobs at once.** `ErrSQLiteConcurrency` had nothing left to report, and the compiler names
+  each use of it. A database in memory came to need a pool of one connection, which `NewSQLiteDriver` says when the program
+  starts. An adapter's `Begin` came to need SQLite's write lock, which the conformance suite checks. Nothing names a write
+  sent on the pool beside the program's own open transaction: it fails after five seconds, where it hung on a pool of one
+  connection. A `Driver` may now be called twice to start or to record one attempt, and must have written nothing when it
+  reports a busy file. `flywheel serve` got [new defaults](#changing-a-default) for the jobs it runs at once and for a schedule's
+  overlap, each with a setting that brings the old one back.
+- **`flywheeltest` changed for tests alone.** `NewWALFileDB` became `NewDB`, the helpers that only this module's own tests
+  needed left, and a job's state came as a `flywheel.JobState`. The helper that returned it as a string got a new name with
+  the new type, `StateOf`: under the old one, a comparison with a string would have compiled and checked nothing. The
+  compiler names every place, in the files it builds. What it misses fails when it runs: a test that writes beside an open
+  transaction on a SQLite database, or writes a row that breaks a foreign key.
 
 <br>
 
@@ -245,8 +257,9 @@ A release that changes the schema only adds to it: a new table, or a column that
 a default, in a new numbered schema file.
 [Upgrading an existing database](INTEGRATING.md#upgrading-an-existing-database) says how to apply it, and
 it is part of this promise: a database migrated for a release keeps working with the previous release's
-binaries. The exception is SQLite across the release that began storing every time in UTC
-([Time](DATABASE.md#time)): stop the older processes before you upgrade.
+binaries. So both can run on it during a deploy, on one SQLite file too: no job goes to two of them. The exception is
+SQLite across v0.48.0, which began storing every time in UTC ([Time](DATABASE.md#time)): stop the processes of an older
+release before you upgrade.
 
 `Migrate` upgrades any database that v0.44.0 or a later release has migrated. An older one goes through v0.47.0
 first ([A database without a version table](DATABASE.md#a-database-without-a-version-table)).

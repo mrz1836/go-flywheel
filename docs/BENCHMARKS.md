@@ -696,9 +696,9 @@ are 1.03× and 0.99× the empty queue's. On 17 it would, at 56× and about 125×
 
 - **Serve each queue with its own runner.** `NodeConfig.Runners` is a slice, so one process runs several. A runner
   over several queues scans and sorts all of their ready jobs on every claim; that is cheap while they are shallow
-  and half a second at a million. `flywheel serve` runs one runner per queue on PostgreSQL. On SQLite, where one
-  writer makes more runners add claims and no throughput, it and the examples serve `default` and `periodic` from
-  one runner.
+  and half a second at a million. `flywheel serve` runs one runner per queue on PostgreSQL. On SQLite, where
+  every runner's polls take a turn at the file, it and the examples serve `default` and `periodic` from one runner,
+  and [more slots](#jobs-side-by-side-on-sqlite) do what more runners do on PostgreSQL.
 - **For a cap across the fleet, share a `DBLimiter`.** `Concurrency` and `SetQueueConcurrency` cap each runner;
   a `DBLimiter` given to every runner that serves a queue, under one `Resource`, caps them together, in every
   process on the database.
@@ -1717,7 +1717,7 @@ The ranking F1 pays on every claim is instead paid once per job by the producer,
 parent's *n*-th child into the same priority band; the shipped `(priority, scheduled_at)` claim then
 interleaves the parents for free at `0.06 ms`. [Fairness across
 parents](guides/batches-and-barriers.md#fairness-across-parents) is the how-to; these plans are why it is
-the mechanism. The default claim path, `ErrSQLiteConcurrency`, and SQLite parity are all unchanged, because nothing in the claim path changed.
+the mechanism. Nothing in the claim path changed for it, on either database.
 
 ### Banding interleaves where FIFO starves
 
@@ -2225,9 +2225,10 @@ job fell by about 42 % and bytes per job by about 64 % on PostgreSQL, the run st
 | State read after a lost claim, queue-state read, pending count | 1 → 1 each | 1 → 1 each |
 
 The three statements were the builder's default transaction: a `BEGIN` and a `COMMIT` around one `INSERT` or
-`UPDATE`. A job that finishes within one heartbeat now costs 6 statements on PostgreSQL where it cost 8, plus
+`UPDATE`. A renewal on SQLite has since gone back to three, for a reason of its own ([below](#the-cost-of-each-call)). A
+job that finishes within one heartbeat now costs 6 statements on PostgreSQL where it cost 8, plus
 its share of a claim, and 7 on SQLite where it cost 9, plus its share of a 4-statement claim; each renewal and
-each progress write costs 1 where it cost 3. A host that had turned that off (`SkipDefaultTransaction`), as the
+each progress write cost 1 where it cost 3. A host that had turned that off (`SkipDefaultTransaction`), as the
 load harness had, already sent one.
 
 **Per call.** `BenchmarkHotPathCalls`, a claim of 32 jobs, a run stub, a renewal and a finalize, each on rows
@@ -2913,6 +2914,61 @@ more of each), [`controls-sql-scoped-before.txt`](benchmarks/controls-sql-scoped
 [`controls-sql-bulk-1m-before.txt`](benchmarks/controls-sql-bulk-1m-before.txt) and
 [`controls-sql-bulk-1m-after.txt`](benchmarks/controls-sql-bulk-1m-after.txt), and the round log with the load
 of each run, [`controls-sql-rounds.txt`](benchmarks/controls-sql-rounds.txt).
+
+<br/>
+
+## Jobs side by side on SQLite
+
+A runner on SQLite runs as many jobs at once as its `Concurrency` says, while the writes to the file take turns
+([Writers on SQLite](DATABASE.md#writers-on-sqlite)). `BenchmarkRunnerSQLiteConcurrency` drains a queue with one runner on
+a fresh file, at 1, 8 and 32 slots: jobs that do nothing, which leave only the runtime's own writes, and jobs that wait
+20 ms, as on a request. Each runs alone and beside a loop of slow reads on the same pool.
+
+Jobs a second, and in brackets the longest that any finalize took, its wait for a turn included. Medians of three runs:
+
+| | 1 slot | 8 slots | 32 slots |
+|---|---|---|---|
+| Empty jobs | 1,644 (3 ms) | 2,770 (4 ms) | 4,115 (8 ms) |
+| Empty jobs, beside slow reads | 1,630 (3 ms) | 2,701 (3 ms) | 4,046 (7 ms) |
+| Jobs of 20 ms | 40 (11 ms) | 300 (14 ms) | 1,280 (6 ms) |
+| Jobs of 20 ms, beside slow reads | 47 (1 ms) | 351 (3 ms) | 1,317 (6 ms) |
+
+- **Jobs that wait gain almost all of it:** 7.5 times the jobs at 8 slots, and 32 times at 32. The database is hardly in
+  the way.
+- **Even empty jobs gain,** since one claim fills every free slot: 2.5 times at 32 slots. Their finalizes still go one
+  after another, so the gain levels off.
+- **A slow read holds up nothing.** It has a connection of its own, on a pool that isn't capped at one.
+- **Jobs of 20 ms run faster beside the reads** because the processor stays awake: on an idle machine a 20 ms sleep ends
+  late. Compare the columns, not those two rows.
+
+### The cost of each call
+
+A transaction takes the write lock as it begins, and each write waits for its turn. `BenchmarkHotPathCalls` before that
+change and after it: medians of six samples a side of 1,000 calls each, and for the claim three of 500, taken in turn:
+
+| SQLite (file, WAL, `_txlock=immediate`) | Time before → after | Allocations before → after |
+|---|---|---|
+| Claim of 32 | 3.57 → 3.59 ms | 1,398 → 1,413 |
+| Run stub | 40.8 → 44.8 µs | 28 → 38 |
+| Lease renewal | 28.8 → 32.5 µs | 19 → 47 |
+| Finalize | 112.8 → 106.1 µs | 159 → 176 |
+
+- **A renewal is three statements again.** It reads the clock once its `BEGIN` has the file. An expiry computed before a
+  long wait could have passed by the time it was stored, and the sweep would have taken a healthy job.
+- **A whole job costs the same.** One runner with one slot drained 1,624 empty jobs a second before, and 1,588 after
+  (medians of five runs a side, which spread over 1,536 to 1,654).
+- **PostgreSQL pays nothing.** The same benchmark there, `BenchmarkHotPathCallsPostgres`, allocates once more in a run stub,
+  for the fence it now has, and its times show no slowdown: the claim 1.52 → 1.32 ms, the stub 611 → 445 µs, the renewal
+  529 → 486 µs and the finalize 1.87 → 1.97 ms, the best of five samples of 300 calls each. Differences of this size are
+  the machine's.
+
+**Environment:** Apple M1 Max, 10 cores, go1.27.5 darwin/arm64, `synchronous=NORMAL`, and PostgreSQL 18 in a container
+on the same machine. Other programs ran on it, so compare the ratios.
+
+```bash
+go test -run '^$' -bench BenchmarkRunnerSQLiteConcurrency -benchtime 2x -count 3 ./internal/core/
+go test -run '^$' -bench 'BenchmarkHotPathCalls$' -benchtime 1000x -benchmem -count 6 ./internal/core/
+```
 
 <br/>
 

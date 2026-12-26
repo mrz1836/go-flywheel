@@ -809,6 +809,10 @@ func poolIdentity(ex Executor) (any, bool) {
 	switch e := ex.(type) {
 	case *sqlDBPool:
 		id = e.db
+	case *sqliteDBPool:
+		id = e.db
+	case *sqlitePool:
+		id = e.conn
 	case *sqlPool:
 		id = e.conn
 	}

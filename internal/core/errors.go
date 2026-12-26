@@ -173,7 +173,8 @@ var ErrJobCancelled = errors.New("jobs: job cancelled while running")
 // it, or another runner holds it now. It is the cause a Runner with
 // RunnerConfig.CancelOnLostClaim gives the attempt's context when the runner
 // finds its claim gone: read it with context.Cause(ctx). CompleteTx returns it,
-// wrapped, when its fence matches no row; match it with errors.Is. A worker that
+// wrapped, when its fence matches no row, and so does a Driver's InsertRunStub, for
+// an attempt that then doesn't start; match it with errors.Is. A worker that
 // sees it should stop, rolling back a transaction it completed the job on,
 // because a second attempt may be running the same job and this attempt's
 // result will be discarded.
@@ -344,19 +345,15 @@ func (e *SchemaIncompatibleError) Error() string {
 // Unwrap exposes ErrSchemaIncompatible for errors.Is.
 func (e *SchemaIncompatibleError) Unwrap() error { return ErrSchemaIncompatible }
 
-// ErrSQLiteConcurrency is returned by NewRunner when a SQLite driver is wired
-// with a concurrency greater than 1 — SQLite serializes writers and a second
-// concurrent dequeue would deadlock.
-var ErrSQLiteConcurrency = errors.New("jobs: sqlite driver requires concurrency 1")
-
-// ErrSQLitePragma reports a SQLite connection missing a pragma the runtime's
-// serialized claim needs (WAL for a file database, a positive busy_timeout, a
-// safe synchronous level). NewSQLiteDriver and NewSQLiteDriverWithOptions return
-// it, and so does NewScheduler when it builds the driver.
+// ErrSQLitePragma reports a SQLite database that is not set up for the runtime to
+// run on: a file that is not in WAL, one that keeps its journal in memory included;
+// no busy_timeout; synchronous OFF; or a database in memory on a pool that may open a
+// second connection. NewSQLiteDriver and NewSQLiteDriverWithOptions return it, and so
+// do NewRunner, NewScheduler and SweepWithOptions when they build the driver.
 //
-// The returned error wraps it and names the offending pragma, so match it with
-// errors.Is(err, ErrSQLitePragma) rather than by its text.
-var ErrSQLitePragma = errors.New("flywheel: sqlite connection is missing a required pragma")
+// The returned error wraps it and names what is wrong, the pragma or the pool, so
+// match it with errors.Is(err, ErrSQLitePragma) rather than by its text.
+var ErrSQLitePragma = errors.New("flywheel: sqlite database is not set up for the runtime")
 
 // ErrRunnerStopped is returned by RunUntilIdle when Stop ended the dispatch loop
 // before the queue reached a terminal state. It promised a drained queue and did

@@ -85,21 +85,20 @@ func startKeyNode(t *testing.T, db flywheel.Executor, w *keyWorker) {
 	flywheel.Register(reg, w)
 	driver, err := driverOf(db)
 	require.NoError(t, err)
-	// Two runners, so a second slot is free while one attempt blocks. The SQLite
-	// driver runs one job at a time per runner.
 	runner := flywheel.RunnerConfig{
 		DB:                db,
 		Driver:            driver,
 		Registry:          reg,
 		Queues:            []string{"default"},
 		ClaimAnyClass:     true,
+		Concurrency:       2, // one attempt blocks while the job runs again
 		PollInterval:      10 * time.Millisecond,
 		LeaseDuration:     time.Minute,
 		HeartbeatInterval: -1,
 		RetryBackoffBase:  time.Millisecond,
 		MaxRetryBackoff:   5 * time.Millisecond,
 	}
-	node, err := flywheel.NewNode(flywheel.NodeConfig{Runners: []flywheel.RunnerConfig{runner, runner}})
+	node, err := flywheel.NewNode(flywheel.NodeConfig{Runners: []flywheel.RunnerConfig{runner}})
 	require.NoError(t, err)
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan error, 1)

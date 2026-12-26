@@ -41,7 +41,7 @@ func TestReloadsUnderLoadPostgres(t *testing.T) {
 
 func TestReloadForAnotherDatabasePostgres(t *testing.T) {
 	t.Parallel()
-	line := reloadForAnotherDatabase(t, postgresSchema(t), "concurrency: 4", "{sqlite: /nonexistent/other.db}", "")
+	line := reloadForAnotherDatabase(t, postgresSchema(t), "concurrency: 8", "{sqlite: /nonexistent/other.db}", "")
 	assert.Contains(t, line, `restart_needed="[db.sqlite db.postgres runtime.concurrency]"`)
 }
 

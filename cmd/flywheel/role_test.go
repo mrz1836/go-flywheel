@@ -93,7 +93,7 @@ func TestServeRoleSchedulerRunsNoRunner(t *testing.T) {
 	require.Eventually(t, func() bool {
 		var fired int
 		return db.ex.QueryRow(ctx, `SELECT count(*) FROM jobs WHERE kind = $1 AND queue = $2`, "exec", "periodic").
-			Scan(&fired) == nil && fired >= 2
+			Scan(&fired) == nil && fired == 1
 	}, 10*time.Second, 20*time.Millisecond, "the schedule fires")
 	job, err := flywheel.GetJob(ctx, db.ex, waiting)
 	require.NoError(t, err)

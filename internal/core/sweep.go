@@ -90,7 +90,8 @@ func sweepLeases(
 	start := processNow(ctx)
 	reportCtx, report := withSweepReport(ctx)
 	// The call is marked, so on PostgreSQL a built-in driver judges expiry, and
-	// stamps the reclaim, by the database's now() rather than start.
+	// stamps the reclaim, by the database's now() rather than start. On SQLite it
+	// stamps the reclaim by the clock once it has the file.
 	sweepCtx := withDefaultWakeups(withInsertClient(reportCtx, client), wakeups)
 	n, err := driver.Sweep(withRuntimeCall(sweepCtx, &runtimeCall{}), start)
 	duration := processNow(ctx).Sub(start)
@@ -241,14 +242,22 @@ func (d *baseDriver) sweep(ctx context.Context, now time.Time, reclaim reclaimFu
 // It returns the batch's jobs in reclaim order, each with its crashed run and the
 // state the reclaim applied.
 //
-// inTx opens the transaction on the driver's executor, so a SQLite DSN's
-// _txlock=immediate applies to it, and every statement in it is plain SQL on its
-// executor.
+// inTx opens the transaction on the driver's executor, holding SQLite's write
+// lock from its BEGIN, and every statement in it is plain SQL on its executor.
+//
+// On SQLite a sweep of the runtime's (withRuntimeCall) stamps the clock's reading
+// once the batch has the file, in place of now, for the reasons Finalize does: a
+// finish stamped before a long wait would land in the finish feed behind its
+// readers. cutoff stays as it was given: one that is too old only leaves a lease to
+// the next sweep.
 func (d *baseDriver) sweepBatch(
 	ctx context.Context, now, cutoff time.Time, limit int, reclaim reclaimFunc,
 ) ([]SweptJob, error) {
 	var swept []SweptJob
 	err := inTx(ctx, d.db, func(ex Executor) error {
+		if runtimeCallFrom(ctx) != nil && dialectOf(ex) != DialectPostgres {
+			now = processNow(ctx)
+		}
 		jobs, err := reclaim(ctx, ex, now, cutoff, limit)
 		if err != nil {
 			return err
@@ -436,8 +445,8 @@ func crashStaleStubs(ctx context.Context, ex Executor, jobs []reclaimedJob, now 
 // crashStaleStubsSQLite is crashStaleStubs without a data-modifying CTE: it
 // reads the batch's started stubs, keeps each one at its job's attempt, and
 // crashes those by run id, one update per state, before logging their finishes.
-// The single writer holds the batch's lock, so the read and the writes cannot
-// diverge:
+// The batch's transaction holds the file's write lock, so the read and the writes
+// cannot diverge:
 //
 //	SELECT id, job_id, attempt FROM job_runs WHERE job_id IN ($1,…) AND outcome = $n
 //	UPDATE job_runs SET finished_at = $1, job_state = $2, outcome = $3 WHERE id IN ($4,…)

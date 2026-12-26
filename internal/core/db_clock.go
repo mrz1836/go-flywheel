@@ -274,19 +274,23 @@ type runtimeCallKey struct{}
 // what the database stored when its clock decided, so the runtime reports the
 // times the rows hold.
 type runtimeCall struct {
-	// lease is the lease RenewLease extends to from the database's now.
+	// lease is the lease RenewLease extends to: from the database's now, or on
+	// SQLite from the process's once the renewal has the file.
 	lease time.Duration
 	// started is the Runner's own reading at the attempt's start: Finalize
 	// measures duration_ms from it, on the process's monotonic clock.
 	started time.Time
 
 	// server is set by the driver when the database's clock decided; the fields
-	// below are then the database's.
+	// below are then the database's. It stays unset on SQLite, where a finalize still
+	// sets at, and a renewal at and until, to the clock's reading once they had the
+	// file.
 	server bool
 	// at is the now the statement stamped: the stub's started_at, the
 	// finalize's updated_at, or the renewal's updated_at.
 	at time.Time
-	// until is the lease's new expiry, the renewal's leased_until.
+	// until is the lease's new expiry, the renewal's leased_until. A built-in driver
+	// sets it, with at, for every renewal that held the claim.
 	until time.Time
 	// queueWaitMs is the wait the stub recorded, nil when unknown.
 	queueWaitMs *int

@@ -184,9 +184,8 @@ func TestNewRunnerRejectsMissingDependencies(t *testing.T) {
 
 // --- one batch and one step via a fake driver -------------------------------
 
-// fakeDriver is an in-memory Driver double that lets the runner be exercised at
-// Concurrency > 1 (which the SQLite driver forbids) and lets stub/dequeue error
-// paths be forced deterministically.
+// fakeDriver is an in-memory Driver double that serves the runner a fixed batch and
+// lets stub/dequeue error paths be forced deterministically.
 type fakeDriver struct {
 	mu          sync.Mutex
 	batch       []RawJob
@@ -364,7 +363,7 @@ func TestStepRunnerDequeueErrorPropagates(t *testing.T) {
 // is cancelled, then returns that cancellation.
 func TestRunnerRunStopsOnContextCancel(t *testing.T) {
 	t.Parallel()
-	db := newWALFileDB(t)
+	db := newDB(t)
 	reg := NewRegistry()
 	Register(reg, &successWorker{})
 	r := newRunner(t, db, reg)
@@ -396,7 +395,7 @@ func TestRunnerRunStopsOnContextCancel(t *testing.T) {
 // returns that cancellation.
 func TestSchedulerRunStopsOnContextCancel(t *testing.T) {
 	t.Parallel()
-	db := newWALFileDB(t)
+	db := newDB(t)
 	sched := newScheduler(t, db)
 	sched.tickInterval = 5 * time.Millisecond
 	sched.sweepInterval = 5 * time.Millisecond

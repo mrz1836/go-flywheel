@@ -40,10 +40,9 @@ func openErr(cfg *Config) error {
 
 // TestOpenDBSQLiteKeepsTheHardenedSettings proves the SQLite database every
 // command opens is the hardened one the runtime's claim relies on: WAL, a
-// five-second busy timeout, NORMAL sync and foreign keys on its connection; a
-// pool of one connection, so writes queue in the process instead of failing as
-// busy; and a transaction that takes the write lock at BEGIN, so the claim's
-// read-then-write cannot deadlock against another writer.
+// five-second busy timeout, NORMAL sync and foreign keys on its connections; and a
+// transaction that takes the write lock at BEGIN, so the claim's read-then-write
+// cannot deadlock against another writer, and leaves the reads alone.
 func TestOpenDBSQLiteKeepsTheHardenedSettings(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()
@@ -78,21 +77,34 @@ func TestOpenDBSQLiteKeepsTheHardenedSettings(t *testing.T) {
 		assert.Contains(t, err.Error(), "database is locked")
 	})
 
-	t.Run("the pool holds one connection", func(t *testing.T) {
-		pinner, ok := ex.(flywheel.ConnPinner)
-		require.True(t, ok, "the executor lends a connection")
-		conn, err := pinner.PinConn(ctx)
+	t.Run("a read runs beside an open transaction", func(t *testing.T) {
+		tx, err := ex.(flywheel.Beginner).Begin(ctx)
 		require.NoError(t, err)
-
-		waitCtx, cancel := context.WithTimeout(ctx, 200*time.Millisecond)
+		defer func() { _ = tx.Rollback(ctx) }()
+		readCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
 		defer cancel()
 		var one int
-		err = ex.QueryRow(waitCtx, "SELECT 1").Scan(&one)
-		require.ErrorIs(t, err, context.DeadlineExceeded, "a statement waits while the only connection is lent")
-
-		require.NoError(t, conn.Close(ctx))
-		require.NoError(t, ex.QueryRow(ctx, "SELECT 1").Scan(&one), "and runs once it is back")
+		require.NoError(t, ex.QueryRow(readCtx, "SELECT 1").Scan(&one))
 	})
+}
+
+// TestOpenSQLitePool proves the pool on a file may open four connections, and the pool on
+// a database in memory one, since no other connection would see what is in it.
+func TestOpenSQLitePool(t *testing.T) {
+	t.Parallel()
+	for path, conns := range map[string]int{filepath.Join(t.TempDir(), "flywheel.db"): 4, ":memory:": 1} {
+		pool, err := openSQLitePool(path)
+		require.NoError(t, err)
+		assert.Equal(t, conns, pool.Stats().MaxOpenConnections, path)
+		require.NoError(t, pool.Close())
+	}
+
+	memory := openCLIExecutor(t, &Config{DB: DBConfig{SQLite: ":memory:"}})
+	require.NoError(t, flywheel.Migrate(t.Context(), memory))
+	require.NoError(t, flywheel.UpsertPeriodic(t.Context(), memory, flywheel.PeriodicSpec{Slug: "a", Kind: "exec", Every: time.Hour}))
+	views, err := flywheel.ListPeriodics(t.Context(), memory)
+	require.NoError(t, err)
+	assert.Len(t, views, 1)
 }
 
 // TestOpenDBPostgresUnreachableFailsAtOpen proves a PostgreSQL server that is

@@ -10,13 +10,13 @@ import (
 // commits when fn returns nil or rolls back when it returns an error or panics.
 //
 // On a Beginner (a pool, or a connection) it is a transaction of its own,
-// opened with Begin; on SQLite that is database/sql's BeginTx, so a DSN's
-// _txlock=immediate takes the write lock at BEGIN. On any other executor (the
-// caller's transaction) it is a savepoint in that transaction, so a failing fn
-// rolls back only its own statements and leaves the caller's transaction
-// usable: on PostgreSQL a failed statement aborts the transaction it runs in,
-// and only a savepoint around it keeps the rest. inTx on the executor an outer
-// inTx handed out opens the next savepoint inside it, named by its depth.
+// opened with Begin, which on SQLite takes the write lock (Beginner). On any
+// other executor (the caller's transaction) it is a savepoint in that
+// transaction, so a failing fn rolls back only its own statements and leaves the
+// caller's transaction usable: on PostgreSQL a failed statement aborts the
+// transaction it runs in, and only a savepoint around it keeps the rest. inTx on
+// the executor an outer inTx handed out opens the next savepoint inside it, named
+// by its depth.
 //
 // The executor fn receives speaks ex's dialect, binds times as text on SQLite
 // (withSQLiteTimes, which inTx applies to ex when it does not already), and is
@@ -53,8 +53,8 @@ func txEach(ex Executor) func(ctx context.Context, fn func(Executor) error) erro
 // rolled back, and then the leader's term ends.
 //
 // The rollback comes first because ending the term cancels ctx, the pass's
-// context: database/sql rolls back a transaction whose context is cancelled
-// while it is open, and discards its connection with it.
+// context, which would end the open transaction by itself: database/sql discards
+// its connection with it.
 func inBegunTx(ctx context.Context, b Beginner, fn func(Executor) error) error {
 	tx, err := b.Begin(ctx)
 	if err != nil {

@@ -22,9 +22,10 @@ type attemptHooks struct {
 	// without it: after each renewal that held the claim, the heartbeat writes
 	// the lines captured since its last write.
 	logs *runLogBuffer
-	// completion is the attempt's CompleteTx state: a renewal that finds the
-	// claim gone after the worker committed its completion stops the heartbeat
-	// as the end of the attempt, not as a lost claim.
+	// completion says how far the attempt has come to its end: a renewal that finds
+	// the claim gone after the worker returned, or after it committed its completion
+	// (CompleteTx), stops the heartbeat as the end of the attempt, not as a lost
+	// claim.
 	completion *txCompletion
 }
 
@@ -45,9 +46,10 @@ const (
 	renewalFailed
 	// renewalLost means the claim is gone: nothing is left to renew.
 	renewalLost
-	// renewalCompleted means the claim is gone because the worker completed the
-	// job in its own transaction (CompleteTx) and committed: the attempt is
-	// over, and nothing was lost.
+	// renewalCompleted means the claim is gone because the attempt is over: its
+	// result is being recorded, or the worker completed the job in its own
+	// transaction (CompleteTx) and committed. Nothing is left to renew, and the
+	// attempt's own end reports how it went.
 	renewalCompleted
 )
 
@@ -114,7 +116,13 @@ const (
 // lost claim the heartbeat stops, and the attempt's last write, after its
 // finalize, writes what is left.
 //
-// # Why a completion is not a lost claim
+// # Why the attempt's own end is not a lost claim
+//
+// The finalize ends the claim, and a renewal that waited behind it finds no claim:
+// on SQLite, where writers take turns, often. So once the worker has returned
+// (txCompletion.settling), a renewal that finds the claim gone stops the heartbeat
+// with no warning and no cancel. When the claim was truly lost at that moment, the
+// finalize finds the same and reports it, as superseded.
 //
 // A worker that completes its job in its own transaction (CompleteTx) ends the
 // claim itself once it commits, and the next renewal matches no row. When the
@@ -164,8 +172,8 @@ func (r *Runner) startHeartbeat(
 					ticker.Reset(interval)
 					continue
 				case renewalCompleted:
-					// The worker's own transaction completed the job: nothing is
-					// left to renew, and nothing to cancel.
+					// The attempt is over: nothing is left to renew, and nothing to
+					// cancel.
 					return
 				}
 				if hooks.cancel == nil {
@@ -194,13 +202,12 @@ func (r *Runner) startHeartbeat(
 	// renewal's context.
 	//
 	// Waiting is what makes "renewal stopped" a fact rather than a race: no
-	// renewal is in flight once the attempt is over. Not cancelling is what keeps
-	// a single-connection SQLite host alive — database/sql discards a connection
-	// whose query was cancelled mid-flight, and against a bare `:memory:` DSN
-	// (where the pool must be capped at one, or each connection gets its own
-	// private empty database) discarding that connection destroys the database.
-	// An in-flight renewal is one short UPDATE, so letting it finish costs far
-	// less than interrupting it.
+	// renewal is in flight once the attempt is over. Cancelling would save nothing,
+	// since a renewal is one short UPDATE, and it can cost a SQLite host its
+	// connection: WrapSQL keeps the one a transaction was cancelled on, but an
+	// adapter of the host's own that begins with database/sql's BeginTx loses it,
+	// and a driver may call an interrupted one unusable. A bare `:memory:` database
+	// has only the one, and is gone with it.
 	var once sync.Once
 	return func() {
 		once.Do(func() { close(stopped) })
@@ -251,10 +258,12 @@ func retryInterval(interval time.Duration) time.Duration {
 // a job whose worker is perfectly healthy. A *lost* claim is — there is nothing
 // left to renew, and retrying would only repeat the warning.
 //
-// A claim gone after the attempt's CompleteTx succeeded is read once more, on
-// the run row (txCompletion.committed): a committed completion is
-// renewalCompleted, with no warning. A read that fails, or a run that does not
-// read as this attempt's success, is a lost claim as any other.
+// A claim gone once the worker has returned is renewalCompleted, with no warning:
+// the attempt's own finalize ended it, or finds the same loss and reports it. One
+// gone earlier, after the attempt's CompleteTx succeeded, is read once more, on
+// the run row (txCompletion.committed), and a committed completion is
+// renewalCompleted too. A read that fails, or a run that does not read as this
+// attempt's success, is a lost claim as any other.
 func (r *Runner) renewOnce(
 	ctx context.Context, raw RawJob, runID string, interval time.Duration, completion *txCompletion,
 ) (renewal, time.Time) {
@@ -263,12 +272,12 @@ func (r *Runner) renewOnce(
 	// and then caught up must not be able to bank a lease far into the future.
 	expiresAt := renewedAt.Add(r.cfg.LeaseDuration)
 
-	// The call is marked, so on PostgreSQL a built-in driver extends the lease
-	// from the database's now() and hands back what it stored, which is then
-	// what the renewal reports.
+	// The call is marked, so a built-in driver extends the lease from its own now,
+	// PostgreSQL's now() or, on SQLite, the time the renewal got the file, and hands
+	// back what it stored, which is then what the renewal reports.
 	call := &runtimeCall{lease: r.cfg.LeaseDuration}
 	held, err := r.renewLeaseBounded(withRuntimeCall(ctx, call), raw, expiresAt, interval)
-	if call.server {
+	if !call.until.IsZero() {
 		renewedAt, expiresAt = call.at, call.until
 	}
 	switch {
@@ -277,7 +286,7 @@ func (r *Runner) renewOnce(
 			slog.String("job_id", raw.ID), slog.String("run_id", runID),
 			slog.String("kind", raw.Kind), slog.String("error", err.Error()))
 		return renewalFailed, renewedAt
-	case !held && completion.committed(ctx, r.cfg.DB):
+	case !held && (completion.settling() || completion.committed(ctx, r.cfg.DB)):
 		return renewalCompleted, renewedAt
 	case !held:
 		r.cfg.Logger.WarnContext(ctx, "jobs: lease claim lost; this attempt's result will be discarded",
@@ -307,11 +316,13 @@ func (r *Runner) renewOnce(
 // host, a failover that drops packets) fails the renewal in time for the next
 // attempt instead of blocking the heartbeat past its tick.
 //
-// A SQLite database runs without the bound: it has no network to hang, and a
-// cancelled statement makes database/sql discard its connection, which destroys
-// a bare `:memory:` database (see startHeartbeat's stop). It is recognised by the
-// runner's database as well as by the driver type, so a driver that wraps the
-// built-in one is not bounded either.
+// A SQLite database runs without the bound. It has no network to hang: a renewal
+// that waits there waits for another writer, which its busy timeout and the
+// writers' turns end by themselves (sqliteDBPool). Cut short, it would lose its
+// place in line and come back to the end of it, and with an adapter of the host's
+// own it can lose the connection (see startHeartbeat's stop). SQLite is recognised
+// by the runner's database as well as by the driver type, so a driver that wraps
+// the built-in one is not bounded either.
 func (r *Runner) renewLeaseBounded(
 	ctx context.Context, raw RawJob, expiresAt time.Time, interval time.Duration,
 ) (bool, error) {

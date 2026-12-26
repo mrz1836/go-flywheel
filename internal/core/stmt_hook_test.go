@@ -46,10 +46,10 @@ type stmtConnKey struct{}
 // the database's pool, for a statement sent on it, or the transaction or
 // connection the statement was sent on. The hook's context carries it, so a
 // hook can run a statement of its own in the hooked statement's transaction:
-// the only way to change a row the transaction holds, since on SQLite's
-// in-memory shared cache another connection waits on the transaction's write
-// lock, and on PostgreSQL on its row locks. A statement run on it reaches no
-// hook. stmtConn returns nil for any other context.
+// the only way to change a row the transaction holds, since on SQLite another
+// connection waits on the transaction's write lock, and on PostgreSQL on its row
+// locks. A statement run on it reaches no hook. stmtConn returns nil for any
+// other context.
 func stmtConn(ctx context.Context) Executor {
 	ex, _ := ctx.Value(stmtConnKey{}).(Executor)
 	return ex

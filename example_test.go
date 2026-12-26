@@ -50,7 +50,8 @@ func ExampleRegister() {
 
 // ExampleInsert enqueues a typed job onto a SQLite-backed queue.
 func ExampleInsert() {
-	sqlDB, _ := sql.Open("sqlite", "file:example-insert?mode=memory&cache=shared")
+	sqlDB, _ := sql.Open("sqlite", ":memory:")
+	sqlDB.SetMaxOpenConns(1) // each connection to :memory: is a database of its own
 	db := flywheel.WrapSQL(sqlDB)
 	_ = flywheel.Migrate(context.Background(), db)
 
@@ -77,7 +78,8 @@ func (DigestWorker) Defaults() flywheel.InsertOpts {
 // takes its kind's Defaults for every field it leaves zero, and keeps the
 // fields it names.
 func ExampleNewClientWithOptions() {
-	sqlDB, _ := sql.Open("sqlite", "file:example-client-registry?mode=memory&cache=shared")
+	sqlDB, _ := sql.Open("sqlite", ":memory:")
+	sqlDB.SetMaxOpenConns(1) // each connection to :memory: is a database of its own
 	db := flywheel.WrapSQL(sqlDB)
 	_ = flywheel.Migrate(context.Background(), db)
 
@@ -107,7 +109,8 @@ func ExampleNewClientWithOptions() {
 // holding the key, so the caller can join that job instead of dropping the
 // request.
 func ExampleAlreadyEnqueuedError() {
-	sqlDB, _ := sql.Open("sqlite", "file:example-already-enqueued?mode=memory&cache=shared")
+	sqlDB, _ := sql.Open("sqlite", ":memory:")
+	sqlDB.SetMaxOpenConns(1) // each connection to :memory: is a database of its own
 	db := flywheel.WrapSQL(sqlDB)
 	_ = flywheel.Migrate(context.Background(), db)
 	ctx, client := context.Background(), flywheel.NewClient(db)
@@ -161,7 +164,8 @@ func ExampleWaitForJob() {
 // Client enqueues is claimed as soon as its insert commits, rather than at the
 // Runner's next poll, a minute away here.
 func ExampleNewWakeups() {
-	sqlDB, _ := sql.Open("sqlite", "file:example-wakeups?mode=memory&cache=shared")
+	sqlDB, _ := sql.Open("sqlite", ":memory:")
+	sqlDB.SetMaxOpenConns(1) // each connection to :memory: is a database of its own
 	db := flywheel.WrapSQL(sqlDB)
 	_ = flywheel.Migrate(context.Background(), db)
 
@@ -263,12 +267,11 @@ func ExampleNewNode() {
 	}
 	node, err := flywheel.NewNode(flywheel.NodeConfig{
 		Runners: []flywheel.RunnerConfig{{
-			DB:       db,
-			Driver:   driver,
-			Registry: reg,
-			Queues:   []string{"default", "periodic"},
-			// SQLite is single-writer: keep Concurrency at 1 and claim every class.
-			Concurrency:   1,
+			DB:            db,
+			Driver:        driver,
+			Registry:      reg,
+			Queues:        []string{"default", "periodic"},
+			Concurrency:   8, // up to eight jobs side by side
 			ClaimAnyClass: true,
 		}},
 		// The runner's Driver, so whatever wraps it sees the lease sweep too.
@@ -452,8 +455,8 @@ type LedgerArgs struct {
 func (LedgerArgs) Kind() string { return "ledger.post" }
 
 // LedgerWorker writes its entry to the database the jobs live in, and
-// completes its job on the same transaction.
-type LedgerWorker struct{ DB *sql.DB }
+// completes its job on the same transaction. DB is the executor its Runner has.
+type LedgerWorker struct{ DB flywheel.Executor }
 
 // Kind is the stable worker name, matching LedgerArgs.Kind.
 func (LedgerWorker) Kind() string { return "ledger.post" }
@@ -461,41 +464,36 @@ func (LedgerWorker) Kind() string { return "ledger.post" }
 // Work posts the entry and completes the job in one transaction: both commit,
 // or neither does.
 func (w LedgerWorker) Work(ctx context.Context, job *flywheel.Job[LedgerArgs]) (flywheel.Result, error) {
-	tx, err := w.DB.BeginTx(ctx, nil)
+	tx, err := w.DB.(flywheel.Beginner).Begin(ctx) // on SQLite it takes its turn to write
 	if err != nil {
 		return flywheel.Result{}, err
 	}
-	defer func() { _ = tx.Rollback() }()
-	if _, err := tx.ExecContext(ctx, `INSERT INTO ledger_entries (account, amount) VALUES ($1, $2)`,
+	defer func() { _ = tx.Rollback(ctx) }()
+	if _, err := tx.Exec(ctx, `INSERT INTO ledger_entries (account, amount) VALUES ($1, $2)`,
 		job.Args.Account, job.Args.Amount); err != nil {
 		return flywheel.Result{}, err
 	}
-	// Last, just before the commit. On SQLite, pass
-	// flywheel.WrapSQL(tx, flywheel.WithDialect(flywheel.DialectSQLite)).
-	if err := flywheel.CompleteTx(ctx, flywheel.WrapSQL(tx), job, flywheel.Result{}); err != nil {
+	// Last, just before the commit.
+	if err := flywheel.CompleteTx(ctx, tx, job, flywheel.Result{}); err != nil {
 		return flywheel.Result{}, err // a lost claim: the deferred rollback undoes the entry
 	}
-	return flywheel.Result{}, tx.Commit()
+	return flywheel.Result{}, tx.Commit(ctx)
 }
 
 // ExampleCompleteTx registers a worker whose write to the jobs' own database
 // commits with its job's completion, so a crash can never post the entry twice
 // nor finish the job without it.
 func ExampleCompleteTx() {
-	db, err := sql.Open("pgx", os.Getenv("DATABASE_URL"))
+	sqlDB, err := sql.Open("pgx", os.Getenv("DATABASE_URL"))
 	if err != nil {
 		panic(err)
 	}
-	defer func() { _ = db.Close() }()
+	defer func() { _ = sqlDB.Close() }()
+	db := flywheel.WrapSQL(sqlDB)
 
 	reg := flywheel.NewRegistry()
 	flywheel.Register(reg, LedgerWorker{DB: db})
-	_, err = flywheel.NewRunner(flywheel.RunnerConfig{
-		DB:       flywheel.WrapSQL(db),
-		Driver:   flywheel.NewPostgresDriver(flywheel.WrapSQL(db)),
-		Registry: reg,
-		Queues:   []string{"default"},
-	})
+	_, err = flywheel.NewRunner(flywheel.RunnerConfig{DB: db, Registry: reg, Queues: []string{"default"}})
 	if err != nil {
 		panic(err)
 	}
@@ -541,7 +539,8 @@ func ExampleCancel() {
 // it and reports the outcome the Runner records for it. A middleware can also
 // hand the worker a context of its own: a span, a tenant, a deadline policy.
 func ExampleRunnerConfig_middleware() {
-	sqlDB, _ := sql.Open("sqlite", "file:example-middleware?mode=memory&cache=shared")
+	sqlDB, _ := sql.Open("sqlite", ":memory:")
+	sqlDB.SetMaxOpenConns(1) // each connection to :memory: is a database of its own
 	db := flywheel.WrapSQL(sqlDB)
 	_ = flywheel.Migrate(context.Background(), db)
 	reg := flywheel.NewRegistry()

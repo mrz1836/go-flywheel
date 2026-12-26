@@ -173,10 +173,9 @@ const (
 	// wakes.
 	fenceCheckPostgresSQL = `SELECT fence, set_config('idle_in_transaction_session_timeout', %s, true) ` +
 		`FROM job_leaders WHERE name = %s AND holder = %s AND fence = %s AND expires_at > %s FOR KEY SHARE`
-	// fenceCheckSQLiteSQL is the check on SQLite, with no lock to take: a
-	// transaction begun with _txlock=immediate holds the file's write lock, so a
-	// takeover's write waits for it, and a deferred one fails its first write
-	// with SQLITE_BUSY_SNAPSHOT when a takeover committed after its check.
+	// fenceCheckSQLiteSQL is the check on SQLite, with no lock to take: the pass's
+	// transaction holds the file's write lock from its start (Beginner), so a
+	// takeover's write waits for it.
 	fenceCheckSQLiteSQL = `SELECT fence FROM job_leaders WHERE name = %s AND holder = %s AND fence = %s AND expires_at > %s`
 )
 

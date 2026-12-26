@@ -58,9 +58,12 @@ node, err := flywheel.NewNode(flywheel.NodeConfig{
 Left nil, `Driver` is a default one for the database's dialect, in a `RunnerConfig` and in a `SchedulerConfig`
 alike. When yours has options or a wrapper, pass the **same instance** to both. The lease sweep is a database
 operation like any other: if you wrap your driver for metrics or tracing, the wrapper only sees the sweep when it
-is the wrapper you passed here. Give a wrapper an `Unwrap() flywheel.Driver` method that returns the driver inside it. Without one, the runtime can't
-see that driver: `CompleteTx` applies the default `DriverOpts` limits instead of yours, and `NewRunner` doesn't
-refuse a wrapped SQLite driver with a `Concurrency` above 1.
+is the wrapper you passed here. Give a wrapper an `Unwrap() flywheel.Driver` method that returns the driver inside it.
+Without one, the runtime can't see that driver: `CompleteTx` applies the default `DriverOpts` limits instead of yours,
+and a PostgreSQL driver built on a transaction, which could never commit a claim, isn't refused.
+
+On SQLite, the runner calls `InsertRunStub` or `Finalize` again when the file was busy, so a wrapper can see more than one
+call for an attempt. It may return an error whose `Code()` says `SQLITE_BUSY` only when nothing was written.
 
 On SQLite, a scheduler first rewrites in UTC any time an earlier release stored in another zone, and starts no
 activity until that has succeeded ([Time](../DATABASE.md#time)).

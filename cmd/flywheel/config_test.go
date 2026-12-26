@@ -29,7 +29,7 @@ func TestLoadConfigDefaultsWhenFileMissing(t *testing.T) {
 	cfg, err := LoadConfig(filepath.Join(t.TempDir(), "absent.yaml"))
 	require.NoError(t, err)
 	assert.Equal(t, []string{"default", "periodic"}, cfg.Runtime.Queues)
-	assert.Equal(t, 1, cfg.Runtime.Concurrency)
+	assert.Equal(t, 4, cfg.Runtime.Concurrency)
 	assert.Equal(t, 30*time.Second, cfg.Runtime.Lease.Std())
 	assert.Equal(t, "info", cfg.Log.Level)
 }
@@ -120,25 +120,24 @@ schedules:
 func TestLoadConfigValidationErrors(t *testing.T) {
 	t.Parallel()
 	tests := map[string]string{
-		"sqlite concurrency over 1": "runtime:\n  concurrency: 4\n",
-		"exec without command":      "schedules:\n  - slug: s\n    every: 1m\n    worker: exec\n",
-		"http without url":          "schedules:\n  - slug: s\n    every: 1m\n    worker: http\n",
-		"shell without script":      "schedules:\n  - slug: s\n    every: 1m\n    worker: shell\n",
-		"python without source":     "schedules:\n  - slug: s\n    every: 1m\n    worker: python\n",
-		"shell with two sources":    "schedules:\n  - {slug: s, every: 1m, worker: shell, shell: {script: a.sh, inline: b}}\n",
-		"python with two sources":   "schedules:\n  - {slug: s, every: 1m, worker: python, python: {script: a.py, module: b}}\n",
-		"mage without targets":      "schedules:\n  - slug: s\n    every: 1m\n    worker: mage\n    mage: {dir: /x}\n",
-		"unknown worker":            "schedules:\n  - slug: s\n    every: 1m\n    worker: bogus\n    exec: {command: x}\n",
-		"both cron and every":       "schedules:\n  - slug: s\n    cron: \"* * * * *\"\n    every: 1m\n    worker: exec\n    exec: {command: x}\n",
-		"neither cron nor every":    "schedules:\n  - slug: s\n    worker: exec\n    exec: {command: x}\n",
-		"duplicate slug":            "schedules:\n  - {slug: dup, every: 1m, worker: exec, exec: {command: x}}\n  - {slug: dup, every: 1m, worker: exec, exec: {command: y}}\n",
-		"bad duration":              "runtime:\n  lease: not-a-duration\n",
-		"overflowing duration":      "runtime:\n  retention: 200000d\n",
-		"negative retention":        "runtime:\n  retention: -14d\n",
-		"negative drain timeout":    "runtime:\n  drain_timeout: -1s\n",
-		"negative default timeout":  "runtime:\n  default_timeout: -1s\n",
-		"timeout over the default":  "runtime:\n  default_timeout: 1m\nschedules:\n  - {slug: s, every: 1h, worker: http, http: {url: \"https://x.test\", timeout_seconds: 61}}\n",
-		"negative every":            "schedules:\n  - {slug: s, cron: \"* * * * *\", every: -5m, worker: exec, exec: {command: x}}\n",
+		"exec without command":     "schedules:\n  - slug: s\n    every: 1m\n    worker: exec\n",
+		"http without url":         "schedules:\n  - slug: s\n    every: 1m\n    worker: http\n",
+		"shell without script":     "schedules:\n  - slug: s\n    every: 1m\n    worker: shell\n",
+		"python without source":    "schedules:\n  - slug: s\n    every: 1m\n    worker: python\n",
+		"shell with two sources":   "schedules:\n  - {slug: s, every: 1m, worker: shell, shell: {script: a.sh, inline: b}}\n",
+		"python with two sources":  "schedules:\n  - {slug: s, every: 1m, worker: python, python: {script: a.py, module: b}}\n",
+		"mage without targets":     "schedules:\n  - slug: s\n    every: 1m\n    worker: mage\n    mage: {dir: /x}\n",
+		"unknown worker":           "schedules:\n  - slug: s\n    every: 1m\n    worker: bogus\n    exec: {command: x}\n",
+		"both cron and every":      "schedules:\n  - slug: s\n    cron: \"* * * * *\"\n    every: 1m\n    worker: exec\n    exec: {command: x}\n",
+		"neither cron nor every":   "schedules:\n  - slug: s\n    worker: exec\n    exec: {command: x}\n",
+		"duplicate slug":           "schedules:\n  - {slug: dup, every: 1m, worker: exec, exec: {command: x}}\n  - {slug: dup, every: 1m, worker: exec, exec: {command: y}}\n",
+		"bad duration":             "runtime:\n  lease: not-a-duration\n",
+		"overflowing duration":     "runtime:\n  retention: 200000d\n",
+		"negative retention":       "runtime:\n  retention: -14d\n",
+		"negative drain timeout":   "runtime:\n  drain_timeout: -1s\n",
+		"negative default timeout": "runtime:\n  default_timeout: -1s\n",
+		"timeout over the default": "runtime:\n  default_timeout: 1m\nschedules:\n  - {slug: s, every: 1h, worker: http, http: {url: \"https://x.test\", timeout_seconds: 61}}\n",
+		"negative every":           "schedules:\n  - {slug: s, cron: \"* * * * *\", every: -5m, worker: exec, exec: {command: x}}\n",
 	}
 	for name, body := range tests {
 		t.Run(name, func(t *testing.T) {
@@ -279,7 +278,7 @@ func TestValidateConfigNamesTheFirstMistake(t *testing.T) {
 	t.Parallel()
 	cfg := &Config{
 		Runtime: RuntimeConfig{
-			Concurrency: 4, Role: "both", Retention: Duration(-time.Hour), DefaultTimeout: Duration(-time.Second), DrainTimeout: Duration(-time.Second),
+			Role: "both", Retention: Duration(-time.Hour), DefaultTimeout: Duration(-time.Second), DrainTimeout: Duration(-time.Second),
 		},
 		Schedules: []ScheduleEntry{
 			{Worker: "bogus", Cron: "* * * * *", Every: Duration(-5 * time.Minute)},
@@ -294,7 +293,6 @@ func TestValidateConfigNamesTheFirstMistake(t *testing.T) {
 		want   string
 		repair func()
 	}{
-		{"sqlite requires concurrency 1 (got 4); set a postgres dsn to raise it", func() { cfg.DB.Postgres = "postgres://x" }},
 		{`runtime.role "both" is not all, runner, or scheduler`, func() { runtime.Role = roleAll }},
 		{"runtime.retention (-1h0m0s) must not be negative; leave it unset to keep finished jobs", func() { runtime.Retention = 0 }},
 		{"runtime.default_timeout (-1s) must not be negative; leave it unset for none", func() { runtime.DefaultTimeout = Duration(time.Minute) }},
@@ -330,11 +328,17 @@ func TestValidateConfigNamesTheFirstMistake(t *testing.T) {
 	require.NoError(t, validateConfig(cfg))
 }
 
-func TestLoadConfigPostgresAllowsHigherConcurrency(t *testing.T) {
+// TestLoadConfigTakesAnyConcurrency proves both databases take what the file says, and
+// four jobs at once when it says nothing.
+func TestLoadConfigTakesAnyConcurrency(t *testing.T) {
 	t.Parallel()
-	cfg, err := LoadConfig(writeConfigFile(t, "db:\n  postgres: postgres://x\nruntime:\n  concurrency: 8\n"))
-	require.NoError(t, err)
-	assert.Equal(t, 8, cfg.Runtime.Concurrency)
+	for _, db := range []string{"sqlite: x.db", "postgres: postgres://x"} {
+		for runtime, want := range map[string]int{"": 4, "concurrency: 1": 1, "concurrency: 32": 32} {
+			cfg, err := LoadConfig(writeConfigFile(t, "db: {"+db+"}\nruntime: {"+runtime+"}\n"))
+			require.NoError(t, err)
+			assert.Equal(t, want, cfg.Runtime.Concurrency, "%s, %s", db, runtime)
+		}
+	}
 }
 
 func TestLoadConfigParsesMetricsAddrAndHealthInterval(t *testing.T) {

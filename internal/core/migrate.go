@@ -197,10 +197,10 @@ type MigrateOpts struct {
 // second finds the schema current and does nothing. Without it both would race
 // the same CREATE TABLE and one would fail with a duplicate-object error. Handed
 // any other executor, such as a transaction, Migrate runs without the lock, and
-// serializing concurrent migrations is the caller's to arrange. SQLite
-// has a single writer and takes no lock: two processes installing or upgrading
-// one database at the same moment can fail one of them on a table or column the
-// other just added, and its retry finds the work done.
+// serializing concurrent migrations is the caller's to arrange. SQLite has no such
+// lock: two processes installing or upgrading one database at the same moment can
+// fail one of them on a table or column the other just added, and its retry finds the
+// work done.
 //
 // # Cancelling
 //

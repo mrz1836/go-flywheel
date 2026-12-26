@@ -38,13 +38,13 @@ func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
 
-	// WAL mode + a single writer connection is the robust local-SQLite setup.
+	// WAL lets reads go on while a job is recorded, and the busy timeout has a write
+	// wait for another program that is writing to the file.
 	sqlDB, err := sql.Open("sqlite", "file:local-tasks.db?_pragma=journal_mode(WAL)&_pragma=busy_timeout(5000)&_txlock=immediate")
 	if err != nil {
 		logger.Error("open db", "error", err)
 		os.Exit(1)
 	}
-	sqlDB.SetMaxOpenConns(1)
 	db := flywheel.WrapSQL(sqlDB)
 	if err := flywheel.Migrate(ctx, db); err != nil {
 		logger.Error("migrate", "error", err)
@@ -117,8 +117,11 @@ func main() {
 	node, err := flywheel.NewNode(flywheel.NodeConfig{
 		Runners: []flywheel.RunnerConfig{{
 			DB: db, Driver: driver, Registry: reg,
-			// One runner over both queues: SQLite has one writer; on Postgres, run one per queue.
-			Queues: []string{"default", "periodic"}, Concurrency: 1, ClaimAnyClass: true,
+			// One runner over both queues: on SQLite each runner's polls take a turn at the
+			// file. On Postgres, run one per queue.
+			Queues: []string{"default", "periodic"},
+			// Up to four tasks side by side, so a slow build doesn't hold up the script.
+			Concurrency: 4, ClaimAnyClass: true,
 			Logger: logger, Observer: runLogObserver{log: logger},
 		}},
 		Scheduler: &flywheel.SchedulerConfig{DB: db, Client: client, Driver: driver},

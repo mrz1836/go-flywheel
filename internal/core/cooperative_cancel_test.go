@@ -26,15 +26,6 @@ const (
 	coopHung = time.Minute
 )
 
-// walFileOpener opens a WAL file database: the heartbeat writes on one
-// connection while the test writes on another, which the shared-cache fixture
-// turns into an intermittent "database is locked" (see
-// TestLeaseHeartbeatStopsOnClaimLoss).
-func walFileOpener(t *testing.T) *testDB {
-	t.Helper()
-	return newWALFileDB(t)
-}
-
 // --- fixtures ---------------------------------------------------------------
 
 // coopArgs is the args of the job most of these tests run.
@@ -511,7 +502,7 @@ func cooperativeCancelSuite(t *testing.T, open dbOpener) {
 // class, unless its worker finished anyway.
 func TestCooperativeCancelCancelsTheWorkerWithinOneHeartbeat(t *testing.T) {
 	t.Parallel()
-	cooperativeCancelSuite(t, walFileOpener)
+	cooperativeCancelSuite(t, sqliteOpener)
 }
 
 // reclaimNeverCancelsSuite takes a running attempt's claim each way other than a
@@ -605,7 +596,7 @@ func reclaimNeverCancelsSuite(t *testing.T, open dbOpener) {
 // claim, and the worker runs on as it would without the setting.
 func TestAReclaimNeverCancelsTheWorker(t *testing.T) {
 	t.Parallel()
-	reclaimNeverCancelsSuite(t, walFileOpener)
+	reclaimNeverCancelsSuite(t, sqliteOpener)
 }
 
 // --- without the opt-in -------------------------------------------------------
@@ -638,7 +629,7 @@ func withoutCooperativeCancelSuite(t *testing.T, db Executor) {
 // by default and changes nothing while off.
 func TestWithoutCooperativeCancelACancelledWorkerRunsOn(t *testing.T) {
 	t.Parallel()
-	withoutCooperativeCancelSuite(t, newWALFileDB(t))
+	withoutCooperativeCancelSuite(t, newDB(t))
 }
 
 // TestNewRunnerRefusesCooperativeCancelWithoutAHeartbeat proves the setting is
@@ -733,7 +724,7 @@ func cancelWaitingSuite(t *testing.T, open dbOpener) {
 // ListRuns) read its attempt started, until the attempt returns.
 func TestACancelWaitingOnARunningAttemptIsVisible(t *testing.T) {
 	t.Parallel()
-	cancelWaitingSuite(t, walFileOpener)
+	cancelWaitingSuite(t, sqliteOpener)
 }
 
 // --- the barrier ------------------------------------------------------------
@@ -780,5 +771,5 @@ func cooperativeCancelBarrierSuite(t *testing.T, db Executor) {
 // late finalize enqueues no second continuation.
 func TestACooperativeCancelFiresItsParentsBarrierOnce(t *testing.T) {
 	t.Parallel()
-	cooperativeCancelBarrierSuite(t, newWALFileDB(t))
+	cooperativeCancelBarrierSuite(t, newDB(t))
 }

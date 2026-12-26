@@ -76,18 +76,6 @@ func setNextRunAt(t *testing.T, db Executor, slug string, at time.Time) {
 	mustExec(t, db, `UPDATE job_periodics SET next_run_at = $1 WHERE slug = $2`, at, slug)
 }
 
-// concurrentDB is a database two schedulers can write at once: open's, or on
-// SQLite a WAL file database, since writers on one in-memory database fail at
-// once rather than wait for each other.
-func concurrentDB(t *testing.T, open dbOpener) *testDB {
-	t.Helper()
-	db := open(t)
-	if dialectOf(db) == DialectSQLite {
-		return newWALFileDB(t)
-	}
-	return db
-}
-
 // refuseUpdatesOf installs a trigger that fails every UPDATE of slug's
 // job_periodics row on the database server itself, so a control that writes
 // the row fails as a database error would: on PostgreSQL, one that aborts a
@@ -342,7 +330,7 @@ func schedulerSQLSuite(t *testing.T, open dbOpener) {
 
 	t.Run("two schedulers ticking one due definition enqueue and remember each bucket once", func(t *testing.T) {
 		t.Parallel()
-		db := concurrentDB(t, open)
+		db := open(t)
 		t0 := periodicClock()
 		at := pauseClock(t0)
 		slug := "sql.race"

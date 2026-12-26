@@ -69,6 +69,9 @@ sequenceDiagram
     DB-->>R: the job
 ```
 
+That is PostgreSQL. On SQLite the first claim gets no answer until your transaction ends, since both need [the file's
+write lock](#writers-on-sqlite).
+
 | Your transaction | Single insert | Bulk (`InsertMany`) | Seeded run (`SeedRun`) | Adapter |
 |---|---|---|---|---|
 | `pgx.Tx`, `*pgx.Conn`, `*pgxpool.Pool` | `InsertOpts.Exec` | `BatchOpts.Exec` | its `db` argument | `pgxexec.Wrap(tx)` |
@@ -147,8 +150,8 @@ through savepoints, on a client built on your transaction, leaves it usable.
 history, a retention batch, a schema file) opens it on the executor it was handed:
 
 - **On a pool** (a `Beginner`), it begins a transaction through the executor's `Begin`, and commits it when
-  the call succeeds. On SQLite, `WrapSQL`'s `Begin` is `database/sql`'s `BeginTx`, so a DSN's
-  `_txlock=immediate` takes the write lock at its `BEGIN`.
+  the call succeeds. On SQLite, that transaction takes the write lock as it begins
+  ([Writers on SQLite](#writers-on-sqlite)).
 - **On your transaction**, it opens a savepoint inside it, `flywheel_sp_1` (and `flywheel_sp_2` for one inside
   that, and so on), released when the call succeeds, rolled back to and released when it fails. A failure
   rolls back only that call and leaves your transaction usable on PostgreSQL: a control a unique index
@@ -164,6 +167,95 @@ them; built on a transaction, they would commit only when it did. So `NewRunner`
 `NewSQLiteDriver` refuse an executor on a transaction with a `*ValidationError` naming `DB`, and a
 runner and a scheduler also refuse a PostgreSQL driver built on one, naming `Driver`. `NewClient` takes either:
 a client built on your transaction enqueues on it.
+
+### Writers on SQLite
+
+A SQLite file has one writer at a time. `WrapSQL` over a SQLite `*sql.DB` is built around that, whatever the DSN
+says:
+
+- **A transaction takes the write lock as it begins,** with `BEGIN IMMEDIATE`, even one that only reads. A
+  transaction that reads first and asks for the lock later is refused when another writer got in between, however
+  long the busy timeout is.
+- **Writers take turns,** in the order they come. A transaction has its turn until it ends, an `Exec` until it
+  returns, and a `Query` or `QueryRow` that begins with `INSERT`, `UPDATE`, `DELETE` or `REPLACE` until its rows are
+  closed or its row is scanned. Every `WrapSQL` over one `*sql.DB` shares the turns. **Send your own writes through the
+  executor too,** a worker's above all: one sent on the `*sql.DB` itself takes no turn.
+- **A write gives up on a transaction that stays open.** It waits as long as the writers before it keep finishing.
+  When one of them keeps a transaction, or the rows of a write, open for five seconds while it waits, it fails with
+  `database is locked (5) (SQLITE_BUSY)` and says what it waited for. It fails the same way when no connection of the
+  pool is free for five seconds.
+- **Writers in line share the waits that were in vain.** The one whose turn it is may wait for the file until its busy
+  timeout runs out, or for a connection until its five seconds do, and fail. The writers that were in line all that time
+  waited as long for the same thing. One such wait may be bad luck, and they stay in line. With the second in a row they
+  fail too, so a write hears of a file that nobody releases within three busy timeouts, however many wait before it.
+  [The runbook](RUNBOOK.md#symptom-database-is-locked) says what each of these errors means, and what to do.
+- **Any other read takes no turn.** It runs beside an open transaction, and sees what was committed before it. It
+  needs a connection all the same, and waits for one until its context ends.
+
+**While your transaction is open, run every statement on it,** the runtime's calls too:
+
+<!-- snippet:sqlite-begin -->
+```go
+tx, err := db.(flywheel.Beginner).Begin(ctx) // db is flywheel.WrapSQL(sqlDB)
+if err != nil {
+    return err
+}
+defer func() { _ = tx.Rollback(ctx) }() // does nothing once the commit has landed
+if _, err := tx.Exec(ctx, "INSERT INTO recipients (email) VALUES ($1)", "a@example.com"); err != nil {
+    return err
+}
+if _, err := flywheel.Insert(ctx, client, SendEmail{To: "a@example.com"}, flywheel.InsertOpts{Exec: tx}); err != nil {
+    return err
+}
+return tx.Commit(ctx) // the job exists if and only if this commits
+```
+
+A statement sent on the pool instead doesn't see what the transaction has written. A write also gets in the way of the
+transaction, and how depends on what began it:
+
+| Your transaction | The write on the pool |
+|---|---|
+| begun with `Begin` | fails after five seconds |
+| begun with `sqlDB.BeginTx`, and holding the write lock | waits out its connection's busy timeout, then fails |
+| begun with `sqlDB.BeginTx`, and it has only read | succeeds, and the transaction's own next write fails with `database is locked (517)` |
+
+On a pool of one connection, the transaction has the only one. A write on the pool then fails after five seconds, and a
+read waits until its context ends.
+
+How a transaction ends:
+
+- **With the context you passed to `Begin`.** When that context ends first, the transaction is rolled back, so one that
+  is forgotten doesn't hold the file for ever. `Commit` ends the transaction whatever it returns: when it fails, or the
+  context you passed to `Commit` has ended, everything is rolled back.
+- **At an error SQLite may have ended it for.** SQLite rolls a transaction back by itself when a statement is
+  interrupted, the disk is full, or a read or write of the file fails, and the next statement would then commit on its
+  own. After such an error, or a context that ended during a statement, the transaction takes no more statements, and
+  `Commit` returns that error and rolls back. The errors are known by their `Code()` method. `mattn/go-sqlite3` has a
+  field instead, so with that driver only an ended context stops the transaction: roll back after any error.
+- **When your own SQL asks for it,** with `RAISE(ROLLBACK)` in a trigger or `INSERT OR ROLLBACK`. The error of that
+  statement doesn't say that the transaction is gone, and any statement after it commits on its own. So roll back after
+  any error here too. `Commit` or `Rollback` then returns an error that says `no transaction is active`.
+
+**What has no part in the turns:** another process, another `*sql.DB` on the same file, a write sent on the `*sql.DB`
+itself, with `sqlDB.ExecContext` or in a transaction from `sqlDB.BeginTx`, your ORM's included, a write that begins
+with `WITH`, and `Migrate`. The file's own lock keeps them apart, and each waits for it up to its connection's busy
+timeout. That lock has no queue: a connection that finds it taken sleeps and tries again. So the more writers go around
+the turns, the longer each waits, and the slower all of them get, the runtime's included.
+
+- **Over a `*sql.Conn`,** all of this holds for the writers of that one executor: they take turns of their own, so a
+  write from one goroutine never lands in a transaction another has open there. The same goes for a single goroutine.
+  While a transaction from the executor's `Begin` is open, or the rows of an `UPDATE … RETURNING` or another write it
+  sent, a write on the executor waits five seconds and fails. Run it on the transaction, or close the rows first. Wrap a
+  connection once, since two executors over it don't know of each other. Pass `WithDialect(DialectSQLite)`: without
+  it, `WrapSQL` takes the connection for PostgreSQL, and `Begin` takes no lock. The end of a transaction leaves your
+  connection open, and `Close` on the connection waits for that end.
+- **A transaction begun with `sqlDB.BeginTx`** begins as your DSN says. Put `_txlock=immediate` in the DSN if it reads
+  before it writes.
+- **To read several things as they were at one moment** without holding up the writers, use `sqlDB.BeginTx` with
+  `&sql.TxOptions{ReadOnly: true}`. `mattn/go-sqlite3` ignores that option and needs a DSN without `_txlock=immediate`.
+- **A database in memory needs a pool of one connection,** `sqlDB.SetMaxOpenConns(1)`: each connection to `:memory:`
+  opens a database of its own, and two connections to a shared cache get in each other's way in ways a busy timeout
+  doesn't cover. `NewSQLiteDriver` refuses a larger pool.
 
 ## Examples
 
@@ -200,7 +292,8 @@ if _, err := flywheel.Insert(ctx, client, SendEmail{To: "a@example.com"},
 return tx.Commit(ctx) // the job exists if and only if this commits
 ```
 
-`database/sql`:
+`database/sql`, for a transaction your code or your ORM already has. On SQLite, begin one with the executor where you
+can ([Writers on SQLite](#writers-on-sqlite)):
 
 <!-- snippet:sql-tx -->
 ```go
@@ -291,8 +384,8 @@ begins on it:
 | Step | Statement | PostgreSQL | SQLite |
 |---|---|---|---|
 | Claim | a `WITH … FOR UPDATE SKIP LOCKED` CTE and `UPDATE … RETURNING` on PostgreSQL; a `SELECT` then an `UPDATE` of the selected ids in one transaction on SQLite | 1 | 4 (`BEGIN`, `SELECT`, `UPDATE`, `COMMIT`) |
-| Run stub | `INSERT INTO job_runs … SELECT … FROM jobs WHERE id = …` of the attempt's eleven columns, so a job purged since its claim gets no run; `FOR KEY SHARE` on PostgreSQL | 1 | 1 |
-| Lease renewal, each heartbeat | `UPDATE jobs SET leased_until, updated_at` under the fence | 1 | 1 |
+| Run stub | `INSERT INTO job_runs … SELECT … FROM jobs WHERE id = …` of the attempt's eleven columns, under the claim's token, so a job purged or taken since its claim gets no run and no worker; `FOR KEY SHARE` on PostgreSQL | 1 | 1 |
+| Lease renewal, each heartbeat | `UPDATE jobs SET leased_until, updated_at` under the fence; on SQLite in a transaction, whose `BEGIN` waits for the file before the new expiry is computed | 1 | 3 (`BEGIN`, `UPDATE`, `COMMIT`) |
 | Progress, when it changed | `UPDATE job_runs SET progress, progress_at` by id | 1 | 1 |
 | Finalize | in one transaction: the stub's start, the job's state under the fence, the run row and its finish entry | 5 | 6 |
 | … with follow-ups | in the same transaction: one `INSERT … ON CONFLICT DO NOTHING RETURNING id` per chunk of `DriverOpts.FollowUpChunkSize` | +1 per chunk | +1 per chunk |
@@ -311,11 +404,22 @@ fire, but its row is still locked, so a finishing child and a `RestoreJob` of th
 them fires it; the clear stamps `updated_at` as every other write does: the database's `now()` on PostgreSQL,
 the call's clock on SQLite ([Time](#time)). On PostgreSQL the claim compares due times with the database's
 `now()` and leases from it, and the stub, the renewal and the fenced finalize, when the runner makes them,
-stamp it too and return what they stored (`RETURNING`), so the counts are the same on both dialects whoever's
-clock decides. `RunUntilIdle` counts the pending jobs after each claim that comes back empty, and every
+stamp it too and return what they stored (`RETURNING`), so the counts are the same whoever's clock decides.
+`RunUntilIdle` counts the pending jobs after each claim that comes back empty, and every
 `RunnerConfig.QueueStateRefresh` a runner reads its queues' pauses and caps from `job_queues`, one statement
 each. `TestHotPathStatementCounts` and `TestSweepAndChildrenStatementCounts` pin these counts on both
 dialects, and `TestCompleteTxStatementCounts` pins `CompleteTx`'s and the confirmation.
+
+**A busy SQLite file is waited for.** The run stub, the finalize and the confirmation of a `CompleteTx` that meet a busy
+file, one that another program or a transaction left open keeps locked for longer than the connection waits, are sent
+again: after 50 ms, then twice as long each time, up to a second. The finalize and the confirmation go on for one
+`LeaseDuration` after the first failure, also while the runner stops. A try in line can take three waits for the file:
+the rest of the one it came into, and two more. So against a file that is never released, a finalize ends within a lease
+and three busy timeouts of its first failure, however many wait beside it. The stub, before which nothing has run, is
+not tried again later than a third of the lease after the claim, or once its context has ended. The worker is never
+called again. When a finalize is given up, the lease sweep recovers the job, which runs again. A renewal has its own
+retry ([Lease and heartbeat sizing](TUNING.md#lease-and-heartbeat-sizing)), and `CompleteTx` returns the error to the
+worker, whose transaction it is.
 
 `CompleteTx` runs the finalize's own code on the transaction a worker hands it, so a worker's write and its
 job's completion commit together; it reads no stub start, because the runner's start reading is at hand. When
@@ -326,7 +430,7 @@ its commit has landed the runner skips the finalize: one read in place of five o
 The lease sweep (`Scheduler.Sweep`, through the driver's `Sweep`) reclaims the jobs whose lease expired, in
 batches of `DriverOpts.SweepBatchSize`, and `DBLimiter` admits work against budgets every process sharing the
 database sees. Both run plain SQL on the executor they were built on, a pool, each batch and each call in one
-transaction the core begins on it, so a SQLite DSN's `_txlock=immediate` takes the write lock at its `BEGIN`:
+transaction the core begins on it, which on SQLite holds the write lock from its `BEGIN`:
 
 | Call | PostgreSQL | SQLite |
 |---|---|---|
@@ -354,7 +458,7 @@ transaction:
 
 | Call | PostgreSQL | SQLite |
 |---|---|---|
-| `Scheduler.Tick` | the `SELECT` of the definitions that are active, not paused and due, in the order they were due, then by slug; for each, one job `INSERT … ON CONFLICT DO NOTHING` per bucket its catch-up policy keeps, through the scheduler's `Client` (with `OverlapSkip` the row also carries the schedule's `unique_active_key`, so a live fire refuses it in the same statement, with no read); when at least one landed, `BEGIN`, the definition's `SELECT … FOR UPDATE`, one `UPDATE` of its next fire, `last_enqueued_at` and history, `COMMIT`; when every bucket collided or was skipped, one `UPDATE` of the next fire; when an `INSERT` fails after others landed, the same transaction without the next fire, which the next tick takes up. The next fire is written only while the definition's cron and interval are the ones the first `SELECT` read: the transaction compares them with the row it locked, and the lone `UPDATE` in its `WHERE` | the same, without `FOR UPDATE` |
+| `Scheduler.Tick` | the `SELECT` of the definitions that are active, not paused and due, in the order they were due, then by slug; for each, one job `INSERT … ON CONFLICT DO NOTHING` per bucket its catch-up policy keeps, through the scheduler's `Client` (with `OverlapSkip` none after the first that lands, and the row also carries the schedule's `unique_active_key`, so a live fire refuses it in the same statement, with no read); when at least one landed, `BEGIN`, the definition's `SELECT … FOR UPDATE`, one `UPDATE` of its next fire, `last_enqueued_at` and history, `COMMIT`; when every bucket collided or was skipped, one `UPDATE` of the next fire; when an `INSERT` fails after others landed, the same transaction without the next fire, which the next tick takes up. The next fire is written only while the definition's cron and interval are the ones the first `SELECT` read: the transaction compares them with the row it locked, and the lone `UPDATE` in its `WHERE` | the same, without `FOR UPDATE` |
 | `UpsertPeriodic`, and a `Scheduler`'s start-up apply | the definition's `SELECT` by slug, then an `INSERT … ON CONFLICT DO NOTHING` for a new slug or an `UPDATE` by id, whose `WHERE` checks that the cron and interval are still the ones read; when another writer got in between, so that either changed no row, it starts again from the `SELECT`, up to 100 times | the same |
 | `Scheduler.ReplacePeriodics` | `BEGIN`; for each definition it declares or switches off, in slug order, its `SELECT … FOR UPDATE`, then an upsert's `INSERT` or `UPDATE` as above, or for one to switch off that is still on, its `UPDATE`; for each it switched on or off, the control history's `INSERT`; `COMMIT` | the same, without `FOR UPDATE` |
 | `Scheduler.ReconcilePeriodics` | one `SELECT slug … WHERE slug IN (…)` of the declared slugs; one `INSERT … ON CONFLICT DO NOTHING` for each missing one | the same |
@@ -400,10 +504,8 @@ transaction of the old leader still holding the row, and evaluates its `WHERE` a
 it. A renewal and a resign set no key column and take `FOR NO KEY UPDATE`, which `FOR KEY SHARE` allows, so the
 leader's own passes never hold up its renewal. The `set_config` is transaction-local: a pass's transaction may
 sit idle for one lease, and a leader frozen inside one has its session ended by the server instead of holding
-the row until it wakes. On SQLite, a transaction begun with `_txlock=immediate` holds the file's write lock
-from its `BEGIN`, so a takeover's write waits for it; on a deferred one, a takeover committed after the check
-fails the pass's first write with `SQLITE_BUSY_SNAPSHOT`. `TestTakeoverWaitsForThePassInFlightPostgres` pins
-the PostgreSQL locks.
+the row until it wakes. On SQLite, the pass's transaction holds the file's write lock from its `BEGIN`, so a
+takeover's write waits for it. `TestTakeoverWaitsForThePassInFlightPostgres` pins the PostgreSQL locks.
 
 **What is fenced.** Every transaction a leader's pass begins: each sweep batch, each retention and
 control-history batch, each rolled hour, a fire's history, and a queue sample, which is one transaction for
@@ -434,7 +536,7 @@ the call is handed your transaction:
 | A retention batch | before the first batch, the type of `parent_job_id` from `pg_attribute`; then `BEGIN`; a page of the batch size, `SELECT id, … FROM jobs WHERE state IN (…) AND finalized_at IS NOT NULL AND …`, after the previous page's last id, `ORDER BY id LIMIT` the batch size, `FOR UPDATE SKIP LOCKED`, so a job a retry holds is passed over, each row with whether its barrier waits on an unfinished child, a probe of `jobs_parent_state` for a parent that declared one; a page that holds a parent that waits is rolled back and read again by a `WITH` that locks only the jobs it takes, as every page after it is until one holds none; for the jobs it took, its runs' finish keys, every run read `FOR UPDATE`; `DELETE FROM job_run_finishes WHERE (finished_at, run_id) IN (($1, $2), …)`, 1,000 keys a statement; the `DELETE` of the batch's run-log lines, runs and jobs, each by `IN (…)`; `COMMIT`. With retention rules, the cutoff is a `CASE` over kind and state that compares `finalized_at` with the most specific rule's cutoff | the same, without the type's read; the page is cut in a derived table before its rows are tested, and nothing is locked or read again |
 | A control-history prune batch | `BEGIN`; up to a batch of ids created before the cutoff, oldest first by `(created_at, id)`; their `DELETE`; `COMMIT` | the same |
 | `RetentionStatus` | the rollup progress read; the type of `parent_job_id` from `pg_attribute`; for each row, the oldest finished job of each state it decides, `ORDER BY finalized_at LIMIT 1`, and its due jobs, less the parents a waiting barrier keeps, counted in a subquery capped at the cap plus one; past the cap, the planner's estimate from `EXPLAIN (FORMAT JSON)` | the same, without the type's read or the estimate |
-| A rolled hour | the window's `SELECT` over `job_run_finishes` and the hour's enqueue counts over the jobs primary key; `BEGIN`; `SELECT pg_advisory_xact_lock($1, $2)`, keyed on the hour; with the guard (`RebuildStats`, a backfill's re-roll), the stored total's `SELECT`; the hour's `DELETE` and, when the recompute has rows, one multi-row `INSERT … ON CONFLICT (key) DO UPDATE` in `job_stats_hourly`, then the same in `job_error_groups_hourly`, more than one only past the rows a statement can bind (2,259 and 6,553; on SQLite 1,129 and 3,276); the progress `UPDATE`; `COMMIT` | the same, without the lock: SQLite has one writer |
+| A rolled hour | the window's `SELECT` over `job_run_finishes` and the hour's enqueue counts over the jobs primary key; `BEGIN`; `SELECT pg_advisory_xact_lock($1, $2)`, keyed on the hour; with the guard (`RebuildStats`, a backfill's re-roll), the stored total's `SELECT`; the hour's `DELETE` and, when the recompute has rows, one multi-row `INSERT … ON CONFLICT (key) DO UPDATE` in `job_stats_hourly`, then the same in `job_error_groups_hourly`, more than one only past the rows a statement can bind (2,259 and 6,553; on SQLite 1,129 and 3,276); the progress `UPDATE`; `COMMIT` | the same, without the lock: SQLite has one writer at a time |
 | A rollup pass | the progress `SELECT`; on a first pass, the progress row's `INSERT … ON CONFLICT DO NOTHING`; the retention boundary's `UPDATE` when it moved, and the progress `SELECT` after it; for each stretch, an ordered probe of `job_run_finishes` and one of the jobs primary key, then a rolled hour for an hour with activity or the progress `UPDATE` across a quiet stretch; the progress `SELECT`; one `DELETE` per rollup table below the retention | the same |
 | `BackfillRunFinishes` | a `LIMIT 1` probe for a run with no finish entry; when there is one, a walk of `job_runs` 1,000 ids at a time, each batch's unlogged runs, and their entries' `INSERT … ON CONFLICT DO NOTHING`; a guarded re-roll of each covered hour it added runs to | the same, after `NormalizeRunTimestamps` |
 | `NormalizeRunTimestamps`, also in `Migrate` and before a process's first claim, sweep or tick on a handle | nothing | the tables' columns; one `SELECT` that reads each table once, up to the first time not in the stored form; for each table with one, batches of up to 500 rows in primary-key order, each its `SELECT`, `BEGIN`, one `UPDATE` per row, `COMMIT` |
@@ -525,10 +627,9 @@ dialects.
 ## What the controls run
 
 The controls run plain SQL on the executor they were given. Each change is one transaction the core begins on
-it (`BEGIN` on a pool, so a SQLite DSN's `_txlock=immediate` applies), or a savepoint in yours when a control
-is handed your transaction, so a refused control leaves that transaction usable on PostgreSQL; a batched
-control opens one per batch. The counts below leave out the `BEGIN` and `COMMIT`, or the savepoint's own
-statements:
+it (`BEGIN` on a pool), or a savepoint in yours when a control is handed your transaction, so a refused control
+leaves that transaction usable on PostgreSQL; a batched control opens one per batch. The counts below leave out the
+`BEGIN` and `COMMIT`, or the savepoint's own statements:
 
 | Call | In each transaction | Statements |
 |---|---|---|
@@ -552,7 +653,7 @@ statements:
 locks the child before its parent. A batch locks its rows in id order, every batch of every control, so two
 operators acting at once on overlapping jobs wait for each other rather than deadlock:
 `TestConcurrentCancelByParentDoesNotDeadlockPostgres` runs two `CancelByParent` calls on one parent's children
-at once. On SQLite there is no `FOR UPDATE`: the transaction serializes writers.
+at once. On SQLite there is no `FOR UPDATE`: the transaction holds the file's write lock.
 
 **The control history** is written in the change's transaction: multi-row `INSERT`s of up to 500 entries,
 every column named, so a batch of more is two statements or more in it. The context's `AuditHook` runs after
@@ -661,8 +762,8 @@ so a partial index can match them, and every other value is bound.
 
 ## Dialect rules
 
-- **Locking.** `FOR UPDATE SKIP LOCKED` and `FOR UPDATE` are PostgreSQL's. SQLite serializes writers, and
-  the claim takes the write lock up front on a `_txlock=immediate` connection, so it needs neither.
+- **Locking.** `FOR UPDATE SKIP LOCKED` and `FOR UPDATE` are PostgreSQL's. On SQLite every transaction the core
+  begins takes the file's write lock up front, so it needs neither.
 - **JSON.** `args`, `metadata` and `tags` are bound as text: PostgreSQL parses them as `jsonb`, SQLite
   stores them as written.
 - **Timestamps on SQLite are text,** compared as text, so their exact bytes decide sort order and range
@@ -753,6 +854,8 @@ entry says why it reaches soft-deleted jobs. A new statement fails that test unt
   no clock on the context. A direct call keeps the time it passes, so a test that sweeps "as of" a time still
   does. The stub, the renewal and the finalize then return what they stored, so the events and
   `LeaseRenewal` report the rows' times; an attempt's duration is measured on the runner's monotonic clock.
+  On SQLite the runner's renewal and finalize, and the sweep, stamp the process's clock as they read it once they have
+  the file, which they may have waited for.
 - **Every time is stored in UTC.** On SQLite only a single zone makes text order agree with time order, so the core
   converts each time it binds, whatever zone the clock or the caller gave it in, and a time reads back in UTC. An
   earlier release stored `jobs`, `job_periodics` and the limiter tables in the clock's zone; `NormalizeRunTimestamps`
@@ -795,10 +898,16 @@ insert does raise one on a duplicate `(job_id, attempt)`, and that is a real map
 `ErrRunAlreadyRecorded`. It needs the `job_runs_job_attempt` unique index (`InstallIndexes`); without it the
 duplicate is accepted.
 
+A busy SQLite database is recognized by `Code()` too, with 5 (`SQLITE_BUSY`) as its primary code, by the runner that
+sends the write again ([What a runner runs](#what-a-runner-runs)). `mattn/go-sqlite3`'s errors have a `Code` field and
+no such method, so with that driver each write is tried once: give its connections a long busy timeout. To tell a busy
+database in your own code, ask for the same method: `errors.As` with an `interface{ Code() int }`, whose `Code() & 0xff`
+is 5.
+
 An empty result is `sql.ErrNoRows` on every adapter (`pgxexec` maps pgx's own). Every other database error is
 returned as the driver reported it, wrapped with `%w` under a `jobs:` or `flywheel:` prefix that names the
-call. Apart from the cases above, which become go-flywheel's own sentinels, nothing translates or classifies
-one, so go-foundation's `models.ErrDuplicateKey` and the other sentinels of its `models.WrapDBError` never
+call, a busy one that was given up included. Apart from the cases above, which become go-flywheel's own sentinels,
+nothing translates one, so go-foundation's `models.ErrDuplicateKey` and the other sentinels of its `models.WrapDBError` never
 match. Match go-flywheel's own sentinels (`ErrJobNotFound`, `ErrAlreadyEnqueued`, `ErrRunAlreadyRecorded`, …)
 with `errors.Is`, and a driver's own error and its code with `errors.As` (`*pgconn.PgError` and its `Code` on
 pgx).
@@ -825,9 +934,9 @@ if err := flywheel.CancelJob(ctx, ex, staleID); err != nil { // a savepoint in t
 return nil // your ORM commits
 ```
 
-The ORM still commits or rolls back the transaction it opened; the executor never does. On SQLite, the pool is
-the one the ORM opened, with its DSN, so `_txlock=immediate` in that DSN still takes the write lock at each
-`BEGIN` the core sends.
+The ORM still commits or rolls back the transaction it opened; the executor never does. On SQLite, the
+transactions the core begins take the write lock whatever the DSN says. Those the ORM begins follow the DSN: put
+`_txlock=immediate` in it if they read before they write ([Writers on SQLite](#writers-on-sqlite)).
 
 - **Wrap the `*sql.DB`, not a type the ORM puts in front of it.** An ORM may keep its pool behind a type of its
   own, a prepared-statement cache for one. `WrapSQL` runs statements through any value with `ExecContext`,
@@ -897,6 +1006,11 @@ its release fail; a setting; a statement plan cached before a column was added) 
 second `Close` must do nothing. `WrapSQL` over a `*sql.DB` and `pgxexec.Wrap` over a `*pgxpool.Pool` work this
 way. An adapter over a transaction implements neither `Beginner` nor `ConnPinner`.
 
+**On SQLite, `Begin` must take the write lock.** Begin each transaction with `BEGIN IMMEDIATE`, or with whatever your
+driver has for it, both on the pool and on a connection it lends. The runtime's transactions read before they write, so
+they need it ([Writers on SQLite](#writers-on-sqlite)), and nothing checks it at run time. The conformance suite below
+does, on a pool that can open a second connection.
+
 **Implement `NotificationWaiter` on the `PinnedConn` if a `Wakeups` hub will listen through your adapter.** A hub
 with `WakeupsOpts.Listen` runs `LISTEN` on the connection `PinConn` lends, then waits on it:
 
@@ -920,9 +1034,9 @@ type Notification struct {
 (`github.com/jackc/pgx/v5/stdlib`); `WrapSQL` on any other driver returns `errors.ErrUnsupported`.
 
 The [`flywheeltest/executortest`](../flywheeltest/executortest) package is a conformance suite for an adapter:
-transactions that commit and roll back, collisions and their holders, every chunk size, JSON, NULLs,
-timestamps to the microsecond, error mapping, cancellation, and the statement count. Run it from your
-adapter's tests with a factory that opens a fresh database:
+transactions that commit and roll back, the write lock a SQLite transaction takes as it begins, collisions and their
+holders, every chunk size, JSON, NULLs, timestamps to the microsecond, error mapping, cancellation, and the statement
+count. Run it from your adapter's tests with a factory that opens a fresh database:
 
 ```go
 func TestMyAdapter(t *testing.T) {
@@ -1078,7 +1192,8 @@ session-level advisory lock for the current schema throughout, so two processes 
 after the other and the second finds nothing to do. It then ends that connection rather than return it to the
 pool ([Writing an adapter](#writing-an-adapter)). Handed any other executor, a transaction or an adapter
 without `ConnPinner`, it migrates without the lock: on your transaction, each file is a savepoint in it, and
-serializing the callers is yours. SQLite takes no lock: it has one writer.
+serializing the callers is yours. SQLite has no such lock. Of two processes that migrate one file at the same moment, one
+can fail on a table or a column that the other just added: run `Migrate` again, and it finds the work done.
 
 **What `Migrate` runs, in order:**
 

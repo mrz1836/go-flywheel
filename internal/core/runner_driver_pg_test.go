@@ -13,8 +13,8 @@ import (
 )
 
 // TestNewRunnerSelectsTheDriverFromTheDialectPostgres proves a RunnerConfig
-// without a Driver gets the PostgreSQL one for a PostgreSQL database: it takes a
-// Concurrency SQLite would refuse, and runs every job once.
+// without a Driver gets the PostgreSQL one for a PostgreSQL database, and runs every
+// job once across its slots.
 func TestNewRunnerSelectsTheDriverFromTheDialectPostgres(t *testing.T) {
 	t.Parallel()
 	db := NewPostgresIsolatedDB(t)

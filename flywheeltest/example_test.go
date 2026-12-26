@@ -28,8 +28,7 @@ func TestExampleEnqueueAndWait(t *testing.T) {
 	worker := &flywheeltest.SuccessWorker{}
 	flywheel.Register(reg, worker)
 
-	// A single SQLite runner drains the queue (SQLite serializes writers, so one
-	// runner is the supported shape).
+	// One runner drains the queue.
 	node, err := flywheel.NewNode(flywheel.NodeConfig{
 		Runners: []flywheel.RunnerConfig{{
 			DB:            db,

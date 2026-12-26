@@ -273,7 +273,8 @@ func (w *EnrichWorker) Work(ctx context.Context, job *flywheel.Job[EnrichArgs]) 
         return flywheel.Result{}, err
     }
     // Record which attempt fetched this. A retry writes another row carrying its own run id.
-    if _, err := w.db.ExecContext(ctx,
+    // w.db is the executor the runner has.
+    if _, err := w.db.Exec(ctx,
         `INSERT INTO source_fetches (job_run_id, payload) VALUES ($1, $2)`,
         job.RunID, data, // job_run_id: FK -> job_runs.id
     ); err != nil {
@@ -338,8 +339,29 @@ success finalize on your transaction, under the claim's fence, so the write and 
 together or not at all. A crash before your commit undoes both, and the next attempt makes the write once; a
 crash after it leaves a finished job that no runner runs again.
 
+Begin the transaction with the executor the runner has. The code is the same on both databases, and on SQLite only such
+a transaction takes its turn among the other writers ([Writers on SQLite](DATABASE.md#writers-on-sqlite)):
+
+<!-- snippet:complete-tx -->
 ```go
-// pgx
+tx, err := w.db.(flywheel.Beginner).Begin(ctx) // w.db is flywheel.WrapSQL(sqlDB), or pgxexec.Wrap(pool)
+if err != nil {
+    return flywheel.Result{}, err
+}
+defer func() { _ = tx.Rollback(ctx) }() // does nothing once committed
+if _, err = tx.Exec(ctx, `UPDATE invoices SET status = 'paid' WHERE id = $1`, job.Args.InvoiceID); err != nil {
+    return flywheel.Result{}, err
+}
+// Last, just before the commit: from here on the transaction holds the job's row.
+if err = flywheel.CompleteTx(ctx, tx, job, flywheel.Result{}); err != nil {
+    return flywheel.Result{}, err // ErrClaimLost: roll back, another attempt owns the job
+}
+return flywheel.Result{}, tx.Commit(ctx)
+```
+
+A pgx transaction of your own, with a follow-up:
+
+```go
 func (w *PostWorker) Work(ctx context.Context, job *flywheel.Job[PostArgs]) (flywheel.Result, error) {
     tx, err := w.pool.Begin(ctx)
     if err != nil {
@@ -360,9 +382,10 @@ func (w *PostWorker) Work(ctx context.Context, job *flywheel.Job[PostArgs]) (fly
 }
 ```
 
+A `*sql.Tx` your code already has, or an ORM's. `WrapSQL` reads the dialect from a `*sql.DB` only, so name it on SQLite:
+
 ```go
-// database/sql. WrapSQL reads the dialect from a *sql.DB only, so name it for a *sql.Tx on SQLite.
-tx, err := w.db.BeginTx(ctx, nil)
+tx, err := w.sqlDB.BeginTx(ctx, nil)
 if err != nil {
     return flywheel.Result{}, err
 }
@@ -556,7 +579,8 @@ if _, err = flywheel.Insert(ctx, client, ShipOrder{ID: orderID}, opts); err != n
 return tx.Commit(ctx)
 ```
 
-With `database/sql`:
+With `database/sql`. In a program that runs jobs on SQLite, begin with the executor's `Begin` instead, so that your
+transaction takes its turn among the writers ([Writers on SQLite](DATABASE.md#writers-on-sqlite)):
 
 <!-- snippet:sql-transaction -->
 ```go

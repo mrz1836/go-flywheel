@@ -520,7 +520,7 @@ func TestRunUntilIdleSurfacesADispatchErrorFromAPoolGoroutine(t *testing.T) {
 		"a dispatch error raised on a pool goroutine reaches the caller")
 }
 
-// --- Concurrency 1 is unchanged, and SQLite still requires it --------------
+// --- Concurrency 1 runs on the loop's own goroutine ------------------------
 
 // TestPoolStartRunsInlineAtLimitOne is A3 at the pool level: at limit 1 there is
 // no goroutine boundary, and above it there is.
@@ -589,28 +589,6 @@ func TestConcurrencyOneRunsInlineOnTheLoopGoroutine(t *testing.T) {
 	assert.Contains(t, got, "core.(*Runner).run",
 		"at Concurrency 1 the worker runs on the dispatch loop's own goroutine")
 	assert.EqualValues(t, 1, w.peak.Load(), "one job in flight at a time")
-}
-
-// TestNewRunnerRejectsSQLiteConcurrencyRegardlessOfClaimBatchSize proves the new
-// knob cannot be used to talk the guard out of its verdict — the pool size is
-// what SQLite constrains, not the size of the claim.
-func TestNewRunnerRejectsSQLiteConcurrencyRegardlessOfClaimBatchSize(t *testing.T) {
-	t.Parallel()
-	for name, batch := range map[string]int{"unset": 0, "one": 1, "larger": 8} {
-		t.Run(name, func(t *testing.T) {
-			t.Parallel()
-			db := newDB(t)
-			_, err := NewRunner(RunnerConfig{
-				DB:             db,
-				Driver:         mustSQLiteDriver(t, db),
-				Registry:       NewRegistry(),
-				Queues:         []string{"default"},
-				Concurrency:    2,
-				ClaimBatchSize: batch,
-			})
-			require.ErrorIs(t, err, ErrSQLiteConcurrency)
-		})
-	}
 }
 
 // TestPoolAdmitsAnOverServingDriver proves a Driver that returns more jobs than

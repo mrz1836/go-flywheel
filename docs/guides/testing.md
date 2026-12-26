@@ -527,7 +527,7 @@ each minute also gets there within a day, so advance it by hours.
   timeout, give the job a short one: `flywheel.InsertOpts{Timeout: 20 * time.Millisecond}`.
 - **Time an attempt.** The duration that its run records is zero, because the clock stands still.
 - **Run several jobs at once.** It runs one at a time, whatever `Concurrency` says, and it doesn't ask the `Limiter`. To
-  find a race, [start a real node](#test-with-a-real-node) on PostgreSQL.
+  find a race, [start a real node](#test-with-a-real-node).
 - **Be several runners.** Each `Env` has a clock of its own, so one for each runner would be several clocks. If your runners
   share a registry, copy the config of one, and set `Queues` to all the queues the test needs.
 - **Add what surrounds your runner.** The `Observer` and the `Wakeups` that a `Node` fills in aren't there, so set them on
@@ -600,8 +600,7 @@ other's jobs. A test run that is killed leaves its schemas behind, named `t_` an
 stop of your program, or its listeners. Jobs then run in the background, so the test waits for them. `WaitForJobState`
 waits until a job is in a state, and fails at once when the job ends in another one.
 
-SQLite runs one job at a time, and refuses a `Concurrency` above 1. For several at once, open the database with
-`NewPostgresIsolatedDB`, and set `Concurrency` on the runner's config. This test needs only one:
+To run several jobs at once, set `Concurrency` on the runner's config: SQLite does that too. This test needs only one:
 
 <!-- snippet:run-a-node -->
 ```go

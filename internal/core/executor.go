@@ -81,8 +81,15 @@ type DialectProvider interface {
 // written in a transaction of its own and committed before the next one starts.
 // An Executor on a transaction must not implement it, so that a write handed the
 // caller's transaction can never commit on its own.
+//
+// On SQLite, Begin must take the write lock as it begins, with BEGIN IMMEDIATE:
+// docs/DATABASE.md, "Writers on SQLite", says why. WrapSQL's does, over a *sql.DB,
+// and over a *sql.Conn given WithDialect(DialectSQLite). Nothing checks an adapter
+// of your own at run time. flywheeltest/executortest does, on a pool that can open
+// a second connection.
 type Beginner interface {
-	// Begin opens a transaction on the pool.
+	// Begin opens a transaction on the pool. With WrapSQL, the end of ctx rolls it
+	// back.
 	Begin(ctx context.Context) (TxExecutor, error)
 }
 
@@ -91,7 +98,8 @@ type Beginner interface {
 // is called; after that they fail.
 type TxExecutor interface {
 	Executor
-	// Commit commits the transaction.
+	// Commit commits the transaction. After an error, call Rollback: an adapter
+	// may have left the transaction open.
 	Commit(ctx context.Context) error
 	// Rollback rolls the transaction back. Calling it after Commit, or a second
 	// time, returns an error and changes nothing.
@@ -206,8 +214,26 @@ func dialectFromDriverName(name string) Dialect {
 // conn is PostgreSQL unless WithDialect says otherwise. A transaction a Beginner
 // opens keeps the dialect.
 //
-// On SQLite any driver works, with any DSN: the runtime binds each time as text
-// it formatted itself, so a driver's own time format never reaches a table.
+// # On SQLite
+//
+// Any driver works, with any DSN: the runtime binds each time as text it formatted
+// itself, so a driver's own time format never reaches a table. A *sql.Conn or a
+// *sql.Tx needs WithDialect(DialectSQLite): without it, it is taken for PostgreSQL,
+// and Begin takes no lock.
+//
+// Begin over a *sql.DB or a *sql.Conn takes the write lock at once (Beginner), even
+// for a transaction that only reads. The end of its context rolls the transaction
+// back, and Close on the *sql.Conn waits for the transaction to end. Over any other
+// value with a BeginTx, that method begins it, and the DSN needs _txlock=immediate.
+//
+// The writers of one *sql.DB, and those of one executor over a *sql.Conn, take
+// turns in the order they come: a transaction, an Exec, and a Query or QueryRow that
+// starts with INSERT, UPDATE, DELETE or REPLACE. Any other read takes none. A write
+// fails with "database is locked" when another one's transaction or rows stay open
+// for five seconds while it waits, when no connection is free for five seconds, and
+// when two writes in a row before it waited for the file, or for a connection, in
+// vain. So while a transaction is open, run every statement on it: a write sent on the
+// pool, or on the executor over the same *sql.Conn, waits for it.
 func WrapSQL(conn SQLConn, opts ...SQLOption) Executor {
 	e := &sqlExecutor{conn: conn}
 	if db, ok := conn.(*sql.DB); ok {
@@ -218,6 +244,14 @@ func WrapSQL(conn SQLConn, opts ...SQLOption) Executor {
 	}
 	if e.dialect == "" {
 		e.dialect = DialectPostgres
+	}
+	if e.dialect == DialectSQLite {
+		switch conn := conn.(type) {
+		case *sql.DB:
+			return newSQLiteDBPool(e, conn)
+		case *sql.Conn:
+			return newSQLiteConn(e, conn)
+		}
 	}
 	if b, ok := conn.(sqlBeginner); ok {
 		pool := &sqlPool{sqlExecutor: e, beginner: b}
@@ -241,7 +275,7 @@ type sqlExecutor struct {
 }
 
 // sqlPool is the database/sql adapter over a connection that can begin a
-// transaction.
+// transaction. Over a *sql.DB or a *sql.Conn on SQLite it is sqlitePool.
 type sqlPool struct {
 	*sqlExecutor
 
@@ -257,8 +291,8 @@ func (p *sqlPool) Begin(ctx context.Context) (TxExecutor, error) {
 	return &sqlTx{sqlExecutor: &sqlExecutor{conn: tx, dialect: p.dialect}, tx: tx}, nil
 }
 
-// sqlDBPool is the database/sql adapter over a *sql.DB: a Beginner that can
-// also lend one of its connections.
+// sqlDBPool is the database/sql adapter over a *sql.DB on PostgreSQL: a Beginner
+// that can also lend one of its connections. On SQLite it is sqliteDBPool.
 type sqlDBPool struct {
 	*sqlPool
 
@@ -276,13 +310,19 @@ func pinSQLConn(ctx context.Context, db *sql.DB, d Dialect) (PinnedConn, error) 
 	if err != nil {
 		return nil, err
 	}
-	pool := &sqlPool{sqlExecutor: &sqlExecutor{conn: conn, dialect: d}, beginner: conn}
-	return &sqlPinnedConn{sqlPool: pool, conn: conn}, nil
+	return &sqlPinnedConn{sqlConnExecutor: WrapSQL(conn, WithDialect(d)).(sqlConnExecutor), conn: conn}, nil
+}
+
+// sqlConnExecutor is what WrapSQL returns over a *sql.Conn.
+type sqlConnExecutor interface {
+	Executor
+	DialectProvider
+	Beginner
 }
 
 // sqlPinnedConn is one connection a *sql.DB lent.
 type sqlPinnedConn struct {
-	*sqlPool
+	sqlConnExecutor
 
 	conn *sql.Conn
 }
@@ -373,16 +413,16 @@ func prepareSQL(ctx context.Context, e *sqlExecutor, d Dialect, query string) (s
 	if d != DialectSQLite {
 		return query, nil
 	}
-	if err := checkSQLiteVersion(ctx, e); err != nil {
+	if err := checkSQLiteVersion(ctx, e.conn); err != nil {
 		return "", err
 	}
 	return rebindQuestion(query), nil
 }
 
-// checkSQLiteVersion runs select sqlite_version() once per process and caches a
-// definite answer: the library's version is a property of the linked driver, not
-// of a connection. A failed query is not cached.
-func checkSQLiteVersion(ctx context.Context, e *sqlExecutor) error {
+// checkSQLiteVersion runs select sqlite_version() on conn, once per process, and
+// caches a definite answer: the library's version is a property of the linked
+// driver, not of a connection. A failed query is not cached.
+func checkSQLiteVersion(ctx context.Context, conn SQLConn) error {
 	if done, err := sqliteGateResult(); done {
 		return err
 	}
@@ -390,7 +430,7 @@ func checkSQLiteVersion(ctx context.Context, e *sqlExecutor) error {
 	// would otherwise wait for a connection that another caller holds while it
 	// waits for the lock.
 	var v string
-	if err := e.conn.QueryRowContext(ctx, "SELECT sqlite_version()").Scan(&v); err != nil {
+	if err := conn.QueryRowContext(ctx, "SELECT sqlite_version()").Scan(&v); err != nil {
 		return fmt.Errorf("jobs: read the SQLite version: %w", err)
 	}
 	sqliteGate.mu.Lock()

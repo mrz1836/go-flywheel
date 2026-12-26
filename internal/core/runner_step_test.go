@@ -45,7 +45,7 @@ func TestStepRunnerJobClaimsWhatDequeueClaims(t *testing.T) {
 
 func TestStepRunnerJobConcurrentClaims(t *testing.T) {
 	t.Parallel()
-	stepConcurrentClaimsSuite(t, walFileOpener)
+	stepConcurrentClaimsSuite(t, sqliteOpener)
 }
 
 func TestNextDue(t *testing.T) {

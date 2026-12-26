@@ -13,28 +13,33 @@ import (
 	"weak"
 )
 
-// timesGate is what a process knows of one SQLite database handle: whether the
-// times stored behind it have been rewritten in UTC. Until they have, a claim, a
-// sweep or a tick would compare them as text with a now in UTC and take a job
-// hours early or reclaim a live lease, so each waits for ensureUTCTimes.
-type timesGate struct {
-	// done is set once a rewrite has finished.
-	done atomic.Bool
-	// turn holds the token of the one caller that may rewrite; the others wait for
-	// it and find the work done.
-	turn chan struct{}
+// sqliteHandle is what a process keeps for one SQLite database handle, whichever
+// of its executors asks.
+type sqliteHandle struct {
+	// utc is set once the times stored behind the handle have been rewritten in
+	// UTC. Until they have, a claim, a sweep or a tick would compare them as text
+	// with a now in UTC and take a job hours early or reclaim a live lease, so
+	// each waits for ensureUTCTimes.
+	utc atomic.Bool
+	// rewriting holds the token of the one caller that may rewrite them; the
+	// others wait for it and find the work done.
+	rewriting chan struct{}
+	// writing is whose turn it is to write (sqliteDBPool). It is apart from
+	// rewriting, whose holder begins transactions, each with a turn of its own.
+	writing sqliteTurn
 }
 
-// timesGates holds one timesGate per database handle (timesGateKey), so a
-// process with many runners on a database reads it through once.
-var timesGates sync.Map //nolint:gochecknoglobals // a handle's state outlives any one runner on it
+// sqliteHandles holds one sqliteHandle per database handle (sqliteHandleKey), so
+// a process with many runners on a database reads its times through once, and all
+// its writers take turns.
+var sqliteHandles sync.Map //nolint:gochecknoglobals // a handle's state outlives any one runner on it
 
-// timesGateKey identifies the database handle ex is, or is nil for one with no
+// sqliteHandleKey identifies the database handle ex is, or is nil for one with no
 // identity to remember: a transaction or a single connection, whose rewrite may
 // yet be rolled back. Two wrappers of one *sql.DB are one handle, held weakly so
 // that a host which opens and closes many databases keeps none of them. An
 // adapter of the host's own is its own identity, and a host makes few of those.
-func timesGateKey(ex Executor) any {
+func sqliteHandleKey(ex Executor) any {
 	for {
 		switch e := ex.(type) {
 		case *sqliteTimesPool:
@@ -43,9 +48,9 @@ func timesGateKey(ex Executor) any {
 		case *wholeStatementsPool:
 			ex = e.handle
 			continue
-		case *sqlDBPool:
+		case *sqliteDBPool:
 			return weak.Make(e.db)
-		case *sqlPool, *sqlPinnedConn:
+		case *sqlitePool, *sqlPool, *sqlPinnedConn:
 			return nil
 		}
 		if _, pool := ex.(Beginner); pool && reflect.ValueOf(ex).Comparable() {
@@ -55,26 +60,32 @@ func timesGateKey(ex Executor) any {
 	}
 }
 
-// timesGateOf returns the gate of the handle ex is, a new one each time for an
-// executor timesGateKey cannot identify.
-func timesGateOf(ex Executor) *timesGate {
-	key := timesGateKey(ex)
+// sqliteHandleOf returns what is kept for the handle ex is, a new one each time
+// for an executor sqliteHandleKey cannot identify.
+func sqliteHandleOf(ex Executor) *sqliteHandle { return sqliteHandleFor(sqliteHandleKey(ex)) }
+
+// sqliteHandleOfDB returns what is kept for db.
+func sqliteHandleOfDB(db *sql.DB) *sqliteHandle { return sqliteHandleFor(weak.Make(db)) }
+
+// sqliteHandleFor returns what is kept under key, a new one each time for a nil
+// key.
+func sqliteHandleFor(key any) *sqliteHandle {
 	if key != nil {
-		if g, ok := timesGates.Load(key); ok {
-			return g.(*timesGate) //nolint:forcetypeassert,errcheck // only timesGates' own values are stored
+		if h, ok := sqliteHandles.Load(key); ok {
+			return h.(*sqliteHandle) //nolint:forcetypeassert,errcheck // only sqliteHandles' own values are stored
 		}
 	}
-	fresh := &timesGate{turn: make(chan struct{}, 1)}
+	fresh := &sqliteHandle{rewriting: make(chan struct{}, 1)}
 	if key == nil {
 		return fresh
 	}
-	g, loaded := timesGates.LoadOrStore(key, fresh)
+	h, loaded := sqliteHandles.LoadOrStore(key, fresh)
 	if handle, ok := key.(weak.Pointer[sql.DB]); ok && !loaded {
 		if db := handle.Value(); db != nil {
-			runtime.AddCleanup(db, func(key any) { timesGates.Delete(key) }, key)
+			runtime.AddCleanup(db, func(key any) { sqliteHandles.Delete(key) }, key)
 		}
 	}
-	return g.(*timesGate) //nolint:forcetypeassert,errcheck // as above
+	return h.(*sqliteHandle) //nolint:forcetypeassert,errcheck // as above
 }
 
 // ensureUTCTimes returns nil once the times stored behind db are in UTC,
@@ -90,17 +101,17 @@ func ensureUTCTimes(ctx, stop context.Context, db Executor, logger *slog.Logger)
 	if dialectOf(db) != DialectSQLite {
 		return nil
 	}
-	g := timesGateOf(db)
-	if g.done.Load() {
+	h := sqliteHandleOf(db)
+	if h.utc.Load() {
 		return nil
 	}
 	select {
-	case g.turn <- struct{}{}:
+	case h.rewriting <- struct{}{}:
 	case <-stop.Done():
 		return stop.Err()
 	}
-	defer func() { <-g.turn }()
-	if g.done.Load() {
+	defer func() { <-h.rewriting }()
+	if h.utc.Load() {
 		return nil
 	}
 	n, err := normalizeTimes(ctx, stop, withSQLiteTimes(db), func() {
@@ -109,7 +120,7 @@ func ensureUTCTimes(ctx, stop context.Context, db Executor, logger *slog.Logger)
 	if err != nil {
 		return fmt.Errorf("jobs: rewrite stored times in UTC: %w", err)
 	}
-	g.done.Store(true)
+	h.utc.Store(true)
 	if n > 0 {
 		logger.InfoContext(ctx, "jobs: rewrote stored times in UTC", "rows", n)
 	}

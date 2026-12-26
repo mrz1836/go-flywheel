@@ -143,6 +143,38 @@ func poolBegins(t *testing.T, s *suite) {
 	}
 }
 
+// lockWait is how long the suite lets a transaction wait for another one's lock.
+const lockWait = 100 * time.Millisecond
+
+// beginTakesTheWriteLock: on SQLite a transaction the pool begins is a write from
+// its start, before its first statement, so a second one can't begin beside it. A
+// PostgreSQL transaction locks the rows it writes, so the suite has no such case there.
+func beginTakesTheWriteLock(t *testing.T, s *suite) {
+	b, ok := s.Pool.Exec.(flywheel.Beginner)
+	if !ok {
+		t.Skipf("Pool.Exec (%T) is not a flywheel.Beginner: the runtime begins no transaction on it", s.Pool.Exec)
+	}
+	first, err := b.Begin(s.ctx)
+	require.NoError(t, err, "Begin")
+	t.Cleanup(func() { _ = first.Rollback(context.Background()) })
+
+	ctx, cancel := context.WithTimeout(s.ctx, lockWait)
+	defer cancel()
+	second, err := b.Begin(ctx)
+	if err == nil {
+		_ = second.Rollback(s.ctx)
+	}
+	require.Error(t, err, "a second transaction began beside an open one, so Begin took no write lock: "+
+		"run BEGIN IMMEDIATE, or a claim that reads before it writes can fail with SQLITE_BUSY at any time")
+
+	id := s.mustEnqueue(t, Handle{Exec: first}, "lock", flywheel.InsertOpts{})
+	require.NoError(t, first.Commit(s.ctx), "the open transaction commits after another one was refused")
+	assert.EqualValues(t, 1, s.countIDs(t, s.Pool, "jobs", id), "its row is there")
+	third, err := b.Begin(s.ctx)
+	require.NoError(t, err, "Begin, once the first transaction has ended")
+	require.NoError(t, third.Rollback(s.ctx), "Rollback")
+}
+
 // keyCase is one way a job can hold a key.
 type keyCase struct {
 	name        string

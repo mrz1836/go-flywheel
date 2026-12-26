@@ -132,7 +132,7 @@ func runDoctor(
 	}
 	_, _ = fmt.Fprintf(out, "  indexes:      %s\n", describeIndexDrift(indexDrift))
 	if isSQLite(cfg) {
-		_, _ = fmt.Fprintf(out, "  sqlite:       WAL, busy_timeout=5000ms, single writer\n")
+		_, _ = fmt.Fprintf(out, "  sqlite:       WAL, busy_timeout=5000ms\n")
 	}
 	_, _ = fmt.Fprintf(out, "  queues:       %v\n", cfg.Runtime.Queues)
 	_, _ = fmt.Fprintf(out, "  runners:      %s\n", cfg.Runtime.describeRunners(dialectOfExecutor(db)))

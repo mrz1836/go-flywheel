@@ -197,7 +197,7 @@ func TestUpsertDuringACadenceChangeFitsItsNextFire(t *testing.T) {
 // the row's next fire is the one of the row's cadence.
 func concurrentUpsertsSuite(t *testing.T, open dbOpener) {
 	t.Helper()
-	db := concurrentDB(t, open)
+	db := open(t)
 	t0 := periodicClock()
 	ctx := pauseClock(t0)(0)
 	const definitions, rounds = 10, 10

@@ -285,8 +285,9 @@ func TestBarrierRejectsNoKind(t *testing.T) {
 
 // TestBarrierExactlyOnceDeterministic drives the full generation serially through
 // a mix of terminal outcomes, fifty times, asserting the continuation lands exactly
-// once each time. The concurrent form runs against Postgres — see the _pg_ twin —
-// but the serial loop pins the state machine independent of a database.
+// once each time. The concurrent form is
+// TestBarrierFiresExactlyOnceUnderConcurrentChaos; the serial loop pins the state
+// machine by itself.
 func TestBarrierExactlyOnceDeterministic(t *testing.T) {
 	t.Parallel()
 	for rep := range 50 {

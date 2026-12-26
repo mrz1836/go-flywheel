@@ -41,7 +41,7 @@ func TestWrappedDriverKeepsItsSettings(t *testing.T) {
 
 	t.Run("CompleteTx refuses a fan-out over the wrapped limit", func(t *testing.T) {
 		t.Parallel()
-		e := newLedgerEnv(t, walFileOpener, func(ctx context.Context, e *ledgerEnv, job *Job[ledgerArgs]) (Result, error) {
+		e := newLedgerEnv(t, sqliteOpener, func(ctx context.Context, e *ledgerEnv, job *Job[ledgerArgs]) (Result, error) {
 			return Result{}, e.postAndComplete(ctx, job, Result{FollowUps: []FollowUp{{Kind: "a"}, {Kind: "b"}}})
 		}, InsertOpts{}, func(cfg *RunnerConfig) {
 			d, err := NewSQLiteDriverWithOptions(cfg.DB, SQLiteOpts{
@@ -54,16 +54,6 @@ func TestWrappedDriverKeepsItsSettings(t *testing.T) {
 		_, _, finishes, _ := e.obs.snapshot()
 		require.Len(t, finishes, 1)
 		require.ErrorIs(t, finishes[0].Err, ErrFollowUpLimit)
-	})
-
-	t.Run("the SQLite concurrency check", func(t *testing.T) {
-		t.Parallel()
-		db := newDB(t)
-		_, err := NewRunner(RunnerConfig{
-			DB: db, Driver: wrapDriver(mustSQLiteDriver(t, db)), Registry: NewRegistry(),
-			Queues: []string{"default"}, Concurrency: 2,
-		})
-		require.ErrorIs(t, err, ErrSQLiteConcurrency)
 	})
 
 	t.Run("the check for a driver built on a transaction", func(t *testing.T) {

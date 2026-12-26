@@ -5,6 +5,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/mrz1836/go-foundation/clock"
 	"github.com/mrz1836/go-foundation/ids"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -44,6 +45,54 @@ func TestRenewLeaseExtendsAHeldClaim(t *testing.T) {
 	require.NotNil(t, after)
 	assert.True(t, after.After(*before), "leased_until moved forward")
 	assert.WithinDuration(t, until, *after, time.Second, "renewal writes the absolute expiry it was given")
+}
+
+// TestRenewLeaseReadsNowOnceItHasTheFile proves whose time a renewal stores on
+// SQLite: the heartbeat's, which marks its call, counts from when the renewal's
+// transaction began, and is handed back; a call without the mark stores the expiry
+// it was given.
+func TestRenewLeaseReadsNowOnceItHasTheFile(t *testing.T) {
+	t.Parallel()
+	db := newDB(t)
+	d := mustSQLiteDriver(t, db)
+	start := time.Date(2026, 3, 2, 9, 0, 0, 0, time.UTC)
+	clk := newManualClock(start)
+	ctx := clock.WithClock(t.Context(), clk)
+	_, err := Enqueue(ctx, NewClient(db), "k", nil, InsertOpts{})
+	require.NoError(t, err)
+	claimed, err := d.Dequeue(ctx, []string{"default"}, AnyClass, true, 1, time.Minute)
+	require.NoError(t, err)
+	require.Len(t, claimed, 1)
+	raw := claimed[0]
+	// Ten seconds pass while each renewal waits for the file.
+	hookStatements(t, db, stmtHook{before: func(_ context.Context, query string, _ []any) error {
+		if query == "BEGIN" {
+			clk.advance(10 * time.Second)
+		}
+		return nil
+	}})
+
+	call := &runtimeCall{lease: 30 * time.Second}
+	held, err := d.RenewLease(withRuntimeCall(ctx, call), raw.ID, raw.LeaseToken, start.Add(30*time.Second))
+	require.NoError(t, err)
+	require.True(t, held)
+	assert.Equal(t, start.Add(10*time.Second), call.at)
+	assert.Equal(t, start.Add(40*time.Second), call.until)
+	assert.False(t, call.server, "no database's clock decided")
+	assert.True(t, call.until.Equal(*leasedUntil(t, db, raw.ID)))
+
+	given := start.Add(time.Hour)
+	held, err = d.RenewLease(ctx, raw.ID, raw.LeaseToken, given)
+	require.NoError(t, err)
+	require.True(t, held)
+	assert.True(t, given.Equal(*leasedUntil(t, db, raw.ID)))
+	assert.True(t, jobRowByID(t, db, raw.ID).UpdatedAt.Equal(start.Add(20*time.Second)))
+
+	lost := &runtimeCall{lease: time.Minute}
+	held, err = d.RenewLease(withRuntimeCall(ctx, lost), raw.ID, "another-token", given)
+	require.NoError(t, err)
+	assert.False(t, held)
+	assert.True(t, lost.until.IsZero(), "nothing was stored, so nothing is handed back")
 }
 
 // TestRenewLeaseReportsALostClaim is the lost-claim contract at the driver

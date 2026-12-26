@@ -2,6 +2,7 @@ package core
 
 import (
 	"context"
+	"errors"
 	"log/slog"
 	"math"
 	"testing"
@@ -442,12 +443,17 @@ func TestDBLimiterSweepBatchBranches(t *testing.T) {
 		g, err := lim.Acquire(dbLimiterCtx(newManualClock(anchor)), "r", 1)
 		require.NoError(t, err)
 		require.NotEmpty(t, g.Token)
-		// Expire the hold so the find selects it, then a read-only pragma fails the delete.
+		// Expire the hold so the find selects it, then fail the delete.
 		mustExec(t, db, `UPDATE limiter_holds SET expires_at = $1 WHERE token = $2`, anchor.Add(-time.Hour), g.Token)
-		mustExec(t, db, `PRAGMA query_only = ON`)
+		hookStatements(t, db, stmtHook{before: func(_ context.Context, query string, _ []any) error {
+			if sqlVerb(query) == "DELETE" {
+				return errors.New("delete refused")
+			}
+			return nil
+		}})
 
 		_, err = lim.sweepBatch(dbLimiterCtx(newManualClock(anchor)), anchor, 100)
-		require.ErrorContains(t, err, "delete expired holds")
+		require.ErrorContains(t, err, "delete expired holds: delete refused")
 	})
 }
 
@@ -487,7 +493,7 @@ func TestDBLimiterSweepHonorsCancellation(t *testing.T) {
 // its context is cancelled.
 func TestDBLimiterRunSweeperStopsOnContextCancel(t *testing.T) {
 	t.Parallel()
-	db := newWALFileDB(t)
+	db := newDB(t)
 	lim, err := NewDBLimiter(db, DBLimiterConfig{
 		MaxConcurrent: 1, HoldTTL: time.Minute, SweepInterval: time.Millisecond,
 	})

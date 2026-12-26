@@ -969,7 +969,6 @@ func scopeByParent(
 		return ScopeResult{}, err
 	}
 	batchSize := opts.batchSize()
-	now := processNow(ctx)
 	var result ScopeResult
 
 	// A dead context on entry does no work at all — not even the counting reads —
@@ -1009,7 +1008,7 @@ func scopeByParent(
 				"flywheel: %s by parent cancelled after %d changed: %w", t.op, result.Changed, err,
 			)
 		}
-		selected, changed, fired, err := scopeBatch(ctx, db, parentJobID, t, batchSize, now, actor)
+		selected, changed, fired, err := scopeBatch(ctx, db, parentJobID, t, batchSize, actor)
 		if err != nil {
 			return result, fmt.Errorf("flywheel: %s by parent: %w", t.op, err)
 		}
@@ -1044,7 +1043,7 @@ func scopeByParent(
 // from; the UPDATE returns the ids it changed, so a child the re-guard skipped gets
 // no entry.
 func scopeBatch(
-	ctx context.Context, db Executor, parentJobID string, t scopeTransition, batchSize int, now time.Time, actor Actor,
+	ctx context.Context, db Executor, parentJobID string, t scopeTransition, batchSize int, actor Actor,
 ) (selected int, changed int64, fired bool, err error) {
 	err = inTx(ctx, db, func(ex Executor) error {
 		// The batch is any batchSize of the source-state children, in no order:
@@ -1064,8 +1063,9 @@ func scopeBatch(
 		if e != nil {
 			return e
 		}
+		now := clockOf(ctx, ex)
 		wakes := t.wakes && wakeupsFrom(ctx) != nil
-		moved, queues, e := updateJobsReturningIDs(ctx, ex, t.updates(clockAt(ctx, ex, now)), func(a *sqlArgs) string {
+		moved, queues, e := updateJobsReturningIDs(ctx, ex, t.updates(now), func(a *sqlArgs) string {
 			return "id IN " + a.bindList(ids) + " AND state IN " + a.bindList(t.source)
 		}, wakes)
 		if e != nil {
@@ -1091,7 +1091,7 @@ func scopeBatch(
 			}
 			changes[i] = auditChange{target: AuditTargetJob, targetID: id, action: t.action, details: details}
 		}
-		return recordAudit(ctx, ex, actor, clockOf(ctx, ex), changes)
+		return recordAudit(ctx, ex, actor, now, changes)
 	})
 	return selected, changed, fired, err
 }

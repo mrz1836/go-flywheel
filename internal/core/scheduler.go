@@ -1081,11 +1081,13 @@ func (s *Scheduler) prunedOnItsCeiling(n int64) bool {
 // CatchUpNone keeps the newest only while it is within catchUpGrace of now, and
 // skips it otherwise. Under OverlapSkip each fire carries the schedule's active
 // key, so a bucket that meets a live fire collides like a bucket already
-// enqueued and is skipped. Each skipped bucket is logged at debug ("jobs:
-// periodic fire skipped"), with its slug, bucket, and reason; one beyond the
-// cap drops silently, as it always has. The insert reports a refusal, not
-// which key refused it, so under OverlapSkip a bucket a concurrent tick
-// already enqueued is logged as an overlap too.
+// enqueued and is skipped. Once one of them has fired, the rest are skipped
+// without a try: its job may finish before the next insert, and free the key, and
+// a schedule that was down would then run several times. Each skipped bucket is
+// logged at debug ("jobs: periodic fire skipped"), with its slug, bucket, and
+// reason; one beyond the cap drops silently, as it always has. The insert reports
+// a refusal, not which key refused it, so under OverlapSkip a bucket a concurrent
+// tick already enqueued is logged as an overlap too.
 //
 // A row naming a policy this release does not know fails its fire with
 // errPeriodicUnknownPolicy and keeps its cursor, as one with no schedule does.
@@ -1129,6 +1131,10 @@ func (s *Scheduler) fire(ctx context.Context, def jobPeriodicRow, now time.Time)
 
 	var fires []periodicFireEntry
 	for _, bucket := range buckets {
+		if policy.overlap == OverlapSkip && len(fires) > 0 {
+			s.logSkipped(ctx, def.Slug, bucket, skipReasonOverlap)
+			continue
+		}
 		id, ok, err := s.enqueueBucket(ctx, def, bucket)
 		if err != nil {
 			return len(fires), errors.Join(err, s.recordPartialFires(ctx, def, fires, now))

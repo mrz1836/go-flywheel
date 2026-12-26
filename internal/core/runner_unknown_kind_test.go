@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"log/slog"
+	"sync"
 	"testing"
 	"time"
 
@@ -708,4 +709,131 @@ func TestRunUntilIdleWaitsOutTheWindowThenDiscards(t *testing.T) {
 	requireDiscardRun(t, runs[last])
 	assert.Len(t, logsFor(logs, slog.LevelWarn, deferWarnMsg), 1)
 	assert.Len(t, logsFor(logs, slog.LevelError, discardErrMsg), 1)
+}
+
+// --- a mixed fleet -------------------------------------------------------------
+
+// TestRunnerMixedFleetRunsNewKindJobs runs the suite on SQLite.
+func TestRunnerMixedFleetRunsNewKindJobs(t *testing.T) {
+	t.Parallel()
+	mixedFleetSuite(t, newDB(t))
+}
+
+// newKindArgs is the job kind only the new release's runner registers.
+type newKindArgs struct {
+	N int `json:"n"`
+}
+
+func (newKindArgs) Kind() string { return "fleet.new_kind" }
+
+// newKindWorker records every execution, so a job run twice is caught.
+type newKindWorker struct{ tracker *exactlyOnceTracker }
+
+func (*newKindWorker) Kind() string { return "fleet.new_kind" }
+func (w *newKindWorker) Work(_ context.Context, job *Job[newKindArgs]) (Result, error) {
+	w.tracker.mark(job.ID)
+	return Result{}, nil
+}
+
+// mixedFleetRunner builds one release's runner for the mixed-fleet test: four
+// slots and a tight poll.
+func mixedFleetRunner(t *testing.T, db Executor, reg *Registry, class ExecutorClass, logs *recordingHandler) *Runner {
+	t.Helper()
+	r, err := NewRunner(RunnerConfig{
+		DB:            db,
+		Driver:        driverForTest(t, db),
+		Registry:      reg,
+		Queues:        []string{"default"},
+		ExecutorClass: class,
+		ClaimAnyClass: true,
+		Concurrency:   4,
+		PollInterval:  2 * time.Millisecond,
+		Logger:        slog.New(logs),
+	})
+	require.NoError(t, err)
+	return r
+}
+
+// mixedFleetSuite is issue #61 across several slots: a runner of the old release and
+// a runner of the new one poll the same queue while 100 jobs of a kind only the new
+// one registers wait. The old runner claims some of them first and must hand each
+// back; the two then claim side by side until the old one drains, as it would in
+// a rolling deploy. Every job runs exactly once on the new runner, none is
+// discarded, and no deferral spends an attempt.
+func mixedFleetSuite(t *testing.T, db Executor) {
+	t.Helper()
+	ctx := context.Background()
+
+	const total = 100
+	for i := range total {
+		_, err := Insert(ctx, NewClient(db), newKindArgs{N: i}, InsertOpts{})
+		require.NoError(t, err)
+	}
+
+	// The old release registers its own kinds, not the new one.
+	oldReg := NewRegistry()
+	Register(oldReg, &successWorker{})
+	oldLogs := &recordingHandler{}
+	// Each stop runs once: explicitly once the jobs are settled, or deferred when
+	// an assertion ends the test first.
+	oldRunner := mixedFleetRunner(t, db, oldReg, "old", oldLogs)
+	stopOld := sync.OnceFunc(runInBackground(t, oldRunner))
+	defer stopOld()
+
+	// Let the old runner settle some jobs before the new release arrives, so the
+	// overlap is real rather than a race the new runner might win outright.
+	// The conditions use assert, not require: Eventually runs them off the test
+	// goroutine, where FailNow must not be called.
+	require.Eventually(t, func() bool {
+		var settled int64
+		err := db.QueryRow(ctx, `SELECT count(*) FROM job_runs WHERE executor_class = $1 AND outcome <> $2`,
+			"old", string(OutcomeStarted)).Scan(&settled)
+		return assert.NoError(t, err) && settled > 0
+	}, 30*time.Second, 5*time.Millisecond, "the old runner settles jobs of the kind it lacks")
+
+	tracker := &exactlyOnceTracker{}
+	newReg := NewRegistry()
+	Register(newReg, &newKindWorker{tracker: tracker})
+	stopNew := sync.OnceFunc(runInBackground(t, mixedFleetRunner(t, db, newReg, "new", &recordingHandler{})))
+	defer stopNew()
+
+	// Both releases claim side by side until the new one has run a quarter of the
+	// jobs; then the old one drains, as a rolling deploy retires it. A deferred job
+	// is due again a second after its first deferral, two after its second, so
+	// retiring the old runner bounds how long the rest wait. It is drained, not
+	// cancelled: a cancel can land between a claim and its run stub and strand
+	// that job until a lease sweep, which this test does not run.
+	require.Eventually(t, func() bool { return tracker.distinct() >= total/4 },
+		30*time.Second, 5*time.Millisecond, "the new runner runs jobs alongside the old one")
+	drainCtx, cancelDrain := context.WithTimeout(ctx, 10*time.Second)
+	defer cancelDrain()
+	require.NoError(t, oldRunner.Drain(drainCtx))
+	stopOld()
+
+	require.Eventually(t, func() bool {
+		var pending int64
+		var a sqlArgs
+		err := db.QueryRow(ctx, `SELECT count(*) FROM jobs WHERE state IN `+a.bindList(nonTerminalStates), a.vals...).
+			Scan(&pending)
+		return assert.NoError(t, err) && pending == 0
+	}, 60*time.Second, 10*time.Millisecond, "every job reaches a terminal state")
+	stopNew()
+
+	assert.EqualValues(t, total, countRows(t, db, "jobs WHERE kind = $1 AND state = $2", newKindArgs{}.Kind(), string(StateSucceeded)), "every job ran")
+	assert.Zero(t, countRows(t, db, "jobs WHERE kind = $1 AND state = $2", newKindArgs{}.Kind(), string(StateDiscarded)), "the old runner discarded nothing")
+	assert.Zero(t, tracker.dups.Load(), "no job ran twice")
+	assert.Equal(t, total, tracker.distinct())
+
+	spent := countRows(t, db, "jobs WHERE kind = $1 AND max_attempts - attempt <> $2", newKindArgs{}.Kind(), defaultMaxAttempts-1)
+	assert.Zero(t, spent, "every job keeps a first-attempt success's headroom: no deferral spent an attempt")
+
+	snoozes := loadRuns(t, db, "kind = $1 AND outcome = $2", newKindArgs{}.Kind(), string(OutcomeSnooze))
+	require.NotEmpty(t, snoozes, "the old runner deferred jobs")
+	for _, run := range snoozes {
+		assert.Equal(t, "old", run.ExecutorClass, "only the old runner defers")
+		require.NotNil(t, run.ErrorMessage)
+		assert.Equal(t, unknownKindMessage, *run.ErrorMessage)
+		assert.Nil(t, run.ErrorClass)
+	}
+	assert.Len(t, logsFor(oldLogs, slog.LevelWarn, deferWarnMsg), 1, "the old runner warned once for the kind")
 }

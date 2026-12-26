@@ -276,13 +276,16 @@ func TestScopeByParentSurfacesErrors(t *testing.T) {
 		db := newDB(t)
 		seedChildrenBulk(t, db, "P", 3, StateAvailable, time.Now())
 
-		// The counts are reads and succeed; the batch's UPDATE fails under a
-		// read-only pragma held on the single pinned connection.
-		db.sql.SetMaxOpenConns(1)
-		mustExec(t, db, `PRAGMA query_only = ON`)
+		hookStatements(t, db, stmtHook{before: func(_ context.Context, query string, _ []any) error {
+			if sqlVerb(query) == "UPDATE" {
+				return errors.New("update refused")
+			}
+			return nil
+		}})
 
 		_, err := CancelByParent(context.Background(), db, "P", ScopeOpts{})
 		require.ErrorContains(t, err, "cancel by parent", "the batch UPDATE failure is surfaced")
+		require.ErrorContains(t, err, "update refused")
 	})
 }
 

@@ -202,7 +202,7 @@ func TestSetProgressKeepsItsBounds(t *testing.T) {
 // progress that stopped changing is not written again.
 func TestProgressIsWrittenAtMostOncePerHeartbeat(t *testing.T) {
 	t.Parallel()
-	db := newWALFileDB(t)
+	db := newDB(t)
 	writes := countProgressWrites(t, db)
 	driver := &countingRenewDriver{Driver: mustSQLiteDriver(t, db)}
 	ctx := t.Context()
@@ -267,7 +267,7 @@ func TestProgressIsWrittenAtMostOncePerHeartbeat(t *testing.T) {
 // and a stored value that does not decode reads as none rather than an error.
 func TestProgressShowsOnRunsAndRunningJobs(t *testing.T) {
 	t.Parallel()
-	db := newWALFileDB(t)
+	db := newDB(t)
 	ctx := t.Context()
 
 	half := 40.0

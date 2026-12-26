@@ -20,7 +20,7 @@ func TestApplyDefaultsFillsEveryZeroField(t *testing.T) {
 	cfg := &Config{}
 	applyDefaults(cfg)
 	assert.Equal(t, []string{"default", "periodic"}, cfg.Runtime.Queues)
-	assert.Equal(t, 1, cfg.Runtime.Concurrency)
+	assert.Equal(t, 4, cfg.Runtime.Concurrency)
 	assert.Equal(t, 30*time.Second, cfg.Runtime.Lease.Std())
 	assert.Equal(t, 250*time.Millisecond, cfg.Runtime.PollInterval.Std())
 	assert.Equal(t, "info", cfg.Log.Level)
@@ -33,7 +33,7 @@ func TestApplyDefaultsKeepsExplicitValues(t *testing.T) {
 	cfg := &Config{
 		Runtime: RuntimeConfig{
 			Queues:       []string{"q"},
-			Concurrency:  1,
+			Concurrency:  2,
 			Lease:        Duration(time.Minute),
 			PollInterval: Duration(time.Second),
 		},
@@ -41,6 +41,7 @@ func TestApplyDefaultsKeepsExplicitValues(t *testing.T) {
 	}
 	applyDefaults(cfg)
 	assert.Equal(t, []string{"q"}, cfg.Runtime.Queues)
+	assert.Equal(t, 2, cfg.Runtime.Concurrency)
 	assert.Equal(t, time.Minute, cfg.Runtime.Lease.Std())
 	assert.Equal(t, "debug", cfg.Log.Level)
 	assert.Equal(t, "json", cfg.Log.Format)

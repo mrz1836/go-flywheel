@@ -86,14 +86,15 @@ lever is capacity:
 
 - Raise `Concurrency` (the worker-pool size) on the existing runners, up to what the connection pool
   supports — a runner needs roughly one connection per concurrent worker plus its claim.
-- Add runners, or add processes. A runner per queue is the deployment the claim index is built for; see
-  the multi-queue note below.
+- On PostgreSQL, add runners, or add processes. A runner per queue is the deployment the claim index is built for;
+  see the multi-queue note below. On SQLite, raise `Concurrency` instead: each runner's polls take a turn at the file,
+  so another runner adds load where a slot adds none.
 
 **Rising claim p99 (`flywheel_claim_duration_seconds`) with lag flat → contention.** The runners are
 keeping up, but each claim is getting slower — executors are contending for the same rows, or the
 database is loaded. Adding workers here makes it *worse*. The lever is to reduce contention:
 
-- Split one runner over many queues into one runner per queue. A claim that names more than one queue
+- On PostgreSQL, split one runner over many queues into one runner per queue. A claim that names more than one queue
   cannot use an ordered index scan: it scans and sorts every ready job in its queues, about half a second at a
   million, while a single-queue claim is an index probe of a fraction of a millisecond at any depth
   ([BENCHMARKS](BENCHMARKS.md#claims-across-many-queues-and-behind-a-future-dated-backlog)). `flywheel serve`
@@ -101,6 +102,8 @@ database is loaded. Adding workers here makes it *worse*. The lever is to reduce
   (`flywheel doctor` prints the layout). A cap that has to hold across
   the split runners is a shared `DBLimiter` under one `Resource`, not `SetQueueConcurrency`, which caps each
   runner.
+- On SQLite, a claim that gets slower waits for its turn to write. Look for the transaction that stays open
+  ([`database is locked`](#symptom-database-is-locked)).
 - Check `flywheel_sweep_duration_seconds` and any other database load in the same window — a rising
   claim p99 that tracks a rising sweep p99 is the database, not the queue.
 
@@ -192,8 +195,8 @@ worker's commit, before the worker returns. Its run reads `success` with `supers
 sees `OnFinish`, and the heartbeat stops without a `lease claim lost` line: there is no phantom supersede to
 hunt. Two lines do belong to it:
 
-- `jobs: lease renewal failed`, now and then, from a renewal that waited on the worker's transaction (it
-  holds the job's row until it commits) past the renewal's deadline. It is retried. A steady stream of them
+- `jobs: lease renewal failed`, now and then, from a renewal that waited too long on the worker's transaction
+  (it holds the job's row until it commits, and on SQLite the whole file). It is retried. A steady stream of them
   means workers hold their transaction open long after calling `CompleteTx`; it should be the last thing
   before the commit.
 - `jobs: worker returned an error after completing its job in its own transaction; the completion stands`
@@ -252,7 +255,9 @@ grace off: a lease is reclaimed as soon as a sweep finds it expired.
 | Log line | Meaning |
 |---|---|
 | `jobs: lease renewal failed` | One renewal could not reach the database. It is retried within seconds. |
-| `jobs: lease claim lost; this attempt's result will be discarded` | A renewal reached the database and the job had already been reclaimed or claimed elsewhere. The worker runs on unless `RunnerConfig.CancelOnLostClaim` is set. A job the worker completed in its own transaction (`CompleteTx`) never logs it. |
+| `jobs: lease claim lost; this attempt's result will be discarded` | A renewal reached the database and the job had already been reclaimed or claimed elsewhere. The worker runs on unless `RunnerConfig.CancelOnLostClaim` is set. An attempt whose worker has returned never logs it: a claim lost that late is reported by the finalize, as superseded, or not at all when that finalize is given up, whose error alone is logged. Nor does a job the worker completed in its own transaction (`CompleteTx`). |
+| `jobs: claim lost before the job started; not running it` | The job was purged, cancelled, or reclaimed by the sweep between its claim and its start. No worker ran, and no run is recorded. After a purge or a cancel there is nothing to do. For a job that was reclaimed, something held the runner up for longer than the lease and the grace: on SQLite, look for a file that stays busy. |
+| `jobs: database is busy; trying the write again` | SQLite only. An attempt's `write` (`run stub`, `finalize` or `completion check`) found the file locked for longer than its connection waits. It is tried again, for up to one lease when the work is done, and the worker doesn't run again. Once in a while, a backup or a long write of another program explains it. Often, look for a transaction that stays open: in the program that shares the file, or in a worker that writes through one and is slow to commit. See [`database is locked`](#symptom-database-is-locked). |
 | `jobs: lease sweep failed`, `jobs: poll failed` | The scheduler or a runner could not reach the database. Both retry on their own. |
 
 **What to check after recovery.**
@@ -1050,7 +1055,8 @@ flywheel schedule ls --json | jq -r --arg r "$STOP" '.[] | select(.paused_by.rea
   [Lowering a limit during an incident](#lowering-a-limit-during-an-incident).
 - **A resumed schedule drops the fires it missed** and goes on from the next one. Run one you need
   with `flywheel schedule trigger <slug>`. If every missed fire must run, leave the schedules alone and pause
-  only the queues: their jobs then wait in the queue.
+  only the queues: their jobs then wait in the queue. That takes `overlap: allow`. A schedule that skips, as one in
+  `flywheel.yaml` does by default, keeps one job waiting and leaves out the rest.
 - **Confirm** that `flywheel queues` and `flywheel schedule ls --json` show no pause with the stop's reason, and
   that the lag falls.
 
@@ -1148,8 +1154,8 @@ What to check:
 **`jobs: wake-up listener unavailable; polling only`** is logged once, at warn, when `Listen` runs where it
 cannot: on SQLite, which has no `LISTEN`, or over a `database/sql` driver other than pgx's (`reason` says which).
 The hub does not try again, `/readyz` adds `wake-up listener: unavailable`, and the runners poll as they would
-without it. On SQLite, drop `Listen`: one process owns the database, and its hub already wakes its runners. On
-PostgreSQL, give the hub a `DB` on pgx: `pgxexec.Wrap`, or `WrapSQL` over a `*sql.DB` opened with
+without it. On SQLite, drop `Listen`: the hub wakes the runners of its own process without it, and those of another
+process on the file find work by polling. On PostgreSQL, give the hub a `DB` on pgx: `pgxexec.Wrap`, or `WrapSQL` over a `*sql.DB` opened with
 `github.com/jackc/pgx/v5/stdlib`.
 
 <br>
@@ -1405,6 +1411,42 @@ release**, which would also misread the rewritten times. [Time](DATABASE.md#time
 
 <br>
 
+## Symptom: `database is locked`
+
+A SQLite file takes one write at a time, and this error, `SQLITE_BUSY`, is a write that could not have it. A call in your
+own code returns it, and nothing was written: roll back your transaction, if it was in one, and try again. The runtime
+tries its own writes again. A finished job's result is kept for about a lease meanwhile, and the job only runs a second
+time when the file stays busy for longer. A file that is held shows in the log as:
+
+- `jobs: database is busy; trying the write again`: a job's start or its result waits;
+- `jobs: poll failed`: a claim;
+- `jobs: lease renewal failed`: a heartbeat;
+- `jobs: lease sweep failed`: the sweep;
+- `jobs: scheduler leader stood down at its deadline`: the scheduler could not renew its own lease, and goes on once it can.
+
+**With `github.com/mattn/go-sqlite3`** a finished job is less safe. The runtime can't recognize that driver's own error, so
+it tries each job's result once, and leaves a job whose result was refused to the sweep, which runs it again. Give the
+file a longer busy timeout there (`_busy_timeout`). The driver's text is `database is locked` in every case, without the
+numbers below.
+
+The text says what the write waited for:
+
+| The error | What happened | What to do |
+|---|---|---|
+| `… waited 5s for another write transaction of this process to end` | This process kept a transaction, or the rows of an `INSERT … RETURNING` or another write, open for five seconds. Often the write waits for its own caller: it was sent on the pool from inside a transaction. | Run every statement on the transaction while it is open, the runtime's calls too ([Writers on SQLite](DATABASE.md#writers-on-sqlite)). Do slow work before you begin, and commit as soon as you have written. |
+| `… waited 5s for a free connection of the pool` | Every connection of a capped pool was in use. | Raise `SetMaxOpenConns`, or leave a file's pool uncapped. Close the rows of each query. |
+| `database is locked (5) (SQLITE_BUSY)`, also with `… for the file, as the write before it in this process did` | Something else held the file for longer than the busy timeout: another process, another `*sql.DB` on the file, a transaction begun with `BeginTx`, or, for a write sent on the `*sql.DB` itself, any transaction of this process. | Send this process's writes through the executor `WrapSQL` returned, where they take turns. For another process, find it: `lsof /path/to/app.db` lists the processes that have the file open. A backup tool, a shell left in a transaction and a long import are the usual ones. |
+| `database is locked (517)` | A transaction of yours, begun with `BeginTx`, read first, and another writer got in before its own first write. It comes at once, whatever the busy timeout is. | Put `_txlock=immediate` in the DSN, or begin with the executor's `Begin`, which takes the write lock at once. |
+| `database is locked`, `table job_schema_migrations already exists` or `duplicate column name: …`, as several processes start on a new file or after an upgrade | They switched the file to WAL, or migrated it, at the same moment, and nothing makes them take turns at that. | Run `Migrate` again: it finds the work done. Or run it from one process before you start the others. |
+
+**When it comes often,** look for the transaction that stays open too long. While it does, no job on the file is claimed,
+renewed or recorded, and `flywheel_finalize_duration_seconds` rises. When it goes on for about as long as the lease and
+the reclaim grace, the sweep can take jobs that are still running. When no single transaction is to blame, send this
+process's writes through the executor. If they are, the file has more writes than it can take: make each job write less,
+or move to PostgreSQL.
+
+<br>
+
 ## Symptom: a schedule ran an hour late, or paused for an hour
 
 If it began on a night the clocks changed, nothing is wrong. A cron in a zone with daylight saving runs each
@@ -1467,7 +1509,9 @@ outage say, see [Skipping fires a schedule missed](#skipping-fires-a-schedule-mi
 - **To start it again,** resume it: `flywheel schedule resume <slug> --reason "provider is back"`. The fires it missed
   while paused are not run.
 - **To run it now,** paused or disabled too, trigger it: `flywheel schedule trigger <slug> --reason "the fix is in"`. Its
-  pause and next fire stay as they are, and `flywheel schedule history <slug>` shows how the run ended.
+  pause and next fire stay as they are, and `flywheel schedule history <slug>` shows how the run ended. When its last job
+  failed and waits for a retry, run that one instead, with `flywheel jobs retry <id>`: a schedule that skips, as one in
+  `flywheel.yaml` does by default, refuses the trigger until the job has finished, and names it.
 
 `flywheel schedule ls` shows whether each schedule is active, and whether it is paused and by whom.
 [Periodic jobs](guides/periodic-jobs.md) has the rules behind these, and the calls that do the same in Go.
@@ -1484,9 +1528,11 @@ outage say, see [Skipping fires a schedule missed](#skipping-fires-a-schedule-mi
 ```
 
 `differs` names what the file and the row disagree on: `kind`, `schedule` (the cron or the interval),
-`queue`, and `policy`, any of `overlap`, `catch_up`, and `max_catch_up` (a key the file leaves out counts as
-its default). It doesn't compare the args: a schedule whose command, URL or `env` changed reads `in sync`, and
-`serve` updates it all the same.
+`queue`, and `policy`, any of `overlap`, `catch_up`, and `max_catch_up`. A key the file leaves out counts as its
+default, and for `overlap` that is `skip`, or `allow` beside `catch_up: missed` or a `max_catch_up` above 1. So `policy`
+can differ though the entry sets none: after an upgrade from a release whose default was `allow`, or a
+`flywheel schedule add` of the same slug. The args are not compared: a schedule whose command, URL or `env` changed reads
+`in sync`, and `serve` updates it all the same.
 
 **Log lines.**
 
@@ -1510,8 +1556,9 @@ reports the missing index.
 
 After an outage a schedule fires the buckets it missed, as its catch-up policy says: the most recent ones,
 up to `MaxCatchUp` (or `BackfillCap`, 10), with `CatchUpMissed`, the default; the newest alone with
-`CatchUpLatest`; and with `CatchUpNone`, nothing, unless the newest is barely late. When a schedule's
-backlog should not run (the reports it would send are stale, or the service it calls is not ready for a
+`CatchUpLatest`; and with `CatchUpNone`, nothing, unless the newest is barely late. With `OverlapSkip`, which a
+schedule in `flywheel.yaml` has unless it says otherwise, `CatchUpMissed` fires one bucket, the oldest of those. When
+a schedule's backlog should not run (the reports it would send are stale, or the service it calls is not ready for a
 burst), skip it:
 
 ```bash
@@ -1529,15 +1576,15 @@ and nothing is recorded. Jobs already enqueued are not touched: cancel them to s
 the skip while no scheduler runs, or pause the schedule first: a resume, too, moves the next fire past now
 without running what was missed. A schedule that should never replay what it missed wants a catch-up
 policy instead (`catch_up: none` or `latest` in `flywheel.yaml`, `CatchUp` in code), and one that should
-never run twice at once wants `overlap: skip`
-([Overlap and catch-up](guides/periodic-jobs.md#overlap-and-catch-up)).
+never run twice at once wants `OverlapSkip` ([Overlap and catch-up](guides/periodic-jobs.md#overlap-and-catch-up)).
 
 **Reading the skips.** Each bucket a policy skips is logged at debug as `jobs: periodic fire skipped`, with
 `slug`, `bucket`, and `reason`. A steady run of `overlap` for one schedule means its jobs take longer than
 its interval: widen the interval, or make the work faster. A `catch-up` after a restart is the policy doing
-its job. Under `OverlapSkip` a manual run is refused while a fire is live:
-`flywheel schedule trigger` fails with `jobs: already enqueued`, and `TriggerPeriodic`'s
-`*AlreadyEnqueuedError` names the live job.
+its job. Under `OverlapSkip` a manual run is refused while a fire is live, and `flywheel schedule trigger` names the
+live job, as `TriggerPeriodic`'s `*AlreadyEnqueuedError` does. If that job waits for a retry, run it now with
+`flywheel jobs retry <id>`; if it is paused, resume it with `flywheel jobs resume <id>`. Otherwise wait until it has
+finished.
 
 <br>
 
@@ -1696,17 +1743,17 @@ claimed as usual, and one running then is skipped. Release them with the same fi
 
 ## Embedder SQLite checklist
 
-SQLite is a supported dialect, but the connection must be opened correctly or the serialized claim can
-deadlock under load. The library verifies the pragmas at construction (`NewSQLiteDriver` and
-`NewSQLiteDriverWithOptions` return `ErrSQLitePragma`, and so do `NewRunner` and `NewScheduler` given no
-`Driver`), but it cannot set them for you — they are DSN parameters on the connection you open.
+SQLite is a supported dialect, but the connection must be opened with the right settings, or writes fail as soon as two
+meet. The library verifies them at construction (`NewSQLiteDriver` and `NewSQLiteDriverWithOptions` return
+`ErrSQLitePragma`, and so do `NewRunner` and `NewScheduler` given no `Driver`), but it cannot set them for you — they are
+DSN parameters on the connection you open.
 
 **Import the driver you open the database with.** The library imports no SQLite driver, so a program
 that uses it only with PostgreSQL links no SQLite engine. Your program imports the driver it passes to
 `sql.Open` (the README's quickstart uses `github.com/glebarez/go-sqlite`), as it already does to open the
 database.
 
-**The exact DSN.** Open the connection with every one of these:
+**The DSN:**
 
 ```
 file:/path/to/app.db?_pragma=journal_mode(WAL)&_pragma=busy_timeout(5000)&_pragma=synchronous(NORMAL)&_pragma=foreign_keys(1)&_txlock=immediate
@@ -1719,19 +1766,27 @@ ignores `_pragma` and has a parameter for each:
 file:/path/to/app.db?_journal_mode=WAL&_busy_timeout=5000&_synchronous=NORMAL&_foreign_keys=1&_txlock=immediate
 ```
 
-| Pragma | Why it is required |
+| Setting | Why |
 |---|---|
-| `journal_mode(WAL)` | Readers do not block the claim's writer. **Required for a file database.** An in-memory database cannot use WAL and is exempt from this one requirement. |
-| `busy_timeout(5000)` | Absorbs the brief claim lock instead of failing immediately with `SQLITE_BUSY`. **Required.** |
-| `synchronous(NORMAL)` | A committed outcome survives a crash. `OFF` risks losing committed job state on power loss and is **rejected**; `NORMAL` or `FULL` are safe. |
+| `journal_mode(WAL)` | Reads and writes don't block each other. **Required for a file.** An in-memory database cannot use WAL and is exempt from this one requirement. |
+| `busy_timeout(5000)` | A write waits for another process to let go of the file, instead of failing at once with `SQLITE_BUSY`. **Required.** |
+| `synchronous(NORMAL)` | How a commit reaches the disk. With `NORMAL`, a power loss or a crash of the operating system can undo the last commits: the file stays sound, but a job may run again, or an enqueue be gone. `FULL` keeps every commit, for one more sync of the disk each. A crash of your process loses nothing with either. `OFF` can leave the file corrupt after a power loss and is **rejected**. |
 | `foreign_keys(1)` | A host foreign key onto `job_runs` is unenforced without it. The runtime declares none, so this is **warned about, not required** — set it if your schema has such an FK. |
-| `_txlock=immediate` | The claim's write lock is taken up front. Without it the transaction starts deferred and can hit `SQLITE_BUSY` upgrading to a write mid-claim, even against a single writer. **Required.** It is a DSN parameter no `PRAGMA` reports, and the check runs through the executor, which can't read the DSN, so it neither sees the parameter nor warns when it is missing. |
+| `_txlock=immediate` | For **your own** transactions: one begun with `BeginTx` that reads before it writes, one you pass to `CompleteTx` among them, can fail with `database is locked (517)` without it. The runtime's take the write lock as they begin, whatever the DSN says. Nothing checks this one. |
 
-**Confirm `_txlock=immediate` in your DSN yourself:** nothing checks it for you.
+**The pool.** Leave it uncapped for a file. The writes a process sends through `WrapSQL` take turns, in the order they
+come, so more connections don't make them fight over the file, and a slow read holds up no write. Send your own writes
+through it too: those on the `*sql.DB` itself take no turn, and slow the others down
+([Writers on SQLite](DATABASE.md#writers-on-sqlite)). If you do cap it, a write fails when no connection is free for five
+seconds, and a read inside your own open transaction needs a connection of its own, unless it is sent on that
+transaction.
 
-**The single-writer constraint.** SQLite serializes writers and has no `SKIP LOCKED`, so the runtime's
-SQLite driver is correct only at `Concurrency: 1` — `NewRunner` enforces this with
-`ErrSQLiteConcurrency`. Cap the connection pool to a single writer as well
-(`sqlDB.SetMaxOpenConns(1)`): a second connection racing the claim is the exact contention `_txlock` and
-the busy timeout exist to survive, and one writer removes it entirely. SQLite is for embedded,
-single-process deployments; use PostgreSQL when you need concurrent claiming across processes.
+**A database in memory needs exactly one connection,** `sqlDB.SetMaxOpenConns(1)`: another one would open a database of
+its own. `NewSQLiteDriver` refuses a larger pool.
+
+**The slots.** `RunnerConfig.Concurrency` is how many jobs run at once, as on PostgreSQL
+([Choosing the number of slots](guides/workers-and-concurrency.md#choosing-the-number-of-slots)).
+
+**The processes.** Several on one machine can share a file, each with runners of its own: a job goes to one of them. The
+file must be on a local disk, since SQLite's locks can't be relied on over a network file system. For workers on several
+machines, use PostgreSQL.

@@ -519,7 +519,7 @@ func replaceBeatsAPendingApplySuite(t *testing.T, open dbOpener) {
 
 	t.Run("a retry after it", func(t *testing.T) {
 		t.Parallel()
-		db := concurrentDB(t, open)
+		db := open(t)
 		s, h := pendingScheduler(t, db)
 		require.NoError(t, s.ReplacePeriodics(context.Background(), []PeriodicSpec{replacement, declaredSpec("b")}))
 		assert.False(t, s.hasPendingPeriodics(), "nothing is left to retry")
@@ -535,7 +535,7 @@ func replaceBeatsAPendingApplySuite(t *testing.T, open dbOpener) {
 
 	t.Run("a retry while it commits", func(t *testing.T) {
 		t.Parallel()
-		db := concurrentDB(t, open)
+		db := open(t)
 		s, _ := pendingScheduler(t, db)
 		replaceBeside(t, db, s, []PeriodicSpec{replacement}, s.reconcileOnce)
 		row := mustPeriodic(t, db, "a")
@@ -549,7 +549,7 @@ func replaceBeatsAPendingApplySuite(t *testing.T, open dbOpener) {
 	} {
 		t.Run("it starts as "+name+" does", func(t *testing.T) {
 			t.Parallel()
-			db := concurrentDB(t, open)
+			db := open(t)
 			s, _ := pendingScheduler(t, db)
 			wait := startAtFirstRead(t, db, func(ctx context.Context) error {
 				return s.ReplacePeriodics(ctx, []PeriodicSpec{replacement})
@@ -568,7 +568,7 @@ func replaceBeatsAPendingApplySuite(t *testing.T, open dbOpener) {
 // whole declaration, whatever the retry has left when it ends.
 func secondStartSuite(t *testing.T, open dbOpener) {
 	t.Helper()
-	db := concurrentDB(t, open)
+	db := open(t)
 	ctx := context.Background()
 	s := declaringScheduler(t, db, &captureHandler{}, 0, declaredSpec("a"), declaredSpec("b"))
 	failPeriodicInsert(t, db, "b", true)
@@ -612,7 +612,7 @@ func replaceAndReconcileTakeTurnsSuite(t *testing.T, open dbOpener) {
 
 	t.Run("a pass that starts as the replacement commits", func(t *testing.T) {
 		t.Parallel()
-		db := concurrentDB(t, open)
+		db := open(t)
 		s := declaringScheduler(t, db, &captureHandler{}, 0, declaredSpec("dropped"))
 		replaceBeside(t, db, s, []PeriodicSpec{declaredSpec("a")}, func(ctx context.Context) {
 			_, err := s.ReconcilePeriodics(ctx)
@@ -623,7 +623,7 @@ func replaceAndReconcileTakeTurnsSuite(t *testing.T, open dbOpener) {
 
 	t.Run("a replacement that starts as the pass does", func(t *testing.T) {
 		t.Parallel()
-		db := concurrentDB(t, open)
+		db := open(t)
 		s := declaringScheduler(t, db, &captureHandler{}, 0, declaredSpec("dropped"))
 		wait := startAtFirstRead(t, db, func(ctx context.Context) error {
 			return s.ReplacePeriodics(ctx, []PeriodicSpec{declaredSpec("a")})
@@ -701,7 +701,7 @@ func stuckReplacementSuite(t *testing.T, open dbOpener, block blockReplacement) 
 
 	t.Run("Run returns from its start-up apply", func(t *testing.T) {
 		t.Parallel()
-		db := concurrentDB(t, open)
+		db := open(t)
 		s := declaringScheduler(t, db, &captureHandler{}, time.Millisecond, declaredSpec("a"))
 		require.NoError(t, UpsertPeriodic(context.Background(), db, declaredSpec("a")))
 		release := block(t, db, s)
@@ -715,7 +715,7 @@ func stuckReplacementSuite(t *testing.T, open dbOpener, block blockReplacement) 
 
 	t.Run("Run returns from its reconcile pass", func(t *testing.T) {
 		t.Parallel()
-		db := concurrentDB(t, open)
+		db := open(t)
 		s := declaringScheduler(t, db, &captureHandler{}, time.Millisecond, declaredSpec("a"))
 		ctx, cancel := context.WithCancel(context.Background())
 		defer cancel()
@@ -732,7 +732,7 @@ func stuckReplacementSuite(t *testing.T, open dbOpener, block blockReplacement) 
 
 	t.Run("Run with nothing declared leads meanwhile", func(t *testing.T) {
 		t.Parallel()
-		db := concurrentDB(t, open)
+		db := open(t)
 		require.NoError(t, UpsertPeriodic(context.Background(), db, declaredSpec("a")))
 		s := tickingScheduler(t, db)
 		release := block(t, db, s)
@@ -756,7 +756,7 @@ func stuckReplacementSuite(t *testing.T, open dbOpener, block blockReplacement) 
 	} {
 		t.Run(name+" honors its deadline", func(t *testing.T) {
 			t.Parallel()
-			db := concurrentDB(t, open)
+			db := open(t)
 			s := declaringScheduler(t, db, &captureHandler{}, 0, declaredSpec("a"))
 			s.applyDeclaredPeriodics(context.Background())
 			release := block(t, db, s)
@@ -781,7 +781,7 @@ func TestNothingOutwaitsAStuckReplacement(t *testing.T) {
 // last on a definition, its next fire is the one of its cadence.
 func replaceBesideAStartSuite(t *testing.T, open dbOpener) {
 	t.Helper()
-	db := concurrentDB(t, open)
+	db := open(t)
 	t0 := periodicClock()
 	ctx := pauseClock(t0)(0)
 	const definitions, rounds = 20, 10
@@ -819,7 +819,7 @@ func TestReplacePeriodicsBesideAStart(t *testing.T) {
 // works.
 func TestReplacePeriodicsFromAnEmptyDeclaration(t *testing.T) {
 	t.Parallel()
-	db := newWALFileDB(t)
+	db := newDB(t)
 	h := &captureHandler{}
 	s := newSchedulerCfg(t, SchedulerConfig{
 		DB: db, Client: NewClient(db), Logger: slog.New(h),
@@ -902,7 +902,7 @@ func TestReplacePeriodicsDuringAFire(t *testing.T) {
 // Scheduler declares is what is active.
 func TestReplacePeriodicsConcurrentCallers(t *testing.T) {
 	t.Parallel()
-	db := newWALFileDB(t)
+	db := newDB(t)
 	ctx := context.Background()
 	s := declaringScheduler(t, db, &captureHandler{}, 0, declaredSpec("shared"))
 	s.applyDeclaredPeriodics(ctx)

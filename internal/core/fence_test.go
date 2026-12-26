@@ -237,12 +237,12 @@ func TestFenceOperatorActionsClearTheToken(t *testing.T) {
 			require.NoError(t, err)
 			require.Len(t, batch, 1)
 
+			runID := ids.NewID()
+			require.NoError(t, d.InsertRunStub(ctx, runID, batch[0], time.Now(), "local", "exec-1"))
 			require.NoError(t, tc.act(ctx, db, batch[0].ID))
 			assert.Nil(t, leaseToken(t, db, batch[0].ID), "the operator action releases the claim")
 
 			// And the running attempt's finalize is now a true no-op.
-			runID := ids.NewID()
-			require.NoError(t, d.InsertRunStub(ctx, runID, batch[0], time.Now(), "local", "exec-1"))
 			out, err := d.Finalize(ctx, batch[0], runID, Result{}, nil, time.Now())
 			require.NoError(t, err)
 			assert.True(t, out.Superseded)
@@ -250,4 +250,64 @@ func TestFenceOperatorActionsClearTheToken(t *testing.T) {
 				"the finishing worker does not overwrite the operator's action")
 		})
 	}
+}
+
+// stubFenceSuite proves a run stub is written only while the claim holds the job:
+// not once the job was purged, swept, cancelled or claimed again. A raw that names
+// no claim is refused only for a purged job, and a soft-deleted job that is still
+// the claim's has its attempt recorded.
+func stubFenceSuite(t *testing.T, open dbOpener) {
+	t.Helper()
+	for _, tc := range []struct {
+		name    string
+		after   string
+		lost    bool
+		noToken bool
+	}{
+		{name: "held"},
+		{name: "soft-deleted", after: `UPDATE jobs SET deleted_at = updated_at WHERE id = $1`},
+		{name: "purged", after: `DELETE FROM jobs WHERE id = $1`, lost: true},
+		{
+			name: "swept", lost: true,
+			after: `UPDATE jobs SET state = 'available', lease_token = NULL, leased_until = NULL WHERE id = $1`,
+		},
+		{name: "cancelled", after: `UPDATE jobs SET state = 'cancelled', lease_token = NULL WHERE id = $1`, lost: true},
+		{name: "claimed again", after: `UPDATE jobs SET attempt = 2, lease_token = 'another' WHERE id = $1`, lost: true},
+		{
+			name: "no claim named, swept", noToken: true,
+			after: `UPDATE jobs SET state = 'available', lease_token = NULL, leased_until = NULL WHERE id = $1`,
+		},
+		{name: "no claim named, purged", after: `DELETE FROM jobs WHERE id = $1`, lost: true, noToken: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			db := open(t)
+			d := driverForTest(t, db)
+			_, err := Enqueue(t.Context(), NewClient(db), "k", nil, InsertOpts{})
+			require.NoError(t, err)
+			claimed, err := d.Dequeue(t.Context(), []string{"default"}, AnyClass, true, 1, time.Minute)
+			require.NoError(t, err)
+			require.Len(t, claimed, 1)
+			raw := claimed[0]
+			if tc.after != "" {
+				require.EqualValues(t, 1, mustExec(t, db, tc.after, raw.ID))
+			}
+			if tc.noToken {
+				raw.LeaseToken = ""
+			}
+			err = d.InsertRunStub(t.Context(), ids.NewID(), raw, time.Now(), "local", "exec")
+			if tc.lost {
+				require.ErrorIs(t, err, ErrClaimLost)
+				assert.Zero(t, countRows(t, db, "job_runs"))
+				return
+			}
+			require.NoError(t, err)
+			assert.EqualValues(t, 1, countRows(t, db, "job_runs"))
+		})
+	}
+}
+
+func TestRunStubNeedsTheClaim(t *testing.T) {
+	t.Parallel()
+	stubFenceSuite(t, sqliteOpener)
 }

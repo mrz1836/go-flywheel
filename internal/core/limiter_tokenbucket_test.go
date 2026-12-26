@@ -212,7 +212,7 @@ func TestGatedRunnerHoldersNeverExceedMaxConcurrent(t *testing.T) {
 // topology — two runners on one executor class, each keyed on its own resource,
 // sharing one limiter — and proves both drain concurrently, neither starving the
 // other. It uses independent pool drivers so the assertion is about the gate, not
-// about SQLite's single-writer contention. Per-resource independence itself is
+// about writers taking turns at a SQLite file. Per-resource independence itself is
 // pinned deterministically in TestTokenBucketKeysOnResource, and the realistic
 // multi-process shared budget is the Postgres integration test.
 func TestGatedRunnersShareOneLimiterWithIndependentResources(t *testing.T) {

@@ -24,47 +24,52 @@ import (
 
 func TestCompleteTxCommitsWriteAndCompletionTogether(t *testing.T) {
 	t.Parallel()
-	completeTxCommitsSuite(t, walFileOpener)
+	completeTxCommitsSuite(t, sqliteOpener)
 }
 
 func TestCompleteTxRollbackLeavesJobToRunner(t *testing.T) {
 	t.Parallel()
-	completeTxRollbackSuite(t, walFileOpener)
+	completeTxRollbackSuite(t, sqliteOpener)
 }
 
 func TestCompleteTxAfterLostClaimFails(t *testing.T) {
 	t.Parallel()
-	completeTxLostClaimSuite(t, walFileOpener)
+	completeTxLostClaimSuite(t, sqliteOpener)
 }
 
 func TestHeartbeatStopsQuietlyAfterCompleteTx(t *testing.T) {
 	t.Parallel()
-	completeTxHeartbeatSuite(t, walFileOpener)
+	completeTxHeartbeatSuite(t, sqliteOpener)
 }
 
 func TestCompleteTxLateErrorKeepsTheCompletion(t *testing.T) {
 	t.Parallel()
-	completeTxLateErrorSuite(t, walFileOpener)
+	completeTxLateErrorSuite(t, sqliteOpener)
 }
 
 func TestCompleteTxCancelledContextLeavesJobToRunner(t *testing.T) {
 	t.Parallel()
-	completeTxCancelledSuite(t, walFileOpener)
+	completeTxCancelledSuite(t, sqliteOpener)
 }
 
 func TestCompleteTxEnqueuesFollowUpsWithTheCommit(t *testing.T) {
 	t.Parallel()
-	completeTxFollowUpsSuite(t, walFileOpener)
+	completeTxFollowUpsSuite(t, sqliteOpener)
 }
 
 func TestCompleteTxWakesFollowUpsAfterTheCommit(t *testing.T) {
 	t.Parallel()
-	completeTxWakesSuite(t, walFileOpener)
+	completeTxWakesSuite(t, sqliteOpener)
+}
+
+func TestCompleteTxFromEverySlotAtOnce(t *testing.T) {
+	t.Parallel()
+	completeTxSlotsSuite(t, sqliteOpener)
 }
 
 func TestCompleteTxStatementCounts(t *testing.T) {
 	t.Parallel()
-	completeTxStatementSuite(t, walFileOpener)
+	completeTxStatementSuite(t, sqliteOpener)
 }
 
 // --- fixtures ---------------------------------------------------------------
@@ -327,6 +332,42 @@ func completeTxCommitsSuite(t *testing.T, open dbOpener) {
 	assert.EqualValues(t, 42, *run.CostMicros)
 	assert.Empty(t, e.logged(logClaimLost))
 	assert.Empty(t, e.logged(logLateError))
+}
+
+// completeTxSlotsSuite proves the jobs of a Runner of eight slots can each complete in
+// a transaction of their own at the same time: every job ends in one attempt, with
+// one ledger row.
+func completeTxSlotsSuite(t *testing.T, open dbOpener) {
+	t.Helper()
+	const slots, jobs = 8, 64
+	var working atomic.Int32
+	full := make(chan struct{})
+	e := newLedgerEnv(t, open, func(ctx context.Context, e *ledgerEnv, job *Job[ledgerArgs]) (Result, error) {
+		if working.Add(1) == slots {
+			close(full)
+		}
+		select {
+		case <-full: // every slot goes for the database together
+		case <-ctx.Done():
+			return Result{}, ctx.Err()
+		}
+		return Result{}, e.postAndComplete(ctx, job, Result{})
+	}, InsertOpts{}, func(cfg *RunnerConfig) { cfg.Concurrency = slots })
+	for range jobs - 1 {
+		_, err := Insert(t.Context(), NewClient(e.db), ledgerArgs{Amount: 125}, InsertOpts{})
+		require.NoError(t, err)
+	}
+	require.NoError(t, drain(t, e.runner))
+
+	assert.EqualValues(t, jobs, working.Load(), "each job's worker ran once")
+	assert.EqualValues(t, jobs, countJobsInState(t, e.db, StateSucceeded))
+	assert.EqualValues(t, jobs, countRows(t, e.db, "job_runs WHERE outcome = $1", string(OutcomeSuccess)))
+	assert.EqualValues(t, jobs, countRows(t, e.db, "job_runs"))
+	assert.EqualValues(t, jobs, countRows(t, e.db, "ledger"))
+	assert.EqualValues(t, jobs, countRows(t, e.db, "(SELECT DISTINCT job_id FROM ledger) AS posted"), "one row a job")
+	_, _, finishes, _ := e.obs.snapshot()
+	assert.Len(t, finishes, jobs)
+	assert.Empty(t, e.obs.snapshotSupersedes())
 }
 
 // completeTxRollbackSuite proves a rolled-back transaction takes the
@@ -763,7 +804,7 @@ func TestCompleteTxRefusesMisuse(t *testing.T) {
 
 	t.Run("a nil job, or one the Runner did not build", func(t *testing.T) {
 		t.Parallel()
-		db := walFileOpener(t)
+		db := sqliteOpener(t)
 		tx := beginTx(t, db)
 		requireInvalid(t, CompleteTx[ledgerArgs](ctx, tx, nil, Result{}), "job")
 		requireInvalid(t, CompleteTx(ctx, tx, &Job[ledgerArgs]{ID: ids.NewID()}, Result{}), "job")
@@ -778,7 +819,7 @@ func TestCompleteTxRefusesMisuse(t *testing.T) {
 			defer mu.Unlock()
 			errs[name] = err
 		}
-		e := newLedgerEnv(t, walFileOpener, func(ctx context.Context, e *ledgerEnv, job *Job[ledgerArgs]) (Result, error) {
+		e := newLedgerEnv(t, sqliteOpener, func(ctx context.Context, e *ledgerEnv, job *Job[ledgerArgs]) (Result, error) {
 			tx, err := e.db.Begin(ctx)
 			if err != nil {
 				return Result{}, err

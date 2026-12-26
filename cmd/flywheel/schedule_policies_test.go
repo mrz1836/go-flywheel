@@ -53,7 +53,7 @@ func TestCLIScheduleAddPolicies(t *testing.T) {
 	assert.Equal(t, flywheel.CatchUpNone, views["report"].CatchUp)
 	assert.Equal(t, flywheel.CatchUpMissed, views["sync"].CatchUp)
 	assert.Equal(t, 3, views["sync"].MaxCatchUp)
-	assert.Equal(t, flywheel.OverlapAllow, views["plain"].Overlap, "a schedule added without the flags takes the defaults")
+	assert.Equal(t, flywheel.OverlapAllow, views["plain"].Overlap, "a schedule added without the flags takes the library's defaults")
 	assert.Equal(t, flywheel.CatchUpMissed, views["plain"].CatchUp)
 	out, err := runRoot(ctx, "--config", cfg, "schedule", "ls", "--json")
 	require.NoError(t, err)
@@ -117,7 +117,7 @@ func TestCLIScheduleSkip(t *testing.T) {
 
 // TestScheduleSpecsCarryThePolicies proves the YAML keys overlap, catch_up and
 // max_catch_up reach the specs serve declares, and that an entry without them
-// declares the defaults' empty values.
+// declares overlap skip and leaves the catch-up to the library's default.
 func TestScheduleSpecsCarryThePolicies(t *testing.T) {
 	t.Parallel()
 	path := writeCLIConfig(t, t.TempDir(), "schedules:\n"+
@@ -149,7 +149,7 @@ func TestScheduleSpecsCarryThePolicies(t *testing.T) {
 	assert.Equal(t, flywheel.CatchUpNone, specs[0].CatchUp)
 	assert.Equal(t, flywheel.CatchUpMissed, specs[1].CatchUp)
 	assert.Equal(t, 4, specs[1].MaxCatchUp)
-	assert.Empty(t, specs[2].Overlap, "an entry without the keys leaves them to the library's defaults")
+	assert.Equal(t, flywheel.OverlapSkip, specs[2].Overlap, "an entry that says nothing doesn't run beside itself")
 	assert.Empty(t, specs[2].CatchUp)
 	assert.Zero(t, specs[2].MaxCatchUp)
 }

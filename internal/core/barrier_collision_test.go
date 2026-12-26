@@ -16,7 +16,7 @@ import (
 
 func TestBarrierOverCollidingChildren(t *testing.T) {
 	t.Parallel()
-	barrierCollisionSuite(t, walFileOpener)
+	barrierCollisionSuite(t, sqliteOpener)
 }
 
 // barrierCollisionSuite declares barriers over children whose keys are taken, on

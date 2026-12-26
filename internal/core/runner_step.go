@@ -19,7 +19,9 @@ import (
 // that fails is not an error: its job's row says how it ended.
 //
 // The attempt is the one Run makes, through r's Driver, Observer and Middleware.
-// But it asks no Limiter and takes no slot, so Drain and InFlight don't count it.
+// But it asks no Limiter and takes no slot, so Drain and InFlight don't count it,
+// and it tries a write that meets a busy SQLite database once: the caller waits for
+// it, so a transaction the caller left open would stay open.
 // It reads r's paused queues again first, so a pause or a resume made just before
 // is obeyed. It runs whether or not r was stopped.
 //
@@ -183,7 +185,7 @@ func (r *Runner) runClaimed(ctx context.Context, raw RawJob, took time.Duration)
 		Claimed:       1,
 		Duration:      took,
 	})
-	return r.dispatch(ctx, raw, func() {})
+	return r.dispatch(ctx, raw, func() {}, 0)
 }
 
 // claimDB is the database r's claims go to: the built-in driver's, or

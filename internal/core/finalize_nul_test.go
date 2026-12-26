@@ -21,7 +21,7 @@ import (
 
 func TestFinalizeStoresTextWithNULs(t *testing.T) {
 	t.Parallel()
-	finalizeNULSuite(t, walFileOpener)
+	finalizeNULSuite(t, sqliteOpener)
 }
 
 // finalizeNULSuite finalizes attempts whose results hold what PostgreSQL cannot
@@ -165,7 +165,7 @@ func TestRunErrorFieldsCapsAReplacedMessage(t *testing.T) {
 
 func TestRunLogsAndProgressStoreTextWithNULs(t *testing.T) {
 	t.Parallel()
-	logsAndProgressNULSuite(t, walFileOpener)
+	logsAndProgressNULSuite(t, sqliteOpener)
 }
 
 // logsAndProgressNULSuite writes a captured line and a progress report holding a

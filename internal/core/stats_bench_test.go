@@ -3,7 +3,6 @@ package core
 import (
 	"context"
 	"database/sql"
-	"fmt"
 	"math/rand/v2"
 	"sync"
 	"testing"
@@ -30,13 +29,16 @@ var benchDB struct {
 func seededBenchDB(b *testing.B) (*testDB, time.Time) {
 	b.Helper()
 	benchDB.once.Do(func() {
-		// Not newBareSQLite: that ties the handle to the first benchmark's
-		// cleanup, and every later benchmark would find it closed. A process-wide
-		// fixture lives as long as the process.
-		sqlDB, err := sql.Open("sqlite", fmt.Sprintf("file:flywheel-bench-%d?mode=memory&cache=shared", dbSeq.Add(1)))
+		// Not newBareSQLite: that ties the handle and its file to the first
+		// benchmark's cleanup, and every later benchmark would find them gone. A
+		// process-wide fixture lives as long as the process, and one in memory
+		// leaves no file behind. Each connection to :memory: is a database of its
+		// own, so the pool has one.
+		sqlDB, err := sql.Open("sqlite", ":memory:")
 		if err != nil {
 			b.Fatalf("open: %v", err)
 		}
+		sqlDB.SetMaxOpenConns(1)
 		db := newTestDB(sqlDB)
 		if err := Migrate(b.Context(), db); err != nil {
 			b.Fatalf("migrate: %v", err)

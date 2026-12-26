@@ -486,7 +486,7 @@ func TestRunLogsAreWrittenByTheHeartbeatAndAfterTheFinalize(t *testing.T) {
 
 	t.Run("the heartbeat writes lines while the attempt runs", func(t *testing.T) {
 		t.Parallel()
-		db := newWALFileDB(t)
+		db := newDB(t)
 		logged, release := make(chan struct{}), make(chan struct{})
 		id, wait := start(t, db, pausing(2, logged, release), nil)
 		<-logged
@@ -503,7 +503,7 @@ func TestRunLogsAreWrittenByTheHeartbeatAndAfterTheFinalize(t *testing.T) {
 
 	t.Run("with renewal disabled every line is written once the attempt ends", func(t *testing.T) {
 		t.Parallel()
-		db := newWALFileDB(t)
+		db := newDB(t)
 		logged, release := make(chan struct{}), make(chan struct{})
 		id, wait := start(t, db, pausing(2, logged, release), func(c *RunnerConfig) { c.HeartbeatInterval = -1 })
 		<-logged
@@ -518,7 +518,7 @@ func TestRunLogsAreWrittenByTheHeartbeatAndAfterTheFinalize(t *testing.T) {
 
 	t.Run("a failed write's lines are written by the next, each once", func(t *testing.T) {
 		t.Parallel()
-		db := newWALFileDB(t)
+		db := newDB(t)
 		// The first write takes two statements of 500 lines and less; failing the
 		// second leaves the first half written, or rolled back with it, and the
 		// retry must neither repeat nor lose a line. OnLeaseRenewed runs before a
@@ -561,7 +561,7 @@ func TestRunLogsAreWrittenByTheHeartbeatAndAfterTheFinalize(t *testing.T) {
 
 	t.Run("a failed last write is logged", func(t *testing.T) {
 		t.Parallel()
-		db := newWALFileDB(t)
+		db := newDB(t)
 		failRunLogWrites(t, db, func(int64) bool { return true })
 		host := &hostLog{}
 		jobID, runID := runLoggingJob(t, db, mustSQLiteDriver(t, db), logging(func(l *slog.Logger) { l.Info("lost") }),

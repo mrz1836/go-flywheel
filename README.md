@@ -105,8 +105,7 @@ func main() {
 	conn, err := sql.Open("sqlite", "file:flywheel.db?_pragma=journal_mode(WAL)"+
 		"&_pragma=busy_timeout(5000)&_pragma=foreign_keys(1)&_txlock=immediate")
 	check(err)
-	conn.SetMaxOpenConns(1) // SQLite has one writer
-	db := flywheel.WrapSQL(conn)
+	db := flywheel.WrapSQL(conn)     // use it for your own writes too
 	check(flywheel.Migrate(ctx, db)) // create flywheel's tables
 
 	// Enqueue a job.
@@ -120,7 +119,7 @@ func main() {
 	node, err := flywheel.NewNode(flywheel.NodeConfig{
 		Runners: []flywheel.RunnerConfig{{
 			DB: db, Registry: registry,
-			Queues: []string{"default"}, Concurrency: 1, ClaimAnyClass: true,
+			Queues: []string{"default"}, Concurrency: 4, ClaimAnyClass: true,
 		}},
 		Scheduler: &flywheel.SchedulerConfig{DB: db, Client: client}, // recovers crashed jobs
 	})
@@ -164,7 +163,7 @@ jobs](docs/guides/testing.md).
 <summary><b>Use PostgreSQL</b></summary>
 <br>
 
-Wrap a [pgx](https://github.com/jackc/pgx) pool in place of the SQLite handle, and raise `Concurrency`:
+Wrap a [pgx](https://github.com/jackc/pgx) pool in place of the SQLite handle:
 
 <!-- snippet:postgres -->
 ```go
@@ -207,6 +206,8 @@ if _, err = flywheel.Insert(ctx, client, SendReceipt{Order: 1042}, opts); err !=
 return tx.Commit(ctx)
 ```
 
+On SQLite, begin the transaction on `db` ([Writers on SQLite](docs/DATABASE.md#writers-on-sqlite)).
+
 </details>
 
 <details>
@@ -220,8 +221,9 @@ return tx.Commit(ctx)
 - **Make side effects safe to repeat.** A process can die after the work is done and before that is recorded, so a
   worker can run twice for one job. [The exactly-once contract](docs/CONTRACT.md) says what is guaranteed, and what
   helps.
-- **SQLite suits one process** running one job at a time. Use PostgreSQL to run jobs concurrently, or in several
-  processes. [Compatibility](docs/COMPATIBILITY.md#supported-versions) lists the supported versions.
+- **SQLite suits one machine.** Jobs run side by side, in one process or several, but writes to the file take turns. Use
+  PostgreSQL for workers on several machines, or for jobs that mostly write to the database.
+  [Compatibility](docs/COMPATIBILITY.md#supported-versions) lists the supported versions.
 
 </details>
 
@@ -236,14 +238,15 @@ db:
 schedules:
   - slug: nightly-backup
     cron: "0 2 * * *"
-    catch_up: latest     # after downtime, run once, not once per missed night
+    catch_up: latest     # after downtime, run the newest missed night
     worker: shell
     shell:
       script: /usr/local/bin/backup.sh
 ```
 
-While `flywheel serve` is up, the script runs every night, is retried when it fails, and has its output kept. It also runs
-Python scripts, build targets, commands and HTTP calls ([The local daemon](docs/guides/local-daemon.md)).
+While `flywheel serve` is up, the script runs every night, is retried when it fails, and has its output kept. It never runs
+beside itself, and up to four jobs run at once, so a long backup doesn't hold up the rest. `flywheel` also runs Python
+scripts, build targets, commands and HTTP calls ([The local daemon](docs/guides/local-daemon.md)).
 
 <br>
 

@@ -66,6 +66,11 @@ func TestCompleteTxWakesFollowUpsAfterTheCommitPostgres(t *testing.T) {
 	forEachIDSchema(t, completeTxWakesSuite)
 }
 
+func TestCompleteTxFromEverySlotAtOncePostgres(t *testing.T) {
+	t.Parallel()
+	forEachIDSchema(t, completeTxSlotsSuite)
+}
+
 func TestCompleteTxStatementCountsPostgres(t *testing.T) {
 	t.Parallel()
 	forEachIDSchema(t, completeTxStatementSuite)

@@ -58,6 +58,25 @@ func TestServeRunsOneRunnerPerQueuePostgres(t *testing.T) {
 	runsWhileTheOtherQueueIsBusy(t, db)
 }
 
+// TestServeDefaultConcurrencyPostgres proves serve with no runtime setting gives each
+// queue four slots, and runs four jobs of one of them at once.
+func TestServeDefaultConcurrencyPostgres(t *testing.T) {
+	t.Parallel()
+	quoted, err := json.Marshal(newCLIPostgresDSN(t))
+	require.NoError(t, err)
+	path := writeConfigFile(t, "db: {postgres: "+string(quoted)+"}\n")
+	db := startServe(t, path, roleAll)
+	runners := layoutConfigs(t, path, db)
+	require.Len(t, runners, 2)
+	for _, runner := range runners {
+		assert.Equal(t, 4, runner.Concurrency)
+	}
+	for range 4 {
+		gatedJob(t, db, "default")
+	}
+	assert.Equal(t, 4, jobsInState(t, db, "default", flywheel.StateRunning))
+}
+
 // TestServeRoleRunnerSplitsTooPostgres proves role runner runs the same
 // runners, and role scheduler none.
 func TestServeRoleRunnerSplitsTooPostgres(t *testing.T) {

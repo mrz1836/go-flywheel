@@ -151,7 +151,7 @@ and the next fire alone. The job, its history entry, and one `triggered` entry i
 naming the job, commit together. A definition with `OverlapSkip` (below) is the exception: its run
 carries the schedule's unique active key, so while a fire is live the trigger is refused with an
 `*AlreadyEnqueuedError` naming that fire (`errors.Is(err, flywheel.ErrAlreadyEnqueued)`), and nothing is
-written.
+written. `flywheel schedule trigger` prints the live job's id.
 
 <br>
 
@@ -253,6 +253,11 @@ spec := flywheel.PeriodicSpec{
 | `CatchUp` | `CatchUpMissed`, `CatchUpLatest`, `CatchUpNone` | `CatchUpMissed` | Which missed buckets fire when the definition is next due: the most recent ones, up to `MaxCatchUp`; only the newest; or the newest only while it is barely late. |
 | `MaxCatchUp` | 0 to 1,000 | 0: `SchedulerConfig.BackfillCap` (10) | The most missed buckets `CatchUpMissed` fires at once, each due at its own time. Refused with the other catch-up policies, which fire one bucket at most. |
 
+**In the daemon's `flywheel.yaml`, `overlap` defaults to `skip`.** The defaults above are the library's, and
+`flywheel schedule add`'s: they leave out nothing you didn't ask them to. An entry of the file that sets no `overlap` is
+stored with `skip`, or, when it sets `catch_up: missed` or a `max_catch_up` above 1, with `allow`, since it asks for every
+missed fire ([Slow runs and downtime](../../cmd/flywheel/README.md#slow-runs-and-downtime)).
+
 Which to pick:
 
 | A schedule that… | `Overlap` | `CatchUp` | Why |
@@ -270,8 +275,9 @@ one that fired, is not remembered in the definition's history, and is logged at 
 reserved: a job you enqueue with such a key holds the schedule as a live fire would. Three edges follow
 from the key: fires enqueued before a definition switched to `OverlapSkip` carry none, so the first fire
 after the switch does not wait for them; the follow-ups and barrier continuations a fire's job enqueues
-carry none either; and with `CatchUpMissed` a catch-up enqueues only the oldest bucket it would replay,
-since the later ones meet that live fire, so pair `OverlapSkip` with `CatchUpLatest` to fire the newest.
+carry none either; and with `CatchUpMissed` a catch-up enqueues only the oldest bucket it would replay and
+skips the later ones, also when that fire has already finished, so pair `OverlapSkip` with `CatchUpLatest`
+to fire the newest.
 
 **`CatchUpNone` fires on time, and only on time.** A tick sees a bucket a moment after it comes due, and
 a restart or a leader takeover delays that tick further, so "barely late" is a grace: the longest of one
