@@ -26,6 +26,8 @@ type sqliteRows struct {
 	mu   sync.Mutex
 	rows *sql.Rows
 	open bool
+	// ahead is set while the row the next Next moves to has been read already.
+	ahead bool
 	// complete is set once every row has been read.
 	complete bool
 	// stuck is set when a call panicked and left rows locked: closing it would
@@ -55,12 +57,28 @@ func (r *sqliteRows) cutShort(why error) {
 	}
 }
 
+// readAhead moves to the first row before the caller asks for it, and reports
+// whether there is one, or the error that came instead.
+func (r *sqliteRows) readAhead() (bool, error) {
+	if !r.Next() {
+		return false, r.Err()
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.ahead = true
+	return true, nil
+}
+
 // Next implements Rows.
 func (r *sqliteRows) Next() (more bool) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if !r.open {
 		return false
+	}
+	if r.ahead {
+		r.ahead = false
+		return true
 	}
 	// After the last row, an error, or a driver's panic, nothing is left to read.
 	defer func() {

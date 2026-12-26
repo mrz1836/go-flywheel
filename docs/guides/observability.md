@@ -37,6 +37,13 @@ The [`observers/`](../../observers) package has adapters for it:
   observer is passed to the scheduler.
   `observers.NewMulti(...)` fans events out to several observers at once.
 
+The runner logs what no event covers to `RunnerConfig.Logger`. On SQLite, one line to know is
+`jobs: database is busy; trying the write again` (warn, with `write`, `job_id`, `run_id`, `kind`, `attempt` and `error`):
+another program, or a transaction left open, holds the file, and a write that records an attempt waits for it: its start,
+before the worker runs, or its result. It is logged once for each write that waits. A finished job runs again only when
+the file stays busy for so long that its result is given up, after about a lease, or that its claim expires and the lease
+sweep takes it. [The runbook](../RUNBOOK.md#the-database-is-down-or-failing-over) says what to look for.
+
 Set `NodeConfig.Observer` once and a `Node` gives it to every runner, `AddRunner`'s included, and to its
 scheduler. A component that sets its own `Observer` keeps that one and reports to it alone.
 

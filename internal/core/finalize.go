@@ -379,6 +379,13 @@ func marshalRunOutput(output any, maxBytes int) (jsonText, error) {
 // due time, and the mark carries the stored finish. duration_ms is then measured
 // from the Runner's own start reading, on the process's monotonic clock, rather
 // than from the stub's stored start, a time the database's clock took.
+//
+// On SQLite the Runner's call stamps the clock's reading in the transaction, once it
+// has the file, in place of finishedAt, for the same columns and the same delays,
+// and hands it back. The finalize may have waited for the file for as long as a
+// lease, and a finish stamped before the wait would land in the finish feed behind
+// readers that have read past it (ListRunFinishes), and in an hour the stats may
+// have counted already. duration_ms still ends at finishedAt.
 func (d *baseDriver) Finalize(
 	ctx context.Context, raw RawJob, runID string, result Result, workErr error, finishedAt time.Time,
 ) (FinalizeOutcome, error) {
@@ -402,6 +409,11 @@ func (d *baseDriver) Finalize(
 	txCtx := context.WithoutCancel(ctx)
 
 	err := inTx(txCtx, d.db, func(ex Executor) error {
+		if call != nil && !c.postgres {
+			c.at = processNow(txCtx)
+			plan = planFinalize(raw, result, workErr, c.at)
+			out.ScheduledAt = plan.scheduledAt
+		}
 		var startedAt time.Time
 		if err := ex.QueryRow(txCtx, runStartedSQL, runID).Scan(&startedAt); err != nil {
 			if errors.Is(err, sql.ErrNoRows) {
@@ -471,8 +483,12 @@ func (d *baseDriver) Finalize(
 		// outcome to report. The zero value says so.
 		return FinalizeOutcome{}, fmt.Errorf("jobs: finalize: %w", err)
 	}
-	if call != nil && stamped != nil {
+	switch {
+	case call == nil:
+	case stamped != nil:
 		call.server, call.at = true, *stamped
+	case !c.postgres:
+		call.at = c.at
 	}
 	return out, nil
 }

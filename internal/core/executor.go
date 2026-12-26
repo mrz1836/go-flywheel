@@ -9,7 +9,6 @@ import (
 	"strconv"
 	"strings"
 	"sync"
-	"sync/atomic"
 )
 
 // Dialect names the SQL dialect an Executor speaks.
@@ -227,13 +226,14 @@ func dialectFromDriverName(name string) Dialect {
 // back, and Close on the *sql.Conn waits for the transaction to end. Over any other
 // value with a BeginTx, that method begins it, and the DSN needs _txlock=immediate.
 //
-// The writers of one *sql.DB take turns, in the order they come: a transaction, an
-// Exec, and a Query or QueryRow that starts with INSERT, UPDATE, DELETE or REPLACE.
-// Any other read takes none. A write fails with "database is locked" when another
-// one's transaction or rows stay open for five seconds while it waits, and when no
-// connection is free for five seconds once its turn has come. So while a
-// transaction is open, run every statement on it: a write sent on the pool waits
-// for it.
+// The writers of one *sql.DB, and those of one executor over a *sql.Conn, take
+// turns in the order they come: a transaction, an Exec, and a Query or QueryRow that
+// starts with INSERT, UPDATE, DELETE or REPLACE. Any other read takes none. A write
+// fails with "database is locked" when another one's transaction or rows stay open
+// for five seconds while it waits, when no connection is free for five seconds, and
+// when two writes in a row before it waited for the file, or for a connection, in
+// vain. So while a transaction is open, run every statement on it: a write sent on the
+// pool, or on the executor over the same *sql.Conn, waits for it.
 func WrapSQL(conn SQLConn, opts ...SQLOption) Executor {
 	e := &sqlExecutor{conn: conn}
 	if db, ok := conn.(*sql.DB); ok {
@@ -245,12 +245,17 @@ func WrapSQL(conn SQLConn, opts ...SQLOption) Executor {
 	if e.dialect == "" {
 		e.dialect = DialectPostgres
 	}
+	if e.dialect == DialectSQLite {
+		switch conn := conn.(type) {
+		case *sql.DB:
+			return newSQLiteDBPool(e, conn)
+		case *sql.Conn:
+			return newSQLiteConn(e, conn)
+		}
+	}
 	if b, ok := conn.(sqlBeginner); ok {
 		pool := &sqlPool{sqlExecutor: e, beginner: b}
 		if db, ok := conn.(*sql.DB); ok {
-			if e.dialect == DialectSQLite {
-				return newSQLiteDBPool(e, db)
-			}
 			return &sqlDBPool{sqlPool: pool, db: db}
 		}
 		return pool
@@ -270,27 +275,15 @@ type sqlExecutor struct {
 }
 
 // sqlPool is the database/sql adapter over a connection that can begin a
-// transaction.
+// transaction. Over a *sql.DB or a *sql.Conn on SQLite it is sqlitePool.
 type sqlPool struct {
 	*sqlExecutor
 
 	beginner sqlBeginner
-	// inTx is set while a transaction begun on a SQLite *sql.Conn is open, or is
-	// being begun or ended (holdSQLiteConn).
-	inTx atomic.Bool
 }
 
-// Begin implements Beginner. On a SQLite *sql.Conn the transaction takes the
-// write lock as it begins (beginSQLiteTx), and its end leaves the connection
-// open. Close on the connection waits for that end.
+// Begin implements Beginner.
 func (p *sqlPool) Begin(ctx context.Context) (TxExecutor, error) {
-	if conn, ok := p.beginner.(*sql.Conn); ok && p.dialect == DialectSQLite {
-		w, err := holdSQLiteConn(ctx, conn, &p.inTx)
-		if err != nil {
-			return nil, err
-		}
-		return beginSQLiteTx(ctx, w)
-	}
 	tx, err := p.beginner.BeginTx(ctx, nil)
 	if err != nil {
 		return nil, err
@@ -317,13 +310,19 @@ func pinSQLConn(ctx context.Context, db *sql.DB, d Dialect) (PinnedConn, error) 
 	if err != nil {
 		return nil, err
 	}
-	pool := &sqlPool{sqlExecutor: &sqlExecutor{conn: conn, dialect: d}, beginner: conn}
-	return &sqlPinnedConn{sqlPool: pool, conn: conn}, nil
+	return &sqlPinnedConn{sqlConnExecutor: WrapSQL(conn, WithDialect(d)).(sqlConnExecutor), conn: conn}, nil
+}
+
+// sqlConnExecutor is what WrapSQL returns over a *sql.Conn.
+type sqlConnExecutor interface {
+	Executor
+	DialectProvider
+	Beginner
 }
 
 // sqlPinnedConn is one connection a *sql.DB lent.
 type sqlPinnedConn struct {
-	*sqlPool
+	sqlConnExecutor
 
 	conn *sql.Conn
 }

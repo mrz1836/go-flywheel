@@ -765,7 +765,9 @@ A finalize stamps its finish before it commits, so a commit can land behind a re
 past its time. A page therefore stops at the horizon, the context clock's now minus `Settle`
 (`DefaultFeedSettle`, 5 s, at zero), and reports it as `Horizon`: a finish younger than that waits for a
 later poll, so a finalize that commits within `Settle` of its finish is never passed by the cursor. A host
-whose commits can lag longer raises `Settle`, and every finish reaches the feed that much later.
+whose commits can lag longer raises `Settle`, and every finish reaches the feed that much later. The time a
+runner's finalize, or the sweep, waits for a busy SQLite file doesn't count: the finish is stamped once it
+has the file. A `CompleteTx` stamps the finish when it is called, so commit soon after it.
 
 A page scans at most 1,000 finish-log entries: one range of `job_run_finishes`' primary key, each entry
 joined to its run by key. `Kinds` and `Queues` (any of, on the run's kind and queue) filter the entries

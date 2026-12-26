@@ -78,6 +78,12 @@ died. The sweep crashes only the run of the attempt it reclaimed: an older attem
 cancellation (`context.WithoutCancel`), so a shutdown that cancels the runner's context mid-finalize does not
 roll back the outcome the worker already produced.
 
+**On SQLite, a finished job waits for a busy file.** When another program holds the file for longer than the
+connection's busy timeout, the runner tries the finalize again for about one `LeaseDuration`, and doesn't call the
+worker again. A finalize that is given up after that, or that fails for any other reason, leaves the job to the sweep,
+and it runs again ([What a runner runs](DATABASE.md#what-a-runner-runs)). So it does when the file stays busy until the
+claim has expired and the sweep gets to the file first: the late finalize is then superseded.
+
 **A result that cannot be stored does not run the work again.** A follow-up fan-out over
 `DriverOpts.FollowUpLimit`, a barrier over `DriverOpts.BarrierMaxChildren` or with no children, a follow-up with
 invalid tags or metadata, or an output JSON cannot encode is refused the same way every time. So a successful
@@ -350,8 +356,8 @@ stands`) and ignores the `Result` returned with it. The job and your write are c
 
 **Call it last.** From its state advance until your commit, your transaction holds the job's row on
 PostgreSQL, and the database's write lock on SQLite, so the attempt's own lease renewal waits for the commit;
-a renewal that waits past its deadline logs `lease renewal failed` and retries. With a single-connection
-SQLite pool, claims and renewals wait for your transaction as well. Once the commit lands, the heartbeat
+a renewal that waits too long logs `lease renewal failed` and retries. On SQLite every other write to the file waits for
+your transaction as well. Once the commit lands, the heartbeat
 stops quietly: a claim the attempt completed is not a lost one.
 
 **The finish is your statement's time.** On PostgreSQL the job's and the run's finish are the start of

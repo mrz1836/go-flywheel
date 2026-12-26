@@ -173,7 +173,8 @@ var ErrJobCancelled = errors.New("jobs: job cancelled while running")
 // it, or another runner holds it now. It is the cause a Runner with
 // RunnerConfig.CancelOnLostClaim gives the attempt's context when the runner
 // finds its claim gone: read it with context.Cause(ctx). CompleteTx returns it,
-// wrapped, when its fence matches no row; match it with errors.Is. A worker that
+// wrapped, when its fence matches no row, and so does a Driver's InsertRunStub, for
+// an attempt that then doesn't start; match it with errors.Is. A worker that
 // sees it should stop, rolling back a transaction it completed the job on,
 // because a second attempt may be running the same job and this attempt's
 // result will be discarded.

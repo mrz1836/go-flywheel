@@ -80,7 +80,8 @@ cfg := flywheel.RunnerConfig{
 
 Renewal stops once the attempt's outcome is recorded, however its worker ended, and it stops if the claim is
 lost. A renewal that fails is retried after a quarter of the interval (at least one second), so a
-runner takes its leases up again soon after the database returns.
+runner takes its leases up again soon after the database returns. On SQLite, where a renewal may wait for another
+writer, the new lease counts from when the renewal gets the file.
 
 **The fence keeps a lost claim from changing the job.** Renewal can still fail: the network drops, or the
 process pauses for longer than the lease and the grace. So every claim also stamps a token (`jobs.lease_token`),

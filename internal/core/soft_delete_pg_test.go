@@ -133,7 +133,7 @@ func TestPurgeRacingAnAttemptsWritesPostgres(t *testing.T) {
 			return err
 		}},
 		{"the run row", false, func(db Executor, raw RawJob, runID string) error {
-			err := NewPostgresDriver(db).InsertRunStub(context.Background(), runID, raw, time.Now(), "", "w")
+			err := stubOfACancelledJob(context.Background(), db, raw, runID)
 			if errors.Is(err, ErrClaimLost) {
 				return nil
 			}
@@ -154,7 +154,7 @@ func TestPurgeRacingAnAttemptsWritesPostgres(t *testing.T) {
 					}
 					runID := ids.NewID()
 					if w.stub {
-						require.NoError(t, NewPostgresDriver(db).InsertRunStub(ctx, runID, raw, time.Now(), "", "w"))
+						require.NoError(t, stubOfACancelledJob(ctx, db, raw, runID))
 					}
 					first, second := w.write, purge
 					if purgeFirst {
@@ -177,6 +177,13 @@ func TestPurgeRacingAnAttemptsWritesPostgres(t *testing.T) {
 			}
 		})
 	}
+}
+
+// stubOfACancelledJob writes the run stub of an attempt whose job was cancelled
+// since. The claim's fence would refuse it now, so it names no claim.
+func stubOfACancelledJob(ctx context.Context, db Executor, raw RawJob, runID string) error {
+	raw.LeaseToken = ""
+	return NewPostgresDriver(db).InsertRunStub(ctx, runID, raw, time.Now(), "", "w")
 }
 
 // blockedBy waits until a backend waits on the transaction of the backend pid,
@@ -219,7 +226,7 @@ func TestPurgeInsideAFinalizeSupersedesItPostgres(t *testing.T) {
 				Kind: "ctl.leaf", Queue: "ctl-q", LeaseToken: ids.NewID(),
 			}
 			runID := ids.NewID()
-			require.NoError(t, NewPostgresDriver(db).InsertRunStub(ctx, runID, raw, time.Now(), "", "w"))
+			require.NoError(t, stubOfACancelledJob(ctx, db, raw, runID))
 			attempt := db.session()
 			purged := false
 			hookStatements(t, attempt, stmtHook{before: func(_ context.Context, query string, _ []any) error {

@@ -811,6 +811,8 @@ func poolIdentity(ex Executor) (any, bool) {
 		id = e.db
 	case *sqliteDBPool:
 		id = e.db
+	case *sqlitePool:
+		id = e.conn
 	case *sqlPool:
 		id = e.conn
 	}

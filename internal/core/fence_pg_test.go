@@ -4,9 +4,11 @@ package core
 
 import (
 	"context"
+	"strings"
 	"testing"
 	"time"
 
+	"github.com/mrz1836/go-foundation/ids"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -50,4 +52,52 @@ func TestFenceClaimStampsATokenPostgres(t *testing.T) {
 	require.NoError(t, err)
 	require.Len(t, next, 1)
 	assert.NotEqual(t, token, next[0].LeaseToken, "each claim call mints a fresh token")
+}
+
+func TestRunStubNeedsTheClaimPostgres(t *testing.T) {
+	t.Parallel()
+	stubFenceSuite(t, postgresOpener)
+}
+
+// TestRunStubFindsItsJobByItsKeyPostgres proves the run stub reads its job through
+// the primary key, among many running ones, with a plan for its values and with the
+// cached one: the claim it checks costs no more than the job it reads anyway.
+func TestRunStubFindsItsJobByItsKeyPostgres(t *testing.T) {
+	t.Parallel()
+	db := NewPostgresIsolatedDB(t)
+	ctx := t.Context()
+	mustExec(t, db, `INSERT INTO jobs (id, created_at, updated_at, kind, queue, args, state, scheduled_at, leased_until, lease_token)
+		SELECT 'job-' || n, now(), now(), 'k', 'default', '{}', 'running', now(), now() + interval '1 hour', 'token'
+		FROM generate_series(1, 20000) n`)
+	mustExec(t, db, `ANALYZE jobs`)
+
+	var stub struct {
+		query string
+		args  []any
+	}
+	capture := db.session()
+	hookStatements(t, capture, stmtHook{before: func(_ context.Context, query string, args []any) error {
+		stub.query, stub.args = query, args
+		return nil
+	}})
+	raw := RawJob{ID: "job-77", Kind: "k", Queue: "default", Attempt: 1, LeaseToken: "token"}
+	require.NoError(t, NewPostgresDriver(capture).InsertRunStub(ctx, ids.NewID(), raw, time.Now(), "", "exec"))
+	require.Contains(t, stub.query, "INSERT INTO job_runs")
+	values := make([]string, len(stub.args))
+	for i, arg := range stub.args {
+		values[i] = sqlLiteral(arg)
+	}
+
+	for _, mode := range []string{"force_custom_plan", "force_generic_plan"} {
+		tx := beginTx(t, db)
+		mustExec(t, tx, `SET LOCAL plan_cache_mode = `+mode)
+		mustExec(t, tx, `PREPARE stub_probe AS `+stub.query)
+		lines, err := queryStrings(ctx, tx, `EXPLAIN (COSTS OFF) EXECUTE stub_probe(`+strings.Join(values, ", ")+`)`)
+		require.NoError(t, err)
+		mustExec(t, tx, `DEALLOCATE stub_probe`)
+		require.NoError(t, tx.Rollback(ctx))
+		plan := strings.Join(lines, "\n")
+		assert.Contains(t, plan, "Index Scan using jobs_pkey on jobs", "%s; plan was:\n%s", mode, plan)
+		assert.NotContains(t, plan, "Seq Scan", "%s; plan was:\n%s", mode, plan)
+	}
 }

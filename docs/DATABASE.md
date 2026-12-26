@@ -178,8 +178,12 @@ says:
   closed or its row is scanned. Every `WrapSQL` over one `*sql.DB` shares the turns.
 - **A write gives up on a transaction that stays open.** It waits as long as the writers before it keep finishing.
   When one of them keeps a transaction, or the rows of a write, open for five seconds while it waits, it fails with
-  `database is locked (5) (SQLITE_BUSY)` and says what it waited for. It fails the same way when its turn has come and
-  no connection of the pool is free for five seconds.
+  `database is locked (5) (SQLITE_BUSY)` and says what it waited for. It fails the same way when no connection of the
+  pool is free for five seconds.
+- **Writers in line share the waits that were in vain.** The one whose turn it is may wait for the file until its busy
+  timeout runs out, or for a connection until its five seconds do, and fail. The writers that were in line all that time
+  waited as long for the same thing. One such wait may be bad luck, and they stay in line. With the second in a row they
+  fail too, so a write hears of a file that nobody releases within three busy timeouts, however many wait before it.
 - **Any other read takes no turn.** It runs beside an open transaction, and sees what was committed before it. It
   needs a connection all the same, and waits for one until its context ends.
 
@@ -231,9 +235,13 @@ How a transaction ends:
 `sqlDB.BeginTx`, your ORM's included, and a write that begins with `WITH`. The file's own lock keeps them apart, and
 each waits for it up to its connection's busy timeout.
 
-- **Over a `*sql.Conn`,** a transaction is the same, and takes no turn. Pass `WithDialect(DialectSQLite)`: without it,
-  `WrapSQL` takes the connection for PostgreSQL, and `Begin` takes no lock. The end of the transaction leaves your
-  connection open, and `Close` on the connection waits for that end.
+- **Over a `*sql.Conn`,** all of this holds for the writers of that one executor: they take turns of their own, so a
+  write from one goroutine never lands in a transaction another has open there. The same goes for a single goroutine.
+  While a transaction from the executor's `Begin` is open, or the rows of an `UPDATE … RETURNING` or another write it
+  sent, a write on the executor waits five seconds and fails. Run it on the transaction, or close the rows first. Wrap a
+  connection once, since two executors over it don't know of each other. Pass `WithDialect(DialectSQLite)`: without it, `WrapSQL` takes the
+  connection for PostgreSQL, and `Begin` takes no lock. The end of a transaction leaves your connection open, and
+  `Close` on the connection waits for that end.
 - **A transaction begun with `sqlDB.BeginTx`** begins as your DSN says. Put `_txlock=immediate` in the DSN if it reads
   before it writes.
 - **To read several things as they were at one moment** without holding up the writers, use `sqlDB.BeginTx` on a DSN
@@ -368,8 +376,8 @@ begins on it:
 | Step | Statement | PostgreSQL | SQLite |
 |---|---|---|---|
 | Claim | a `WITH … FOR UPDATE SKIP LOCKED` CTE and `UPDATE … RETURNING` on PostgreSQL; a `SELECT` then an `UPDATE` of the selected ids in one transaction on SQLite | 1 | 4 (`BEGIN`, `SELECT`, `UPDATE`, `COMMIT`) |
-| Run stub | `INSERT INTO job_runs … SELECT … FROM jobs WHERE id = …` of the attempt's eleven columns, so a job purged since its claim gets no run; `FOR KEY SHARE` on PostgreSQL | 1 | 1 |
-| Lease renewal, each heartbeat | `UPDATE jobs SET leased_until, updated_at` under the fence | 1 | 1 |
+| Run stub | `INSERT INTO job_runs … SELECT … FROM jobs WHERE id = …` of the attempt's eleven columns, under the claim's token, so a job purged or taken since its claim gets no run and no worker; `FOR KEY SHARE` on PostgreSQL | 1 | 1 |
+| Lease renewal, each heartbeat | `UPDATE jobs SET leased_until, updated_at` under the fence; on SQLite in a transaction, whose `BEGIN` waits for the file before the new expiry is computed | 1 | 3 (`BEGIN`, `UPDATE`, `COMMIT`) |
 | Progress, when it changed | `UPDATE job_runs SET progress, progress_at` by id | 1 | 1 |
 | Finalize | in one transaction: the stub's start, the job's state under the fence, the run row and its finish entry | 5 | 6 |
 | … with follow-ups | in the same transaction: one `INSERT … ON CONFLICT DO NOTHING RETURNING id` per chunk of `DriverOpts.FollowUpChunkSize` | +1 per chunk | +1 per chunk |
@@ -388,11 +396,22 @@ fire, but its row is still locked, so a finishing child and a `RestoreJob` of th
 them fires it; the clear stamps `updated_at` as every other write does: the database's `now()` on PostgreSQL,
 the call's clock on SQLite ([Time](#time)). On PostgreSQL the claim compares due times with the database's
 `now()` and leases from it, and the stub, the renewal and the fenced finalize, when the runner makes them,
-stamp it too and return what they stored (`RETURNING`), so the counts are the same on both dialects whoever's
-clock decides. `RunUntilIdle` counts the pending jobs after each claim that comes back empty, and every
+stamp it too and return what they stored (`RETURNING`), so the counts are the same whoever's clock decides.
+`RunUntilIdle` counts the pending jobs after each claim that comes back empty, and every
 `RunnerConfig.QueueStateRefresh` a runner reads its queues' pauses and caps from `job_queues`, one statement
 each. `TestHotPathStatementCounts` and `TestSweepAndChildrenStatementCounts` pin these counts on both
 dialects, and `TestCompleteTxStatementCounts` pins `CompleteTx`'s and the confirmation.
+
+**A busy SQLite file is waited for.** The run stub, the finalize and the confirmation of a `CompleteTx` that meet a busy
+file, one that another program or a transaction left open keeps locked for longer than the connection waits, are sent
+again: after 50 ms, then twice as long each time, up to a second. The finalize and the confirmation go on for one
+`LeaseDuration` after the first failure, also while the runner stops. A try in line can take three waits for the file:
+the rest of the one it came into, and two more. So against a file that is never released, a finalize ends within a lease
+and three busy timeouts of its first failure, however many wait beside it. The stub, before which nothing has run, is
+not tried again later than a third of the lease after the claim, or once its context has ended. The worker is never called again. When a finalize is
+given up, the lease sweep recovers the job, which runs again. A renewal has its own retry
+([Lease and heartbeat sizing](TUNING.md#lease-and-heartbeat-sizing)), and `CompleteTx` returns the error to the worker,
+whose transaction it is.
 
 `CompleteTx` runs the finalize's own code on the transaction a worker hands it, so a worker's write and its
 job's completion commit together; it reads no stub start, because the runner's start reading is at hand. When
@@ -827,6 +846,8 @@ entry says why it reaches soft-deleted jobs. A new statement fails that test unt
   no clock on the context. A direct call keeps the time it passes, so a test that sweeps "as of" a time still
   does. The stub, the renewal and the finalize then return what they stored, so the events and
   `LeaseRenewal` report the rows' times; an attempt's duration is measured on the runner's monotonic clock.
+  On SQLite the runner's renewal and finalize, and the sweep, stamp the process's clock as they read it once they have
+  the file, which they may have waited for.
 - **Every time is stored in UTC.** On SQLite only a single zone makes text order agree with time order, so the core
   converts each time it binds, whatever zone the clock or the caller gave it in, and a time reads back in UTC. An
   earlier release stored `jobs`, `job_periodics` and the limiter tables in the clock's zone; `NormalizeRunTimestamps`
@@ -869,10 +890,14 @@ insert does raise one on a duplicate `(job_id, attempt)`, and that is a real map
 `ErrRunAlreadyRecorded`. It needs the `job_runs_job_attempt` unique index (`InstallIndexes`); without it the
 duplicate is accepted.
 
+A busy SQLite database is recognized by `Code()` too, with 5 (`SQLITE_BUSY`) as its primary code, by the runner that
+sends the write again ([What a runner runs](#what-a-runner-runs)). `mattn/go-sqlite3`'s errors have a `Code` field and
+no such method, so with that driver each write is tried once: give its connections a long busy timeout.
+
 An empty result is `sql.ErrNoRows` on every adapter (`pgxexec` maps pgx's own). Every other database error is
 returned as the driver reported it, wrapped with `%w` under a `jobs:` or `flywheel:` prefix that names the
-call. Apart from the cases above, which become go-flywheel's own sentinels, nothing translates or classifies
-one, so go-foundation's `models.ErrDuplicateKey` and the other sentinels of its `models.WrapDBError` never
+call, a busy one that was given up included. Apart from the cases above, which become go-flywheel's own sentinels,
+nothing translates one, so go-foundation's `models.ErrDuplicateKey` and the other sentinels of its `models.WrapDBError` never
 match. Match go-flywheel's own sentinels (`ErrJobNotFound`, `ErrAlreadyEnqueued`, `ErrRunAlreadyRecorded`, …)
 with `errors.Is`, and a driver's own error and its code with `errors.As` (`*pgconn.PgError` and its `Code` on
 pgx).

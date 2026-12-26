@@ -35,16 +35,22 @@ type Driver interface {
 
 	// InsertRunStub commits a job_runs row with outcome started before the
 	// worker runs, so a side-effect FK to runID resolves through a crash. class
-	// is recorded as the run's executor_class. A job whose row is gone (purged
-	// since the claim) gets no run: it returns an error wrapping ErrClaimLost, and
-	// the Runner drops the attempt without running it.
+	// is recorded as the run's executor_class. A job that raw's claim no longer
+	// holds gets no run: one purged since, or swept, cancelled or claimed again. It
+	// returns an error wrapping ErrClaimLost, and the Runner drops the attempt
+	// without running it. A raw without a LeaseToken names no claim, and only a
+	// purged job is refused then.
 	//
 	// The four methods that take a time (InsertRunStub, Finalize, RenewLease,
 	// Sweep) take it from their caller. When the Runner or the Scheduler is the
 	// caller, the built-in drivers on PostgreSQL use the database's now() in its
 	// place, unless the context carries a clock (clock.WithClock), so every
-	// process in a fleet stamps and compares on one clock. A direct call uses
-	// the time it passes.
+	// process in a fleet stamps and compares on one clock. On SQLite, the last three
+	// then stamp the context's clock once they have the file, which they may have
+	// waited for. A direct call uses the time it passes.
+	//
+	// The Runner calls InsertRunStub and Finalize again after an error whose Code()
+	// method says SQLITE_BUSY, so a Driver may return one only when it wrote nothing.
 	InsertRunStub(ctx context.Context, runID string, raw RawJob, startedAt time.Time, class ExecutorClass, execID string) error
 
 	// Finalize runs, in one transaction, the run-row outcome update, the
@@ -365,9 +371,15 @@ type baseDriver struct {
 // every time is stamped in UTC — written by one statement on the executor over
 // the driver's handle: insertRunStubSQL on SQLite, insertRunStubPostgresSQL on
 // PostgreSQL. It opens no transaction: a single insert commits whole or not at
-// all. It inserts only while the job's row exists, and otherwise returns an
-// error wrapping ErrClaimLost: a run written after a purge of its job would
-// outlive it, since everything that deletes runs finds them through their job.
+// all.
+//
+// It inserts only while the claim holds the job, by the fence Finalize applies but
+// for soft deletes, and otherwise returns an error wrapping ErrClaimLost. A run
+// written after a purge of its job would outlive it, since everything that deletes
+// runs finds them through their job. And a stub that waited for a busy SQLite file
+// may come after the sweep took the job: its attempt must not start beside the next
+// one. A raw with no LeaseToken, a direct call's or a Driver's that mints none, has
+// no claim to check, and inserts while the job's row exists.
 //
 // When the Runner made the call (callClock), on PostgreSQL the database's now()
 // is the stub's start in place of startedAt, and the wait is measured to it in
@@ -393,10 +405,14 @@ func (d *baseDriver) InsertRunStub(
 	}
 	ex := withSQLiteTimes(d.db)
 	c := callClock(ctx, ex, row.StartedAt)
+	var token any // NULL skips the fence
+	if raw.LeaseToken != "" {
+		token = raw.LeaseToken
+	}
 	if !c.postgres {
 		n, err := ex.Exec(ctx, insertRunStubSQL,
 			row.ID, row.JobID, row.Attempt, row.Kind, row.Queue, row.ExecutorClass, row.ExecutorID,
-			row.StartedAt, row.Outcome, row.QueueWaitMs, row.CreatedAt, row.JobID,
+			row.StartedAt, row.Outcome, row.QueueWaitMs, row.CreatedAt, row.JobID, token, token,
 		)
 		if err == nil && n == 0 {
 			err = ErrClaimLost
@@ -420,7 +436,7 @@ func (d *baseDriver) InsertRunStub(
 	}
 	if err := ex.QueryRow(ctx, insertRunStubPostgresSQL,
 		row.ID, row.JobID, row.Attempt, row.Kind, row.Queue, row.ExecutorClass, row.ExecutorID,
-		started, row.Outcome, wait, created, scheduled, row.JobID,
+		started, row.Outcome, wait, created, scheduled, row.JobID, token, token,
 	).Scan(&stored.startedAt, &stored.waitMs); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			err = ErrClaimLost
@@ -433,12 +449,13 @@ func (d *baseDriver) InsertRunStub(
 	return nil
 }
 
-// insertRunStubSQL writes a run stub's eleven columns, while its job's row
-// ($12) exists. Every column it leaves
-// out is NULL or the column's default: enqueued_children 0, superseded false.
+// insertRunStubSQL writes a run stub's eleven columns, while its job's row ($12)
+// exists and is running under the claim's token ($13 and $14; NULL for no fence).
+// Every column it leaves out is NULL or the column's default: enqueued_children 0,
+// superseded false.
 const insertRunStubSQL = `INSERT INTO job_runs (id, job_id, attempt, kind, queue, executor_class, executor_id, ` +
 	`started_at, outcome, queue_wait_ms, created_at) SELECT $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11 ` +
-	`FROM jobs WHERE id = $12`
+	`FROM jobs WHERE id = $12 AND ($13 IS NULL OR (state = 'running' AND lease_token = $14))`
 
 // insertRunStubPostgresSQL is insertRunStubSQL on PostgreSQL, where the database
 // may decide the stub's times: started_at ($8) and created_at ($11) are its
@@ -446,14 +463,17 @@ const insertRunStubSQL = `INSERT INTO job_runs (id, job_id, attempt, kind, queue
 // instant the job became claimable ($12, NULL when unknown) to that now() in
 // whole milliseconds, never below zero, as queueWaitMs measures it in Go. It
 // returns the start and the wait it stored, and no row for a job whose row ($13)
-// is gone. The job's row is locked against its delete, with the weakest lock that
-// conflicts with one, so a purge at that moment either deletes this run or
-// leaves it unwritten.
+// is gone or no longer the claim's ($14 and $15). The job's row is found by its
+// primary key, and locked against its delete, with the weakest lock that conflicts
+// with one, so a purge at that moment either deletes this run or leaves it
+// unwritten.
 const insertRunStubPostgresSQL = `INSERT INTO job_runs (id, job_id, attempt, kind, queue, executor_class, ` +
 	`executor_id, started_at, outcome, queue_wait_ms, created_at) SELECT $1, $2, $3, $4, $5, $6, $7, ` +
 	`COALESCE($8::timestamptz, now()), $9, COALESCE($10::bigint, CASE WHEN $12::timestamptz IS NULL THEN NULL ` +
 	`ELSE GREATEST(floor(extract(epoch FROM now() - $12::timestamptz) * 1000), 0)::bigint END), ` +
-	`COALESCE($11::timestamptz, now()) FROM jobs WHERE id = $13 FOR KEY SHARE RETURNING started_at, queue_wait_ms`
+	`COALESCE($11::timestamptz, now()) FROM jobs WHERE id = $13 ` +
+	`AND ($14::text IS NULL OR (state = 'running' AND lease_token = $15)) ` +
+	`FOR KEY SHARE RETURNING started_at, queue_wait_ms`
 
 // queueWaitMs is how long an attempt waited for a worker, as job_runs records it:
 // queueWaitOf in whole milliseconds, nil when the wait is unknown.
@@ -481,8 +501,7 @@ func queueWaitOf(scheduledAt, startedAt time.Time) (time.Duration, bool) {
 }
 
 // RenewLease extends a claimed job's lease for as long as the claim still holds
-// it. There is no dialect split: it is a single guarded UPDATE, and both drivers
-// express it identically.
+// it, with one guarded UPDATE on both dialects.
 //
 // The guard is the same one Finalize uses, for the same reason — an attempt that
 // no longer holds the claim must not extend a lease the next claim is relying
@@ -495,24 +514,42 @@ func queueWaitOf(scheduledAt, startedAt time.Time) (time.Duration, bool) {
 // expiry is the database's now() plus the lease the mark carries, and the
 // stored expiry and stamp are handed back on the mark.
 //
-// It is one statement on the executor over the driver's handle,
-// renewLeaseSQL on SQLite and renewLeasePostgresSQL on PostgreSQL, stamping
-// updated_at from the context's clock or the database's. A row updated means
-// the claim still holds the job; none means it does not, a soft-deleted job
-// included.
+// On PostgreSQL it is one statement on the executor over the driver's handle,
+// renewLeasePostgresSQL. On SQLite it is renewLeaseSQL in a transaction, which
+// waits for the file at its BEGIN, however long another writer holds it, so now is
+// read after that: a renewal of the heartbeat's then stores now plus the lease the
+// mark carries, and hands both back on the mark. An expiry computed before the wait
+// could have passed when it is stored, and the sweep would take a healthy job.
+//
+// Either stamps updated_at from the context's clock or the database's. A row
+// updated means the claim still holds the job; none means it does not, a
+// soft-deleted job included.
 func (d *baseDriver) RenewLease(
 	ctx context.Context, jobID, leaseToken string, until time.Time,
 ) (bool, error) {
 	ex := withSQLiteTimes(d.db)
 	c := callClock(ctx, ex, processNow(ctx))
+	call := runtimeCallFrom(ctx)
 	if !c.postgres {
-		n, err := ex.Exec(ctx, renewLeaseSQL, until, c.at, jobID, leaseToken)
+		var now time.Time
+		held := false
+		err := inTx(ctx, ex, func(ex Executor) error {
+			now = processNow(ctx)
+			if call != nil && call.lease > 0 {
+				until = now.Add(call.lease)
+			}
+			n, err := ex.Exec(ctx, renewLeaseSQL, until, now, jobID, leaseToken)
+			held = n == 1
+			return err
+		})
 		if err != nil {
 			return false, fmt.Errorf("jobs: renew lease: %w", err)
 		}
-		return n == 1, nil
+		if held && call != nil {
+			call.at, call.until = now, until
+		}
+		return held, nil
 	}
-	call := runtimeCallFrom(ctx)
 	var lease time.Duration
 	var expiry any = until
 	if c.server {

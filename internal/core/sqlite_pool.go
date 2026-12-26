@@ -17,43 +17,64 @@ import (
 // for its own caller's.
 const sqliteWriteWait = 5 * time.Second
 
-// sqliteDBPool is the database/sql adapter over a *sql.DB on SQLite: a Beginner
-// whose transactions take the write lock as they begin (beginSQLiteTx), and a
-// ConnPinner.
+// sqliteShortestWait is the least time a write that found the file busy must have
+// taken to count as a wait for it. SQLite refuses some statements at once, whatever
+// the busy timeout is: a change of the journal mode beside a reader, for one. Such a
+// refusal says nothing about the writers behind it.
+const sqliteShortestWait = 100 * time.Millisecond
+
+// sqlitePool is the database/sql adapter on SQLite, over a *sql.DB (sqliteDBPool)
+// or over one connection of the caller's: a Beginner whose transactions take the
+// write lock as they begin (beginSQLiteTx).
 //
 // A SQLite file has one writer at a time, and a connection that finds it taken
-// sleeps and tries again, in no order. So the writers of one *sql.DB take turns
-// here first, in the order they come (sqliteTurn): a transaction, an Exec, and a
-// Query or QueryRow that writes (writesOnSQLite). Any other read takes no turn. The
+// sleeps and tries again, in no order. So the writers take turns here first, in
+// the order they come (sqliteTurn): a transaction, an Exec, and a Query or QueryRow
+// that writes (writesOnSQLite). Any other read takes no turn. Over a *sql.DB the
 // turn is for fairness and speed alone. What keeps two writers apart, in this
-// process or another, is the file's own lock.
+// process or another, is the file's own lock. Over one connection it is also what
+// keeps a write out of a transaction another goroutine has open there: SQLite would
+// let it join.
 //
 // Every writer takes the turn before its connection. The other way round, the
 // writers waiting on a small pool would hold every connection, and the one
 // whose turn it is would find none.
-type sqliteDBPool struct {
+type sqlitePool struct {
 	*sqlExecutor
 
-	db *sql.DB
-	// turn is the one every pool on db shares (sqliteHandle).
+	// db is the pool the writers' connections come from, and conn, when db is nil,
+	// the one connection they share.
+	db   *sql.DB
+	conn *sql.Conn
 	turn *sqliteTurn
 	// wait is sqliteWriteWait, but in a test.
 	wait time.Duration
 }
 
-// newSQLiteDBPool is the pool over db, whose statements e runs.
-func newSQLiteDBPool(e *sqlExecutor, db *sql.DB) *sqliteDBPool {
-	return &sqliteDBPool{sqlExecutor: e, db: db, turn: &sqliteHandleOfDB(db).writing, wait: sqliteWriteWait}
+// newSQLiteConn is the pool over the caller's connection, whose statements e runs.
+// Its writers take turns of their own: two such pools on one *sql.Conn don't know
+// of each other.
+func newSQLiteConn(e *sqlExecutor, conn *sql.Conn) *sqlitePool {
+	return &sqlitePool{sqlExecutor: e, conn: conn, turn: &sqliteTurn{}, wait: sqliteWriteWait}
 }
 
-// PinConn implements ConnPinner. A connection it lends takes no turn: its
-// writes wait for the file's lock.
+// sqliteDBPool is sqlitePool over a *sql.DB, which is a ConnPinner too.
+type sqliteDBPool struct{ *sqlitePool }
+
+// newSQLiteDBPool is the pool over db, whose statements e runs. Every one over db
+// shares the turns (sqliteHandle).
+func newSQLiteDBPool(e *sqlExecutor, db *sql.DB) *sqliteDBPool {
+	return &sqliteDBPool{&sqlitePool{sqlExecutor: e, db: db, turn: &sqliteHandleOfDB(db).writing, wait: sqliteWriteWait}}
+}
+
+// PinConn implements ConnPinner. The writers of a connection it lends take turns
+// among themselves, and wait for the pool's at the file's lock.
 func (p *sqliteDBPool) PinConn(ctx context.Context) (PinnedConn, error) {
 	return pinSQLConn(ctx, p.db, p.dialect)
 }
 
 // Begin implements Beginner. The transaction has the turn until it ends.
-func (p *sqliteDBPool) Begin(ctx context.Context) (TxExecutor, error) {
+func (p *sqlitePool) Begin(ctx context.Context) (TxExecutor, error) {
 	w, err := p.writer(ctx)
 	if err != nil {
 		return nil, err
@@ -62,7 +83,7 @@ func (p *sqliteDBPool) Begin(ctx context.Context) (TxExecutor, error) {
 }
 
 // Exec implements Executor. It has the turn until it returns.
-func (p *sqliteDBPool) Exec(ctx context.Context, query string, args ...any) (int64, error) {
+func (p *sqlitePool) Exec(ctx context.Context, query string, args ...any) (int64, error) {
 	w, err := p.writer(ctx)
 	if err != nil {
 		return 0, err
@@ -71,12 +92,15 @@ func (p *sqliteDBPool) Exec(ctx context.Context, query string, args ...any) (int
 	if err := w.checkVersion(ctx); err != nil {
 		return 0, err
 	}
-	return w.exec(ctx, query, args)
+	w.startWait()
+	n, err := w.exec(ctx, query, args)
+	w.endWait(err)
+	return n, err
 }
 
 // Query implements Executor. A query that writes has the turn until its rows
 // close.
-func (p *sqliteDBPool) Query(ctx context.Context, query string, args ...any) (Rows, error) {
+func (p *sqlitePool) Query(ctx context.Context, query string, args ...any) (Rows, error) {
 	if !writesOnSQLite(query) {
 		return p.sqlExecutor.Query(ctx, query, args...)
 	}
@@ -89,7 +113,7 @@ func (p *sqliteDBPool) Query(ctx context.Context, query string, args ...any) (Ro
 
 // QueryRow implements Executor. A query that writes has the turn until its row
 // is scanned.
-func (p *sqliteDBPool) QueryRow(ctx context.Context, query string, args ...any) Row {
+func (p *sqlitePool) QueryRow(ctx context.Context, query string, args ...any) Row {
 	if !writesOnSQLite(query) {
 		return p.sqlExecutor.QueryRow(ctx, query, args...)
 	}
@@ -99,7 +123,7 @@ func (p *sqliteDBPool) QueryRow(ctx context.Context, query string, args ...any) 
 
 // queryWrite runs a query that writes, on a connection its rows give back with
 // the turn when they close.
-func (p *sqliteDBPool) queryWrite(ctx context.Context, query string, args []any) (*sqliteRows, error) {
+func (p *sqlitePool) queryWrite(ctx context.Context, query string, args []any) (*sqliteRows, error) {
 	w, err := p.writer(ctx)
 	if err != nil {
 		return nil, err
@@ -113,13 +137,24 @@ func (p *sqliteDBPool) queryWrite(ctx context.Context, query string, args []any)
 	if err := w.checkVersion(ctx); err != nil {
 		return nil, err
 	}
+	w.startWait()
 	rows, err := w.query(ctx, query, args)
 	if err != nil {
+		w.endWait(err)
 		return nil, err
 	}
 	handedOver = true
+	r := &sqliteRows{ctx: ctx, rows: rows, open: true, writer: w, closed: func(failure error) {
+		w.endWait(failure)
+		w.release(false)
+	}}
+	// A driver may leave all of the statement to its first row, which is where it
+	// waits for the file, and writes every row it will return.
+	if more, err := r.readAhead(); !more || err != nil {
+		return r, err
+	}
+	w.endWait(nil)
 	w.turn.open()
-	r := &sqliteRows{ctx: ctx, rows: rows, open: true, closed: func(error) { w.release(false) }, writer: w}
 	r.watch()
 	return r, nil
 }
@@ -127,9 +162,12 @@ func (p *sqliteDBPool) queryWrite(ctx context.Context, query string, args []any)
 // writer waits for the turn, then for a connection of the pool, and returns
 // both. It gives up when ctx ends, with ctx's error, and with a sqliteBusyError
 // when either takes too long (sqliteTurn.take, and p.wait for the connection).
-func (p *sqliteDBPool) writer(ctx context.Context) (*sqliteWriter, error) {
+func (p *sqlitePool) writer(ctx context.Context) (*sqliteWriter, error) {
 	if err := p.turn.take(ctx, p.wait); err != nil {
 		return nil, err
+	}
+	if p.db == nil {
+		return &sqliteWriter{on: p.conn, conn: p.conn, turn: p.turn}, nil
 	}
 	lent := false
 	defer func() {
@@ -139,18 +177,22 @@ func (p *sqliteDBPool) writer(ctx context.Context) (*sqliteWriter, error) {
 	}()
 	bounded, cancel := context.WithTimeout(ctx, p.wait)
 	defer cancel()
+	p.turn.startWait()
 	conn, err := p.db.Conn(bounded)
 	switch {
 	case err == nil:
+		p.turn.got(sqliteNeedsConn)
 	case ctx.Err() != nil:
 		return nil, ctx.Err()
 	case errors.Is(err, context.DeadlineExceeded):
-		return nil, &sqliteBusyError{waited: p.wait, on: "a free connection of the pool"}
+		err := &sqliteBusyError{waited: p.wait, on: "a free connection of the pool"}
+		p.turn.waitedInVain(sqliteNeedsConn, err)
+		return nil, err
 	default:
 		return nil, err
 	}
 	lent = true
-	return &sqliteWriter{on: conn, conn: conn, turn: p.turn}, nil
+	return &sqliteWriter{on: conn, conn: conn, turn: p.turn, pooled: true}, nil
 }
 
 // writesOnSQLite reports whether a query is one of the statements a pool gives
@@ -169,82 +211,92 @@ func writesOnSQLite(query string) bool {
 	return false
 }
 
-// sqliteWriter is a connection one writer has to itself: one a pool lent, with
-// the turn, or the caller's own, which has no turn and stays open.
+// sqliteWriter is a connection one writer has to itself, with the turn: one the
+// pool lent, or the caller's own, which stays open.
 type sqliteWriter struct {
 	// on is what its statements run on: conn, or hold.
 	on   SQLConn
 	conn *sql.Conn
-	// turn is what release gives back with the pool's connection, or nil for the
-	// caller's.
 	turn *sqliteTurn
-	// hold is set on the caller's connection, which the caller may close at any
-	// moment. A *sql.Conn waits in Close for the *sql.Tx begun on it, and for
-	// nothing else, so this one is kept for as long as the writer is. Without it
-	// the connection would go back to its pool with the transaction open, and take
-	// other callers' writes into it.
-	hold *sql.Tx
-	// letGo ends the context hold was begun on, and inTx, which is set while hold
-	// is, lets the next transaction begin on the caller's connection.
+	// pooled is set when conn goes back to its pool with the turn.
+	pooled bool
+	// hold is set during a transaction on the caller's connection (holdConn), and
+	// letGo ends the context it was begun on.
+	hold  *sql.Tx
 	letGo context.CancelFunc
-	inTx  *atomic.Bool
 	// lost is set when a driver panicked in a query, which leaves database/sql
 	// counting the connection as in use for ever: closing it would never return.
 	lost     atomic.Bool
 	released sync.Once
+	// waiting is when the writer began to wait for the file, or zero.
+	waiting time.Time
 }
 
-// errSQLiteConnInTx refuses a second transaction on a connection.
-var errSQLiteConnInTx = errors.New("jobs: another transaction on this connection is open, or is just beginning or ending: " +
-	"a SQLite connection has one transaction at a time")
+// startWait notes that the writer is about to send a BEGIN or a single statement,
+// which waits for the file as long as its connection's busy timeout says.
+func (w *sqliteWriter) startWait() {
+	w.turn.startWait()
+	w.waiting = time.Now()
+}
 
-// holdSQLiteConn returns a writer on the caller's connection, which holds it until
-// it is released. The transaction it begins to do so is database/sql's, begun as
-// the DSN says, and beginSQLiteTx rolls it back before it begins its own on the
-// same *sql.Tx.
+// endWait notes how that ended, for the writers in line (sqliteTurn): the file stayed
+// busy, or the writer got it, which any answer of SQLite's but busy and interrupted
+// shows. It is called while the writer still has the turn, and does nothing the second
+// time.
+func (w *sqliteWriter) endWait(err error) {
+	if w.waiting.IsZero() {
+		return
+	}
+	waited := time.Since(w.waiting)
+	w.waiting = time.Time{}
+	switch code := sqliteCode(err); {
+	case code == sqliteBusy && waited >= sqliteShortestWait:
+		w.turn.waitedInVain(sqliteNeedsFile, &sqliteBusyError{
+			waited: waited.Round(time.Millisecond),
+			on:     "the file, as the write before it in this process did, and the one before that",
+		})
+	case err == nil, code != 0 && code != sqliteBusy && code != sqliteInterrupt:
+		w.turn.got(sqliteNeedsFile)
+	}
+}
+
+// holdConn keeps the caller's connection from being closed until the writer is
+// released, and has the writer's statements run on what holds it.
 //
-// So the connection has no transaction for a moment, twice, and SQLite would let
-// another one begin there, for this one to end. inTx, which the executor over the
-// connection keeps, refuses that one from here until the writer is released. Two
-// executors over one *sql.Conn don't know of each other: begin on one of them.
-func holdSQLiteConn(ctx context.Context, conn *sql.Conn, inTx *atomic.Bool) (*sqliteWriter, error) {
-	if err := ctx.Err(); err != nil {
-		return nil, err
-	}
-	if !inTx.CompareAndSwap(false, true) {
-		return nil, errSQLiteConnInTx
-	}
-	holding, letGo := context.WithCancel(context.WithoutCancel(ctx))
-	w := &sqliteWriter{conn: conn, inTx: inTx, letGo: letGo}
-	held := false
-	defer func() {
-		if !held {
-			w.release(false)
-		}
-	}()
+// The caller may close the connection at any moment. A *sql.Conn waits in Close for
+// the *sql.Tx begun on it, and for nothing else. Without one, the connection would
+// go back to its pool with the writer's transaction open, and take other callers'
+// writes into it. The transaction that comes with the *sql.Tx is begun as the DSN
+// says, so it is rolled back at once, for the writer to begin its own in its place.
+func (w *sqliteWriter) holdConn(ctx context.Context) error {
+	var holding context.Context
+	holding, w.letGo = context.WithCancel(context.WithoutCancel(ctx))
 	// ctx may end the wait for the lock, which the DSN's _txlock=immediate can make
 	// this BEGIN wait for, but not the transaction after it.
 	keep := func() bool { return true }
-	if survivesCancel(conn) {
-		keep = context.AfterFunc(ctx, letGo)
+	if survivesCancel(w.conn) {
+		keep = context.AfterFunc(ctx, w.letGo)
 	}
-	hold, err := conn.BeginTx(holding, nil)
+	hold, err := w.conn.BeginTx(holding, nil)
 	kept, ended := keep(), ctx.Err()
 	if err != nil {
-		if ended != nil {
-			return nil, ended
+		if ended != nil && sqliteCode(err) != sqliteBusy {
+			return ended
 		}
-		return nil, err
+		return err
 	}
-	held = true
 	w.on, w.hold = hold, hold
 	if !kept {
 		// ctx ended just as BEGIN succeeded, and database/sql is rolling hold back. If
 		// it was first, nothing tells when it is done, so the connection is not kept.
 		w.release(errors.Is(hold.Rollback(), sql.ErrTxDone))
-		return nil, ended
+		return ended
 	}
-	return w, nil
+	if err := w.rollback(); err != nil {
+		w.release(true)
+		return err
+	}
+	return nil
 }
 
 // survivesCancel reports whether database/sql keeps conn open when the context of
@@ -266,11 +318,8 @@ func survivesCancel(conn *sql.Conn) (survives bool) {
 // turn is given back.
 func (w *sqliteWriter) release(discard bool) {
 	w.released.Do(func() {
-		if w.turn != nil {
-			defer w.turn.give()
-		}
-		if w.inTx != nil {
-			defer w.inTx.Store(false)
+		defer w.turn.give()
+		if w.letGo != nil {
 			defer w.letGo()
 		}
 		if w.lost.Load() {
@@ -283,7 +332,7 @@ func (w *sqliteWriter) release(discard bool) {
 		switch {
 		case discard:
 			_ = w.conn.Raw(func(any) error { return driver.ErrBadConn })
-		case w.turn != nil:
+		case w.pooled:
 			_ = w.conn.Close()
 		}
 	})

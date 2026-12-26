@@ -192,6 +192,7 @@ func TestCrashChild(t *testing.T) {
 	registerOutageScenario()
 	registerElectScenario()
 	registerCompleteTxScenarios()
+	registerSharedFileScenario()
 	crashtest.RunChild(t)
 }
 

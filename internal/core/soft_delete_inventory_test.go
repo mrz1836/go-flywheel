@@ -62,10 +62,10 @@ func softDeleteInventory() map[string]softDeleteHandling {
 		},
 		"finalize.go finalizeFenceSQL": {filters: true},
 		"driver.go insertRunStubSQL": {
-			unscoped: "a job soft-deleted while it was claimed still has its attempt recorded; only a missing row has none",
+			unscoped: "a job soft-deleted while it was claimed still has its attempt recorded; only a missing row, or a lost claim, has none",
 		},
 		"driver.go insertRunStubPostgresSQL": {
-			unscoped: "a job soft-deleted while it was claimed still has its attempt recorded; only a missing row has none",
+			unscoped: "a job soft-deleted while it was claimed still has its attempt recorded; only a missing row, or a lost claim, has none",
 		},
 		"finalize.go jobExistsSQL": {
 			unscoped: "it asks whether the row is gone, which a soft delete does not make it",

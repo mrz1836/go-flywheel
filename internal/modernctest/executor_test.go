@@ -4,6 +4,8 @@ import (
 	"context"
 	"database/sql"
 	"path/filepath"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -256,4 +258,86 @@ func TestModerncCancelledBeginOnAConnection(t *testing.T) {
 			require.NoError(t, conn.Close())
 		})
 	}
+}
+
+// runner builds a runner over ex for sendReport jobs, one at a time.
+func runner(t *testing.T, ex flywheel.Executor, work func() error) *flywheel.Runner {
+	t.Helper()
+	reg := flywheel.NewRegistry()
+	flywheel.RegisterFunc(reg, func(context.Context, *flywheel.Job[sendReport]) (flywheel.Result, error) {
+		return flywheel.Result{}, work()
+	})
+	r, err := flywheel.NewRunner(flywheel.RunnerConfig{
+		DB: ex, Registry: reg, Queues: []string{"default"}, Concurrency: 1, PollInterval: 5 * time.Millisecond,
+	})
+	require.NoError(t, err)
+	return r
+}
+
+// drain runs r until nothing is left to do, or for half a minute: a job that was
+// left running would keep it for ever.
+func drain(t *testing.T, r *flywheel.Runner) error {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+	defer cancel()
+	return r.RunUntilIdle(ctx)
+}
+
+// count counts the rows of a table, with its condition.
+func count(t *testing.T, ex flywheel.Executor, from string) int {
+	t.Helper()
+	var n int
+	require.NoError(t, ex.QueryRow(t.Context(), `SELECT count(*) FROM `+from).Scan(&n))
+	return n
+}
+
+// TestModerncLosesNoFinalizeWithoutTxlock proves runners that share a file finish
+// every job in one attempt on this driver, though the DSN has no _txlock.
+func TestModerncLosesNoFinalizeWithoutTxlock(t *testing.T) {
+	t.Parallel()
+	_, ex := openMigrated(t, filepath.Join(t.TempDir(), "jobs.db"))
+	const jobs, runners = 200, 8
+	items := make([]flywheel.BatchItem, jobs)
+	for i := range items {
+		items[i] = flywheel.BatchItem{Kind: sendReport{}.Kind(), Args: []byte(`{}`)}
+	}
+	_, err := flywheel.InsertMany(t.Context(), flywheel.NewClient(ex), items, flywheel.BatchOpts{})
+	require.NoError(t, err)
+
+	var calls atomic.Int64
+	var wg sync.WaitGroup
+	for range runners {
+		r := runner(t, ex, func() error { calls.Add(1); return nil })
+		wg.Go(func() { assert.NoError(t, drain(t, r)) })
+	}
+	wg.Wait()
+	assert.EqualValues(t, jobs, calls.Load())
+	assert.Equal(t, jobs, count(t, ex, `jobs WHERE state = 'succeeded'`))
+	assert.Equal(t, jobs, count(t, ex, `job_runs WHERE outcome = 'success'`))
+	assert.Equal(t, jobs, count(t, ex, `job_runs`))
+}
+
+// TestModerncTriesABusyFinalizeAgain proves a finished job is recorded, and its
+// worker not run again, when another handle held the file for longer than the
+// runner's connection waits.
+func TestModerncTriesABusyFinalizeAgain(t *testing.T) {
+	t.Parallel()
+	path := filepath.Join(t.TempDir(), "jobs.db")
+	_, other := openMigrated(t, path)
+	ex := flywheel.WrapSQL(openFile(t, path,
+		"_pragma=journal_mode(WAL)&_pragma=synchronous(NORMAL)&_pragma=busy_timeout(20)"))
+	_, err := flywheel.Insert(t.Context(), flywheel.NewClient(ex), sendReport{}, flywheel.InsertOpts{})
+	require.NoError(t, err)
+
+	var calls atomic.Int64
+	require.NoError(t, drain(t, runner(t, ex, func() error {
+		calls.Add(1)
+		tx := begin(t, other)
+		time.AfterFunc(300*time.Millisecond, func() { _ = tx.Commit(context.Background()) })
+		return nil
+	})))
+	assert.EqualValues(t, 1, calls.Load())
+	assert.Equal(t, 1, count(t, ex, `jobs WHERE state = 'succeeded'`))
+	assert.Equal(t, 1, count(t, ex, `job_runs WHERE outcome = 'success'`))
+	assert.Equal(t, 1, count(t, ex, `job_runs`))
 }

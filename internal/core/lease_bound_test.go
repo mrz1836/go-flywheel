@@ -22,8 +22,8 @@ func (d *deadlineProbeDriver) RenewLease(ctx context.Context, jobID, token strin
 }
 
 // TestRenewalOnAWrappedSQLiteDriverIsNotBounded proves a driver that wraps the
-// built-in SQLite one still renews without a deadline: a cancelled statement
-// would make database/sql discard a bare in-memory database's only connection.
+// built-in SQLite one still renews without a deadline: cut short, a renewal loses
+// its place among the writers, and on some adapters its connection.
 func TestRenewalOnAWrappedSQLiteDriverIsNotBounded(t *testing.T) {
 	t.Parallel()
 	db := newDB(t)

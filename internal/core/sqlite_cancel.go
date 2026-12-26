@@ -25,7 +25,7 @@ func betweenStatements(ctx context.Context, ex Executor, fn func(Executor) error
 			return err
 		}
 		defer func() { _ = conn.Close() }()
-		inner = &sqlPool{sqlExecutor: &sqlExecutor{conn: conn, dialect: pool.dialect}, beginner: conn}
+		inner = newSQLiteConn(&sqlExecutor{conn: conn, dialect: pool.dialect}, conn)
 	}
 	whole := wholeStatements{ex: inner}
 	if b, ok := inner.(Beginner); ok {

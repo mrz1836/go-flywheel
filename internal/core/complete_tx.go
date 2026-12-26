@@ -81,7 +81,8 @@ import (
 // ErrBarrierNoChildren, an output that cannot be encoded) is an ordinary error
 // too, returned to the worker, which may call again with another result. Returned
 // from Work it is classified as any error is; only the Runner's own finalize
-// discards the job for it.
+// discards the job for it. So is a busy SQLite database, which only the Runner's
+// own finalize waits for: here the transaction is the worker's.
 //
 // It completes successes only. A snooze, a retry or a cancel decides when the
 // job runs again, not anything about the worker's data, so those stay with the
@@ -103,8 +104,9 @@ const (
 	completionDone
 )
 
-// txCompletion is one attempt's CompleteTx state, shared by the Job its worker
-// receives, the attempt's heartbeat, and the Runner's dispatch.
+// txCompletion is how far one attempt has come to its end, its CompleteTx above
+// all, shared by the Job its worker receives, the attempt's heartbeat, and the
+// Runner's dispatch.
 type txCompletion struct {
 	runner *Runner
 	raw    RawJob
@@ -114,6 +116,9 @@ type txCompletion struct {
 	started time.Time
 
 	state atomic.Int32
+	// returned is set once the worker has returned: from then on the Runner settles
+	// the attempt and reports how it ended.
+	returned atomic.Bool
 	// finished is CompleteTx's reading of the process's clock, the attempt's
 	// finish, and finishedOn the finish the rows hold: the database's stamp
 	// when its clock decided, else finished. took is how long CompleteTx's
@@ -168,7 +173,13 @@ func (c *txCompletion) complete(ctx context.Context, tx Executor, result Result)
 // them; and its hub, whose wakes wait for the commit (completionTx).
 //
 // On PostgreSQL the state advance stamps the statement's time, and the run row
-// is given the instant the advance stored, so the job and the run agree.
+// is given the instant the advance stored, so the job and the run agree. On SQLite
+// finishedAt is as good: the worker's transaction holds the file already, from its
+// BEGIN with WrapSQL and from its first write otherwise, so nothing is waited for
+// between that reading and these writes. When these are the first writes of a
+// transaction begun without the lock, they may wait for the connection's busy
+// timeout after the reading, and that counts as part of the time to the commit, as
+// whatever the worker does next.
 func (c *txCompletion) write(ctx context.Context, tx Executor, result Result, finishedAt time.Time) (time.Time, error) {
 	r := c.runner
 	opts := driverOptsOf(r.cfg.Driver)
@@ -197,6 +208,12 @@ func (c *txCompletion) write(ctx context.Context, tx Executor, result Result, fi
 		return err
 	})
 	return finishedOn, err
+}
+
+// settling reports whether the worker has returned, so that a claim found gone is
+// the attempt's own end, or a loss the Runner is about to find and report itself.
+func (c *txCompletion) settling() bool {
+	return c != nil && c.returned.Load()
 }
 
 // done reports whether a CompleteTx of the attempt has succeeded. It says
@@ -300,12 +317,17 @@ func runCompletedByAttempt(ctx context.Context, ex Executor, runID string) (bool
 // Observer is told of the success, timed by CompleteTx's own reading so the
 // event and the run row agree. When it did not, the transaction rolled back:
 // the deferred wakes are dropped and the caller finalizes what the worker
-// returned. A failed read is returned as a failed finalize is, with nothing
+// returned. A read that meets a busy database is tried again as a finalize is
+// (busyRetry). One that fails is returned as a failed finalize is, with nothing
 // reported.
 func (r *Runner) confirmCompletedInTx(
-	ctx context.Context, raw RawJob, ev JobEvent, c *txCompletion, workErr error, at *attemptTimes,
+	ctx context.Context, raw RawJob, ev JobEvent, c *txCompletion, workErr error, at *attemptTimes, busy busyRetry,
 ) (confirmed bool, err error) {
-	committed, err := runCompletedByAttempt(context.WithoutCancel(ctx), r.cfg.DB, ev.RunID)
+	var committed bool
+	err = busy.result(ctx, "completion check", func() (err error) {
+		committed, err = runCompletedByAttempt(context.WithoutCancel(ctx), r.cfg.DB, ev.RunID)
+		return err
+	})
 	wakes := c.takeWakes()
 	if err != nil {
 		return false, fmt.Errorf("jobs: confirm completion: %w", err)

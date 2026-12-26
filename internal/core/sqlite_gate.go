@@ -50,7 +50,7 @@ func sqliteHandleKey(ex Executor) any {
 			continue
 		case *sqliteDBPool:
 			return weak.Make(e.db)
-		case *sqlPool, *sqlPinnedConn:
+		case *sqlitePool, *sqlPool, *sqlPinnedConn:
 			return nil
 		}
 		if _, pool := ex.(Beginner); pool && reflect.ValueOf(ex).Comparable() {

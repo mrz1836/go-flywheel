@@ -69,26 +69,29 @@ func beginSQLiteTx(ctx context.Context, w *sqliteWriter) (TxExecutor, error) {
 	if err := w.checkVersion(context.WithoutCancel(ctx)); err != nil {
 		return nil, err
 	}
-	unsure = true
-	if w.hold != nil {
-		if err := w.rollback(); err != nil {
-			return nil, err
-		}
+	w.startWait()
+	var err error
+	if !w.pooled {
+		err = w.holdConn(ctx)
 	}
-	_, err := w.on.ExecContext(ctx, "BEGIN IMMEDIATE")
+	if err == nil {
+		unsure = true
+		_, err = w.on.ExecContext(ctx, "BEGIN IMMEDIATE")
+	}
+	w.endWait(err)
 	if ended := ctx.Err(); ended != nil {
 		err = ended
 	}
 	if err != nil {
-		// Whether a BEGIN that was cut short began is the driver's secret.
-		rollbackErr := w.rollback()
-		unsure = rollbackErr != nil && !hadNoSQLiteTx(rollbackErr)
+		if unsure {
+			// Whether a BEGIN that was cut short began is the driver's secret.
+			rollbackErr := w.rollback()
+			unsure = rollbackErr != nil && !hadNoSQLiteTx(rollbackErr)
+		}
 		return nil, err
 	}
 	begun = true
-	if w.turn != nil {
-		w.turn.open()
-	}
+	w.turn.open()
 	t := &sqliteTx{ctx: ctx, writer: w, over: make(chan struct{})}
 	t.unwatch = context.AfterFunc(ctx, func() { _ = t.end(t.contextEnded(), nil) })
 	return t, nil

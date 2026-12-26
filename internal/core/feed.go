@@ -98,7 +98,9 @@ type RunFinishPage struct {
 // that stamped the finishes: the database's on PostgreSQL, unless the context
 // carries a clock. A finish younger than that waits for a later call, and a finalize
 // that commits within Settle of its finish time is never passed by the cursor. A
-// host whose commits can lag longer raises Settle.
+// host whose commits can lag longer raises Settle. On SQLite a Runner's finalize,
+// and a sweep, stamp the finish once they have the file, however long they waited for
+// it. CompleteTx stamps it when it is called, and the worker's commit comes after.
 //
 // # Cost
 //

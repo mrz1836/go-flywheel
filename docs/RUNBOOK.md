@@ -192,8 +192,8 @@ worker's commit, before the worker returns. Its run reads `success` with `supers
 sees `OnFinish`, and the heartbeat stops without a `lease claim lost` line: there is no phantom supersede to
 hunt. Two lines do belong to it:
 
-- `jobs: lease renewal failed`, now and then, from a renewal that waited on the worker's transaction (it
-  holds the job's row until it commits) past the renewal's deadline. It is retried. A steady stream of them
+- `jobs: lease renewal failed`, now and then, from a renewal that waited too long on the worker's transaction
+  (it holds the job's row until it commits, and on SQLite the whole file). It is retried. A steady stream of them
   means workers hold their transaction open long after calling `CompleteTx`; it should be the last thing
   before the commit.
 - `jobs: worker returned an error after completing its job in its own transaction; the completion stands`
@@ -252,7 +252,9 @@ grace off: a lease is reclaimed as soon as a sweep finds it expired.
 | Log line | Meaning |
 |---|---|
 | `jobs: lease renewal failed` | One renewal could not reach the database. It is retried within seconds. |
-| `jobs: lease claim lost; this attempt's result will be discarded` | A renewal reached the database and the job had already been reclaimed or claimed elsewhere. The worker runs on unless `RunnerConfig.CancelOnLostClaim` is set. A job the worker completed in its own transaction (`CompleteTx`) never logs it. |
+| `jobs: lease claim lost; this attempt's result will be discarded` | A renewal reached the database and the job had already been reclaimed or claimed elsewhere. The worker runs on unless `RunnerConfig.CancelOnLostClaim` is set. An attempt whose worker has returned never logs it: a claim lost that late is reported by the finalize, as superseded, or not at all when that finalize is given up, whose error alone is logged. Nor does a job the worker completed in its own transaction (`CompleteTx`). |
+| `jobs: claim lost before the job started; not running it` | The job was purged, cancelled, or reclaimed by the sweep between its claim and its start. No worker ran, and no run is recorded. After a purge or a cancel there is nothing to do. For a job that was reclaimed, something held the runner up for longer than the lease and the grace: on SQLite, look for a file that stays busy. |
+| `jobs: database is busy; trying the write again` | SQLite only. An attempt's `write` (`run stub`, `finalize` or `completion check`) found the file locked for longer than its connection waits. It is tried again, for up to one lease when the work is done, and the worker doesn't run again. Once in a while, a backup or a long write of another program explains it. Often, look for a transaction that stays open: in the program that shares the file, or in a worker that writes through one and is slow to commit. |
 | `jobs: lease sweep failed`, `jobs: poll failed` | The scheduler or a runner could not reach the database. Both retry on their own. |
 
 **What to check after recovery.**

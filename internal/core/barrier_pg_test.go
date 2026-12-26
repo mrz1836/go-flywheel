@@ -11,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/mrz1836/go-foundation/ids"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -152,11 +153,15 @@ func applyChaosOutcome(ctx context.Context, d Driver, db Executor, child RawJob,
 		// Reclaim the child under the attempt: clear its token so the finalize is
 		// superseded (and must not fire the barrier), then return it to available so
 		// the drain re-claims and completes it.
+		runID := ids.NewID()
+		if err := d.InsertRunStub(ctx, runID, child, time.Now(), "local", "exec"); err != nil {
+			return err
+		}
 		if _, err := db.Exec(ctx, `UPDATE jobs SET lease_token = NULL, updated_at = $1 WHERE id = $2 AND deleted_at IS NULL`,
 			time.Now(), child.ID); err != nil {
 			return err
 		}
-		out, err := stubAndFinalize(ctx, d, child, Result{}, nil)
+		out, err := d.Finalize(ctx, child, runID, Result{}, nil, time.Now())
 		if err != nil {
 			return err
 		}

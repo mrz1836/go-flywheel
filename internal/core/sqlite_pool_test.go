@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"runtime"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -616,14 +617,23 @@ func TestSQLiteTurnComesBack(t *testing.T) {
 		"a scan into the wrong type": {run: func(t *testing.T, ex *sqliteDBPool, _ *sqliteFaults) {
 			require.Error(t, ex.QueryRow(t.Context(), insertReturning, "a").Scan(new(int)))
 			require.Error(t, ex.QueryRow(t.Context(), insertReturning, "b").Scan(new(sql.RawBytes)))
-		}, kept: 1},
-		"a row that fails": {run: func(t *testing.T, ex *sqliteDBPool, faults *sqliteFaults) {
+		}, kept: 2}, // the statements ran
+		"a first row that fails": {run: func(t *testing.T, ex *sqliteDBPool, faults *sqliteFaults) {
 			faults.failOn("NEXT", fault)
-			rows, err := ex.Query(t.Context(), insertReturning, "a")
+			_, err := ex.Query(t.Context(), insertReturning, "a")
+			require.ErrorIs(t, err, fault)
+		}},
+		"a later row that fails": {run: func(t *testing.T, ex *sqliteDBPool, faults *sqliteFaults) {
+			rows, err := ex.Query(t.Context(), `INSERT INTO notes (id) VALUES ('a'), ('b') RETURNING id`)
 			require.NoError(t, err)
+			var id string
+			require.True(t, rows.Next())
+			require.NoError(t, rows.Scan(&id))
+			assert.Equal(t, "a", id, "the first row is not skipped")
+			faults.failOn("NEXT", fault)
 			assert.False(t, rows.Next())
 			require.ErrorIs(t, rows.Err(), fault)
-		}},
+		}, kept: 2},
 		"rows that fail to close": {run: func(t *testing.T, ex *sqliteDBPool, faults *sqliteFaults) {
 			rows, err := ex.Query(t.Context(), insertReturning, "a")
 			require.NoError(t, err)
@@ -639,7 +649,7 @@ func TestSQLiteTurnComesBack(t *testing.T) {
 			assert.False(t, rows.Next())
 			require.ErrorIs(t, rows.Err(), context.Canceled, "rows cut short say so")
 			require.ErrorIs(t, rows.Scan(new(string)), context.Canceled)
-		}},
+		}, kept: 1}, // the statement had run when Query returned
 		"a BEGIN that fails": {run: func(t *testing.T, ex *sqliteDBPool, faults *sqliteFaults) {
 			faults.failOn("BEGIN", fault)
 			_, err := ex.Begin(t.Context())
@@ -668,7 +678,7 @@ func TestSQLiteTurnComesBack(t *testing.T) {
 		"a panic in a scanner": {lost: true, open: true, run: func(t *testing.T, ex *sqliteDBPool, _ *sqliteFaults) {
 			assert.Equal(t, "scanner", recovered(func() { _ = ex.QueryRow(t.Context(), insertReturning, "a").Scan(panicScanner{}) }))
 		}},
-		"a panic as rows close": {lost: true, run: func(t *testing.T, ex *sqliteDBPool, faults *sqliteFaults) {
+		"a panic as rows close": {lost: true, open: true, run: func(t *testing.T, ex *sqliteDBPool, faults *sqliteFaults) {
 			rows, err := ex.Query(t.Context(), insertReturning, "a")
 			require.NoError(t, err)
 			faults.panicOn("CLOSE")
@@ -1181,12 +1191,12 @@ func TestSQLiteTxHoldsItsConnection(t *testing.T) {
 	}
 }
 
-// TestSQLiteConnRefusesASecondTransaction proves a second Begin on one executor
-// over a connection is refused at once while the first transaction is being begun,
-// is open, or is ending. In between the statements that begin and end it the
+// TestSQLiteConnTransactionsTakeTurns proves a second Begin on one executor over a
+// connection waits for the first transaction, while that one is being begun, is
+// open, or is ending. In between the statements that begin and end it the
 // connection has none, and a second one that slipped in there would be ended by
 // the first.
-func TestSQLiteConnRefusesASecondTransaction(t *testing.T) {
+func TestSQLiteConnTransactionsTakeTurns(t *testing.T) {
 	t.Parallel()
 	for _, during := range []string{"ROLLBACK", "INSERT", "COMMIT"} {
 		t.Run(during, func(t *testing.T) {
@@ -1211,13 +1221,15 @@ func TestSQLiteConnRefusesASecondTransaction(t *testing.T) {
 				}
 				return nil
 			})
+			var firstEnded atomic.Bool
 			second := make(chan error, 1)
 			go func() {
 				<-reached
 				tx, err := ex.Begin(t.Context())
 				if err == nil {
-					_, _ = tx.Exec(t.Context(), insertNote, "second")
-					_ = tx.Rollback(t.Context())
+					assert.True(t, firstEnded.Load(), "it began before the first one had ended")
+					_, err = tx.Exec(t.Context(), insertNote, "second")
+					err = errors.Join(err, tx.Commit(t.Context()))
 				}
 				second <- err
 			}()
@@ -1226,12 +1238,52 @@ func TestSQLiteConnRefusesASecondTransaction(t *testing.T) {
 			require.NoError(t, err)
 			_, err = tx.Exec(t.Context(), insertNote, "first")
 			require.NoError(t, err)
+			firstEnded.Store(true)
 			require.NoError(t, tx.Commit(t.Context()))
-			require.ErrorContains(t, <-second, "has one transaction at a time")
-			assert.Equal(t, []string{"first"}, noteIDs(t, pool))
-			require.NoError(t, mustBegin(t, t.Context(), ex).Rollback(t.Context()), "and once it has ended, the next one begins")
+			require.NoError(t, <-second)
+			assert.Equal(t, []string{"first", "second"}, noteIDs(t, pool))
 		})
 	}
+}
+
+// TestSQLiteConnWriteStaysOutOfATransaction proves a write on the executor over a
+// connection doesn't join a transaction another goroutine has open there: it waits
+// for the end, and outlives a rollback. In the transaction's own goroutine it
+// would wait for itself, and fails after five seconds as it does on a pool.
+func TestSQLiteConnWriteStaysOutOfATransaction(t *testing.T) {
+	t.Parallel()
+	dsn := fileDSN(t, walSettings)
+	synctest.Test(t, func(t *testing.T) {
+		db, pool := openNotes(t, dsn, 0)
+		conn, err := db.Conn(t.Context())
+		require.NoError(t, err)
+		defer func() { _ = conn.Close() }()
+		ex := WrapSQL(conn, WithDialect(DialectSQLite))
+		tx := mustBegin(t, t.Context(), ex.(Beginner))
+		_, err = tx.Exec(t.Context(), insertNote, "rolled back")
+		require.NoError(t, err)
+
+		var writes sync.WaitGroup
+		writes.Go(func() {
+			_, err := ex.Exec(t.Context(), insertNote, "exec")
+			assert.NoError(t, err)
+		})
+		synctest.Wait()
+		writes.Go(func() {
+			assert.NoError(t, ex.QueryRow(t.Context(), insertNote+` RETURNING id`, "query").Scan(new(string)))
+		})
+		synctest.Wait()
+		require.NoError(t, tx.Rollback(t.Context()))
+		writes.Wait()
+		assert.Equal(t, []string{"exec", "query"}, noteIDs(t, pool))
+
+		tx = mustBegin(t, t.Context(), ex.(Beginner))
+		start := time.Now()
+		_, err = ex.Exec(t.Context(), insertNote, "itself")
+		requireBusy(t, err)
+		assert.Equal(t, 5*time.Second, time.Since(start))
+		require.NoError(t, tx.Rollback(t.Context()))
+	})
 }
 
 // slowContext is a context that takes a moment to say how it ended, which gives
@@ -1442,6 +1494,351 @@ func TestSQLiteWriterKeepsItsPlace(t *testing.T) {
 	})
 }
 
+// TestSQLiteWritersInLineShareAWait proves the writers in line behind two waits in
+// vain, for the file or for a connection, fail with the second: they have waited as
+// long for the same thing. One that came later is still in line. It is so whichever
+// call the first of the two writers made.
+func TestSQLiteWritersInLineShareAWait(t *testing.T) {
+	t.Parallel()
+	calls := map[string]func(ctx context.Context, ex *sqliteDBPool) error{
+		"Exec": func(ctx context.Context, ex *sqliteDBPool) error {
+			_, err := ex.Exec(ctx, insertNote, "x")
+			return err
+		},
+		"Begin": func(ctx context.Context, ex *sqliteDBPool) error {
+			_, err := ex.Begin(ctx)
+			return err
+		},
+		"QueryRow": func(ctx context.Context, ex *sqliteDBPool) error {
+			return ex.QueryRow(ctx, insertNote+` RETURNING id`, "x").Scan(new(string))
+		},
+	}
+	for name, block := range map[string]func(t *testing.T, db *sql.DB, other Beginner){
+		"the file": func(t *testing.T, _ *sql.DB, other Beginner) {
+			tx := mustBegin(t, t.Context(), other)
+			t.Cleanup(func() { _ = tx.Rollback(context.Background()) })
+		},
+		"a connection": func(t *testing.T, db *sql.DB, _ Beginner) {
+			conn, err := db.Conn(t.Context())
+			require.NoError(t, err)
+			t.Cleanup(func() { _ = conn.Close() })
+		},
+	} {
+		for next, call := range calls {
+			t.Run(name+", "+next, func(t *testing.T) {
+				t.Parallel()
+				dsn := fileDSN(t, walSettings)
+				synctest.Test(t, func(t *testing.T) {
+					db, ex := openNotes(t, dsn, 1)
+					_, other := openNotes(t, dsn, 0)
+					block(t, db, other)
+
+					start := time.Now()
+					var writers sync.WaitGroup
+					failedAt := make([]time.Duration, 6)
+					write := func(i int, call func(ctx context.Context, ex *sqliteDBPool) error) {
+						writers.Go(func() {
+							requireBusy(t, call(t.Context(), ex))
+							failedAt[i] = time.Since(start).Round(time.Second)
+						})
+						synctest.Wait()
+					}
+					write(0, calls["Exec"])
+					write(1, call) // the others are in line behind it when it begins to wait
+					write(2, calls["Exec"])
+					write(3, calls["Begin"])
+					write(4, calls["QueryRow"])
+					time.Sleep(7 * time.Second)
+					write(5, calls["Exec"])
+					writers.Wait()
+					assert.Equal(t, []time.Duration{
+						5 * time.Second, 10 * time.Second, 15 * time.Second, 15 * time.Second, 15 * time.Second, 20 * time.Second,
+					}, failedAt)
+					assert.False(t, isTaken(ex))
+				})
+			})
+		}
+	}
+}
+
+// TestSQLiteOneWaitInVainFailsOneWriter proves a wait in vain fails nobody but the
+// writer that made it, when the file or a connection can be had after it: other
+// processes trade the file, and one of this one's writers had bad luck.
+func TestSQLiteOneWaitInVainFailsOneWriter(t *testing.T) {
+	t.Parallel()
+	for name, block := range map[string]func(t *testing.T, db *sql.DB, other Beginner) (letGo func() error){
+		"the file": func(t *testing.T, _ *sql.DB, other Beginner) func() error {
+			tx := mustBegin(t, t.Context(), other)
+			return func() error { return tx.Commit(context.Background()) }
+		},
+		"a connection": func(t *testing.T, db *sql.DB, _ Beginner) func() error {
+			conn, err := db.Conn(t.Context())
+			require.NoError(t, err)
+			return conn.Close
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			dsn := fileDSN(t, walSettings)
+			synctest.Test(t, func(t *testing.T) {
+				db, ex := openNotes(t, dsn, 1)
+				_, other := openNotes(t, dsn, 0)
+				letGo := block(t, db, other)
+				var writers sync.WaitGroup
+				errs := make([]error, 6)
+				for i := range errs {
+					writers.Go(func() { _, errs[i] = ex.Exec(t.Context(), insertNote, fmt.Sprint(i)) })
+					synctest.Wait()
+				}
+				time.Sleep(12 * time.Second) // the third writer is waiting
+				require.NoError(t, letGo())
+				writers.Wait()
+				requireBusy(t, errs[0])
+				requireBusy(t, errs[1])
+				assert.Equal(t, make([]error, 4), errs[2:])
+				assert.Equal(t, []string{"2", "3", "4", "5"}, noteIDs(t, ex))
+			})
+		})
+	}
+}
+
+// TestSQLiteWritersCountAgainAfterOneHadIt proves a wait that ended with the file, or
+// with a connection, starts the count of the writers in line again, whichever call
+// made it: the next wait in vain is their first.
+func TestSQLiteWritersCountAgainAfterOneHadIt(t *testing.T) {
+	t.Parallel()
+	// Two writers wait in vain, this one gets its turn, a fourth waits in vain, and two
+	// more are behind it.
+	third := map[string]func(ctx context.Context, ex *sqliteDBPool) error{
+		"Exec": func(ctx context.Context, ex *sqliteDBPool) error {
+			_, err := ex.Exec(ctx, insertNote, "2")
+			return err
+		},
+		"a refused Exec": func(ctx context.Context, ex *sqliteDBPool) error {
+			_, err := ex.Exec(ctx, insertNote, "taken")
+			if sqliteCode(err) != 19 {
+				return fmt.Errorf("not the constraint: %w", err)
+			}
+			return nil
+		},
+		"Begin": func(ctx context.Context, ex *sqliteDBPool) error {
+			return inTx(ctx, ex, func(Executor) error { return nil })
+		},
+		"QueryRow": func(ctx context.Context, ex *sqliteDBPool) error {
+			return ex.QueryRow(ctx, insertNote+` RETURNING id`, "2").Scan(new(string))
+		},
+	}
+	run := func(t *testing.T, ex *sqliteDBPool, third func(ctx context.Context, ex *sqliteDBPool) error) {
+		var writers sync.WaitGroup
+		errs := make([]error, 6)
+		for i := range errs {
+			writers.Go(func() {
+				if i == 2 {
+					errs[i] = third(t.Context(), ex)
+					return
+				}
+				_, errs[i] = ex.Exec(t.Context(), fmt.Sprintf(`INSERT INTO notes (id) VALUES ('%d')`, i))
+			})
+			synctest.Wait()
+		}
+		writers.Wait()
+		for _, i := range []int{0, 1, 3} {
+			requireBusy(t, errs[i])
+		}
+		for _, i := range []int{2, 4, 5} {
+			require.NoError(t, errs[i], "writer %d", i)
+		}
+		assert.False(t, isTaken(ex))
+	}
+	for name, call := range third {
+		t.Run("the file, "+name, func(t *testing.T) {
+			t.Parallel()
+			dsn := fileDSN(t, walSettings)
+			synctest.Test(t, func(t *testing.T) {
+				_, other := openNotes(t, dsn, 0)
+				db, faults := openFaults(t, dsn)
+				ex := notesOn(t, db)
+				_, err := ex.Exec(t.Context(), insertNote, "taken")
+				require.NoError(t, err)
+				hold := func(d time.Duration) {
+					tx := mustBegin(t, t.Context(), other)
+					time.AfterFunc(d, func() { _ = tx.Commit(context.Background()) })
+				}
+				hold(12 * time.Second)
+				var once sync.Once
+				faults.before(func(_ int, query string) error {
+					if strings.Contains(query, "('3')") { // the fourth writer's
+						once.Do(func() { hold(6 * time.Second) })
+					}
+					return nil
+				})
+				run(t, ex, call)
+			})
+		})
+	}
+	t.Run("a connection", func(t *testing.T) {
+		t.Parallel()
+		dsn := fileDSN(t, walSettings)
+		synctest.Test(t, func(t *testing.T) {
+			db, ex := openNotes(t, dsn, 1)
+			first, err := db.Conn(t.Context())
+			require.NoError(t, err)
+			time.AfterFunc(12*time.Second, func() { _ = first.Close() })
+			run(t, ex, func(ctx context.Context, ex *sqliteDBPool) error {
+				return inTx(ctx, ex, func(Executor) error {
+					// Alone in line at the pool as the transaction gives its connection back.
+					go func() {
+						second, err := db.Conn(context.Background())
+						if assert.NoError(t, err) {
+							time.Sleep(6 * time.Second)
+							assert.NoError(t, second.Close())
+						}
+					}()
+					synctest.Wait()
+					return nil
+				})
+			})
+		})
+	})
+}
+
+// TestSQLiteRefusalAtOnceIsNoWait proves statements SQLite refuses at once, however
+// many in a row, fail alone: a change of the journal mode beside a reader is one, and
+// the writers behind it can write.
+func TestSQLiteRefusalAtOnceIsNoWait(t *testing.T) {
+	t.Parallel()
+	dsn := fileDSN(t, walSettings)
+	synctest.Test(t, func(t *testing.T) {
+		_, ex := openNotes(t, dsn, 0)
+		_, other := openNotes(t, dsn, 0)
+		_, err := ex.Exec(t.Context(), insertNote, "read")
+		require.NoError(t, err)
+		reading, err := other.Query(t.Context(), `SELECT id FROM notes`)
+		require.NoError(t, err)
+		require.True(t, reading.Next())
+
+		// All of them are in line before the first is refused.
+		tx := mustBegin(t, t.Context(), ex)
+		var writers sync.WaitGroup
+		start := time.Now()
+		for range 3 {
+			writers.Go(func() {
+				_, err := ex.Exec(t.Context(), `PRAGMA journal_mode = DELETE`)
+				requireBusy(t, err)
+				assert.Less(t, time.Since(start), sqliteShortestWait)
+			})
+			synctest.Wait()
+		}
+		for i := range 3 {
+			writers.Go(func() {
+				_, err := ex.Exec(t.Context(), insertNote, fmt.Sprint(i))
+				assert.NoError(t, err)
+			})
+			synctest.Wait()
+		}
+		require.NoError(t, tx.Commit(t.Context()))
+		writers.Wait()
+		require.NoError(t, reading.Close())
+		assert.Equal(t, []string{"read", "0", "1", "2"}, noteIDs(t, ex))
+	})
+}
+
+// TestSQLiteSecondWaitInVainInARow proves what a writer in line counts: the waits it
+// sat through from their start, for each need alone, and since one of them ended with
+// what it was for.
+func TestSQLiteSecondWaitInVainInARow(t *testing.T) {
+	t.Parallel()
+	const conn, file = sqliteNeedsConn, sqliteNeedsFile
+	type wait struct {
+		need sqliteNeed
+		got  bool
+	}
+	for name, tc := range map[string]struct {
+		waits []wait
+		fails bool
+	}{
+		"one":                                    {waits: []wait{{need: file}}},
+		"two":                                    {waits: []wait{{need: file}, {need: file}}, fails: true},
+		"the file was had in between":            {waits: []wait{{need: file}, {file, true}, {need: file}}},
+		"and two more after that":                {waits: []wait{{need: file}, {file, true}, {need: file}, {need: file}}, fails: true},
+		"each writer has a connection first":     {waits: []wait{{conn, true}, {need: file}, {conn, true}, {need: file}}, fails: true},
+		"one for each need":                      {waits: []wait{{need: conn}, {need: file}}},
+		"two for a connection":                   {waits: []wait{{need: conn}, {need: conn}}, fails: true},
+		"a connection was had, and not the file": {waits: []wait{{need: conn}, {conn, true}, {need: file}, {need: conn}}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			synctest.Test(t, func(t *testing.T) {
+				var turn sqliteTurn
+				require.NoError(t, turn.take(t.Context(), time.Minute))
+				early, late := make(chan error, 1), make(chan error, 1)
+				go func() { early <- turn.take(t.Context(), time.Hour) }()
+				synctest.Wait()
+				end := func(w wait) {
+					if w.got {
+						turn.got(w.need)
+						return
+					}
+					turn.waitedInVain(w.need, &sqliteBusyError{})
+				}
+				for i, w := range tc.waits {
+					turn.startWait()
+					if i == len(tc.waits)-1 {
+						// It has sat through none of the waits from its start.
+						go func() { late <- turn.take(t.Context(), time.Hour) }()
+						synctest.Wait()
+					}
+					require.Empty(t, early, "wait %d", i)
+					end(w)
+					synctest.Wait()
+				}
+				require.Empty(t, late)
+				if tc.fails {
+					require.Len(t, early, 1)
+					requireBusy(t, <-early)
+				} else {
+					require.Empty(t, early)
+					turn.give()
+					require.NoError(t, <-early)
+				}
+				turn.give()
+				require.NoError(t, <-late)
+				turn.give()
+				assert.False(t, turn.taken)
+			})
+		})
+	}
+}
+
+// TestSQLiteFailedWriterDoesNotPassTheTurn proves a writer that fails with the one
+// before it as its own context ends leaves the turn with that one, which still has
+// it.
+func TestSQLiteFailedWriterDoesNotPassTheTurn(t *testing.T) {
+	t.Parallel()
+	for range 200 {
+		var turn sqliteTurn
+		require.NoError(t, turn.take(t.Context(), time.Minute))
+		ctx, cancel := context.WithCancel(t.Context())
+		left := make(chan error, 1)
+		go func() { left <- turn.take(ctx, time.Minute) }()
+		require.Eventually(t, func() bool {
+			turn.mu.Lock()
+			defer turn.mu.Unlock()
+			return len(turn.line) == 1
+		}, 5*time.Second, 10*time.Microsecond)
+
+		turn.startWait()
+		turn.waitedInVain(sqliteNeedsFile, sqliteErr(sqliteBusy))
+		turn.startWait()
+		cancel()
+		turn.waitedInVain(sqliteNeedsFile, sqliteErr(sqliteBusy))
+		require.Error(t, <-left)
+		require.True(t, turn.taken, "the turn is still the first one's")
+		turn.give()
+		require.False(t, turn.taken)
+	}
+}
+
 // TestSQLiteTurnIsNotLostOnOneThatLeaves proves a turn that comes to a writer as
 // it gives up goes to the next one, rather than to nobody.
 func TestSQLiteTurnIsNotLostOnOneThatLeaves(t *testing.T) {
@@ -1455,7 +1852,7 @@ func TestSQLiteTurnIsNotLostOnOneThatLeaves(t *testing.T) {
 		require.Eventually(t, func() bool {
 			turn.mu.Lock()
 			defer turn.mu.Unlock()
-			return len(turn.waiting) == 1
+			return len(turn.line) == 1
 		}, 5*time.Second, 10*time.Microsecond)
 
 		// Both at once: it can't leave the line before the turn has come to it.

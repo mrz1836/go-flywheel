@@ -11,10 +11,8 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// TestRenewLeasePostgres is the dialect-parity half. RenewLease has no dialect
-// split — it is one guarded UPDATE both drivers inherit — so this proves the
-// claim it is guarded against is the one Postgres actually wrote, not that the
-// SQL differs.
+// TestRenewLeasePostgres is the dialect-parity half: the same guarded UPDATE, sent
+// as one statement that returns what it stored, against the claim Postgres wrote.
 func TestRenewLeasePostgres(t *testing.T) {
 	db := NewPostgresIsolatedDB(t)
 	d := NewPostgresDriver(db)
