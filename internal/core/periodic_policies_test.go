@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -107,6 +108,45 @@ func overlapSkipSuite(t *testing.T, db Executor) {
 	assert.Equal(t, 1, n, "once the fire ends, the next bucket fires")
 	assert.EqualValues(t, 2, jobCount(t, db, "test.sweep"))
 	assert.Len(t, decodeFires(mustPeriodic(t, db, "sweep").RecentJobs), 2)
+}
+
+// overlapSkipCatchUpSuite proves one pass makes one fire of an OverlapSkip schedule,
+// though it finds several buckets due and the first one's job has finished before the
+// pass comes to the second: the buckets are skipped and logged, and the cursor moves past
+// now. The hook finishes that job before the pass sends another job's insert.
+func overlapSkipCatchUpSuite(t *testing.T, db Executor) {
+	t.Helper()
+	t0 := periodicClock()
+	at := pauseClock(t0)
+	h := &captureHandler{}
+	s := loggingScheduler(t, db, h)
+	require.NoError(t, UpsertPeriodic(at(0), db, PeriodicSpec{
+		Slug: "sweep", Kind: "test.sweep", Every: time.Minute, Active: true, Overlap: OverlapSkip,
+	}))
+	hookStatements(t, db, stmtHook{before: func(ctx context.Context, query string, _ []any) error {
+		if !strings.HasPrefix(normalizeSQL(query), "INSERT INTO jobs ") {
+			return nil
+		}
+		_, err := stmtConn(ctx).Exec(ctx, `UPDATE jobs SET state = $1`, string(StateSucceeded))
+		return err
+	}})
+
+	n, err := s.Tick(at(4 * time.Minute))
+	require.NoError(t, err)
+	assert.Equal(t, 1, n)
+	assert.EqualValues(t, 1, jobCount(t, db, "test.sweep"))
+	row := mustPeriodic(t, db, "sweep")
+	fires := decodeFires(row.RecentJobs)
+	require.Len(t, fires, 1)
+	assertSameInstant(t, t0.Add(time.Minute), fires[0].FiredAt, "the oldest bucket fires")
+	assertSameInstant(t, t0.Add(5*time.Minute), row.NextRunAt, "the cursor moves past now")
+	assertSkipped(t, h, "sweep", "overlap", t0.Add(2*time.Minute), t0.Add(3*time.Minute), t0.Add(4*time.Minute))
+}
+
+// TestPeriodicOverlapSkipCatchesUpOnce runs the catch-up on SQLite.
+func TestPeriodicOverlapSkipCatchesUpOnce(t *testing.T) {
+	t.Parallel()
+	overlapSkipCatchUpSuite(t, newDB(t))
 }
 
 // TestPeriodicOverlapSkip runs OverlapSkip on SQLite.

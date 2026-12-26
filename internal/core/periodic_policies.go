@@ -33,8 +33,8 @@ const (
 	// enqueues carry none either, so they never hold the schedule.
 	//
 	// With CatchUpMissed, a catch-up enqueues only the oldest bucket it would
-	// replay, since the later ones meet that live fire. Pair OverlapSkip with
-	// CatchUpLatest to fire the newest instead.
+	// replay, and skips the later ones, also when that fire has already finished.
+	// Pair OverlapSkip with CatchUpLatest to fire the newest instead.
 	OverlapSkip OverlapPolicy = "skip"
 )
 

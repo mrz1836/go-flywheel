@@ -16,6 +16,17 @@ func TestPeriodicOverlapSkipPostgres(t *testing.T) {
 	}
 }
 
+// TestPeriodicOverlapSkipCatchesUpOncePostgres runs the catch-up on PostgreSQL.
+func TestPeriodicOverlapSkipCatchesUpOncePostgres(t *testing.T) {
+	t.Parallel()
+	for _, schema := range postgresIDSchemas() {
+		t.Run(schema.name, func(t *testing.T) {
+			t.Parallel()
+			overlapSkipCatchUpSuite(t, schema.open(t))
+		})
+	}
+}
+
 // TestPeriodicOverlapAllowIsTodaysBehaviorPostgres runs the default on
 // PostgreSQL.
 func TestPeriodicOverlapAllowIsTodaysBehaviorPostgres(t *testing.T) {
