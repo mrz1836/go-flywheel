@@ -18,11 +18,11 @@ type transition struct {
 	// already holds it: a continuation the move fires inherits its trace context.
 	// The sweep and the controls don't read it, and leave it nil.
 	Metadata []byte
-	// FollowUpCollided is set by a finalize that declared a barrier and enqueued
-	// fewer follow-ups than its worker returned, since other jobs held their unique
-	// keys. When no child was enqueued, none is left whose end would fire the
-	// barrier, so the job's own barrier is checked with its own end.
-	FollowUpCollided bool
+	// NoChildEnqueued is set by a finalize that declared a barrier and enqueued none
+	// of the children, since other jobs held their unique keys. None is left whose
+	// end would fire the barrier, so the job's own barrier is checked with its own
+	// end.
+	NoChildEnqueued bool
 }
 
 // ended reports whether the move finished a job that had not finished.
@@ -63,19 +63,20 @@ func afterTransitions(ctx context.Context, ex Executor, moved []transition) (fir
 
 	// checks pairs each parent to check with the move that asks for it, by index.
 	type check struct {
-		parentID string
-		by       int
+		parentID  string
+		by        int
+		declaring bool
 	}
 	var checks []check
 	for i := range moved {
 		if !moved[i].ended() {
 			continue
 		}
-		if moved[i].FollowUpCollided {
-			checks = append(checks, check{moved[i].JobID, i})
+		if moved[i].NoChildEnqueued {
+			checks = append(checks, check{parentID: moved[i].JobID, by: i, declaring: true})
 		}
 		if moved[i].ParentJobID != nil {
-			checks = append(checks, check{*moved[i].ParentJobID, i})
+			checks = append(checks, check{parentID: *moved[i].ParentJobID, by: i})
 		}
 	}
 	slices.SortStableFunc(checks, func(a, b check) int { return strings.Compare(a.parentID, b.parentID) })
@@ -84,7 +85,7 @@ func afterTransitions(ctx context.Context, ex Executor, moved []transition) (fir
 			continue // The last of the parent's children to have moved spawns its continuation.
 		}
 		by := moved[c.by]
-		ok, err := fireBarrierIfCompleteOn(ctx, ex, c.parentID, by.JobID, by.Metadata)
+		ok, err := fireBarrierIfCompleteOn(ctx, ex, c.parentID, by.JobID, by.Metadata, c.declaring)
 		if err != nil {
 			return nil, err
 		}

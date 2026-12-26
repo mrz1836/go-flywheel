@@ -358,8 +358,8 @@ const parentIDTypeSQL = `WITH RECURSIVE types AS (` +
 // lose it without a word. RetentionStatus counts through it too.
 //
 // A barrier with no unfinished child holds nothing: nothing is left to fire it.
-// The children counted are the ones the barrier's own check counts
-// (barrierSiblingsSQL), so the two agree on when it is done, and a parent whose
+// The children that hold it are the ones the barrier's own check looks for
+// (hasLiveChild), so the two agree on when it is done, and a parent whose
 // barrier fired reads as having none.
 //
 // The barrier is tested first, so a job that declared none costs no lookup, and

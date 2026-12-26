@@ -76,6 +76,22 @@ func barrierCollisionSuite(t *testing.T, open dbOpener) {
 		assertBarrierFired(t, db, parentID)
 	})
 
+	t.Run("only a follow-up that is no child is inserted", func(t *testing.T) {
+		t.Parallel()
+		db := open(t)
+		d := driverForTest(t, db)
+		parentID, err := Enqueue(ctx, NewClient(db), "barrier.parent", []byte(`{}`), InsertOpts{})
+		require.NoError(t, err)
+		parent := claimOne(t, d, ctx)
+		hold(t, db, "a", "")
+		out := finalizeJob(t, d, ctx, parent, Result{
+			FollowUps: []FollowUp{{Kind: "child", UniqueKey: "a", Parent: true}, {Kind: "loose", Queue: "elsewhere"}},
+			Barrier:   &Barrier{Kind: "finalize"},
+		}, nil)
+		assert.Equal(t, 1, out.EnqueuedChildren)
+		assertBarrierFired(t, db, parentID)
+	})
+
 	t.Run("the key is the parent's own pending child", func(t *testing.T) {
 		t.Parallel()
 		db := open(t)

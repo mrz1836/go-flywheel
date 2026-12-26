@@ -45,7 +45,7 @@ type jobRow struct {
 	// own children. They are set on the spawning job's row when its Finalize
 	// processes Result.Barrier, and read by each child's Finalize to decide whether
 	// that child completed the generation. BarrierKind IS NULL is the fast gate that
-	// skips the completion count for the overwhelmingly common non-barrier finalize;
+	// skips the completion check for the overwhelmingly common non-barrier finalize;
 	// BarrierSpec is the fully-resolved continuation (args, queue, executor_class,
 	// priority), so the child that fires the barrier needs no further defaulting.
 	// Both are cleared back to NULL once the barrier fires.

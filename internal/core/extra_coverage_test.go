@@ -151,7 +151,7 @@ func TestInsertFollowUpsRefusesUnmarshalableArgs(t *testing.T) {
 	t.Parallel()
 	db := newDB(t)
 
-	_, err := insertFollowUps(t.Context(), db, DriverOpts{},
+	_, _, err := insertFollowUps(t.Context(), db, DriverOpts{},
 		[]FollowUp{{Kind: "k", Args: make(chan int)}}, "parent", nil) // a channel cannot marshal
 	var refused *refusedResultError
 	require.ErrorAs(t, err, &refused)
@@ -165,7 +165,7 @@ func TestInsertFollowUpsPropagatesError(t *testing.T) {
 	db := newDB(t)
 	closeDB(t, db)
 
-	_, err := insertFollowUps(context.Background(), db, DriverOpts{},
+	_, _, err := insertFollowUps(context.Background(), db, DriverOpts{},
 		[]FollowUp{{Kind: "k", Args: map[string]any{}}}, "parent", nil)
 	require.Error(t, err, "a follow-up insert failure aborts and is returned")
 }

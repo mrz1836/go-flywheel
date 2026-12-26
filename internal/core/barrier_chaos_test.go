@@ -31,8 +31,8 @@ func TestBarrierFiresExactlyOnceUnderConcurrentChaos(t *testing.T) {
 // drained by concurrent workers, spread over dbs, the handles on one database —
 // enqueues the continuation exactly once, keyed on the parent, in each of reps
 // repetitions. What it tests is what orders two children that finalize at once. On
-// PostgreSQL it is the FOR UPDATE in fireBarrierIfCompleteOn, without which each could
-// count the other as pending, and the barrier would never fire. On SQLite it is the
+// PostgreSQL it is the update of the parent's row in fireBarrierIfCompleteOn, without
+// which each could see the other as live, and the barrier would never fire. On SQLite it is the
 // write lock a transaction takes as it begins, without which one of the two fails when
 // it comes to write.
 func barrierChaosSuite(t *testing.T, reps int, dbs ...Executor) {

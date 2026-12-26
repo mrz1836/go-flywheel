@@ -515,6 +515,20 @@ func jobGone(ctx context.Context, ex Executor, id string) (bool, error) {
 // too-wide or childless barrier fails the whole finalize rather than
 // half-declaring itself.
 //
+// On PostgreSQL the live children the job already has are updated before its own
+// row is (updateLiveChildren): one that is ending has then either committed, or
+// waits and finds the barrier. A finalize that enqueues no child updates them once
+// more, after its own row (hasLiveChild), and this first update is needed all the
+// same, for two reasons. The first is the lock order. A child of a retried parent
+// that still has its first run's barrier locks its own row and then the parent's, so
+// a parent that locked its own row first and then waited for that child would
+// deadlock with it. The second is a child in a REPEATABLE READ transaction, which
+// goes by its old snapshot, and so misses the barrier, unless its own row has
+// changed. When this finalize does enqueue a child, nothing else changes it.
+//
+// On SQLite the finalize's transaction has the file, so no child is ending beside
+// it, and nothing is updated.
+//
 // Its times are c's. Finalize and CompleteTx both run it, so the two cannot
 // drift on what a completion writes to the job.
 func advanceAttempt(
@@ -536,6 +550,11 @@ func advanceAttempt(
 		}
 		upd["barrier_kind"] = kind
 		upd["barrier_spec"] = jsonOrNull(specJSON)
+		if c.postgres {
+			if _, err := updateLiveChildren(ctx, ex, raw.ID); err != nil {
+				return false, nil, err
+			}
+		}
 	}
 	advanced, finished, err = advanceFinalized(ctx, ex, upd, raw, c, out)
 	if err != nil {
@@ -558,28 +577,29 @@ func advanceAttempt(
 // finalizer. A superseded finalize moved nothing: a cancel or a sweep discard that
 // took the claim reported the move itself, in the transaction that made it.
 //
-// A finalize that declares a barrier and inserts fewer follow-ups than it
-// returned has its own barrier checked too (transition.FollowUpCollided): with every
-// child's unique key already taken, no child of the generation is left to finish
-// and run the check. A child it did insert is pending, and keeps the barrier
-// waiting as ever.
+// A finalize that declares a barrier and enqueues none of its children has its own
+// barrier checked too (transition.NoChildEnqueued): with every child's unique key
+// already taken, no child of the generation is left to finish and run the check. A
+// child it did enqueue is pending, and keeps the barrier waiting as ever.
 func recordAttempt(
 	ctx context.Context, ex Executor, opts DriverOpts, raw RawJob, runID string, plan finalizePlan,
 	result Result, workErr error, finished dbClock, durationMs int, superseded bool,
 ) (int, error) {
 	enqueued := 0
 	if !superseded {
-		collided := false
+		childless := false
 		if plan.followUps {
+			var children int
 			var err error
-			if enqueued, err = insertFollowUps(ctx, ex, opts, result.FollowUps, raw.ID, raw.Metadata); err != nil {
+			enqueued, children, err = insertFollowUps(ctx, ex, opts, result.FollowUps, raw.ID, raw.Metadata)
+			if err != nil {
 				return 0, err
 			}
-			collided = result.Barrier != nil && enqueued < len(result.FollowUps)
+			childless = result.Barrier != nil && children == 0
 		}
 		if _, err := afterTransitions(ctx, ex, []transition{{
 			JobID: raw.ID, ParentJobID: raw.ParentJobID, From: StateRunning, To: plan.jobState,
-			Metadata: raw.Metadata, FollowUpCollided: collided,
+			Metadata: raw.Metadata, NoChildEnqueued: childless,
 		}}); err != nil {
 			return 0, err
 		}
@@ -796,17 +816,18 @@ func finalizeRunRow(ctx context.Context, ex Executor, runID string, upd map[stri
 // per child holding the row lock across the whole set. The count is the number of
 // rows that actually landed, which each chunk's INSERT … RETURNING id reports: a
 // colliding child is skipped by ON CONFLICT DO NOTHING and does not count.
+// children is how many of them are children of parentID (FollowUp.Parent).
 //
 // parentMetadata is the finishing job's metadata. Its trace context is decoded
 // once, here, and every child inherits it (see FollowUp.Metadata).
 func insertFollowUps(
 	ctx context.Context, ex Executor, opts DriverOpts, followUps []FollowUp, parentID string, parentMetadata []byte,
-) (int, error) {
+) (enqueued, children int, err error) {
 	if len(followUps) == 0 {
-		return 0, nil
+		return 0, 0, nil
 	}
 	if len(followUps) > opts.followUpLimit() {
-		return 0, ErrFollowUpLimit
+		return 0, 0, ErrFollowUpLimit
 	}
 
 	inherited := traceContextOf(parentMetadata)
@@ -814,7 +835,7 @@ func insertFollowUps(
 	rows := make([]jobRow, len(followUps))
 	for i, fu := range followUps {
 		if err := validateRouting("follow-up", fu.Kind, fu.Queue, fu.ExecutorClass); err != nil {
-			return 0, &refusedResultError{cause: err}
+			return 0, 0, &refusedResultError{cause: err}
 		}
 		row, err := buildChildRow(ctx, now, fu, parentID, parentID, InsertSourceFollowUp,
 			kindDefaultsFrom(ctx, fu.Kind), inherited)
@@ -823,29 +844,33 @@ func insertFollowUps(
 			// that cannot be built without the hook is the worker's own mistake.
 			if _, own := buildChildRow(withoutInsertClient(ctx), now, fu, parentID, parentID, InsertSourceFollowUp,
 				kindDefaultsFrom(ctx, fu.Kind), inherited); own != nil {
-				return 0, &refusedResultError{cause: own}
+				return 0, 0, &refusedResultError{cause: own}
 			}
-			return 0, err
+			return 0, 0, err
 		}
 		if now.postgres && storableText(fu.UniqueKey) != fu.UniqueKey {
 			// Replacing bytes could make two keys one and silently drop a child.
-			return 0, &refusedResultError{cause: newValidationError("follow-up unique key",
+			return 0, 0, &refusedResultError{cause: newValidationError("follow-up unique key",
 				"holds a NUL or invalid UTF-8, which PostgreSQL cannot store")}
 		}
 		rows[i] = row
 	}
 
 	chunkSize := opts.followUpChunkSize(dialectOf(ex))
-	enqueued := 0
 	for start := 0; start < len(rows); start += chunkSize {
 		end := min(start+chunkSize, len(rows))
 		landed, err := conflictInsertChunk(ctx, ex, rows[start:end])
 		if err != nil {
-			return enqueued, err
+			return enqueued, children, err
 		}
 		enqueued += len(landed)
+		for i := range rows[start:end] {
+			if _, ok := landed[rows[start+i].ID]; ok && rows[start+i].ParentJobID != nil {
+				children++
+			}
+		}
 	}
-	return enqueued, nil
+	return enqueued, children, nil
 }
 
 // validateRouting rejects a kind, queue or executor class that holds a NUL or

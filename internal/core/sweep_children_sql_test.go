@@ -603,7 +603,7 @@ func sweepChildrenStatementSuite(t *testing.T, open dbOpener) {
 		tx("SELECT", "SELECT", "UPDATE", "SELECT", "UPDATE", "INSERT"),
 	), log.take(), "a sweep with a crash budget: on SQLite, one read of the earlier crashes")
 
-	barrierFire := []string{"SELECT", "SELECT", "SELECT", "INSERT", "UPDATE"}
+	barrierFire := []string{"SELECT", "UPDATE", "SELECT", "INSERT", "UPDATE"}
 	parentID := declareBarrierOn(t, ctx, d, db, "count-sweep", 1)
 	_, err = db.Exec(ctx, `UPDATE jobs SET max_attempts = $1, updated_at = $2 WHERE parent_job_id = $3 AND deleted_at IS NULL`,
 		1, time.Now(), parentID)
@@ -615,8 +615,8 @@ func sweepChildrenStatementSuite(t *testing.T, open dbOpener) {
 	assert.Equal(t, both(
 		seq([]string{"BEGIN", "WITH", "WITH"}, barrierFire, []string{"COMMIT"}),
 		seq([]string{"BEGIN", "SELECT", "UPDATE", "SELECT", "UPDATE", "INSERT"}, barrierFire, []string{"COMMIT"}),
-	), log.take(), "a sweep whose discard fires a barrier: the gate, the locked read, the count, "+
-		"the continuation and the clear")
+	), log.take(), "a sweep whose discard fires a barrier: the gate, the parent's update, the probe "+
+		"for a live child, the continuation and the clear")
 
 	// A finalize's follow-ups and barrier checks.
 	_, err = Enqueue(ctx, NewClient(db), "count.parent", []byte(`{}`), InsertOpts{Queue: "count-declare"})
@@ -625,9 +625,32 @@ func sweepChildrenStatementSuite(t *testing.T, open dbOpener) {
 		{Kind: "child", Queue: "count-barrier", Parent: true},
 		{Kind: "child", Queue: "count-barrier", Parent: true},
 	}
+	// declaring is how a finalize that declares a barrier begins: the stub's start,
+	// the parent's routing, on PostgreSQL the update of the live children it has, the
+	// fence, and the follow-ups.
+	declaring := both(
+		[]string{"SELECT", "SELECT", "WITH", "UPDATE", "INSERT"},
+		[]string{"SELECT", "SELECT", "UPDATE", "INSERT"},
+	)
 	finalize(claimOneFrom(t, d, ctx, "count-declare"), Result{FollowUps: children, Barrier: &Barrier{Kind: "finalize"}})
-	assert.Equal(t, tx(seq([]string{"SELECT", "SELECT", "UPDATE", "INSERT"}, runRow)...), log.take(),
-		"a finalize declaring a barrier: the stub's start, the parent's routing, the fence, the children")
+	assert.Equal(t, tx(seq(declaring, runRow)...), log.take(), "a finalize declaring a barrier")
+
+	_, err = Enqueue(ctx, NewClient(db), "count.holder", []byte(`{}`), InsertOpts{Queue: "elsewhere", UniqueKey: "count-taken"})
+	require.NoError(t, err)
+	taken := FollowUp{Kind: "child", Queue: "count-some", UniqueKey: "count-taken", Parent: true}
+	_, err = Enqueue(ctx, NewClient(db), "count.parent", []byte(`{}`), InsertOpts{Queue: "count-declare"})
+	require.NoError(t, err)
+	finalize(claimOneFrom(t, d, ctx, "count-declare"), Result{
+		FollowUps: []FollowUp{taken, {Kind: "child", Queue: "count-some", Parent: true}}, Barrier: &Barrier{Kind: "finalize"},
+	})
+	assert.Equal(t, tx(seq(declaring, runRow)...), log.take(), "one of the declared children collides: the other is live")
+
+	_, err = Enqueue(ctx, NewClient(db), "count.parent", []byte(`{}`), InsertOpts{Queue: "count-declare"})
+	require.NoError(t, err)
+	finalize(claimOneFrom(t, d, ctx, "count-declare"), Result{FollowUps: []FollowUp{taken}, Barrier: &Barrier{Kind: "finalize"}})
+	assert.Equal(t, tx(seq(declaring, both([]string{"SELECT", "UPDATE", "WITH", "INSERT", "UPDATE"}, barrierFire), runRow)...),
+		log.take(), "every declared child collides: the job's own barrier is checked, with the live children "+
+			"updated again on PostgreSQL, and fires")
 
 	_, err = Enqueue(ctx, NewClient(db), "count.parent", []byte(`{}`), InsertOpts{Queue: "count-follow"})
 	require.NoError(t, err)
@@ -643,8 +666,8 @@ func sweepChildrenStatementSuite(t *testing.T, open dbOpener) {
 		"a child of a parent with no barrier: the gate alone")
 
 	finalize(claimOneFrom(t, d, ctx, "count-barrier"), Result{})
-	assert.Equal(t, tx(seq([]string{"SELECT", "UPDATE", "SELECT", "SELECT", "SELECT"}, runRow)...), log.take(),
-		"the first child of a barrier: the gate, the locked read and the count")
+	assert.Equal(t, tx(seq([]string{"SELECT", "UPDATE", "SELECT", "UPDATE", "SELECT"}, runRow)...), log.take(),
+		"the first child of a barrier: the gate, the parent's update and the probe for a live child")
 
 	finalize(claimOneFrom(t, d, ctx, "count-barrier"), Result{})
 	assert.Equal(t, tx(seq([]string{"SELECT", "UPDATE"}, barrierFire, runRow)...), log.take(),

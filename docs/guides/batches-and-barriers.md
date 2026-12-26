@@ -97,8 +97,7 @@ call ends with the batch that did, so it never cancels the continuation it just 
 children were replayed after the continuation was enqueued does not enqueue it again. A cancelled running child
 counts as terminal at the cancel, so the continuation can start while that child's worker is still running. A
 child whose `UniqueKey` another job already holds is not enqueued and not waited for: if every child collides,
-the continuation is enqueued at once. On PostgreSQL that can miss one case: a child the job already had finishes
-while the finalize that declares the barrier is still uncommitted, and the continuation is not enqueued.
+and the job has no other child still pending, the continuation is enqueued at once.
 
 <!-- snippet:barrier -->
 ```go
@@ -127,7 +126,7 @@ the generation produced through `ChildOutputs`: one entry per finished child, it
 last attempt's recorded output.
 
 A generation with a barrier has at most `DriverOpts.BarrierMaxChildren` children (10,000 by default), because
-each child's finalize counts the ones still pending. A job that returns more is discarded with
+its children take turns on the parent's row as they end. A job that returns more is discarded with
 `ErrBarrierTooWide`: split the work into a tree of smaller generations. A job that returns a barrier and no child
 with `Parent: true` is discarded with `ErrBarrierNoChildren`.
 

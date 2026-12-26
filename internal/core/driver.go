@@ -158,8 +158,8 @@ const (
 	// returning N children from one attempt.
 	defaultFollowUpLimit = 10000
 	// defaultBarrierMaxChildren caps a barrier-bearing generation. It shares
-	// defaultFollowUpLimit's value but is a separate bound: a barrier adds an
-	// O(children) completion count per child finalize on top of the cheap chunked
+	// defaultFollowUpLimit's value but is a separate bound: the children of a
+	// barrier take turns on the parent's row as they end, on top of the cheap chunked
 	// insert FollowUpLimit bounds, so an operator may want to cap it independently.
 	defaultBarrierMaxChildren = 10000
 	// defaultReclaimGrace is how long a lease must be expired before the sweep
@@ -207,9 +207,9 @@ type DriverOpts struct {
 	// BarrierMaxChildren caps the children of a generation that carries a
 	// Result.Barrier. Zero or negative selects defaultBarrierMaxChildren. A wider
 	// barrier fails the finalize with ErrBarrierTooWide. It is a separate, and often
-	// tighter, bound than FollowUpLimit: the barrier's per-child completion count
-	// makes a barrier-bearing generation cost O(children²), where a plain fan-out is
-	// O(children).
+	// tighter, bound than FollowUpLimit: the children of a barrier-bearing
+	// generation take turns on the parent's row as they end, where those of a plain
+	// fan-out never wait for each other.
 	BarrierMaxChildren int
 
 	// MaxCrashes, when positive, also discards a job on its MaxCrashes-th crashed

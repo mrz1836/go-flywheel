@@ -334,10 +334,8 @@ type Result struct {
 // The continuation is enqueued in the transaction that makes the last pending
 // child terminal: its finalize, a cancel, or the sweep's discard. A child whose
 // UniqueKey another job holds is not inserted, so it is not waited for; when that
-// leaves none pending, the declaring finalize enqueues the continuation. On
-// PostgreSQL, when every child collides and a child the job already had finishes
-// while that finalize is still uncommitted, neither may see the other, and the
-// continuation is not enqueued. It is keyed
+// leaves none pending, the declaring finalize enqueues the continuation. A child
+// the job already had is waited for like the ones it returned. It is keyed
 // ("barrier:<parent id>") so a retried, discarded, cancelled, or superseded child
 // can never enqueue it twice. It runs when the last child reaches any terminal
 // state — succeeded, cancelled, or discarded — because a partly-failed generation
@@ -355,9 +353,9 @@ type Result struct {
 // inherits the spawning job's routing.
 //
 // A barrier-bearing generation is bounded by DriverOpts.BarrierMaxChildren
-// (default 10,000): the barrier costs an index-only completion count per child
-// finalize, so a wider fan-out is refused with ErrBarrierTooWide, directing the
-// host to a tree of bounded generations.
+// (default 10,000): its children take turns on the parent's row as they end, so a
+// wider fan-out is refused with ErrBarrierTooWide, directing the host to a tree of
+// bounded generations.
 type Barrier struct {
 	// Kind is the continuation's worker kind. Required.
 	Kind string

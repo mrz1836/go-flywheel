@@ -34,7 +34,7 @@ const (
 	// WorkloadBarrier is fan-out plus a fan-in barrier: each seeded parent fans out
 	// children and declares a continuation that the runtime enqueues once the whole
 	// generation reaches a terminal state. It is what measures the barrier's
-	// per-child completion count and the one-continuation-per-parent tail — the
+	// per-child completion check and the one-continuation-per-parent tail — the
 	// join primitive the fan-out mix's name deliberately did not promise, now that
 	// the runtime has it.
 	WorkloadBarrier Workload = "barrier"

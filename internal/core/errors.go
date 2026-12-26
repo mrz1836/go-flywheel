@@ -91,10 +91,10 @@ var ErrFollowUpLimit = errors.New("flywheel: follow-up count exceeds the configu
 
 // ErrBarrierTooWide is returned by Finalize when a worker declares a Result.Barrier
 // over more children than DriverOpts.BarrierMaxChildren allows. It is separate from
-// ErrFollowUpLimit and checked in addition to it: a barrier costs an index-only
-// completion count per child finalize — O(children) per child, O(n²) over the
-// generation — which an operator may want to cap more tightly than the general
-// fan-out ceiling. Like ErrFollowUpLimit it is fatal rather than truncating, and
+// ErrFollowUpLimit and checked in addition to it: the children of a barrier take
+// turns on the parent's row as they end, which an operator may want to cap more
+// tightly than the general fan-out ceiling. Like ErrFollowUpLimit it is fatal
+// rather than truncating, and
 // it ends the job, or is returned by CompleteTx, in the same way, directing the host
 // to a tree of bounded generations.
 var ErrBarrierTooWide = errors.New("flywheel: barrier-bearing generation exceeds the configured limit")
