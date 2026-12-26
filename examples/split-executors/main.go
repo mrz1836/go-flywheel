@@ -221,7 +221,8 @@ func enqueueWork(ctx context.Context, db flywheel.Executor, logger *slog.Logger)
 // replica of this process may run one; the burst process, which exits when its
 // work is done, leaves SchedulerConfig nil.
 func runWorkerProcess(ctx context.Context, db flywheel.Executor, logger *slog.Logger) error {
-	// One driver, shared by this process's runner and its scheduler.
+	// One driver and one registry, shared by this process's runner and its scheduler.
+	reg := newRegistry()
 	driver, err := flywheel.NewSQLiteDriver(db)
 	if err != nil {
 		return fmt.Errorf("build driver: %w", err)
@@ -231,7 +232,7 @@ func runWorkerProcess(ctx context.Context, db flywheel.Executor, logger *slog.Lo
 		Runners: []flywheel.RunnerConfig{{
 			DB:       db,
 			Driver:   driver,
-			Registry: newRegistry(),
+			Registry: reg,
 			// One runner over both queues: on SQLite each runner's polls take a turn at the
 			// file. On Postgres, run one per queue.
 			Queues:        []string{"default", "periodic"},
@@ -239,8 +240,10 @@ func runWorkerProcess(ctx context.Context, db flywheel.Executor, logger *slog.Lo
 			Concurrency:   4,
 			Logger:        logger,
 		}},
-		Scheduler: &flywheel.SchedulerConfig{DB: db, Client: flywheel.NewClient(db), Driver: driver},
-		Logger:    logger,
+		Scheduler: &flywheel.SchedulerConfig{
+			DB: db, Client: flywheel.NewClientWithOptions(db, flywheel.ClientOpts{Registry: reg}), Driver: driver,
+		},
+		Logger: logger,
 	})
 	if err != nil {
 		return fmt.Errorf("build node: %w", err)

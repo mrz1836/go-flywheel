@@ -1053,8 +1053,8 @@ that transaction, writes its record there and needs no hook.
 
 **`ListKinds(ctx, db)`** — every kind of the published catalog, sorted by kind, as `KindRecord` values:
 the `KindInfo` a process's `PublishKinds` wrote (the description, args schema and example, the queue,
-priority, attempts, and timeout an insert of the kind defaults to, and which optional interfaces its
-worker implements), its last publisher, and when it was first and last published. It is one ordered read
+priority, attempts, and timeout an insert of the kind defaults to, what follows its jobs, and which optional
+interfaces its worker implements), its last publisher, and when it was first and last published. It is one ordered read
 of `job_kinds`, a table as small as your list of kinds. Against a database without the table it fails,
 naming it. A process that holds the registry reads the same catalog, live, from `Registry.Kinds`.
 

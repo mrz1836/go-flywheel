@@ -146,13 +146,13 @@ type Classifier interface {
 }
 
 // Defaults is an optional worker interface that declares a kind's routing once,
-// on its worker. Register calls Defaults once and keeps six of the fields it
-// returns: Queue, Priority, MaxAttempts, Timeout, ExecutorClass, and Tags. It panics
-// for one that returns an OnEnd, which an insert or a FollowUp names. Every other field
+// on its worker, and what follows its jobs. Register calls Defaults once and keeps seven
+// of the fields it returns: Queue, Priority, MaxAttempts, Timeout, ExecutorClass, Tags,
+// and OnEnd. Every other field
 // (UniqueKey, UniqueActiveKey, ScheduleAt, Parent, Exec, RequestID, Metadata) is
 // ignored.
 //
-// An insert that knows the worker's Registry fills each of those fields it leaves
+// An insert that knows the worker's Registry fills each of the first six it leaves
 // zero from them, so a field the call sets always wins. These inserts know it:
 //   - Registry.Enqueue, through any Client;
 //   - every insert through a Client built with ClientOpts.Registry: Insert,
@@ -177,6 +177,17 @@ type Classifier interface {
 // is one the call left unset, a call cannot choose AnyClass for a kind whose
 // Defaults name an ExecutorClass, or no tags for a kind whose Defaults name some.
 // The Defaults tags meet the limits InsertOpts.Tags does, at each insert.
+//
+// OnEnd is not a default but an addition: every job of the kind has it, beside the OnEnd
+// of its insert. An insert that knows the Registry writes it, or else the Runner that
+// first starts the job, or else whoever ends it and knows the Registry: a job control
+// doesn't, so a job that is cancelled before any Runner started it may lack it. A job
+// keeps the list it has, whatever a later release declares.
+//
+// What follows a job has the list of its own kind, but a kind doesn't repeat: an entry
+// whose kind already led to the job is left out, with a warning, so that two kinds which
+// name each other come to an end. Register panics for an OnEnd that no job could store,
+// or that names the worker's own kind.
 type Defaults interface {
 	Defaults() InsertOpts
 }
@@ -305,6 +316,11 @@ type RawJob struct {
 	// follow-ups it inserts. A worker reads the request
 	// id via [ctxutil.RequestIDFrom] rather than parsing it.
 	Metadata []byte
+
+	// hasKindList is whether the job has the list of what follows its end that its kind
+	// declares (Defaults). A claim of a Driver that doesn't tell reads false, and costs
+	// the attempts of such a kind a statement each.
+	hasKindList bool
 }
 
 // Result is what a worker returns on success.
@@ -511,6 +527,9 @@ type InsertOpts struct {
 	// each for a success, a failure or any end. They are enqueued in the transaction that
 	// ends the job, also when its process was killed. A retry of the runtime's own and a
 	// snooze are not ends. See Continuation.
+	//
+	// They are beside what the job's kind declares, the OnEnd of its worker's Defaults,
+	// and replace none of it.
 	//
 	// An entry without a condition or a kind, or one that can't be stored, fails the
 	// insert with a *ValidationError naming "on_end", and nothing is written.

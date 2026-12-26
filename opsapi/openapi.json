@@ -722,7 +722,7 @@
                         "type": "boolean"
                     },
                     "matched": {
-                        "description": "Matched is the number of jobs the spec matched past After, counted before the walk and at most MaxJobs.",
+                        "description": "Matched is the number of jobs the spec matched past After, counted before the walk and at most MaxJobs. A cancel leaves out the jobs it skips as BulkSkipFollowsCancel, here and in what it counts toward MaxJobs: most of them may be what the run itself enqueues.",
                         "format": "int64",
                         "type": "integer"
                     },
@@ -791,6 +791,10 @@
                     },
                     "executor_class": {
                         "type": "string"
+                    },
+                    "from_kind": {
+                        "description": "FromKind is true for an entry of JobDetail.OnEnd that the job's kind declares (Defaults), rather than whoever inserted the job.",
+                        "type": "boolean"
                     },
                     "kind": {
                         "type": "string"
@@ -1237,14 +1241,14 @@
                         "description": "Metadata is the job's metadata object as stored: the request id it was enqueued under, the producer's keys, an insert hook's (see InsertOpts), the trace context a follow-up inherited (see FollowUp.Metadata), and what Ended decodes, under flywheel_ended. It is {} when the stored value is empty or NULL."
                     },
                     "on_children_end": {
-                        "description": "OnEnd is what follows the job's end (InsertOpts.OnEnd), and OnChildrenEnd what follows the end of its children (Result.OnChildrenEnd). They are still here after what they name was enqueued, since a job that is retried can end again.",
+                        "description": "OnEnd is what follows the job's end, by its insert (InsertOpts.OnEnd) and by its kind (Defaults, ContinuationView.FromKind), and OnChildrenEnd what follows the end of its children (Result.OnChildrenEnd). They are still here after what they name was enqueued, since a job that is retried can end again.",
                         "items": {
                             "$ref": "#/components/schemas/ContinuationView"
                         },
                         "type": "array"
                     },
                     "on_end": {
-                        "description": "OnEnd is what follows the job's end (InsertOpts.OnEnd), and OnChildrenEnd what follows the end of its children (Result.OnChildrenEnd). They are still here after what they name was enqueued, since a job that is retried can end again.",
+                        "description": "OnEnd is what follows the job's end, by its insert (InsertOpts.OnEnd) and by its kind (Defaults, ContinuationView.FromKind), and OnChildrenEnd what follows the end of its children (Result.OnChildrenEnd). They are still here after what they name was enqueued, since a job that is retried can end again.",
                         "items": {
                             "$ref": "#/components/schemas/ContinuationView"
                         },
@@ -1776,6 +1780,13 @@
                     "max_attempts": {
                         "description": "its Defaults' max attempts, else 25",
                         "type": "integer"
+                    },
+                    "on_end": {
+                        "description": "OnEnd is what follows the end of every job of the kind, by its Defaults. A field an entry leaves out is decided when a job is inserted or ends (Continuation).",
+                        "items": {
+                            "$ref": "#/components/schemas/ContinuationView"
+                        },
+                        "type": "array"
                     },
                     "priority": {
                         "description": "its Defaults' priority, else 100",

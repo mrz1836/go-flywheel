@@ -27,6 +27,7 @@ gauges on whatever samples queue health:
 ```go
 client := flywheel.NewClientWithOptions(db, flywheel.ClientOpts{
     InsertHook: flywheelotel.NewInsertHook(),
+    Registry:   reg,
 })
 
 observer := observers.NewMetrics(flywheelotel.NewRecorder())

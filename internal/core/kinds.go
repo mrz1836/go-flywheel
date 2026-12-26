@@ -56,6 +56,9 @@ type KindInfo struct {
 	ValidatesArgs    bool            `json:"validates_args"`    // implements ArgsValidator
 	CustomBackoff    bool            `json:"custom_backoff"`    // implements Retryable
 	ClassifiesErrors bool            `json:"classifies_errors"` // implements Classifier
+	// OnEnd is what follows the end of every job of the kind, by its Defaults. A field an
+	// entry leaves out is decided when a job is inserted or ends (Continuation).
+	OnEnd []ContinuationView `json:"on_end,omitempty"`
 }
 
 // Kinds returns a KindInfo for every registered kind, sorted by kind. Each is
@@ -68,6 +71,9 @@ func (reg *Registry) Kinds() []KindInfo {
 		info := e.info
 		info.ArgsSchema = bytes.Clone(info.ArgsSchema)
 		info.ExampleArgs = bytes.Clone(info.ExampleArgs)
+		if e.defaults != nil {
+			info.OnEnd = continuationViews(e.defaults.onEnd)
+		}
 		out = append(out, info)
 	}
 	reg.mu.RUnlock()
@@ -90,8 +96,9 @@ func (reg *Registry) Validate(kind string, args []byte) error {
 }
 
 // Enqueue is a validated Enqueue: it checks kind and args with Validate, fills
-// each field opts leaves zero from the kind's Defaults (see Defaults), and what each of
-// its OnEnd entries leaves empty from that kind's, and then
+// each field opts leaves zero from the kind's Defaults (see Defaults), adds what follows
+// every job of the kind, fills what each entry of either list leaves empty from the
+// Defaults of the kind it names, and then
 // enqueues through c exactly as Enqueue does, so c's own ClientOpts apply and a
 // unique-key collision is an *AlreadyEnqueuedError. A kind the registry does
 // not register, or args Validate refuses, is refused at once and writes no row,

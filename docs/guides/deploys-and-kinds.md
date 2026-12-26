@@ -142,7 +142,8 @@ func (WelcomeMailer) ValidateArgs(args WelcomeMail) error {
 
 **`Registry.Kinds` is the catalog.** It returns one `KindInfo` per registered kind, sorted by kind: what
 the worker declares; the queue, priority, attempts, and timeout an insert of it defaults to (its
-`Defaults`, else the runtime's, with a `Timeouter`'s timeout when `Defaults` names none); and whether it
+`Defaults`, else the runtime's, with a `Timeouter`'s timeout when `Defaults` names none);
+[what follows its jobs](what-runs-next.md#a-kinds-own-list) when they end (`OnEnd`); and whether it
 validates its args, sets its own retry backoff, or classifies its errors.
 
 **A validated enqueue refuses a bad request at once.** `Enqueue` writes any kind it is given: it is the
@@ -196,10 +197,9 @@ and a Node start without it; [the upgrade](../INTEGRATING.md#upgrading-an-existi
 
 ## Worker defaults
 
-A worker can declare where its jobs run and how often they retry, so no producer has to repeat it.
-Implement `Defaults`, and `Register` reads six fields from it, once: `Queue`, `Priority`, `MaxAttempts`,
-`Timeout`, `ExecutorClass`, and `Tags`. An `OnEnd` makes `Register` panic, since what follows a job is named where the
-job is inserted. Every other `InsertOpts` field it returns is ignored.
+A worker can declare where its jobs run, how often they retry, and what follows them, so no producer has to repeat it.
+Implement `Defaults`, and `Register` reads seven fields from it, once: `Queue`, `Priority`, `MaxAttempts`,
+`Timeout`, `ExecutorClass`, `Tags`, and `OnEnd`. Every other `InsertOpts` field it returns is ignored.
 
 ```go
 func (WelcomeMailer) Defaults() flywheel.InsertOpts {
@@ -207,10 +207,14 @@ func (WelcomeMailer) Defaults() flywheel.InsertOpts {
 }
 ```
 
-**They apply wherever an insert knows the registry.** Each field the call leaves zero takes the kind's
+**The others apply wherever an insert knows the registry.** Each field the call leaves zero takes the kind's
 default, then the runtime's (queue `default`, priority 100, 25 attempts, no timeout, any executor class,
 no tags). A field the call sets always wins. Tags count as unset when the call names none, and the kind's
 then stand in whole: they are never merged with the call's.
+
+**`OnEnd` is the exception: it is added, not a default.** A job has what its kind declares beside what its insert names,
+and it gets it even from an insert that doesn't know the registry, once a runner starts it
+([A kind's own list](what-runs-next.md#a-kinds-own-list)).
 
 | Insert | Takes the kind's `Defaults` |
 |---|---|

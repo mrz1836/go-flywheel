@@ -76,7 +76,8 @@ func main() {
 			Concurrency: 4, ClaimAnyClass: true, Logger: logger,
 		}},
 		Scheduler: &flywheel.SchedulerConfig{
-			DB: db, Client: flywheel.NewClient(db), Driver: driver, Logger: logger,
+			DB: db, Client: flywheel.NewClientWithOptions(db, flywheel.ClientOpts{Registry: reg}),
+			Driver: driver, Logger: logger,
 			// Applied when the node starts; re-created within a minute if deleted.
 			Periodics: []flywheel.PeriodicSpec{healthCheck},
 		},

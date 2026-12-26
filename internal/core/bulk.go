@@ -59,6 +59,10 @@ const (
 	// another live job holds its UniqueActiveKey, or an earlier job in the run
 	// took the same free key.
 	BulkSkipActiveKey BulkSkipReason = "active_key"
+	// BulkSkipFollowsCancel is a waiting continuation that a cancel left alone because it
+	// follows a cancel: the undo of a job that was cancelled, or what follows a group with
+	// a cancelled child. A selection that names it, by IDs or by Kinds, cancels it.
+	BulkSkipFollowsCancel BulkSkipReason = "follows_cancel"
 )
 
 // The bounds on how many jobs one BulkJobs call acts on.
@@ -131,7 +135,9 @@ type BulkSpec struct {
 // error.
 type BulkResult struct {
 	// Matched is the number of jobs the spec matched past After, counted before
-	// the walk and at most MaxJobs.
+	// the walk and at most MaxJobs. A cancel leaves out the jobs it skips as
+	// BulkSkipFollowsCancel, here and in what it counts toward MaxJobs: most of them may be
+	// what the run itself enqueues.
 	Matched int64 `json:"matched"`
 	// MatchedCapped reports that more than MaxJobs jobs matched.
 	MatchedCapped bool `json:"matched_capped"`
@@ -247,9 +253,12 @@ const defaultBulkBatchSize = 500
 // none. The context's AuditHook runs once per batch that wrote entries; its
 // error rolls that batch back and is returned with the result so far. A cancel
 // batch enqueues what follows each job it cancelled, and each group whose last pending
-// job it cancelled, as CancelJob does. So that it never cancels what it has just
-// enqueued, a cancel leaves out every continuation created since the run began, in its
-// count and its preview too.
+// job it cancelled, as CancelJob does.
+//
+// It leaves alone every waiting continuation that follows a cancel, its own or somebody
+// else's: the undo of a job that was cancelled should still run, also when it waits on the
+// queue that is being cancelled. Each is counted as BulkSkipFollowsCancel. To cancel them
+// too, name them, by IDs or by the Kinds of the Query.
 func BulkJobs(ctx context.Context, db Executor, spec BulkSpec) (BulkResult, error) {
 	ex := withSQLiteTimes(db)
 	run, err := newBulkRun(ctx, dialectOf(ex), spec)
@@ -305,6 +314,8 @@ type bulkCandidate struct {
 	// while its attempt still runs.
 	Held        bool
 	AttemptRuns bool
+	// FollowsCancel is read for a cancel alone: whether the job follows one.
+	FollowsCancel bool
 }
 
 // bulkReadSelect is what a batch reads of each job, in the order
@@ -329,6 +340,42 @@ func bulkCandidateDest(c *bulkCandidate) []any {
 // bulkFlagsSelect's.
 func bulkFlaggedDest(c *bulkCandidate) []any {
 	return append(bulkCandidateDest(c), &c.Held, &c.AttemptRuns)
+}
+
+// bulkCancelDest is bulkCandidateDest for a row whose columns are followed by
+// followsCancelSQL's.
+func bulkCancelDest(c *bulkCandidate) []any {
+	return append(bulkCandidateDest(c), &c.FollowsCancel)
+}
+
+// followsCancelSQL is the condition, on dialect d, that a jobs row follows a cancel, by
+// what its metadata holds of the end it follows (metadataKeyEnded): the job was cancelled,
+// or a child of the group was. The CASE keeps the metadata of a job that follows nothing
+// unread.
+func followsCancelSQL(d Dialect) string {
+	const format = `CASE WHEN jobs.source_job_id IS NULL THEN false ELSE %s = 'cancelled' OR COALESCE(%s, 0) > 0 END`
+	if d == DialectPostgres {
+		const ended = `jobs.metadata -> '` + metadataKeyEnded + `'`
+		return fmt.Sprintf(format, `COALESCE(`+ended+` ->> 'reason', '')`, `(`+ended+` -> 'children' ->> 'cancelled')::bigint`)
+	}
+	const path = `'$.` + metadataKeyEnded
+	return fmt.Sprintf(format, `COALESCE(json_extract(jobs.metadata, `+path+`.reason'), '')`,
+		`json_extract(jobs.metadata, `+path+`.children.cancelled')`)
+}
+
+// sparesFollowers reports whether the run leaves alone what follows a cancel: a cancel
+// does, unless its selection names the jobs, by their ids or by their kinds.
+func (r *bulkRun) sparesFollowers() bool {
+	return r.spec.Action == BulkCancel && r.ids == nil && len(r.spec.Query.IDs) == 0 && len(r.spec.Query.Kinds) == 0
+}
+
+// bounded returns conds, a selection, without the jobs that count toward no limit, those
+// the run leaves alone because they follow a cancel.
+func (r *bulkRun) bounded(conds []string) []string {
+	if r.sparesFollowers() {
+		conds = append(conds, "NOT "+followsCancelSQL(r.dialect))
+	}
+	return conds
 }
 
 // bulkBatch is one batch the walk read.
@@ -374,18 +421,25 @@ func (r *bulkRun) walk(ctx context.Context, db, ex Executor) (BulkResult, error)
 		}
 		limit := min(r.batchSize, r.maxJobs-r.passed)
 		if limit == 0 {
-			if r.spec.DryRun {
-				r.result.Done = !r.result.MatchedCapped
+			if r.spec.DryRun && r.result.MatchedCapped {
 				break
 			}
-			// The walk passed MaxJobs matches: one more past the cursor means the
-			// selection grew while it walked.
-			more, err := r.probe(ctx, ex)
-			if err != nil {
-				return r.failed(err)
+			if !r.spec.DryRun {
+				// The walk passed MaxJobs matches: one more past the cursor means the
+				// selection grew while it walked.
+				more, err := r.probe(ctx, ex)
+				if err != nil {
+					return r.failed(err)
+				}
+				if more {
+					return r.snapshot(), ErrBulkTooLarge
+				}
 			}
-			if more {
-				return r.snapshot(), ErrBulkTooLarge
+			if err := r.countFollowers(ctx, ex); err != nil {
+				if ctxErr := ctx.Err(); ctxErr != nil {
+					return r.stopped(ctxErr)
+				}
+				return r.failed(err)
 			}
 			r.result.Done = true
 			break
@@ -404,7 +458,11 @@ func (r *bulkRun) walk(ctx context.Context, db, ex Executor) (BulkResult, error)
 				return r.failed(err)
 			}
 		}
-		r.passed += len(b.rows)
+		for _, c := range b.rows {
+			if !c.FollowsCancel {
+				r.passed++
+			}
+		}
 		r.cursor = b.last
 		if hook := bulkHooksFrom(ctx).afterBatch; hook != nil {
 			hook(r.snapshot())
@@ -463,7 +521,7 @@ func (r *bulkRun) countSelection(ctx context.Context, ex Executor) (int64, error
 	limit := r.maxJobs + 1
 	upTo := func(chunk []string) (int64, error) {
 		var a sqlArgs
-		conds := r.selectionConds(&a, chunk)
+		conds := r.bounded(r.selectionConds(&a, chunk))
 		var n int64
 		err := ex.QueryRow(ctx, "SELECT count(*) FROM (SELECT 1 FROM jobs WHERE "+strings.Join(conds, " AND ")+
 			" AND jobs.deleted_at IS NULL "+limitSQL(&a, r.dialect, limit)+") AS s", a.vals...).Scan(&n)
@@ -502,9 +560,9 @@ func (r *bulkRun) readBatch(ctx context.Context, ex Executor, limit int, flags b
 			conds = append(conds, "jobs.id > "+a.bind(r.cursor))
 		}
 	}
-	q := "SELECT " + bulkReadSelect + " FROM jobs WHERE " + strings.Join(conds, " AND ") +
+	cols, dest := r.columns()
+	q := "SELECT " + cols + " FROM jobs WHERE " + strings.Join(conds, " AND ") +
 		" AND jobs.deleted_at IS NULL ORDER BY jobs.id " + limitSQL(&a, r.dialect, limit)
-	dest := bulkCandidateDest
 	if flags {
 		q = "SELECT batch.*, " + bulkFlagsSelect("batch") + " FROM (" + q + ") AS batch ORDER BY batch.id"
 		dest = bulkFlaggedDest
@@ -530,6 +588,35 @@ func (r *bulkRun) readBatch(ctx context.Context, ex Executor, limit int, flags b
 	return b, nil
 }
 
+// countFollowers walks what is left of the selection once the walk has passed MaxJobs
+// jobs and found no other: jobs that follow a cancel, which the run leaves alone. It only
+// counts them, so it locks none. A job that has joined the selection meanwhile is not the
+// run's.
+func (r *bulkRun) countFollowers(ctx context.Context, ex Executor) error {
+	for end := !r.sparesFollowers(); !end; {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		b, err := r.readBatch(ctx, ex, r.batchSize, false)
+		if err != nil {
+			return err
+		}
+		rows := slices.DeleteFunc(b.rows, func(c bulkCandidate) bool { return !c.FollowsCancel })
+		_, skips := r.classify(rows)
+		r.tally(rows, skips)
+		r.cursor, end = b.last, b.end
+	}
+	return nil
+}
+
+// columns is what a batch reads of each job, and where it scans to.
+func (r *bulkRun) columns() (cols string, dest func(*bulkCandidate) []any) {
+	if r.sparesFollowers() {
+		return bulkReadSelect + ", " + followsCancelSQL(r.dialect), bulkCancelDest
+	}
+	return bulkReadSelect, bulkCandidateDest
+}
+
 // probe reports whether the selection holds a match past the cursor. With IDs it never
 // does: the walk reads every id, and there are at most MaxJobs.
 func (r *bulkRun) probe(ctx context.Context, ex Executor) (bool, error) {
@@ -537,7 +624,7 @@ func (r *bulkRun) probe(ctx context.Context, ex Executor) (bool, error) {
 		return false, nil
 	}
 	var a sqlArgs
-	conds := append(r.selectionConds(&a, nil), "jobs.id > "+a.bind(r.cursor))
+	conds := append(r.bounded(r.selectionConds(&a, nil)), "jobs.id > "+a.bind(r.cursor))
 	more, err := queryStrings(ctx, ex, "SELECT jobs.id FROM jobs WHERE "+strings.Join(conds, " AND ")+
 		" AND jobs.deleted_at IS NULL ORDER BY jobs.id "+limitSQL(&a, r.dialect, 1), a.vals...)
 	if err != nil {
@@ -552,19 +639,12 @@ func (r *bulkRun) probe(ctx context.Context, ex Executor) (bool, error) {
 // After and at or below MaxID, each a bound value, or none at all under
 // matchesNoID. Every statement the run
 // issues selects through it, and adds the soft-delete scope itself.
-//
-// A cancel's selection leaves out the continuations created since the run began: a
-// selection that matches one (its queue, say) would otherwise reach it in a later
-// batch, and cancel what the run enqueued.
 func (r *bulkRun) selectionConds(a *sqlArgs, chunk []string) []string {
 	var conds []string
 	if r.ids != nil {
 		conds = append(conds, "jobs.id IN "+a.bindList(chunk))
 	} else {
 		conds = jobFilterConds(a, r.spec.Query, r.dialect)
-	}
-	if r.spec.Action == BulkCancel {
-		conds = append(conds, "(jobs.source_job_id IS NULL OR jobs.created_at < "+a.bind(r.now)+")")
 	}
 	if r.spec.After != "" {
 		conds = append(conds, "jobs.id > "+a.bind(r.spec.After))
@@ -808,7 +888,7 @@ func (r *bulkRun) dueAt(i int) time.Time {
 // BY; SQLite serializes writers), with a forced retry's key and running-attempt
 // flags read under the lock.
 func (r *bulkRun) lockCandidates(ctx context.Context, ex Executor, ids []string) ([]bulkCandidate, error) {
-	cols, dest := bulkReadSelect, bulkCandidateDest
+	cols, dest := r.columns()
 	if r.forced() {
 		cols += ", " + bulkFlagsSelect("jobs")
 		dest = bulkFlaggedDest
@@ -979,13 +1059,17 @@ func (r *bulkRun) take(changed []bulkCandidate) {
 
 // skipReason is why the action leaves c as it is, or "" when it changes it,
 // by c's state: a source state changes, except a cancelled job under a forced
-// retry whose attempt still runs, which counts as running; a running job is
+// retry whose attempt still runs, which counts as running, and a job that follows a
+// cancel under a cancel (sparesFollowers); a running job is
 // never changed; a terminal job is terminal, a live one a delete needs finished
 // is not_terminal, and any other is already in the action's target state.
 func (r *bulkRun) skipReason(c bulkCandidate) BulkSkipReason {
 	if slices.Contains(r.sources, c.State) {
 		if r.forced() && c.State == string(StateCancelled) && c.AttemptRuns {
 			return BulkSkipRunning
+		}
+		if c.FollowsCancel {
+			return BulkSkipFollowsCancel
 		}
 		return ""
 	}
@@ -1126,14 +1210,29 @@ func jobQueryFilters(q JobQuery) bool {
 		len(q.ErrorClasses) > 0 || q.Fingerprint != "" || q.ErrorContains != ""
 }
 
-// sortedUnique returns ids sorted, each once; nil for none.
+// sortedUnique returns ids in the database's order, each once; nil for none. One uuid
+// written in two ways is one id (canonicalID).
 func sortedUnique(ids []string) []string {
 	if len(ids) == 0 {
 		return nil
 	}
 	out := slices.Clone(ids)
-	slices.Sort(out)
-	return slices.Compact(out)
+	slices.SortFunc(out, func(a, b string) int {
+		stored := canonicalID(a)
+		if order := strings.Compare(stored, canonicalID(b)); order != 0 || a == b {
+			return order
+		}
+		// Of one uuid's forms the database's own comes first, and is the one that stays:
+		// where ids are text, no other finds the job.
+		switch stored {
+		case a:
+			return -1
+		case b:
+			return 1
+		}
+		return strings.Compare(a, b)
+	})
+	return slices.CompactFunc(out, func(a, b string) bool { return canonicalID(a) == canonicalID(b) })
 }
 
 // bulkHooks are two points inside a bulk walk a test reaches through the

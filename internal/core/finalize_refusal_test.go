@@ -339,10 +339,10 @@ func keptVerdictSuite(t *testing.T, open dbOpener, output any) {
 	}
 }
 
-// TestOnlyTheOutputsOwnDataErrorIsARefusal proves which database errors count as
-// a refused output: a data exception, SQLSTATE class 22, from the statement that
-// writes the output, and nothing else.
-func TestOnlyTheOutputsOwnDataErrorIsARefusal(t *testing.T) {
+// TestOnlyTheResultsOwnDataErrorIsARefusal proves which database errors count as
+// a refused result: a data exception, SQLSTATE class 22, from the statement that
+// writes the output or the follow-ups, and nothing else.
+func TestOnlyTheResultsOwnDataErrorIsARefusal(t *testing.T) {
 	t.Parallel()
 	const runRow, jobInsert = "UPDATE job_runs SET", "INSERT INTO jobs"
 	for name, tc := range map[string]struct {
@@ -354,7 +354,9 @@ func TestOnlyTheOutputsOwnDataErrorIsARefusal(t *testing.T) {
 		"the output's statement":            {output: "big", state: "22003", statement: runRow, want: StateDiscarded},
 		"another class":                     {output: "big", state: "40001", statement: runRow, want: StateRunning},
 		"the same statement, but no output": {state: "22003", statement: runRow, want: StateRunning},
-		"another statement":                 {output: "big", state: "22003", statement: jobInsert, want: StateRunning},
+		"the follow-ups' statement":         {state: "22003", statement: jobInsert, want: StateDiscarded},
+		"another class from it":             {state: "23514", statement: jobInsert, want: StateRunning},
+		"another statement":                 {output: "big", state: "22003", statement: finalizeSQL, want: StateRunning},
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()

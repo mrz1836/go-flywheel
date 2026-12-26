@@ -2,6 +2,7 @@ package core
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -87,7 +88,7 @@ func TestConflictRetrySpacing(t *testing.T) {
 				assert.Len(t, at, 1, "%s is not sent again", name)
 			}
 			require.ErrorIs(t, retry.stub(t.Context(), time.Now(), failing(1000, lost)), lost)
-			assert.Len(t, at, 1, "nor is the run stub: nothing has run yet")
+			assert.Equal(t, 10*time.Second/heartbeatDivisor, at[len(at)-1], "a run stub's is at a third of it")
 		})
 	}
 }
@@ -414,5 +415,52 @@ func sweepConflictSuite(t *testing.T, open dbOpener) {
 		assert.Zero(t, n)
 		assert.Empty(t, swept)
 		assert.Equal(t, string(StateRunning), jobState(t, db, jobID), "the next sweep finds it as it was")
+	})
+}
+
+// TestRunStubRerunsAfterAConflict sends an attempt's run stub again when it lost to another
+// transaction, as it does for a busy file: nothing has run, and the claim is a good one. It
+// gives up in time for the sweep.
+func TestRunStubRerunsAfterAConflict(t *testing.T) {
+	t.Parallel()
+	stubConflictSuite(t, sqliteOpener)
+}
+
+// stubConflictSuite fails the run stubs of an attempt on a database open builds.
+func stubConflictSuite(t *testing.T, open dbOpener) {
+	t.Helper()
+	setUp := func(t *testing.T) (db *testDB, dispatch func(patience time.Duration) error, calls *atomic.Int32, logs *captureHandler) {
+		t.Helper()
+		db, calls, logs = open(t), &atomic.Int32{}, &captureHandler{}
+		insertFollowed(t, db, "job")
+		r := rwRunner(t, db, workerRegistry(listWorker{kind: "job", work: func(*Job[json.RawMessage]) (Result, error) {
+			calls.Add(1)
+			return Result{}, nil
+		}}), func(c *RunnerConfig) { c.Logger = slog.New(logs) })
+		raw := claimOneFrom(t, driverForTest(t, db), t.Context(), "followed")
+		return db, func(patience time.Duration) error { return r.dispatch(t.Context(), raw, func() {}, patience) }, calls, logs
+	}
+	for _, state := range []string{"40P01", "40001"} {
+		t.Run(state, func(t *testing.T) {
+			t.Parallel()
+			db, dispatch, calls, logs := setUp(t)
+			sent := loseStatements(t, db, "INSERT INTO job_runs", 2, sqlStateError(state))
+			require.NoError(t, dispatch(time.Minute))
+			assert.EqualValues(t, 3, sent.Load())
+			assert.EqualValues(t, 1, calls.Load())
+			assert.EqualValues(t, 1, countRows(t, db, "jobs WHERE state = 'succeeded'"))
+			require.Len(t, logs.recordsFor(conflictRetryMessage), 1)
+			assert.Equal(t, "run stub", logs.recordsFor(conflictRetryMessage)[0].attrs["write"].String())
+		})
+	}
+
+	t.Run("one that keeps losing", func(t *testing.T) {
+		t.Parallel()
+		db, dispatch, calls, _ := setUp(t)
+		loseStatements(t, db, "INSERT INTO job_runs", 1000, sqlStateError("40001"))
+		began := time.Now()
+		require.ErrorIs(t, dispatch(600*time.Millisecond), sqlStateError("40001"))
+		assert.Less(t, time.Since(began), 5*time.Second, "a third of the lease, and not much more")
+		assert.Zero(t, calls.Load(), "a worker without a run is not started")
 	})
 }

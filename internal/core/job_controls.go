@@ -350,6 +350,10 @@ func controlJob(
 // a live job alone, or lockAnyJob or lockDoomedJob, for the controls that act on a
 // deleted one.
 // Nil acts refuses no state.
+//
+// From the lock on, a control goes by the id the job's row holds, never by the caller's:
+// where ids are uuids, a caller may write one in upper case or without dashes, and finds
+// the job all the same.
 func controlLockedJob(
 	ctx context.Context, db Executor, actor Actor, op string, action AuditAction, id string, acts []JobState,
 	lock func(ctx context.Context, ex Executor, id string) (jobRow, error), change jobChange,
@@ -371,7 +375,7 @@ func controlLockedJob(
 			return err
 		}
 		return recordAudit(ctx, ex, actor, now, []auditChange{{
-			target: AuditTargetJob, targetID: id, action: action, details: details,
+			target: AuditTargetJob, targetID: job.ID, action: action, details: details,
 		}})
 	})
 	switch {
@@ -548,12 +552,12 @@ func RetryJobWithOptions(ctx context.Context, db Executor, id string, opts Retry
 			noteRunnable(ctx, ex, changed.Queue)
 		}
 		if err := afterTransitions(ctx, ex, []transition{{
-			JobID: id, ParentJobID: job.ParentJobID, From: from, To: StateAvailable, HasNext: changed.HasNext,
+			JobID: job.ID, ParentJobID: job.ParentJobID, From: from, To: StateAvailable, HasNext: changed.HasNext,
 		}}); err != nil {
 			return err
 		}
 		return recordAudit(ctx, ex, actor, now, []auditChange{{
-			target: AuditTargetJob, targetID: id, action: AuditRetried, details: retryDetails(from, opts),
+			target: AuditTargetJob, targetID: job.ID, action: AuditRetried, details: retryDetails(from, opts),
 		}})
 	})
 	switch {
@@ -763,13 +767,13 @@ func CancelJob(ctx context.Context, db Executor, id string) error {
 			return err
 		}
 		if err := afterTransitions(ctx, ex, []transition{{
-			JobID: id, ParentJobID: job.ParentJobID, From: from, To: StateCancelled, Reason: ReasonCancelled,
+			JobID: job.ID, ParentJobID: job.ParentJobID, From: from, To: StateCancelled, Reason: ReasonCancelled,
 			HasNext: changed.HasNext,
 		}}); err != nil {
 			return err
 		}
 		return recordAudit(ctx, ex, actor, now, []auditChange{{
-			target: AuditTargetJob, targetID: id, action: AuditCancelled,
+			target: AuditTargetJob, targetID: job.ID, action: AuditCancelled,
 			details: map[string]any{"from_state": string(from), "was_running": from == StateRunning},
 		}})
 	})
@@ -1040,11 +1044,16 @@ func scopeBatch(
 	err = inTx(ctx, db, func(ex Executor) error {
 		// The batch is any batchSize of the source-state children, in no order:
 		// the lock below takes them in id order.
-		var a sqlArgs
-		q := "SELECT id FROM jobs WHERE parent_job_id = " + a.bind(parentJobID) + " AND state IN " +
+		// The parent's id is read from the children too: the caller may have written it
+		// another way (controlLockedJob).
+		var (
+			a          sqlArgs
+			id, parent string
+			ids        []string
+		)
+		q := "SELECT id, parent_job_id FROM jobs WHERE parent_job_id = " + a.bind(parentJobID) + " AND state IN " +
 			a.bindList(t.source) + " AND deleted_at IS NULL " + limitSQL(&a, dialectOf(ex), batchSize)
-		ids, e := queryStrings(ctx, ex, q, a.vals...)
-		if e != nil {
+		if e := scanEach(ctx, ex, []any{&id, &parent}, func() { ids = append(ids, id) }, q, a.vals...); e != nil {
 			return e
 		}
 		selected = len(ids)
@@ -1074,7 +1083,7 @@ func scopeBatch(
 			moves := make([]transition, len(moved))
 			for i, m := range moved {
 				moves[i] = transition{
-					JobID: m.ID, ParentJobID: &parentJobID, From: states[m.ID], To: StateCancelled, Reason: ReasonCancelled,
+					JobID: m.ID, ParentJobID: &parent, From: states[m.ID], To: StateCancelled, Reason: ReasonCancelled,
 					HasNext: m.HasNext,
 				}
 			}
@@ -1084,7 +1093,7 @@ func scopeBatch(
 		}
 		changes := make([]auditChange, len(moved))
 		for i, m := range moved {
-			details := map[string]any{"from_state": string(states[m.ID]), "via": "parent", "parent_job_id": parentJobID}
+			details := map[string]any{"from_state": string(states[m.ID]), "via": "parent", "parent_job_id": parent}
 			if t.action == AuditCancelled {
 				details["was_running"] = false
 			}

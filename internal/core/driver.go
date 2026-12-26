@@ -281,7 +281,7 @@ var claimableStates = []string{ //nolint:gochecknoglobals // intentional shared 
 // updated it, and the Postgres claim deliberately does not name lease_token in
 // its RETURNING list — the caller minted the token, so returning it would be
 // dead weight in the one statement on the hot path.
-func rawFromRow(r jobRow, attempt int, leaseToken string) (RawJob, error) {
+func rawFromRow(r claimedRow, attempt int, leaseToken string) (RawJob, error) {
 	var tags []string
 	if len(r.Tags) > 0 {
 		if err := json.Unmarshal(r.Tags, &tags); err != nil {
@@ -302,23 +302,35 @@ func rawFromRow(r jobRow, attempt int, leaseToken string) (RawJob, error) {
 		CreatedAt:   r.CreatedAt,
 		ScheduledAt: r.ScheduledAt,
 		Metadata:    []byte(r.Metadata),
+		hasKindList: r.HasKindList,
 	}, nil
 }
 
-// claimedColumns are the jobs columns a claim reads back, in the order
+// claimedRow is a jobs row as a claim reads it back: the columns rawFromRow reads, and
+// whether the job has its kind's own list (hasKindListSQL).
+type claimedRow struct {
+	jobRow
+
+	HasKindList bool
+}
+
+// claimedColumns are what a claim reads back on dialect d, in the order
 // claimedDest scans them: exactly the ones rawFromRow reads. The PostgreSQL
 // claim names them in its RETURNING list, and the SQLite claim in its SELECT.
-const claimedColumns = `jobs.id, jobs.kind, jobs.queue, jobs.args, jobs.attempt, jobs.max_attempts,
-    jobs.timeout_ms, jobs.parent_job_id, jobs.tags, jobs.created_at, jobs.scheduled_at, jobs.metadata`
+func claimedColumns(d Dialect) string {
+	return `jobs.id, jobs.kind, jobs.queue, jobs.args, jobs.attempt, jobs.max_attempts,
+    jobs.timeout_ms, jobs.parent_job_id, jobs.tags, jobs.created_at, jobs.scheduled_at, jobs.metadata, ` + hasKindListSQL(d)
+}
 
 // claimedDest returns where a row selected as claimedColumns scans to: r's
 // fields, in the list's order. The JSON columns go through jsonText's
 // Scan, which copies the value whether the driver hands it over as bytes or as
 // text; ids scan into strings, so a uuid id reads as its text.
-func claimedDest(r *jobRow) []any {
+func claimedDest(r *claimedRow) []any {
 	return []any{
 		&r.ID, &r.Kind, &r.Queue, &r.Args, &r.Attempt, &r.MaxAttempts,
 		&r.TimeoutMs, &r.ParentJobID, &r.Tags, &r.CreatedAt, &r.ScheduledAt, &r.Metadata,
+		&r.HasKindList,
 	}
 }
 

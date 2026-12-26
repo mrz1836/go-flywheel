@@ -88,7 +88,7 @@ func TestServeRoleRunnerSplitsTooPostgres(t *testing.T) {
 	cfg, err := LoadConfig(path)
 	require.NoError(t, err)
 	cfg.Runtime.Role = roleScheduler
-	assert.Empty(t, serveRunnerConfigs(cfg, db.ex, db.driver, slog.New(slog.DiscardHandler), nil, nil))
+	assert.Empty(t, serveRunnerConfigs(cfg, db.ex, db.driver, slog.New(slog.DiscardHandler), nil, buildRegistry(cfg, nil)))
 }
 
 // TestServeRunnerPerQueueKeyWinsPostgres proves runtime.runner_per_queue: false

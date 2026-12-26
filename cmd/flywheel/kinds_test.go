@@ -30,7 +30,10 @@ func (welcomeKindWorker) Work(context.Context, *flywheel.Job[catalogArgs]) (flyw
 func (welcomeKindWorker) Description() string { return "Send the welcome email" }
 
 func (welcomeKindWorker) Defaults() flywheel.InsertOpts {
-	return flywheel.InsertOpts{Queue: "mail", MaxAttempts: 4, Timeout: 30 * time.Second}
+	return flywheel.InsertOpts{
+		Queue: "mail", MaxAttempts: 4, Timeout: 30 * time.Second,
+		OnEnd: []flywheel.Continuation{{On: flywheel.EndFailure, Kind: "alert"}},
+	}
 }
 
 // dailyKindWorker declares nothing about "report.daily".
@@ -44,7 +47,7 @@ func (dailyKindWorker) Work(context.Context, *flywheel.Job[catalogArgs]) (flywhe
 
 // TestKindsCommandListsThePublishedCatalog proves `flywheel kinds` prints one
 // line per published kind, sorted, with its queue, priority, attempts, timeout
-// (or "-"), and publish time, and that --json prints the published records.
+// and what follows its jobs (or "-"), and publish time, and that --json prints the published records.
 func TestKindsCommandListsThePublishedCatalog(t *testing.T) {
 	t.Parallel()
 	cfg := migratedCLIConfig(t)
@@ -52,7 +55,7 @@ func TestKindsCommandListsThePublishedCatalog(t *testing.T) {
 
 	out, err := runRoot(ctx, "--config", cfg, "kinds")
 	require.NoError(t, err)
-	assert.Equal(t, []string{"KIND", "QUEUE", "PRIORITY", "ATTEMPTS", "TIMEOUT", "PUBLISHED"},
+	assert.Equal(t, []string{"KIND", "QUEUE", "PRIORITY", "ATTEMPTS", "TIMEOUT", "NEXT", "PUBLISHED"},
 		strings.Fields(strings.TrimSpace(out)), "an empty catalog prints its header alone")
 
 	reg := flywheel.NewRegistry()
@@ -70,10 +73,10 @@ func TestKindsCommandListsThePublishedCatalog(t *testing.T) {
 	require.NoError(t, err)
 	lines := strings.Split(strings.TrimSpace(out), "\n")
 	require.Len(t, lines, 3)
-	assert.Equal(t, []string{"KIND", "QUEUE", "PRIORITY", "ATTEMPTS", "TIMEOUT", "PUBLISHED"}, strings.Fields(lines[0]))
+	assert.Equal(t, []string{"KIND", "QUEUE", "PRIORITY", "ATTEMPTS", "TIMEOUT", "NEXT", "PUBLISHED"}, strings.Fields(lines[0]))
 	published := strings.Fields(at.Local().Format("2006-01-02 15:04:05"))
-	assert.Equal(t, append([]string{"mail.welcome", "mail", "100", "4", "30s"}, published...), strings.Fields(lines[1]))
-	assert.Equal(t, append([]string{"report.daily", "default", "100", "25", "-"}, published...), strings.Fields(lines[2]))
+	assert.Equal(t, append([]string{"mail.welcome", "mail", "100", "4", "30s", "alert", "(failure)"}, published...), strings.Fields(lines[1]))
+	assert.Equal(t, append([]string{"report.daily", "default", "100", "25", "-", "-"}, published...), strings.Fields(lines[2]))
 
 	out, err = runRoot(ctx, "--config", cfg, "kinds", "--json")
 	require.NoError(t, err)

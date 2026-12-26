@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/mrz1836/go-foundation/clock"
+	"github.com/mrz1836/go-foundation/ids"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -351,22 +352,6 @@ func refusedContinuationSuite(t *testing.T, open dbOpener) {
 	}
 }
 
-// TestDefaultsThatReturnOnEndPanic proves a list that nothing would read is refused
-// where it is declared.
-func TestDefaultsThatReturnOnEndPanic(t *testing.T) {
-	t.Parallel()
-	assert.PanicsWithValue(t,
-		`jobs: the Defaults of kind "eager" return OnEnd, which only an insert or a FollowUp can name`,
-		func() { Register(NewRegistry(), eagerWorker{}) })
-}
-
-// eagerWorker declares an OnEnd in its Defaults.
-type eagerWorker struct{ stampTestWorker }
-
-func (eagerWorker) Kind() string { return "eager" }
-
-func (eagerWorker) Defaults() InsertOpts { return InsertOpts{OnEnd: []Continuation{after(EndAny)}} }
-
 func TestOnEndTakesItsKindsDefaults(t *testing.T) {
 	t.Parallel()
 	onEndDefaultsSuite(t, sqliteOpener)
@@ -584,67 +569,216 @@ func stillEndedSuite(t *testing.T, open dbOpener) {
 	require.Error(t, err)
 }
 
-func TestBulkCancelLeavesItsOwnContinuations(t *testing.T) {
+func TestTwoEndsAtOneMomentAreTwo(t *testing.T) {
+	t.Parallel()
+	oneMomentSuite(t, sqliteOpener)
+}
+
+// oneMomentSuite ends a job twice while the clock stands still, so that both ends have one
+// finalized_at: only the attempt tells them apart, and only the second one's undo is still
+// wanted.
+func oneMomentSuite(t *testing.T, open dbOpener) {
+	t.Helper()
+	db := open(t)
+	d := driverForTest(t, db)
+	now := time.Now().UTC().Truncate(time.Second)
+	ctx := clock.WithClock(t.Context(), clock.NewFixedClock(now))
+	id, err := Enqueue(ctx, NewClient(db), "charge", nil, InsertOpts{OnEnd: []Continuation{{On: EndFailure, Kind: "undo", Queue: "undo"}}})
+	require.NoError(t, err)
+	for range 2 {
+		raw, runID := claimOne(t, d, ctx), ids.NewID()
+		require.NoError(t, d.InsertRunStub(ctx, runID, raw, now, "", "exec"))
+		_, err := d.Finalize(ctx, raw, runID, Result{}, permanentErr(), now)
+		require.NoError(t, err)
+		if len(followersOf(t, db, id)) == 1 {
+			require.NoError(t, RetryJobWithOptions(ctx, db, id, RetryOpts{Force: true}))
+		}
+	}
+	undos := followersOf(t, db, id)
+	require.Len(t, undos, 2)
+	first, second := mustEnded(t, undos[0]), mustEnded(t, undos[1])
+	require.True(t, first.EndedAt.Equal(second.EndedAt))
+	still, err := first.StillEnded(ctx, db)
+	require.NoError(t, err)
+	assert.False(t, still, "the job has run again since")
+	still, err = second.StillEnded(ctx, db)
+	require.NoError(t, err)
+	assert.True(t, still)
+}
+
+func TestBulkCancelLeavesWhatFollowsACancel(t *testing.T) {
 	t.Parallel()
 	bulkContinuationSuite(t, sqliteOpener)
 }
 
-// bulkContinuationSuite cancels jobs whose continuations match the selection that
-// cancels them, a batch at a time, with the clock standing still: what the run enqueues
-// is created at the moment the run began.
+// bulkContinuationSuite cancels a queue in which the undo of each of its jobs waits too. A
+// cancel takes no undo of a cancel with it, whoever made that one and whenever, unless it
+// is told to by name; and it is told how many it left.
 func bulkContinuationSuite(t *testing.T, open dbOpener) {
 	t.Helper()
-	now := time.Now().UTC().Truncate(time.Second)
-	at := func(d time.Duration) context.Context {
-		return clock.WithClock(context.Background(), clock.NewFixedClock(now.Add(d)))
+	work := func(o BulkSpec) BulkSpec {
+		o.Action = BulkCancel
+		if o.IDs == nil && len(o.Query.Kinds) == 0 {
+			o.Query.Queues = []string{"work"}
+		}
+		return o
 	}
-	seed := func(t *testing.T, db Executor) (older string) {
+	// charge enqueues n jobs on the queue, each with an undo and, for a success, a receipt.
+	charge := func(t *testing.T, ctx context.Context, db Executor, n int) (ids []string) {
 		t.Helper()
-		for i := range 5 {
-			_, err := Enqueue(at(-time.Hour), NewClient(db), "job", nil, InsertOpts{
-				Queue: "work", OnEnd: []Continuation{{On: EndFailure, Kind: "undo", Args: map[string]int{"i": i}}},
+		for range n {
+			id, err := Enqueue(ctx, NewClient(db), "charge", nil, InsertOpts{
+				Queue: "work", OnEnd: []Continuation{on(EndFailure, "undo"), on(EndSuccess, "receipt")},
 			})
 			require.NoError(t, err)
+			ids = append(ids, id)
 		}
-		// A continuation from before the run is a job like any other.
-		id, err := Enqueue(at(-time.Hour), NewClient(db), "job", nil, InsertOpts{Queue: "earlier", OnEnd: []Continuation{
-			{On: EndAny, Kind: "older", Queue: "work"},
-		}})
-		require.NoError(t, err)
-		require.NoError(t, CancelJob(at(-time.Minute), db, id))
-		followers := followersOf(t, db, id)
-		require.Len(t, followers, 1)
-		return followers[0].ID
+		return ids
 	}
+	live := func(t *testing.T, db Executor, kind string) int64 {
+		t.Helper()
+		return countRows(t, db, "jobs WHERE kind = $1 AND state = 'available'", kind)
+	}
+	run := func(t *testing.T, ctx context.Context, db Executor, spec BulkSpec) BulkResult {
+		t.Helper()
+		preview := spec
+		preview.DryRun = true
+		previewed, err := BulkJobs(ctx, db, preview)
+		require.NoError(t, err)
+		res, err := BulkJobs(ctx, db, spec)
+		require.NoError(t, err)
+		assert.Equal(t, previewed.Changed, res.Changed, "the preview says what is cancelled")
+		assert.Equal(t, previewed.Matched, res.Matched)
+		return res
+	}
+
 	for name, spec := range map[string]BulkSpec{
-		"a batch at a time":      {BatchSize: 1},
-		"up to the most allowed": {BatchSize: 2, MaxJobs: 6},
+		"a batch at a time": {BatchSize: 1}, "up to the most allowed": {BatchSize: 2, MaxJobs: 5},
 	} {
-		t.Run(name, func(t *testing.T) {
+		t.Run("what the run enqueues itself, "+name, func(t *testing.T) {
 			t.Parallel()
 			db := open(t)
-			older := seed(t, db)
-			spec.Action, spec.Query = BulkCancel, JobQuery{Queues: []string{"work"}}
-			preview := spec
-			preview.DryRun = true
-			previewed, err := BulkJobs(at(0), db, preview)
-			require.NoError(t, err)
-
-			res, err := BulkJobs(at(0), db, spec)
-			require.NoError(t, err)
-			assert.EqualValues(t, 6, res.Changed)
-			assert.Equal(t, previewed.Changed, res.Changed)
-			assert.Equal(t, map[string]int64{"job": 5, "older": 1}, res.ByKind)
+			frozen := clock.WithClock(context.Background(), clock.NewFixedClock(time.Now().UTC().Truncate(time.Second)))
+			charge(t, frozen, db, 5)
+			res := run(t, frozen, db, work(spec))
+			assert.EqualValues(t, 5, res.Matched)
+			assert.EqualValues(t, 5, res.Changed)
 			assert.True(t, res.Done)
-			assert.Equal(t, string(StateCancelled), jobState(t, db, older))
-			undos := loadJobs(t, db, "kind = 'undo'")
-			require.Len(t, undos, 5)
-			for _, undo := range undos {
-				assert.Equal(t, string(StateAvailable), undo.State, "the run leaves what it enqueued")
-				assert.True(t, now.Equal(undo.CreatedAt))
-			}
+			assert.Equal(t, map[BulkSkipReason]int64{BulkSkipFollowsCancel: 5}, res.Skipped)
+			assert.EqualValues(t, 5, live(t, db, "undo"))
 		})
 	}
+
+	t.Run("what an earlier run enqueued, when it is resumed", func(t *testing.T) {
+		t.Parallel()
+		db := open(t)
+		charge(t, t.Context(), db, 6)
+		ctx, cancel := context.WithCancel(t.Context())
+		first, err := BulkJobs(withBulkHooks(ctx, bulkHooks{afterBatch: func(BulkResult) { cancel() }}), db,
+			work(BulkSpec{BatchSize: 4}))
+		require.ErrorIs(t, err, context.Canceled)
+		require.EqualValues(t, 4, first.Changed)
+		require.EqualValues(t, 4, live(t, db, "undo"))
+
+		res := run(t, t.Context(), db, work(BulkSpec{BatchSize: 4, MaxJobs: 2, After: first.ResumeAfter}))
+		assert.EqualValues(t, 2, res.Changed)
+		assert.GreaterOrEqual(t, res.Skipped[BulkSkipFollowsCancel], int64(4), "and it says so")
+		assert.EqualValues(t, 6, live(t, db, "undo"))
+	})
+
+	t.Run("what somebody else's cancel enqueued", func(t *testing.T) {
+		t.Parallel()
+		db := open(t)
+		ids := charge(t, t.Context(), db, 2)
+		require.NoError(t, CancelJob(t.Context(), db, ids[0]))
+		preview, err := BulkJobs(t.Context(), db, work(BulkSpec{DryRun: true}))
+		require.NoError(t, err)
+		assert.EqualValues(t, 1, preview.Changed)
+		assert.Equal(t, map[BulkSkipReason]int64{BulkSkipFollowsCancel: 1, BulkSkipTerminal: 1}, preview.Skipped)
+		assert.EqualValues(t, 2, preview.Matched, "a job it leaves for this reason counts toward no limit")
+	})
+
+	// The undo of a job that was cancelled before lies between the jobs of the selection,
+	// and takes the place of none.
+	t.Run("without using up the limit", func(t *testing.T) {
+		t.Parallel()
+		db := open(t)
+		require.NoError(t, CancelJob(t.Context(), db, charge(t, t.Context(), db, 1)[0]))
+		charge(t, t.Context(), db, 2)
+		spec := work(BulkSpec{MaxJobs: 2})
+		spec.Query.States = []JobState{StateAvailable}
+		res := run(t, t.Context(), db, spec)
+		assert.EqualValues(t, 2, res.Matched)
+		assert.EqualValues(t, 2, res.Changed)
+		assert.True(t, res.Done)
+	})
+
+	t.Run("in one transaction with the caller's own", func(t *testing.T) {
+		t.Parallel()
+		db := open(t)
+		tx, err := Beginner(db).Begin(t.Context())
+		require.NoError(t, err)
+		defer func() { _ = tx.Rollback(t.Context()) }()
+		id, err := Enqueue(t.Context(), NewClient(tx), "charge", nil, InsertOpts{Queue: "work", OnEnd: []Continuation{on(EndFailure, "undo")}})
+		require.NoError(t, err)
+		require.NoError(t, CancelJob(t.Context(), tx, id))
+		res, err := BulkJobs(t.Context(), tx, work(BulkSpec{}))
+		require.NoError(t, err)
+		assert.Zero(t, res.Changed)
+		assert.Equal(t, map[BulkSkipReason]int64{BulkSkipFollowsCancel: 1, BulkSkipTerminal: 1}, res.Skipped)
+	})
+
+	t.Run("not what follows another end", func(t *testing.T) {
+		t.Parallel()
+		db := open(t)
+		charge(t, t.Context(), db, 1)
+		d := driverForTest(t, db)
+		finalizeJob(t, d, t.Context(), claimOneFrom(t, d, t.Context(), "work"), Result{}, permanentErr())
+		require.EqualValues(t, 1, live(t, db, "undo"))
+		res := run(t, t.Context(), db, work(BulkSpec{}))
+		assert.EqualValues(t, 1, res.Changed, "the undo of a charge that failed is a job like any other")
+		assert.Equal(t, map[BulkSkipReason]int64{BulkSkipTerminal: 1}, res.Skipped)
+		assert.Zero(t, live(t, db, "undo"))
+	})
+
+	t.Run("what follows a group with a cancelled child", func(t *testing.T) {
+		t.Parallel()
+		db := open(t)
+		d := driverForTest(t, db)
+		parentID := declareGroupOn(t, t.Context(), d, db, "work", 2)
+		child := claimOneFrom(t, d, t.Context(), "work")
+		require.NoError(t, CancelJob(t.Context(), db, child.ID))
+		finalizeJob(t, d, t.Context(), claimOneFrom(t, d, t.Context(), "work"), Result{}, nil)
+		assertGroupEnded(t, db, parentID)
+		res := run(t, t.Context(), db, work(BulkSpec{}))
+		assert.Zero(t, res.Changed)
+		assert.Equal(t, map[BulkSkipReason]int64{BulkSkipFollowsCancel: 1, BulkSkipTerminal: 3}, res.Skipped)
+	})
+
+	t.Run("one that is named is cancelled", func(t *testing.T) {
+		t.Parallel()
+		db := open(t)
+		ids := charge(t, t.Context(), db, 2)
+		for _, id := range ids {
+			require.NoError(t, CancelJob(t.Context(), db, id))
+		}
+		undos := loadJobs(t, db, "kind = 'undo' ORDER BY id")
+		require.Len(t, undos, 2)
+		res := run(t, t.Context(), db, work(BulkSpec{IDs: []string{undos[0].ID}}))
+		assert.EqualValues(t, 1, res.Changed, "by its id")
+		res = run(t, t.Context(), db, work(BulkSpec{Query: JobQuery{Kinds: []string{"undo"}, States: []JobState{StateAvailable}}}))
+		assert.EqualValues(t, 1, res.Changed, "by its kind")
+		assert.Zero(t, live(t, db, "undo"))
+	})
+
+	t.Run("the other actions take no notice", func(t *testing.T) {
+		t.Parallel()
+		db := open(t)
+		require.NoError(t, CancelJob(t.Context(), db, charge(t, t.Context(), db, 1)[0]))
+		res, err := BulkJobs(t.Context(), db, BulkSpec{Action: BulkPause, Query: JobQuery{Queues: []string{"work"}}})
+		require.NoError(t, err)
+		assert.EqualValues(t, 1, res.Changed)
+	})
 }
 
 func TestFollowingABatchOfJobs(t *testing.T) {

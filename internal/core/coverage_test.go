@@ -36,13 +36,13 @@ func TestTruncateCapsAtNBytes(t *testing.T) {
 
 func TestRawFromRowMalformedTagsErrors(t *testing.T) {
 	t.Parallel()
-	_, err := rawFromRow(jobRow{Tags: jsonText("not json")}, 1, "tok")
+	_, err := rawFromRow(claimedRow{jobRow: jobRow{Tags: jsonText("not json")}}, 1, "tok")
 	require.Error(t, err, "an undecodable tags blob is surfaced as an error")
 }
 
 func TestRawFromRowDecodesTags(t *testing.T) {
 	t.Parallel()
-	rj, err := rawFromRow(jobRow{ID: "x", Tags: jsonText(`["a","b"]`)}, 3, "tok")
+	rj, err := rawFromRow(claimedRow{jobRow: jobRow{ID: "x", Tags: jsonText(`["a","b"]`)}}, 3, "tok")
 	require.NoError(t, err)
 	assert.Equal(t, []string{"a", "b"}, rj.Tags)
 	assert.Equal(t, 3, rj.Attempt)

@@ -41,7 +41,8 @@ type Client struct {
 // ClientOpts configures a Client. The zero value applies no worker defaults and
 // stamps nothing, so NewClientWithOptions(db, ClientOpts{}) is NewClient(db).
 type ClientOpts struct {
-	// Registry applies each registered kind's Defaults on every insert; nil
+	// Registry applies each registered kind's Defaults on every insert, and gives each job
+	// what its kind declares to follow it; nil
 	// applies none. A kind the registry does not register takes the runtime's
 	// defaults. See Defaults for which fields it fills.
 	Registry *Registry
@@ -467,14 +468,19 @@ func (h keyHolders) holderOf(uniqueKey, activeKey string) (id, key string) {
 // stampFor stamps the row of one insert through c: it resolves the request id
 // (opts.RequestID, else the context's) and calls stampRow with c's hook and what
 // the row will record, the queue's default resolved. It also encodes opts.OnEnd
-// (storeOnEnd), filling what an entry leaves empty from its kind's defaults in the
-// Registry ctx carries, Registry.Enqueue's, and then in c's.
+// (storeOnEnd), beside what kind itself declares, filling what an entry leaves empty from
+// its own kind's defaults: each from the Registry ctx carries, Registry.Enqueue's, and
+// then from c's. Every insert through a Client comes by here, so it is also where a
+// reserved kind is refused.
 func (c *Client) stampFor(ctx context.Context, kind string, opts InsertOpts, origin insertOrigin) (stamp, error) {
 	requestID := opts.RequestID
 	if requestID == "" {
 		requestID = ctxutil.RequestIDFrom(ctx)
 	}
-	onEnd, err := storeOnEnd(opts.OnEnd, kindRegistryFrom(ctx), c.registry)
+	if err := checkKind(kind); err != nil {
+		return stamp{}, err
+	}
+	onEnd, err := storeOnEnd(kind, opts.OnEnd, kindRegistryFrom(ctx), c.registry)
 	if err != nil {
 		return stamp{}, err
 	}

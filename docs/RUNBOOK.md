@@ -211,6 +211,11 @@ enqueued all the same: fix the hook or the `Defaults`, and look at the jobs of t
 the queue or the attempts that were left out. The line is logged once for a finalize, a sweep batch or a control,
 however many continuations it concerns.
 
+**`jobs: a continuation was left out, since its kind is already in the chain that led to it`** (warn, with `kind`, `job_id`
+and `chain`) means that the workers of some kinds name each other in their `Defaults`, in a circle, and every one of the
+kinds in `chain` has ended the same way. The runtime ran each of them once and stopped. `chain` lists them in order: look
+at why the last one, `job_id`, ended as it did, and take the circle out of the `Defaults` if it isn't meant.
+
 <br>
 
 ## The database is down or failing over
@@ -265,7 +270,7 @@ grace off: a lease is reclaimed as soon as a sweep finds it expired.
 | `jobs: lease claim lost; this attempt's result will be discarded` | A renewal reached the database and the job had already been reclaimed or claimed elsewhere. The worker runs on unless `RunnerConfig.CancelOnLostClaim` is set. An attempt whose worker has returned never logs it: a claim lost that late is reported by the finalize, as superseded, or not at all when that finalize is given up, whose error alone is logged. Nor does a job the worker completed in its own transaction (`CompleteTx`). |
 | `jobs: claim lost before the job started; not running it` | The job was purged, cancelled, or reclaimed by the sweep between its claim and its start. No worker ran, and no run is recorded. After a purge or a cancel there is nothing to do. For a job that was reclaimed, something held the runner up for longer than the lease and the grace: on SQLite, look for a file that stays busy. |
 | `jobs: database is busy; trying the write again` | SQLite only. An attempt's `write` (`run stub`, `finalize` or `completion check`) found the file locked for longer than its connection waits. It is tried again, for up to one lease when the work is done, and the worker doesn't run again. Once in a while, a backup or a long write of another program explains it. Often, look for a transaction that stays open: in the program that shares the file, or in a worker that writes through one and is slow to commit. See [`database is locked`](#symptom-database-is-locked). |
-| `jobs: write lost to another transaction; trying it again` | PostgreSQL only. An attempt's `write` (`finalize` or `completion check`) was failed with a deadlock (40P01) or a serialization failure (40001), which its `error` names. It is tried again, for up to one lease, and the worker doesn't run again. Once in a while there is nothing to do. Often, look for a program of your own that locks rows of `jobs` in another order, or for a role whose `default_transaction_isolation` is stricter than `read committed`. |
+| `jobs: write lost to another transaction; trying it again` | PostgreSQL only. An attempt's `write` (`run stub`, `finalize` or `completion check`) was failed with a deadlock (40P01) or a serialization failure (40001), which its `error` names. It is tried again, for up to one lease, and the worker doesn't run again. Once in a while there is nothing to do. Often, look for a program of your own that locks rows of `jobs` in another order, or for a role whose `default_transaction_isolation` is stricter than `read committed`. |
 | `jobs: lease sweep failed`, `jobs: poll failed` | The scheduler or a runner could not reach the database. Both retry on their own. |
 
 **What to check after recovery.**
@@ -636,7 +641,8 @@ preview, err := flywheel.BulkJobs(ctx, db, spec)
   `available`; `ByState`, `ByKind`, and the `Sample` show what they are. Check them before going on.
 - **`Skipped`** names what the retry leaves alone: `running` jobs are still in flight, a cancelled one
   among them while its cancelled attempt still runs; `active_key` jobs share a `UniqueActiveKey` that
-  another live job holds, and run once that job finishes.
+  another live job holds, and run once that job finishes. A bulk cancel also has `follows_cancel`, the undos of
+  what was cancelled, which it [leaves to run](guides/job-controls.md#bulk-controls-by-filter).
 - **`MatchedCapped`** means more jobs matched than `MaxJobs` (10,000 by default). Narrow the filter, a
   tighter window or one kind, rather than raising `MaxJobs` toward its 100,000 ceiling: a smaller
   operation is easier to check and to undo.

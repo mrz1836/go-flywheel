@@ -307,20 +307,12 @@ func cookbookSQLTransaction(ctx context.Context, sqlDB *sql.DB, client *flywheel
 	// end snippet
 }
 
-// ChargeInvoice names the invoice to charge.
-type ChargeInvoice struct {
-	InvoiceID string `json:"invoice_id"`
-}
-
-// Kind names the charging kind.
-func (ChargeInvoice) Kind() string { return "charge_invoice" }
-
 // TestCookbookUndoSnippetRuns cancels the charge: the refund is enqueued, with its args.
 func TestCookbookUndoSnippetRuns(t *testing.T) {
 	t.Parallel()
 	ctx, db := t.Context(), flywheeltest.NewDB(t)
-	require.NoError(t, cookbookUndo(ctx, flywheel.NewClient(db), "i-1"))
-	charge := flywheeltest.RequireEnqueued(t, db, ChargeInvoice{InvoiceID: "i-1"}, flywheel.InsertOpts{})
+	require.NoError(t, cookbookUndo(ctx, flywheel.NewClient(db), 7))
+	charge := flywheeltest.RequireEnqueued(t, db, ChargeArgs{InvoiceID: 7}, flywheel.InsertOpts{})
 	require.NoError(t, flywheel.CancelJob(ctx, db, charge.ID))
 	page, err := flywheel.QueryJobs(ctx, db, flywheel.JobQuery{Kinds: []string{"refund_invoice"}})
 	require.NoError(t, err)
@@ -328,13 +320,13 @@ func TestCookbookUndoSnippetRuns(t *testing.T) {
 	refund, err := flywheel.GetJob(ctx, db, page.Items[0].ID)
 	require.NoError(t, err)
 	require.Equal(t, charge.ID, refund.SourceJobID)
-	require.JSONEq(t, `{"invoice_id":"i-1"}`, string(refund.Args))
+	require.JSONEq(t, `{"invoice_id":7}`, string(refund.Args))
 }
 
 // cookbookUndo enqueues a charge and names its undo.
-func cookbookUndo(ctx context.Context, client *flywheel.Client, id string) error {
+func cookbookUndo(ctx context.Context, client *flywheel.Client, id int64) error {
 	// snippet:undo
-	_, err := flywheel.Insert(ctx, client, ChargeInvoice{InvoiceID: id}, flywheel.InsertOpts{
+	_, err := flywheel.Insert(ctx, client, ChargeArgs{InvoiceID: id}, flywheel.InsertOpts{
 		OnEnd: []flywheel.Continuation{{On: flywheel.EndFailure, Kind: "refund_invoice"}}, // gets the same args
 	})
 	// end snippet

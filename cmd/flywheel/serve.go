@@ -233,14 +233,15 @@ func newServeNode(
 		})
 	}
 
+	registry := buildRegistry(cfg, secrets)
 	var scheduler *flywheel.SchedulerConfig
 	if cfg.Runtime.runsScheduler() {
 		var err error
-		if scheduler, err = serveSchedulerConfig(cfg, db, driver, logger, obs); err != nil {
+		if scheduler, err = serveSchedulerConfig(cfg, db, driver, logger, obs, registry); err != nil {
 			return nil, err
 		}
 	}
-	runners := serveRunnerConfigs(cfg, db, driver, logger, obs, secrets)
+	runners := serveRunnerConfigs(cfg, db, driver, logger, obs, registry)
 	for i := range runners {
 		runners[i].Middleware = middleware
 	}
@@ -258,14 +259,13 @@ func newServeNode(
 // named after their queue. They share one registry, driver, logger and observer.
 func serveRunnerConfigs(
 	cfg *Config, db flywheel.Executor, driver flywheel.Driver, logger *slog.Logger, obs flywheel.Observer,
-	secrets *workers.Secrets,
+	registry *flywheel.Registry,
 ) []flywheel.RunnerConfig {
 	if !cfg.Runtime.runsRunner() {
 		return nil
 	}
 	dialect := dialectOfExecutor(db)
 	split := cfg.Runtime.splitsRunners(dialect)
-	registry := buildRegistry(cfg, secrets)
 	layout := cfg.Runtime.runnerQueues(dialect)
 	runners := make([]flywheel.RunnerConfig, 0, len(layout))
 	for _, queues := range layout {
@@ -295,9 +295,11 @@ func serveRunnerConfigs(
 // sweep through the runner's driver and observer, the configured retention,
 // heartbeat and stats rollup, and the config's schedules as the declared periodics,
 // kept present on the runtime.schedule_reconcile cadence. It logs through the
-// daemon's logger, so its lines honor log.level and log.format.
+// daemon's logger, so its lines honor log.level and log.format. Its fires, and the jobs
+// that follow one its sweep gives up on, take their kinds' defaults from registry.
 func serveSchedulerConfig(
 	cfg *Config, db flywheel.Executor, driver flywheel.Driver, logger *slog.Logger, obs flywheel.Observer,
+	registry *flywheel.Registry,
 ) (*flywheel.SchedulerConfig, error) {
 	specs, err := scheduleSpecs(cfg)
 	if err != nil {
@@ -305,7 +307,7 @@ func serveSchedulerConfig(
 	}
 	return &flywheel.SchedulerConfig{
 		DB:     db,
-		Client: flywheel.NewClient(db),
+		Client: flywheel.NewClientWithOptions(db, flywheel.ClientOpts{Registry: registry}),
 		// The runner's driver, not a second one built here: the scheduler's
 		// lease sweep is a database operation like any other, and it belongs
 		// behind whatever seam the rest of the process observes.

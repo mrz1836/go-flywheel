@@ -393,17 +393,18 @@ one.
 **A conflict costs no attempt.** On PostgreSQL `CompleteTx` can lose to another transaction: with a deadlock (SQLSTATE
 40P01), or, under `REPEATABLE READ`, with a serialization failure (40001). Your transaction then keeps the view it began
 with. When something follows the parent's children, and the parent or another child has changed since, `CompleteTx` can't
-tell whether this job is the last of its group, and fails. Roll back and return the error, wrapped or not. The Runner snoozes the job for a random time
-of up to a second, with the error on its run, so no attempt is spent, and your write is made again. In a wide group that
-can happen several times; it stops as the others finish. What your worker says of the job itself still counts: a returned
-`Cancel`, `Snooze`, `Permanent` or `ErrValidation`, and a panic.
+tell whether this job is the last of its group, and fails. Roll back and return the error, wrapped or not. The Runner
+snoozes the job for a random time of up to a second, with the error on its run, so no attempt is spent, and your write is
+made again. In a wide group that can happen several times; it stops as the others finish. What your worker says of the job
+itself still counts: a returned `Cancel`, `Snooze`, `Permanent` or `ErrValidation`, and a panic.
 
 **Use READ COMMITTED.** It is PostgreSQL's default, and meets none of the 40001s. Under a stricter level some do cost an
 attempt: one on a row of your own, one on the job's row, which a lease renewal changes during a long transaction, and one
-that comes at your own commit, as it can under `SERIALIZABLE`. A stricter level can also mislead what runs next, without
-an error. A parent that names what follows its children judges them by the view its transaction began with, so it can miss
-one that was added, retried or replayed since. In a rare case, when the parent's transaction also holds a foreign-key lock
-on its own job (a row of yours that references `jobs`), nothing follows the group at all.
+that comes at your own commit, as it can under `SERIALIZABLE`. A child's `CompleteTx` also fails when its parent, still
+running, has only renewed its lease since your transaction began, and runs again as above. So a transaction that takes
+longer than the parent's renewal interval can be snoozed for as long as the parent runs. And a parent that names what
+follows its children judges them by the view its own transaction began with, without an error: it can miss one that was
+added, retried or replayed since.
 
 **The finish is your statement's time.** On PostgreSQL the job's and the run's finish are the start of
 `CompleteTx`'s own statement (`statement_timestamp()`), not the start of your transaction, which may have

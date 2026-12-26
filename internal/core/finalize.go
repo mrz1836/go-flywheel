@@ -562,7 +562,13 @@ func advanceAttempt(
 	}
 	adv, err := advanceFinalized(ctx, ex, upd, raw, c, out)
 	if err != nil {
-		return advancedJob{}, fmt.Errorf("jobs: advance job state: %w", err)
+		err = fmt.Errorf("jobs: advance job state: %w", err)
+		if _, declares := upd["on_children_end"]; declares && isDataException(err) {
+			// The list is the one value of the row jsonb can refuse: args with a number
+			// beyond its range, say.
+			return advancedJob{}, &refusedResultError{cause: err}
+		}
+		return advancedJob{}, err
 	}
 	return adv, nil
 }
@@ -607,7 +613,8 @@ func recordAttempt(
 				}
 			}
 		}
-		if err := afterTransitions(ctx, ex, []transition{finalizedMove(raw, runID, plan, adv, workErr)}); err != nil {
+		followed := adv.hasNext || kindRegistryFrom(ctx).follows(raw.Kind)
+		if err := afterTransitions(ctx, ex, []transition{finalizedMove(raw, runID, plan, followed, workErr)}); err != nil {
 			return 0, err
 		}
 	}
@@ -632,10 +639,10 @@ func recordAttempt(
 
 // finalizedMove is the move a finalize made by plan, for the step. How the attempt went
 // is told only for a job that something may follow: the run holds it for any other.
-func finalizedMove(raw RawJob, runID string, plan finalizePlan, adv advancedJob, workErr error) transition {
+func finalizedMove(raw RawJob, runID string, plan finalizePlan, hasNext bool, workErr error) transition {
 	m := transition{
 		JobID: raw.ID, ParentJobID: raw.ParentJobID, From: StateRunning, To: plan.jobState,
-		HasNext: adv.hasNext, RunID: runID, ByAttempt: true,
+		HasNext: hasNext, RunID: runID, ByAttempt: true,
 	}
 	switch plan.jobState {
 	case StateSucceeded:
@@ -645,7 +652,7 @@ func finalizedMove(raw RawJob, runID string, plan finalizePlan, adv advancedJob,
 	case StateDiscarded:
 		m.Reason = ReasonFailed
 	}
-	if adv.hasNext {
+	if hasNext {
 		m.ErrorClass = deref(plan.errorClass)
 		if workErr != nil {
 			m.Error = storableText(workErr.Error())
@@ -725,8 +732,9 @@ const attemptJobStateSQL = `SELECT state FROM jobs WHERE id = $1 LIMIT 1`
 // Its tags are fu's, else d's. Its metadata is fu's, merged over inherited (the
 // finishing job's trace context) and under the context's request id, and stamped by
 // the InsertHook of the Client ctx carries, the Runner's. A refused one fails the
-// finalize; an inherited key never does. What follows its end is fu.OnEnd, each entry
-// filled from its kind's defaults in the Registry ctx carries.
+// finalize; an inherited key never does. What follows its end is fu.OnEnd and what fu's
+// kind declares in the Registry ctx carries, each entry filled from its own kind's
+// defaults there.
 //
 // A NUL or invalid UTF-8 in its args or metadata is replaced (storableJSON): the
 // row is written in the transaction that records finished work, which PostgreSQL
@@ -757,7 +765,7 @@ func buildChildRow(
 		Kind: fu.Kind, Queue: queue, Source: InsertSourceFollowUp, SpawnedBy: parentID, ParentJobID: recordedParent,
 	}, routed.Tags, fu.Metadata, ctxutil.RequestIDFrom(ctx), inherited)
 	if err == nil {
-		st.onEnd, err = storeOnEnd(fu.OnEnd, kindRegistryFrom(ctx))
+		st.onEnd, err = storeOnEnd(fu.Kind, fu.OnEnd, kindRegistryFrom(ctx))
 	}
 	if err != nil {
 		return jobRow{}, fmt.Errorf("jobs: build follow-up %q: %w", fu.Kind, err)
@@ -896,6 +904,12 @@ func insertFollowUps(
 		end := min(start+chunkSize, len(rows))
 		landed, err := conflictInsertChunk(ctx, ex, rows[start:end])
 		if err != nil {
+			if isDataException(err) && insertHookFrom(ctx) == nil {
+				// The worker's args, or those of its OnEnd, hold what jsonb can't. With a
+				// hook in play it may be the hook's metadata, which a later attempt may
+				// return otherwise.
+				err = &refusedResultError{cause: err}
+			}
 			return enqueued, nil, err
 		}
 		enqueued += len(landed)
@@ -911,9 +925,13 @@ func insertFollowUps(
 	return enqueued, collided, nil
 }
 
-// validateRouting rejects a follow-up whose kind, queue or executor class holds a NUL
-// or invalid UTF-8 (unstorableRouting), naming the field.
+// validateRouting rejects a follow-up whose kind the runtime keeps for its own
+// (checkKind), or whose kind, queue or executor class holds a NUL or invalid UTF-8
+// (unstorableRouting), naming the field.
 func validateRouting(kind, queue string, class ExecutorClass) error {
+	if err := checkKind(kind); err != nil {
+		return err
+	}
 	if name := unstorableRouting(kind, queue, class); name != "" {
 		return newValidationError("follow-up "+name, "holds a NUL or invalid UTF-8")
 	}

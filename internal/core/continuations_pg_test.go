@@ -70,7 +70,7 @@ func TestStillEndedPostgres(t *testing.T) {
 	onBothIDTypes(t, stillEndedSuite)
 }
 
-func TestBulkCancelLeavesItsOwnContinuationsPostgres(t *testing.T) {
+func TestBulkCancelLeavesWhatFollowsACancelPostgres(t *testing.T) {
 	t.Parallel()
 	onBothIDTypes(t, bulkContinuationSuite)
 }
@@ -83,4 +83,9 @@ func TestFollowingABatchOfJobsPostgres(t *testing.T) {
 func TestFinalizeStatementCountPostgres(t *testing.T) {
 	t.Parallel()
 	finalizeStatementSuite(t, postgresOpener, []string{"BEGIN", "SELECT", "UPDATE", "WITH", "COMMIT"}, 3)
+}
+
+func TestTwoEndsAtOneMomentAreTwoPostgres(t *testing.T) {
+	t.Parallel()
+	oneMomentSuite(t, postgresOpener)
 }

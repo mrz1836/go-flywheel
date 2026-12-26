@@ -226,9 +226,9 @@ func TestADeclaringParentHoldsItsLiveChildrenPostgres(t *testing.T) {
 }
 
 // TestRepeatableReadChildOfARenewedParentPostgres completes a child in a REPEATABLE
-// READ transaction whose snapshot is older than its running parent's last lease
-// renewal. The renewal says nothing about the group, so the child completes at its
-// first try. A parent of short leases would otherwise fail its children again and again.
+// READ transaction whose snapshot is older than its running parent's last lease renewal.
+// The child can't tell a renewal from a list it does not see, so it runs again, and the
+// attempt costs nothing.
 func TestRepeatableReadChildOfARenewedParentPostgres(t *testing.T) {
 	t.Parallel()
 	for _, schema := range postgresIDSchemas() {
@@ -236,17 +236,111 @@ func TestRepeatableReadChildOfARenewedParentPostgres(t *testing.T) {
 			t.Parallel()
 			r := newDeclareRace(t, schema.open(t))
 			childID, err := Enqueue(t.Context(), NewClient(r.db), raceArgs{}.Kind(), []byte(`{}`),
-				InsertOpts{Queue: "joining", Parent: &r.parent.ID})
+				InsertOpts{Queue: "joining", Parent: &r.parent.ID, MaxAttempts: 1})
 			require.NoError(t, err)
-			child := newRepeatableReadRunner(t, r.db, "joining").hold(t)
+			children := newRepeatableReadRunner(t, r.db, "joining")
+			child := children.hold(t)
 			held, err := driverForTest(t, r.db).RenewLease(t.Context(), r.parent.ID, r.parent.LeaseToken, time.Now().Add(time.Hour))
 			require.NoError(t, err)
 			require.True(t, held)
 			child.finish(t)
 
+			require.Equal(t, string(StateScheduled), jobState(t, r.db, childID), "its only attempt is not spent")
+			require.NoError(t, RetryJob(t.Context(), r.db, childID))
+			_, ran, err := StepRunner(t.Context(), children.runner)
+			require.NoError(t, err)
+			require.True(t, ran)
 			assert.Equal(t, string(StateSucceeded), jobState(t, r.db, childID))
-			assert.Len(t, runsOf(t, r.db, childID), 1, "its transaction was not made again")
 		})
+	}
+}
+
+// TestParentThatHoldsItsOwnJobPostgres completes a parent in a transaction of its worker's
+// that already has a lock on the parent's job when CompleteTx declares a list there. The
+// lock keeps PostgreSQL from marking the job as one whose key-share lockers must wait or
+// fail. A child whose REPEATABLE READ snapshot is older than a renewal of the parent must
+// see all the same that something has changed: the parent has seen it at work, and leaves
+// the end of the group to it.
+func TestParentThatHoldsItsOwnJobPostgres(t *testing.T) {
+	t.Parallel()
+	for name, lock := range map[string]func(ctx context.Context, tx Executor, parentID string) error{
+		"by a foreign key": func(ctx context.Context, tx Executor, parentID string) error {
+			_, err := tx.Exec(ctx, `INSERT INTO invoices (job_id) VALUES ($1)`, parentID)
+			return err
+		},
+		"by a cancel of its children": func(ctx context.Context, tx Executor, parentID string) error {
+			_, err := CancelByParent(ctx, tx, parentID, ScopeOpts{})
+			return err
+		},
+		"by a lock of its own": func(ctx context.Context, tx Executor, parentID string) error {
+			_, err := queryStrings(ctx, tx, `SELECT id FROM jobs WHERE id = $1 FOR UPDATE`, parentID)
+			return err
+		},
+	} {
+		for _, schema := range postgresIDSchemas() {
+			t.Run(schema.name+"/"+name, func(t *testing.T) {
+				t.Parallel()
+				ctx := t.Context()
+				db := schema.open(t)
+				idType := "text"
+				if schema.name != "text ids" {
+					idType = "uuid"
+				}
+				mustExec(t, db, `CREATE TABLE invoices (job_id `+idType+` REFERENCES jobs (id))`)
+
+				working, let := make(chan struct{}), make(chan struct{})
+				reg := NewRegistry()
+				RegisterFunc(reg, func(ctx context.Context, job *Job[parentArgs]) (Result, error) {
+					close(working)
+					<-let
+					tx, err := db.Begin(ctx)
+					if err != nil {
+						return Result{}, err
+					}
+					defer func() { _ = tx.Rollback(ctx) }()
+					if err := lock(ctx, tx, job.ID); err != nil {
+						return Result{}, err
+					}
+					if err := CompleteTx(ctx, tx, job, Result{
+						FollowUps: childFollowUps("child", 1), OnChildrenEnd: []Continuation{{On: EndAny, Kind: "finalize"}},
+					}); err != nil {
+						return Result{}, err
+					}
+					return Result{}, tx.Commit(ctx)
+				})
+				runner := rwRunner(t, db, reg, func(c *RunnerConfig) { c.Queues = []string{"race-parent"} })
+				parentID, err := Enqueue(ctx, NewClient(db), parentArgs{}.Kind(), []byte(`{}`), InsertOpts{Queue: "race-parent"})
+				require.NoError(t, err)
+				parentDone := make(chan error, 1)
+				go func() {
+					_, _, err := StepRunner(context.Background(), runner)
+					parentDone <- err
+				}()
+				<-working
+				for _, queue := range []string{"joining", "waiting"} {
+					_, err = Enqueue(ctx, NewClient(db), raceArgs{}.Kind(), []byte(`{}`), InsertOpts{Queue: queue, Parent: &parentID})
+					require.NoError(t, err)
+				}
+				children := newRepeatableReadRunner(t, db, "joining")
+				stale := children.hold(t)
+				mustExec(t, db, `UPDATE jobs SET leased_until = leased_until, updated_at = now() WHERE id = $1`, parentID)
+				close(let)
+				require.NoError(t, awaitRace(t, parentDone))
+				require.Equal(t, string(StateSucceeded), jobState(t, db, parentID))
+				// Everything else of the group ends, and leaves the end to the child held.
+				d := driverForTest(t, db)
+				for _, queue := range []string{"default", "waiting"} {
+					claimed, err := d.Dequeue(ctx, []string{queue}, AnyClass, true, 1, time.Minute)
+					require.NoError(t, err)
+					for _, raw := range claimed {
+						finalizeJob(t, d, ctx, raw, Result{}, nil)
+					}
+				}
+				require.Zero(t, countJobsOfKind(t, db, "finalize"), "the child held still runs")
+				stale.finish(t)
+				children.assertConflictThenContinuation(t, db, parentID, stale.jobID)
+			})
+		}
 	}
 }
 

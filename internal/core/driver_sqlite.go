@@ -319,7 +319,7 @@ func (d *sqliteDriver) Dequeue(
 // canClaimSQL too.
 func selectClaimable(
 	ctx context.Context, ex Executor, queues []string, class ExecutorClass, claimAny bool, limit int, now time.Time,
-) ([]jobRow, error) {
+) ([]claimedRow, error) {
 	var a sqlArgs
 	where := "state IN " + a.bindList(claimableStates) +
 		" AND scheduled_at <= " + a.bind(now) +
@@ -327,7 +327,7 @@ func selectClaimable(
 	if !claimAny {
 		where += " AND executor_class IN " + a.bindList([]string{string(class), ""})
 	}
-	return queryAll(ctx, ex, claimedDest, "SELECT "+claimedColumns+" FROM jobs WHERE "+where+
+	return queryAll(ctx, ex, claimedDest, "SELECT "+claimedColumns(DialectSQLite)+" FROM jobs WHERE "+where+
 		" AND deleted_at IS NULL ORDER BY priority, scheduled_at LIMIT "+strconv.Itoa(limit), a.vals...)
 }
 

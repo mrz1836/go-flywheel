@@ -284,11 +284,12 @@ func (d *baseDriver) sweepBatch(
 		if err != nil {
 			return fmt.Errorf("jobs: crash stale stubs: %w", err)
 		}
+		reg := kindRegistryFrom(ctx)
 		moves := make([]transition, len(jobs))
 		for i, j := range jobs {
 			moves[i] = transition{
 				JobID: j.ID, ParentJobID: j.ParentJobID, From: StateRunning, To: JobState(j.State),
-				HasNext: j.HasNext, RunID: runs[j.ID],
+				HasNext: j.HasNext || reg.follows(j.Kind), RunID: runs[j.ID],
 			}
 			if moves[i].ended() {
 				moves[i].Reason = ReasonCrashed

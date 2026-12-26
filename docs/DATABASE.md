@@ -384,14 +384,15 @@ begins on it:
 | Step | Statement | PostgreSQL | SQLite |
 |---|---|---|---|
 | Claim | a `WITH … FOR NO KEY UPDATE SKIP LOCKED` CTE and `UPDATE … RETURNING` on PostgreSQL; a `SELECT` then an `UPDATE` of the selected ids in one transaction on SQLite | 1 | 4 (`BEGIN`, `SELECT`, `UPDATE`, `COMMIT`) |
+| The kind's own list, for a kind that declares one, at the first attempt of a job whose insert didn't know it | `UPDATE jobs SET on_end` under the claim's token. The claim says whether the job lacks it | 1 | 1 |
 | Run stub | `INSERT INTO job_runs … SELECT … FROM jobs WHERE id = …` of the attempt's eleven columns, under the claim's token, so a job purged or taken since its claim gets no run and no worker; `FOR SHARE` on PostgreSQL | 1 | 1 |
 | Lease renewal, each heartbeat | `UPDATE jobs SET leased_until, updated_at` under the fence; on SQLite in a transaction, whose `BEGIN` waits for the file before the new expiry is computed | 1 | 3 (`BEGIN`, `UPDATE`, `COMMIT`) |
 | Progress, when it changed | `UPDATE job_runs SET progress, progress_at` by id | 1 | 1 |
 | Finalize | in one transaction: the stub's start, the job's state under the fence, the run row and its finish entry | 5 | 6 |
 | … with follow-ups | in the same transaction: one `INSERT … ON CONFLICT DO NOTHING RETURNING id` per chunk of `DriverOpts.FollowUpChunkSize` | +1 per chunk | +1 per chunk |
-| … that ends a job with an `OnEnd` | in the same transaction: the job's row with its lists, and one `INSERT` of the continuations when an entry matches the end. That a job has a list comes back with the state's `UPDATE`, so a job without one costs nothing more | +1 or +2 | +1 or +2 |
+| … that ends a job with an `OnEnd` | in the same transaction: the job's row with its lists, and one `INSERT` of the continuations when an entry matches the end, in a savepoint when an `InsertHook` had a hand in them, so that it can be made again without the hook. That a job has a list comes back with the state's `UPDATE`, so a job without one costs nothing more. A job that ends without the list its kind declares, whose runner died before it could write it, gets it here: an `UPDATE`, and the row read again | +1 or +2; +2 more for a list it lacked | the same |
 | … that returns an `OnChildrenEnd` | in the same transaction: on PostgreSQL, before the fence, a probe for a live child the job already has, and when there is one, a lock on all of them (`FOR NO KEY UPDATE`), in id order, and then a lock on the job's own row (`FOR UPDATE`); after the follow-ups, the job's row with its lists, and a probe of `jobs_parent_state` for one child still live. When unique keys of other jobs kept children out, also who holds those keys, and an `UPDATE` that counts the ones outside the group. When no child is live, the end of the group as a child's (next row), from the count on | +4 or +5; keys held elsewhere +1 or +2; the end of the group +2 to +4 | +2; the same for the rest |
-| … of a child | in the same transaction: whether its parent has a list; on PostgreSQL, with none on a parent that is still live, or in a transaction stricter than `READ COMMITTED`, the same again with `FOR KEY SHARE`, which waits for a parent that is writing one; with a list, an `UPDATE` of the parent's `updated_at` that locks its row, and a probe of `jobs_parent_state` for one child still live; for the last child, the parent's row with the list, the count of its children by state, the `UPDATE` that counts the group's end, and when an entry matches, the parent's last run, for a child that didn't succeed a look for an attempt that may still run, and the `INSERT` | +1 or +2; +3 with a list; the last child +6, or +8 or +9 when an entry matches | +1; the same for the rest |
+| … of a child | in the same transaction: whether its parent has a list; on PostgreSQL, with none on a parent that is still live, or in a transaction stricter than `READ COMMITTED`, the same again with `FOR KEY SHARE`, or `FOR SHARE` in the latter, which waits for a parent that is writing one; with a list, an `UPDATE` of the parent's `updated_at` that locks its row, and a probe of `jobs_parent_state` for one child still live; for the last child, the parent's row with the list, the count of its children by state, the `UPDATE` that counts the group's end, and when an entry matches, the parent's last run, for a child that didn't succeed a look for an attempt that may still run, and the `INSERT` | +1 or +2; +3 with a list; the last child +6, or +8 or +9 when an entry matches | +1; the same for the rest |
 | `CompleteTx`, on the worker's transaction | in a savepoint: the job's state under the fence, the run row and its finish entry, with the follow-ups and what runs next as a finalize's | 4 (`SAVEPOINT`, `UPDATE`, `WITH`, `RELEASE`) | 5 (`SAVEPOINT`, `UPDATE`, `UPDATE`, `INSERT`, `RELEASE`) |
 | … the runner's confirmation, after the worker's `CompleteTx` | `SELECT outcome, superseded FROM job_runs` by id, in place of the finalize when the worker's commit landed, and on a renewal that finds the claim gone | 1 | 1 |
 | State read after a lost claim, with `CooperativeCancel` | `SELECT state FROM jobs` by id, deleted or not | 1 | 1 |
@@ -429,7 +430,8 @@ worker, whose transaction it is.
 or, where `default_transaction_isolation` is stricter than `read committed`, with a serialization failure (40001). It has
 then rolled back whole, so the runner sends it again as above, for one `LeaseDuration`, with waits a quarter longer or
 shorter at random so that the two don't meet again. When the claim was lost meanwhile, the fence makes the next try a
-superseded one. `CompleteTx` returns these errors too
+superseded one. The run stub, before which nothing has run, is sent again too, until a third of the lease after the
+claim. `CompleteTx` returns these errors too
 ([Completing a job inside your own transaction](CONTRACT.md#completing-a-job-inside-your-own-transaction)).
 
 `CompleteTx` runs the finalize's own code on the transaction a worker hands it, so a worker's write and its
@@ -654,7 +656,7 @@ leaves that transaction usable on PostgreSQL; a batched control opens one per ba
 | `CancelJob` | the locked `SELECT`; the guarded `UPDATE`; what follows the job, and for a child its group, as a finalize runs them ([What a runner runs](#what-a-runner-runs)), with one read more of the job's last run when an entry of its `OnEnd` matches; the `INSERT` | 3, or 4 and up |
 | `PauseByParent`, `ResumeByParent`, `CancelByParent` | before the first batch and outside any transaction, the running and the terminal children counted; then each batch: up to `BatchSize` source-state children's ids, `LIMIT` bound on PostgreSQL; their states, `ORDER BY id` (`FOR NO KEY UPDATE` on PostgreSQL); the `UPDATE` guarded on the source states, `RETURNING id`; for a cancel, what follows the jobs and their group; one `INSERT` of an entry per changed child. A batch that deadlocks or fails to serialize runs again, at most three times | 2, then 4 a batch, 5 a cancel's |
 | `ReplayByParent`, `Replay` | before the first batch, the running and the untargeted terminal jobs counted; with cancelled jobs targeted, those whose attempt still runs; with `Stagger`, the jobs it can change; then each batch: a read of the next batch past the cursor, cut to the batch in a derived table and read back with whether another live job holds each one's key; the replayable rows locked in id order; the `UPDATE` guarded on the states and the key, `RETURNING id`; for finished jobs that something follows, what a retry runs for them; the entries. A batch that loses a key race, deadlocks or fails to serialize runs again, at most three times | 2 to 4, then 4 a batch |
-| `BulkJobs` | the selection counted up to `MaxJobs + 1`; each batch read in id order past the cursor (a forced dry run's with its two flags over a derived table); in each apply batch's transaction, the batch re-read through the selection in id order, `FOR NO KEY UPDATE` on PostgreSQL; the `UPDATE` guarded through the selection again, `RETURNING id`; for a cancel, what follows the jobs and their groups, and for a retry, what a single one runs; the entries; past `MaxJobs`, a probe for one more match; a dry run's sample. A dry run opens no transaction and takes no lock: it sends only `SELECT`s | 1, then 1 a batch read and 3 an apply batch |
+| `BulkJobs` | the selection counted up to `MaxJobs + 1`; each batch read in id order past the cursor (a forced dry run's with its two flags over a derived table); in each apply batch's transaction, the batch re-read through the selection in id order, `FOR NO KEY UPDATE` on PostgreSQL; the `UPDATE` guarded through the selection again, `RETURNING id`; for a cancel, what follows the jobs and their groups, and for a retry, what a single one runs; the entries; for a cancel, each read also says whether a job follows a cancel, and is left alone, and the reads go on to count those that are left past `MaxJobs`; past `MaxJobs`, a probe for one more match; a dry run's sample. A dry run opens no transaction and takes no lock: it sends only `SELECT`s | 1, then 1 a batch read and 3 an apply batch |
 | `PauseQueue` | the queue's row `INSERT … ON CONFLICT (queue) DO NOTHING`; the pause's `UPDATE`, guarded on `paused_at IS NULL`; the `INSERT` | 3, or 2 |
 | `ResumeQueue` | the `UPDATE`, guarded on `paused_at IS NOT NULL`; the `INSERT` | 2, or 1 |
 | `SetQueueConcurrency` | with a cap, the row's `INSERT … ON CONFLICT (queue) DO NOTHING`; the cap's `SELECT … LIMIT 1` (`FOR UPDATE` on PostgreSQL); the `UPDATE`; the `INSERT` | 4, or 3 to clear |
@@ -668,9 +670,14 @@ other, or pass the job over. Four locks differ:
 
 - **A child that ends takes `FOR KEY SHARE` on a parent that has not finished.** The parent might be writing what is to
   follow its children. This lock keeps none of the changes above waiting, nor another child, so a parent whose children
-  end all the time still renews its lease and can be cancelled, swept or claimed.
+  end all the time still renews its lease and can be cancelled, swept or claimed. A `CompleteTx` in a transaction stricter
+  than `READ COMMITTED` takes `FOR SHARE` there instead, which fails when the parent has changed at all since the
+  transaction began, and holds the parent's renewals up until your commit.
 - **A finalize that writes what follows the job's children takes `FOR UPDATE` on the job first.** It is the one change
-  that waits for the children that are just ending, and that they wait for.
+  that waits for the children that are just ending, and that they wait for. **It also conflicts with a foreign key of
+  yours:** an insert of a row that references `jobs` takes `FOR KEY SHARE` on that job. The finalize waits for your
+  transaction, and the two can deadlock when the transaction inserts such a row for a child's parent and then completes
+  the child. PostgreSQL rolls one of them back, and it runs again; nothing is lost.
 - **An attempt's run stub takes `FOR SHARE` on its job.** It waits for a sweep or a cancel that is taking the claim, and
   then finds it gone, so the worker doesn't start.
 - **`PurgeJob` and retention take `FOR UPDATE` on what they are about to delete,** and wait for the same children, or pass
@@ -1160,8 +1167,8 @@ internal/core/migrations/
 `job_periodics`, a schedule's overlap and catch-up policies (`overlap_policy`, `catch_up_policy`,
 `max_catch_up`), each `NOT NULL` with a default that keeps an existing schedule firing as it did.
 `0004_continuations.sql` adds `on_end`, `on_children_end` and `source_job_id` to `jobs`: what follows a job, what follows
-its children, and the job this one follows ([What runs next](guides/what-runs-next.md)). It converts what `barrier_kind`
-and `barrier_spec` held, and drops both. What the files
+its children, and the job this one follows ([What runs next](guides/what-runs-next.md)), and an `on_end` to `job_kinds`,
+what a kind declares. It converts what `barrier_kind` and `barrier_spec` of `jobs` held, and drops both. What the files
 build is held to the expected catalogs generated from them (below).
 
 **The rules for a schema file:**

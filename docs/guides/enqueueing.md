@@ -34,7 +34,7 @@ take an `InsertOpts`:
 | `ScheduleAt` | when the job becomes claimable | at once |
 | `UniqueKey`, `UniqueActiveKey` | deduplication ([cookbook](../COOKBOOK.md)) | none |
 | `Parent` | the job this one is a child of ([batches](what-runs-next.md#batch-progress-and-controls)) | none |
-| `OnEnd` | the jobs to enqueue when this one succeeds, fails, or either ([what runs next](what-runs-next.md)) | none |
+| `OnEnd` | the jobs to enqueue when this one succeeds, fails, or either, beside those its kind declares ([what runs next](what-runs-next.md)) | the kind's alone |
 | `ExecutorClass` | which pool may claim it ([executors](executors-and-middleware.md#running-one-registry-across-two-executors)) | any pool |
 | `Exec` | your transaction or pool to write through ([database layers](../DATABASE.md#enqueueing-in-your-transaction)) | the Client's database |
 | `RequestID` | the request id stored on the job | the context's |

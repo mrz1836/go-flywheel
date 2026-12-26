@@ -24,7 +24,7 @@ const (
 // process stays open. Given up, a finished job would run again for a wait of a few
 // seconds. The worker is never called again: its result is in hand.
 //
-// For the same reason a write that settles finished work is sent again when
+// For the same reason a write is sent again when
 // PostgreSQL failed its transaction for the sake of another one (isTxConflict). A
 // child's finalize that holds its own row and waits for its parent's can deadlock
 // with a control that holds the parent and wants the child, and where transactions
@@ -49,11 +49,13 @@ type busyRetry struct {
 }
 
 // stub sends the run stub until a third of the lease after claimed, or until ctx
-// ends. No heartbeat renews the lease yet, so a stub that lands late leaves its worker
+// ends, for a busy file and for a conflict alike: where transactions are stricter than READ
+// COMMITTED by default, the stub fails when the job's row changed as it began. No heartbeat
+// renews the lease yet, so a stub that lands late leaves its worker
 // little of it, and one that lands after the sweep took the job is refused by its
 // fence. Nothing has run, so nothing is lost by giving up: the sweep hands the job on.
 func (b busyRetry) stub(ctx context.Context, claimed time.Time, write func() error) error {
-	return b.retry(ctx, "run stub", claimed.Add(b.patience/heartbeatDivisor), write, false)
+	return b.retry(ctx, "run stub", claimed.Add(b.patience/heartbeatDivisor), write)
 }
 
 // result sends a write that settles finished work, for one lease after its first
@@ -61,24 +63,22 @@ func (b busyRetry) stub(ctx context.Context, claimed time.Time, write func() err
 // the claim when the file lets it, and a process that is stopping bounds the wait
 // by its own exit.
 func (b busyRetry) result(ctx context.Context, name string, write func() error) error {
-	return b.retry(context.WithoutCancel(ctx), name, time.Time{}, write, true)
+	return b.retry(context.WithoutCancel(ctx), name, time.Time{}, write)
 }
 
-// retry calls write until it reports something else than a busy database or, with
-// conflicts, a transaction that lost to another, or until giveUp has passed or ctx
+// retry calls write until it reports something else than a busy database or a
+// transaction that lost to another, or until giveUp has passed or ctx
 // ends. A zero giveUp is patience after the first failure. A result the finalize
 // refused is never sent again, whatever the refusal wraps.
 //
 // The wait after a conflict has a random part, so that transactions which met don't
 // meet again. The writers of a busy file take turns as it is.
-func (b busyRetry) retry(
-	ctx context.Context, name string, giveUp time.Time, write func() error, conflicts bool,
-) error {
+func (b busyRetry) retry(ctx context.Context, name string, giveUp time.Time, write func() error) error {
 	pause := busyRetryBase
 	for try := 1; ; try++ {
 		err := write()
 		message, wait := busyRetryLog, pause
-		if conflicts && isTxConflict(err) {
+		if isTxConflict(err) {
 			message, wait = conflictRetryLog, jittered(pause)
 		} else if sqliteCode(err) != sqliteBusy {
 			return err

@@ -7,6 +7,10 @@ ALTER TABLE jobs ADD COLUMN on_end jsonb;
 ALTER TABLE jobs ADD COLUMN on_children_end jsonb;
 ALTER TABLE jobs ADD COLUMN source_job_id text;
 
+-- A kind in the published catalog has the on_end its worker declares. A database whose
+-- first migration was cut short may not have the catalog yet.
+ALTER TABLE IF EXISTS job_kinds ADD COLUMN on_end jsonb;
+
 -- From here on the file converts barrier_kind and barrier_spec, one continuation for
 -- the end of a job's children, and drops them. These statements can run again on a
 -- database that has the two columns again: each leaves alone what is converted.

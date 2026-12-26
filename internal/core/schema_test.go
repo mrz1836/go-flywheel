@@ -84,7 +84,7 @@ var legacyIndexNames = []string{
 // schema is every schema file but the last and IndexSet minus the indexes named
 // here — derived, never hand-written. This release adds, in its own schema
 // file, three jobs columns, what follows a job and what it follows, in place of the
-// two a barrier had, and one index.
+// two a barrier had, one job_kinds column, and one index.
 //
 //nolint:gochecknoglobals // shared fixture
 var (
@@ -93,6 +93,7 @@ var (
 		{Table: "jobs", Column: "on_end"},
 		{Table: "jobs", Column: "on_children_end"},
 		{Table: "jobs", Column: "source_job_id"},
+		{Table: "job_kinds", Column: "on_end"},
 	}
 	previousReleaseIndexNames = []string{"jobs_source"}
 )

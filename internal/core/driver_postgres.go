@@ -173,7 +173,7 @@ UPDATE jobs
 SET state = 'running', attempt = attempt + 1, leased_until = %[5]s, lease_token = %[6]s, updated_at = %[1]s
 FROM claimed
 WHERE jobs.id = claimed.id
-RETURNING %[7]s`, at, queueIn, classFilter, a.bind(limit), a.nowPlus(c, lease), a.bind(token), claimedColumns)
+RETURNING %[7]s`, at, queueIn, classFilter, a.bind(limit), a.nowPlus(c, lease), a.bind(token), claimedColumns(DialectPostgres))
 
 	ex := withSQLiteTimes(d.db)
 	rows, err := ex.Query(ctx, sql, a.vals...)
@@ -183,10 +183,10 @@ RETURNING %[7]s`, at, queueIn, classFilter, a.bind(limit), a.nowPlus(c, lease), 
 	defer func() { _ = rows.Close() }()
 
 	claimed := make([]RawJob, 0, limit)
-	var r jobRow
+	var r claimedRow
 	dest := claimedDest(&r) // one list for every row (see queryAll)
 	for rows.Next() {
-		r = jobRow{}
+		r = claimedRow{}
 		if err := rows.Scan(dest...); err != nil {
 			return nil, fmt.Errorf("jobs: postgres dequeue: %w", err)
 		}

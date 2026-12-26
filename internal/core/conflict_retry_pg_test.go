@@ -27,6 +27,11 @@ func TestScopedControlRerunsAfterAConflictPostgres(t *testing.T) {
 	scopedConflictSuite(t, postgresOpener)
 }
 
+func TestRunStubRerunsAfterAConflictPostgres(t *testing.T) {
+	t.Parallel()
+	stubConflictSuite(t, postgresOpener)
+}
+
 func TestSweepRerunsAfterAConflictPostgres(t *testing.T) {
 	t.Parallel()
 	sweepConflictSuite(t, postgresOpener)

@@ -859,6 +859,11 @@
                     "not_null": true,
                     "precision": 6,
                     "type": "timestamptz"
+                },
+                {
+                    "name": "on_end",
+                    "not_null": false,
+                    "type": "jsonb"
                 }
             ],
             "name": "job_kinds",

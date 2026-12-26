@@ -17,6 +17,11 @@ type (
 	ChargeArgs struct {
 		InvoiceID int64 `json:"invoice_id"`
 	}
+	// ChargeInvoice charges an invoice.
+	ChargeInvoice struct {
+		broken *bool
+	}
+	nextExport struct{}
 	// RefundInvoice undoes a charge that failed.
 	RefundInvoice struct {
 		DB     flywheel.Executor
@@ -40,6 +45,44 @@ type (
 
 // Kind names the charging kind.
 func (ChargeArgs) Kind() string { return "charge_invoice" }
+
+// Kind names the charging kind.
+func (ChargeInvoice) Kind() string { return "charge_invoice" }
+
+// Work charges the invoice, unless the card is declined.
+func (w ChargeInvoice) Work(context.Context, *flywheel.Job[ChargeArgs]) (flywheel.Result, error) {
+	if *w.broken {
+		return flywheel.Result{}, flywheel.Permanent(errors.New("card declined"))
+	}
+	return flywheel.Result{}, nil
+}
+
+// snippet:kind-list
+func (ChargeInvoice) Defaults() flywheel.InsertOpts {
+	return flywheel.InsertOpts{OnEnd: []flywheel.Continuation{
+		{On: flywheel.EndFailure, Kind: "refund_invoice"}, // gets the charge's args
+	}}
+}
+
+// end snippet
+
+// Kind names another kind whose failures somebody hears about.
+func (nextExport) Kind() string { return "export" }
+
+// Defaults names the alert.
+func (nextExport) Defaults() flywheel.InsertOpts {
+	// snippet:alert-list
+	// In the Defaults of each kind:
+	return flywheel.InsertOpts{OnEnd: []flywheel.Continuation{
+		{On: flywheel.EndFailure, Kind: "alert", Args: struct{}{}},
+	}}
+	// end snippet
+}
+
+// Work fails.
+func (nextExport) Work(context.Context, *flywheel.Job[nextReport]) (flywheel.Result, error) {
+	return flywheel.Result{}, flywheel.Permanent(errors.New("the disk is full"))
+}
 
 // Kind names the refunding kind.
 func (RefundInvoice) Kind() string { return "refund_invoice" }
@@ -90,9 +133,9 @@ func nextEnv(t *testing.T, db flywheel.Executor, reg *flywheel.Registry) *flywhe
 	return flywheeltest.New(t, flywheeltest.Config{Runner: flywheel.RunnerConfig{DB: db, Registry: reg, Queues: []string{"default"}}})
 }
 
-// TestGuideWhatFollowsAJob runs the guide's charge: the refund and the alert follow the
-// one that fails, the receipt follows the one that works, and the refund of a charge that
-// somebody retried in the meantime does nothing.
+// TestGuideWhatFollowsAJob runs the guide's charge: the refund follows the one that fails,
+// the receipt follows the one that works, and the refund of a charge that somebody retried
+// in the meantime does nothing. The alert follows a kind whose args are not its own.
 func TestGuideWhatFollowsAJob(t *testing.T) {
 	t.Parallel()
 	db := flywheeltest.NewDB(t)
@@ -100,12 +143,8 @@ func TestGuideWhatFollowsAJob(t *testing.T) {
 	var posted []string
 	broken := true
 	reg := flywheel.NewRegistry()
-	flywheel.RegisterFunc(reg, func(context.Context, *flywheel.Job[ChargeArgs]) (flywheel.Result, error) {
-		if broken {
-			return flywheel.Result{}, flywheel.Permanent(errors.New("card declined"))
-		}
-		return flywheel.Result{}, nil
-	})
+	flywheel.Register(reg, ChargeInvoice{broken: &broken})
+	flywheel.Register(reg, nextExport{})
 	flywheel.Register(reg, RefundInvoice{DB: db, Refund: func(_ context.Context, invoiceID int64) error {
 		refunded = append(refunded, invoiceID)
 		return nil
@@ -123,24 +162,23 @@ func TestGuideWhatFollowsAJob(t *testing.T) {
 	env.RunDue()
 	assert.Equal(t, []int64{7}, refunded)
 
-	alerted, err := flywheel.Insert(ctx, client, ChargeArgs{InvoiceID: 8}, flywheel.InsertOpts{OnEnd: []flywheel.Continuation{
-		{On: flywheel.EndFailure, Kind: "refund_invoice"},
-		{On: flywheel.EndFailure, Kind: "alert", Args: struct{}{}},
-	}})
+	exported, err := flywheel.Enqueue(ctx, client, "export", []byte(`{"pages": 3}`), flywheel.InsertOpts{})
 	require.NoError(t, err)
-	env.RunJob(alerted).Require(t, flywheel.StateDiscarded)
-	require.NoError(t, flywheel.RetryJobWithOptions(ctx, db, alerted, flywheel.RetryOpts{Force: true}))
+	retried, err := nextCharge(ctx, client, ChargeArgs{InvoiceID: 8})
+	require.NoError(t, err)
+	env.RunJob(retried).Require(t, flywheel.StateDiscarded)
+	require.NoError(t, flywheel.RetryJobWithOptions(ctx, db, retried, flywheel.RetryOpts{Force: true}))
 	broken = false
 	env.RunDue()
 	assert.Equal(t, []int64{7}, refunded, "the second charge was retried before its refund ran")
-	assert.Equal(t, []string{"charge_invoice " + alerted + ": card declined"}, posted)
+	assert.Equal(t, []string{"export " + exported + ": the disk is full"}, posted)
 
 	id, err = nextCharge(ctx, client, ChargeArgs{InvoiceID: 9})
 	require.NoError(t, err)
 	env.RunJob(id).Require(t, flywheel.StateSucceeded)
 	page, err := flywheel.QueryJobs(ctx, db, flywheel.JobQuery{Kinds: []string{"email_receipt"}})
 	require.NoError(t, err)
-	assert.Len(t, page.Items, 1)
+	assert.Len(t, page.Items, 2, "of the retried charge, and of the last one")
 }
 
 // TestGuideWhatFollowsTheChildren runs the guide's report: its last page enqueues the job
@@ -234,7 +272,6 @@ func batchesCancel(ctx context.Context, db flywheel.Executor, parentID string) (
 func nextCharge(ctx context.Context, client *flywheel.Client, charge ChargeArgs) (string, error) {
 	// snippet:on-end
 	id, err := flywheel.Insert(ctx, client, charge, flywheel.InsertOpts{OnEnd: []flywheel.Continuation{
-		{On: flywheel.EndFailure, Kind: "refund_invoice"}, // gets the charge's args
 		{On: flywheel.EndSuccess, Kind: "email_receipt"},
 	}})
 	// end snippet

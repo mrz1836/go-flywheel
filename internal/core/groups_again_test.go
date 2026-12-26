@@ -449,7 +449,7 @@ func bothEndsSuite(t *testing.T, open dbOpener) {
 	res := children(1, followedBy(map[EndCondition]string{EndFailure: "group"}))
 	res.FollowUps[0].OnEnd = followedBy(map[EndCondition]string{EndFailure: "child"})
 	e.runParent(t, res, nil)
-	list, err := storeOnEnd(followedBy(map[EndCondition]string{EndFailure: "parent"}))
+	list, err := storeOnEnd("report", followedBy(map[EndCondition]string{EndFailure: "parent"}))
 	require.NoError(t, err)
 	mustExec(t, e.db, `UPDATE jobs SET on_end = $1 WHERE id = $2`, string(list), e.parent)
 	e.retry(t)

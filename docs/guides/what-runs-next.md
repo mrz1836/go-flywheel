@@ -15,6 +15,7 @@ cancel those children, and how to keep one large batch from starving another.
 - [When a job ends](#when-a-job-ends)
 - [When all children have ended](#when-all-children-have-ended)
 - [What to remember](#what-to-remember)
+- [A kind's own list](#a-kinds-own-list)
 - [What a continuation takes over](#what-a-continuation-takes-over)
 - [Groups in detail](#groups-in-detail)
 - [Batch progress and controls](#batch-progress-and-controls)
@@ -27,19 +28,16 @@ cancel those children, and how to keep one large batch from starving another.
 **When a job ends, or when all of a job's children have ended, the runtime can enqueue another job, in the same
 transaction.** That other job is called a continuation. It is enqueued even when the first one's process was killed.
 
-**Name what follows a job when you insert it.** Each entry says which end it follows and which kind to run:
+**Undo something when a job fails for good.** Declare it on the kind, and every job of the kind has it:
 
-<!-- snippet:on-end -->
+<!-- snippet:kind-list -->
 ```go
-id, err := flywheel.Insert(ctx, client, charge, flywheel.InsertOpts{OnEnd: []flywheel.Continuation{
-    {On: flywheel.EndFailure, Kind: "refund_invoice"}, // gets the charge's args
-    {On: flywheel.EndSuccess, Kind: "email_receipt"},
-}})
+func (ChargeInvoice) Defaults() flywheel.InsertOpts {
+    return flywheel.InsertOpts{OnEnd: []flywheel.Continuation{
+        {On: flywheel.EndFailure, Kind: "refund_invoice"}, // gets the charge's args
+    }}
+}
 ```
-
-A job a worker returns takes the same list, in `FollowUp.OnEnd`.
-
-**An undo asks whether there is still something to undo.** Someone may have retried the job since it failed:
 
 <!-- snippet:still-ended -->
 ```go
@@ -54,7 +52,27 @@ func (w RefundInvoice) Work(ctx context.Context, job *flywheel.Job[ChargeArgs]) 
 }
 ```
 
-**One alert worker can serve many kinds.** Name it with `Args: struct{}{}`, since nil would pass it each kind's args:
+**Do something more when one job succeeds.** This adds to what the kind declares:
+
+<!-- snippet:on-end -->
+```go
+id, err := flywheel.Insert(ctx, client, charge, flywheel.InsertOpts{OnEnd: []flywheel.Continuation{
+    {On: flywheel.EndSuccess, Kind: "email_receipt"},
+}})
+```
+
+A job a worker returns takes the same list, in `FollowUp.OnEnd`.
+
+**Hear about any failure of a kind.** One alert worker serves many kinds, so give it args of its own. Nil would pass it
+each kind's:
+
+<!-- snippet:alert-list -->
+```go
+// In the Defaults of each kind:
+return flywheel.InsertOpts{OnEnd: []flywheel.Continuation{
+    {On: flywheel.EndFailure, Kind: "alert", Args: struct{}{}},
+}}
+```
 
 <!-- snippet:alert -->
 ```go
@@ -118,12 +136,39 @@ flowchart LR
 5. **When children fail, replay the failed children, not the parent** ([`ReplayByParent`](replay.md)). A retried parent
    adds new children to the same group, and the old failure still counts, so a second run that goes well would still end
    as a failure.
-6. **A group is the children that are left.** Once retention or a delete has removed a child, or the parent, a later
+6. **A kind's own list needs to be known.** Whoever has the worker's registry adds it: a client at the insert, else a
+   runner when it starts the job, else a sweep when it ends the job. Only a [job control](job-controls.md) never has the
+   registry. So a job inserted without it and cancelled before any runner started it has only the list its insert gave
+   it.
+7. **A group is the children that are left.** Once retention or a delete has removed a child, or the parent, a later
    replay is judged without it. Replay a group while it is whole.
 
 A continuation has no timeout. If you need a deadline for a batch, measure it with `BatchProgress.OldestPendingAge`, the
 time since the longest-waiting pending child was due. A deadline measured from when the batch was spawned would also end
 a healthy batch that is only behind a deep backlog.
+
+<br>
+
+## A kind's own list
+
+A worker's `Defaults().OnEnd` is read once, by `Register`. Give the registry to the clients that insert jobs
+(`ClientOpts.Registry`) and to the Scheduler's `Client`, and each job has its kind's list from the start. A runner always
+knows its own workers, so a job that came without one gets it when a runner first starts it, which costs one more
+statement.
+
+- **It is added beside the list the insert gives,** each with at most `MaxContinuations` entries, which is 4. Neither
+  replaces the other.
+- **It is added once.** A job keeps the list it has over its retries, and over a deploy that changes what the kind
+  declares.
+- **A chain runs each kind once.** What follows a job has its own kind's list too, so that someone can be told when the
+  refund itself fails. An entry of a kind's list is left out, with a warning in the log, when a job of its kind already
+  led to this one, or two kinds that name each other would never end. Only the lists of kinds are cut short this way: what
+  an insert or a worker's result names always runs.
+- **A list that can't work stops the program when it starts.** `Register` panics for an entry without `On` or `Kind`, with
+  args that can't be stored, or that names the kind itself.
+
+`KindInfo.OnEnd` shows the list of each kind ([Describing kinds](deploys-and-kinds.md#describing-kinds)), and `GetJob`
+that of a job, where `FromKind` marks its kind's entries.
 
 <br>
 
@@ -141,12 +186,13 @@ The `Defaults` are read from the `Registry` of the client that inserts the job, 
 and stored with the list. What is still empty is filled when the job ends, from the `Registry` of the Runner, or of the
 Scheduler's `Client` ([Worker defaults](deploys-and-kinds.md#worker-defaults)). A job control has none.
 
-A list holds at most `MaxContinuations` entries, which is 4. An entry without `On` or `Kind`, with args that can't be
-stored as JSON, or with tags past the limits, is refused: by the insert, with a `*ValidationError` naming `on_end`, or
+An entry without `On` or `Kind`, with args that can't be
+stored as JSON, with tags past the limits, or with a kind, queue or executor class longer than 512 bytes, is refused: by the insert, with a `*ValidationError` naming `on_end`, or
 with the worker's result, which discards the job.
 
 An [`InsertHook`](enqueueing.md#tags-metadata-and-who-enqueued-a-job) sees a continuation as
-`InsertSourceContinuation`, spawned by the job it follows. A hook that fails can't stop a job from ending: the
+`InsertSourceContinuation`, spawned by the job it follows. A hook that fails or panics can't stop a job from ending, nor
+can metadata of its that the database refuses: the
 continuation is enqueued without what the hook adds, and the runtime logs a warning.
 
 <br>

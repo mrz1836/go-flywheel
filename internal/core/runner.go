@@ -1624,6 +1624,9 @@ func (r *Runner) dispatch(ctx context.Context, raw RawJob, releasePermit func(),
 	var stub *runtimeCall
 	var startedAt time.Time
 	if err := busy.stub(ctx, time.Now(), func() error {
+		if err := r.giveKindList(ctx, &raw); err != nil {
+			return err
+		}
 		stub, startedAt = &runtimeCall{}, processNow(ctx)
 		return r.cfg.Driver.InsertRunStub(
 			withRuntimeCall(ctx, stub), runID, raw, startedAt, r.cfg.ExecutorClass, r.executorID,
@@ -1777,6 +1780,29 @@ func (r *Runner) dispatch(ctx context.Context, raw RawJob, releasePermit func(),
 	}
 	r.observe(ctx, raw, jobEv, out, finalErr, at)
 	return nil
+}
+
+// giveKindList writes on raw's job, which the runner has just claimed, the list of what
+// follows its end that its kind declares, when the claim found none there: a job whose
+// insert didn't know the worker (Defaults). It comes before the run stub, so that a job
+// whose worker has started has the list whoever ends it, a control too, which knows no
+// worker. A kind that declares none costs nothing, and another kind one statement, once.
+//
+// It writes under the claim's fence, as the stub does: a job taken since is left alone.
+// The statement looks for the list again, so it never replaces one.
+func (r *Runner) giveKindList(ctx context.Context, raw *RawJob) error {
+	if raw.hasKindList || !r.cfg.Registry.follows(raw.Kind) {
+		return nil
+	}
+	err := addKindList(ctx, r.claimDB(), kindList(raw.Kind, r.cfg.Registry), func(a *sqlArgs) string {
+		where := "id = " + a.bind(raw.ID) + " AND deleted_at IS NULL"
+		if raw.LeaseToken != "" {
+			where += " AND state = 'running' AND lease_token = " + a.bind(raw.LeaseToken)
+		}
+		return where
+	})
+	raw.hasKindList = err == nil
+	return err
 }
 
 // stepContext returns ctx carrying what a finalize inserts jobs with, without a change

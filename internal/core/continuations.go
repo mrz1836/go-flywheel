@@ -7,6 +7,9 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"maps"
+	"slices"
+	"strconv"
 	"strings"
 	"time"
 
@@ -15,7 +18,8 @@ import (
 )
 
 // MaxContinuations is the most entries one list of continuations holds: an
-// InsertOpts.OnEnd, a FollowUp.OnEnd or a Result.OnChildrenEnd.
+// InsertOpts.OnEnd, a FollowUp.OnEnd, a Result.OnChildrenEnd, or the OnEnd of a worker's
+// Defaults, which is a list beside the first two.
 const MaxContinuations = 4
 
 // EndCondition says which end a Continuation follows. It has no default: an undo
@@ -78,7 +82,8 @@ func (r EndReason) Valid() bool {
 }
 
 // Continuation is a job the runtime enqueues when something ends, in the
-// transaction that ends it: when one job ends (InsertOpts.OnEnd, FollowUp.OnEnd),
+// transaction that ends it: when one job ends (InsertOpts.OnEnd, FollowUp.OnEnd, and the
+// OnEnd of its worker's Defaults),
 // or when a job's children have all ended (Result.OnChildrenEnd). It is enqueued
 // also when the process that ran the job was killed, once for every end that On
 // names. The runtime's own retries are not ends; a finished job that somebody
@@ -102,7 +107,8 @@ type Continuation struct {
 	// that takes none, pass struct{}{}.
 	Args any
 	// Queue and ExecutorClass route it, and Priority orders it. An empty one takes
-	// its kind's Defaults, then the followed job's.
+	// its kind's Defaults, then the followed job's. Neither they nor Kind may be longer
+	// than 512 bytes.
 	Queue         string
 	Priority      int
 	ExecutorClass ExecutorClass
@@ -143,6 +149,9 @@ type EndedJob struct {
 	// ends is which end of the group this was, counted from one, and zero when it is
 	// not known: the job is followed alone, or the upgrade from a barrier wrote it.
 	ends int
+	// chain is the kinds of the jobs that led here, each once: this one, the job it
+	// followed itself, and so on back to the first that followed none.
+	chain []string
 }
 
 // maxEndedError is the byte cap on EndedJob.Error.
@@ -159,13 +168,14 @@ type endedSnapshot struct {
 
 	// EndedAt is text because the upgrade from a barrier copied it out of a SQLite
 	// table, in whatever format that held (parseSQLiteTime).
-	EndedAt string `json:"ended_at,omitempty"`
-	Ends    int    `json:"ends,omitempty"`
+	EndedAt string   `json:"ended_at,omitempty"`
+	Ends    int      `json:"ends,omitempty"`
+	Chain   []string `json:"chain,omitempty"`
 }
 
 // encodeEnded returns e as metadata stores it.
 func encodeEnded(e EndedJob) (json.RawMessage, error) {
-	s := endedSnapshot{EndedJob: e, Ends: e.ends}
+	s := endedSnapshot{EndedJob: e, Ends: e.ends, Chain: e.chain}
 	if !e.EndedAt.IsZero() {
 		s.EndedAt = e.EndedAt.UTC().Format(time.RFC3339Nano)
 	}
@@ -184,7 +194,7 @@ func endedOf(metadata []byte) (EndedJob, bool) {
 	e := held.Ended.EndedJob
 	e.EndedAt, _ = parseSQLiteTime(held.Ended.EndedAt)
 	e.Error = truncate(e.Error, maxEndedError)
-	e.ends = held.Ended.Ends
+	e.ends, e.chain = held.Ended.Ends, held.Ended.Chain
 	return e, true
 }
 
@@ -270,9 +280,15 @@ type storedContinuation struct {
 	Tags          []string        `json:"tags,omitempty"`
 }
 
-// onEndList is what jobs.on_end holds: Own is the list the job was inserted with.
+// onEndList is what jobs.on_end holds.
 type onEndList struct {
+	// Own is the list the job was inserted with.
 	Own []storedContinuation `json:"own,omitempty"`
+	// Kind is the list the job's kind declares (Defaults). It is there once somebody who
+	// knows the worker has written it: the insert, else the runner that first starts the
+	// job, else whoever ends it. That it is there says that it needn't be added, so a
+	// later release that declares another list leaves the job with the one it has.
+	Kind []storedContinuation `json:"kind,omitempty"`
 }
 
 // childrenEndList is what jobs.on_children_end holds.
@@ -320,13 +336,29 @@ func (e *storedContinuation) fill(d *kindDefaults) {
 	e.MaxAttempts, e.TimeoutMs, e.Tags = o.MaxAttempts, int(o.Timeout.Milliseconds()), o.Tags
 }
 
+// maxRoutingBytes is the most bytes in a Continuation's kind, queue or executor class. A
+// job's row is in indexes over them, and PostgreSQL refuses an index entry of about 2,700
+// bytes. An insert that names a longer one fails where its caller sees it; a continuation
+// would fail the end of the job it follows, at every try.
+const maxRoutingBytes = 512
+
 // refusal is why a job can't be enqueued from e as it is, or "" when it can.
 func (e *storedContinuation) refusal() string {
 	if e.Kind == "" {
 		return "names no Kind"
 	}
+	if refused, ok := errors.AsType[*ValidationError](checkKind(e.Kind)); ok {
+		return "has a Kind that " + refused.Message
+	}
 	if name := unstorableRouting(e.Kind, e.Queue, ExecutorClass(e.ExecutorClass)); name != "" {
 		return "has a " + name + " that holds a NUL or invalid UTF-8"
+	}
+	for _, f := range [...]struct{ name, value string }{
+		{"kind", e.Kind}, {"queue", e.Queue}, {"executor class", e.ExecutorClass},
+	} {
+		if len(f.value) > maxRoutingBytes {
+			return fmt.Sprintf("has a %s longer than %d bytes", f.name, maxRoutingBytes)
+		}
 	}
 	if _, err := tagsJSON(e.Tags); err != nil {
 		if refused, ok := errors.AsType[*ValidationError](err); ok {
@@ -352,7 +384,8 @@ func storeContinuations(field string, list []Continuation, regs ...*Registry) ([
 				"entry %d has %q for On: say EndSuccess, EndFailure or EndAny", i, string(c.On)))
 		}
 		e := storedContinuation{
-			On: c.On, Kind: c.Kind, Queue: c.Queue, ExecutorClass: string(c.ExecutorClass), Priority: c.Priority, Tags: c.Tags,
+			On: c.On, Kind: c.Kind, Queue: c.Queue, ExecutorClass: string(c.ExecutorClass), Priority: c.Priority,
+			Tags: slices.Clone(c.Tags),
 		}
 		if c.Args != nil {
 			args, err := json.Marshal(c.Args)
@@ -372,17 +405,93 @@ func storeContinuations(field string, list []Continuation, regs ...*Registry) ([
 	return out, nil
 }
 
-// storeOnEnd returns an OnEnd list as jobs.on_end stores it, nil for none.
-func storeOnEnd(list []Continuation, regs ...*Registry) (jsonText, error) {
-	if len(list) == 0 {
+// storeOnEnd returns what follows the end of a job of kind as jobs.on_end stores it, nil
+// for nothing: own, the OnEnd of its insert, and beside it what kind declares.
+func storeOnEnd(kind string, own []Continuation, regs ...*Registry) (jsonText, error) {
+	list := onEndList{Kind: kindList(kind, regs...)}
+	if len(own) == 0 && len(list.Kind) == 0 {
 		return nil, nil
 	}
-	own, err := storeContinuations("on_end", list, regs...)
-	if err != nil {
+	var err error
+	if list.Own, err = storeContinuations("on_end", own, regs...); err != nil {
 		return nil, err
 	}
-	out, err := json.Marshal(onEndList{Own: own})
+	out, err := json.Marshal(list)
 	return jsonText(out), err
+}
+
+// kindList returns the list that kind declares in the first of regs in which it declares
+// one, as a job stores it, or nil. What an entry leaves empty is filled from its own
+// kind's defaults, unless they can't be stored: a mistake in the worker that follows
+// must not keep a job from being inserted or started. The end of the job then warns of
+// it (continuationBuilder.row).
+func kindList(kind string, regs ...*Registry) []storedContinuation {
+	for _, reg := range regs {
+		if !reg.follows(kind) {
+			continue
+		}
+		list := slices.Clone(reg.defaultsFor(kind).onEnd)
+		for i := range list {
+			filled := list[i]
+			for _, reg := range regs {
+				filled.fill(reg.defaultsFor(filled.Kind))
+			}
+			if filled.refusal() == "" {
+				list[i] = filled
+			}
+		}
+		return list
+	}
+	return nil
+}
+
+// The statements that add the list a kind declares to a job that lacks it: %s is the
+// condition that names the job or jobs. It binds {"kind": [...]} on PostgreSQL and the
+// list alone on SQLite.
+const (
+	addKindListSQL = `UPDATE jobs SET on_end = json_set(COALESCE(on_end, '{}'), '$.kind', json($1)) ` +
+		`WHERE json_type(on_end, '$.kind') IS NULL AND %s`
+	addKindListPostgresSQL = `UPDATE jobs SET on_end = COALESCE(on_end, '{}') || jsonb_build_object('kind', $1::jsonb) ` +
+		`WHERE on_end -> 'kind' IS NULL AND %s`
+)
+
+// addKindList writes list, what a kind declares, on the jobs for which where holds and
+// which have none, on ex. where binds its values on a, after the list's.
+func addKindList(ctx context.Context, ex Executor, list []storedContinuation, where func(a *sqlArgs) string) error {
+	text, err := json.Marshal(list)
+	if err != nil {
+		return fmt.Errorf("jobs: encode what follows a kind: %w", err)
+	}
+	format := addKindListSQL
+	if dialectOf(ex) == DialectPostgres {
+		format = addKindListPostgresSQL
+	}
+	a := sqlArgs{vals: []any{string(text)}}
+	query := fmt.Sprintf(format, where(&a))
+	if _, err := ex.Exec(ctx, query, a.vals...); err != nil {
+		return fmt.Errorf("jobs: store what follows a kind: %w", err)
+	}
+	return nil
+}
+
+// hasKindListSQL reads whether a job has the list its kind declares, on dialect d.
+func hasKindListSQL(d Dialect) string {
+	if d == DialectPostgres {
+		return `on_end -> 'kind' IS NOT NULL`
+	}
+	return `json_type(on_end, '$.kind') IS NOT NULL`
+}
+
+// reservedKindPrefix begins the kinds the runtime keeps for jobs of its own.
+const reservedKindPrefix = "flywheel:"
+
+// checkKind refuses, with a *ValidationError, a kind that no host may register, insert,
+// schedule or name in a Continuation.
+func checkKind(kind string) error {
+	if strings.HasPrefix(kind, reservedKindPrefix) {
+		return newValidationError("kind", "begins with "+strconv.Quote(reservedKindPrefix)+", which the runtime keeps for its own")
+	}
+	return nil
 }
 
 // unstorableRouting names the first of a kind, a queue and an executor class that
@@ -431,7 +540,8 @@ func passesArgsSQL(d Dialect) string {
 	if d == DialectPostgres {
 		format = `jsonb_path_exists(%s, '$.%s[*] ? (!exists(@.args))')`
 	}
-	return fmt.Sprintf(format, "on_end", "own") + " OR " + fmt.Sprintf(format, "on_children_end", "next")
+	return fmt.Sprintf(format, "on_end", "own") + " OR " + fmt.Sprintf(format, "on_end", "kind") + " OR " +
+		fmt.Sprintf(format, "on_children_end", "next")
 }
 
 // readFollowed reads the jobs in ids on ex, by id. A job that is gone is absent.
@@ -489,7 +599,18 @@ func readLastRuns(ctx context.Context, ex Executor, ids []string) (map[string]la
 
 // endedJobOf is the EndedJob of job j, whose last attempt recorded run.
 func endedJobOf(j followedJob, run lastRun, reason EndReason) EndedJob {
+	var chain []string
+	if before, ok := endedOf(j.Metadata); ok {
+		chain = before.chain
+		if len(chain) == 0 { // The upgrade from a barrier wrote none.
+			chain = []string{before.Kind}
+		}
+	}
+	if !slices.Contains(chain, j.Kind) {
+		chain = append(slices.Clone(chain), j.Kind)
+	}
 	return EndedJob{
+		chain: chain,
 		JobID: j.ID, Kind: j.Kind, Queue: j.Queue, RunID: run.ID, State: JobState(j.State),
 		EndedAt: deref(j.FinalizedAt), Reason: reason, Attempt: j.Attempt,
 		ErrorClass: run.Class, Error: truncate(run.Message, maxEndedError),
@@ -503,13 +624,22 @@ type continuationBuilder struct {
 	reg *Registry
 	log *slog.Logger
 	// warned is set once the call has logged a warning, so a sweep of thousands of jobs
-	// whose hook fails logs one.
-	warned bool
+	// whose hook fails logs one. repeated is the same for a kind that would repeat.
+	warned, repeated bool
+	// onEnd holds on_end for each kind the call has built a row of (storeOnEnd): one a
+	// sweep of thousands of jobs asks for again and again.
+	onEnd map[string]jsonText
+	// hook is the InsertHook ctx carries, nil for none, and unhooked the metadata of each
+	// row built with it as the row has it without, by the row's id (insert).
+	hook     InsertHook
+	unhooked map[string]jsonText
 }
 
 // newContinuationBuilder returns the builder for a call on ex.
 func newContinuationBuilder(ctx context.Context, ex Executor) *continuationBuilder {
-	return &continuationBuilder{now: clockOf(ctx, ex), reg: kindRegistryFrom(ctx), log: stepLoggerFrom(ctx)}
+	return &continuationBuilder{
+		now: clockOf(ctx, ex), reg: kindRegistryFrom(ctx), log: stepLoggerFrom(ctx), hook: insertHookFrom(ctx),
+	}
 }
 
 // matching appends to rows a row for each entry of next that follows an end that was a
@@ -551,11 +681,19 @@ func (b *continuationBuilder) row(ctx context.Context, e storedContinuation, j f
 	queue := orString(e.Queue, j.Queue)
 	in := InsertInfo{Kind: e.Kind, Queue: queue, Source: InsertSourceContinuation, SpawnedBy: j.ID}
 	requestID, trace := ctxutil.RequestIDFromMetadata(j.Metadata), traceContextOf(j.Metadata)
-	st, err := stampRow(ctx, insertHookFrom(ctx), in, e.Tags, nil, requestID, trace)
+	st, err := stampRow(ctx, nil, in, e.Tags, nil, requestID, trace)
 	if err != nil {
-		b.warn(ctx, e.Kind, "what the InsertHook returned was left out: "+err.Error())
-		if st, err = stampRow(ctx, nil, in, e.Tags, nil, requestID, trace); err != nil {
-			st = stamp{tags: jsonText("[]"), metadata: jsonText("{}")}
+		st = stamp{tags: jsonText("[]"), metadata: jsonText("{}")}
+	}
+	id := ids.NewID()
+	if b.hook != nil {
+		if hooked, err := b.hookedStamp(ctx, in, e.Tags, requestID, trace); err != nil {
+			b.warnHook(ctx, e.Kind, err)
+		} else {
+			if b.unhooked == nil {
+				b.unhooked = make(map[string]jsonText)
+			}
+			b.unhooked[id], st = storableJSON(withEnded(st.metadata, ended)), hooked
 		}
 	}
 	args := e.Args
@@ -563,7 +701,7 @@ func (b *continuationBuilder) row(ctx context.Context, e storedContinuation, j f
 		args = j.Args
 	}
 	row := jobRow{
-		ID:            ids.NewID(),
+		ID:            id,
 		CreatedAt:     b.now.stamp(),
 		UpdatedAt:     b.now.stamp(),
 		Metadata:      storableJSON(withEnded(st.metadata, ended)),
@@ -577,11 +715,58 @@ func (b *continuationBuilder) row(ctx context.Context, e storedContinuation, j f
 		ExecutorClass: orString(e.ExecutorClass, j.ExecutorClass),
 		Tags:          st.tags,
 		SourceJobID:   &j.ID,
+		OnEnd:         b.onEndOf(e.Kind),
 	}
 	if e.TimeoutMs > 0 {
 		row.TimeoutMs = &e.TimeoutMs
 	}
 	return row
+}
+
+// hookedStamp is stampRow with b's hook, for the row of a continuation. A panic of the
+// hook's is returned as an error: the job that is followed has ended, and nothing its
+// host's code does may undo that, or stop the sweep that ended it.
+func (b *continuationBuilder) hookedStamp(
+	ctx context.Context, in InsertInfo, tags []string, requestID string, trace traceContext,
+) (st stamp, err error) {
+	defer func() {
+		if value := recover(); value != nil {
+			st, err = stamp{}, fmt.Errorf("it panicked: %v", value)
+		}
+	}()
+	return stampRow(ctx, b.hook, in, tags, nil, requestID, trace)
+}
+
+// onEndOf is on_end of a continuation of kind: what the kind declares, as for any other
+// insert that knows the worker. A Continuation names nothing to follow it.
+func (b *continuationBuilder) onEndOf(kind string) jsonText {
+	onEnd, ok := b.onEnd[kind]
+	if !ok {
+		onEnd, _ = storeOnEnd(kind, nil, b.reg) // only an own list can be refused
+		if b.onEnd == nil {
+			b.onEnd = make(map[string]jsonText)
+		}
+		b.onEnd[kind] = onEnd
+	}
+	return onEnd
+}
+
+// unrepeated returns the entries of a list that a kind declares whose kinds are not in
+// chain yet, ended's. Two kinds that declare each other would otherwise follow each other
+// for ever. A list given to an insert may repeat a kind: it ends with that one job, since
+// a Continuation has no list of its own.
+func (b *continuationBuilder) unrepeated(ctx context.Context, list []storedContinuation, ended EndedJob) []storedContinuation {
+	return slices.DeleteFunc(list, func(e storedContinuation) bool {
+		if !slices.Contains(ended.chain, e.Kind) {
+			return false
+		}
+		if !b.repeated {
+			b.repeated = true
+			b.log.WarnContext(ctx, "jobs: a continuation was left out, since its kind is already in the chain that led to it",
+				slog.String("kind", e.Kind), slog.String("job_id", ended.JobID), slog.Any("chain", ended.chain))
+		}
+		return true
+	})
 }
 
 // warn logs, once a call, that a continuation of kind was enqueued without what why
@@ -595,6 +780,11 @@ func (b *continuationBuilder) warn(ctx context.Context, kind, why string) {
 		slog.String("kind", kind), slog.String("reason", why))
 }
 
+// warnHook is warn for what an InsertHook adds, err being what is wrong with it.
+func (b *continuationBuilder) warnHook(ctx context.Context, kind string, err error) {
+	b.warn(ctx, kind, "what the InsertHook returned was left out: "+err.Error())
+}
+
 // withEnded returns metadata, a JSON object without the key, with ended under
 // metadataKeyEnded. It is added past MaxMetadataBytes, which bounds what hosts store.
 func withEnded(metadata jsonText, ended json.RawMessage) jsonText {
@@ -605,10 +795,33 @@ func withEnded(metadata jsonText, ended json.RawMessage) jsonText {
 	return jsonText(body + `"` + metadataKeyEnded + `":` + string(ended) + "}")
 }
 
-// insertContinuations inserts rows on ex, a chunk at a time.
-func insertContinuations(ctx context.Context, ex Executor, rows []jobRow) error {
-	for start := 0; start < len(rows); start += defaultFollowUpChunk {
-		if _, err := conflictInsertChunk(ctx, ex, rows[start:min(start+defaultFollowUpChunk, len(rows))]); err != nil {
+// insert inserts rows on ex, a chunk at a time.
+//
+// The metadata an InsertHook adds is the one part of a row that a database can still
+// refuse: jsonb takes less than Go encodes, a number of 200,000 digits not. So a chunk that
+// a hook had a hand in is inserted in a savepoint, and one that is refused is inserted
+// again without what the hook added. Without a hook there is no savepoint. A chunk that
+// lost to another transaction, or met a busy file, fails the call, which its caller sends
+// again whole.
+func (b *continuationBuilder) insert(ctx context.Context, ex Executor, rows []jobRow) error {
+	for chunk := range slices.Chunk(rows, defaultFollowUpChunk) {
+		send := func(ex Executor) error {
+			_, err := conflictInsertChunk(ctx, ex, chunk)
+			return err
+		}
+		var err error
+		if len(b.unhooked) == 0 {
+			err = send(ex)
+		} else if err = inTx(ctx, ex, send); err != nil && !isTxConflict(err) && sqliteCode(err) != sqliteBusy {
+			b.warnHook(ctx, chunk[0].Kind, err)
+			for i := range chunk {
+				if metadata, ok := b.unhooked[chunk[i].ID]; ok {
+					chunk[i].Metadata = metadata
+				}
+			}
+			err = send(ex)
+		}
+		if err != nil {
 			return fmt.Errorf("jobs: enqueue a continuation: %w", err)
 		}
 	}
@@ -631,31 +844,17 @@ func enqueueOnEnd(ctx context.Context, ex Executor, moved []transition, ended []
 	b := newContinuationBuilder(ctx, ex)
 	for start := 0; start < len(ended); start += followedChunk {
 		chunk := ended[start:min(start+followedChunk, len(ended))]
-		jobIDs := make([]string, len(chunk))
-		for k, i := range chunk {
-			jobIDs[k] = moved[i].JobID
-		}
-		jobs, err := readFollowed(ctx, ex, jobIDs)
+		jobs, lists, err := b.readEnded(ctx, ex, moved, chunk)
 		if err != nil {
 			return nil, err
 		}
-		lists := make(map[string][]storedContinuation, len(chunk))
 		var unread []string
 		for _, i := range chunk {
 			m, j := &moved[i], jobs[moved[i].JobID]
 			if len(j.OnChildrenEnd) > 0 {
 				groups = append(groups, group{parentID: j.ID, parent: &j, move: *m})
 			}
-			list, err := onEndOf(j.OnEnd)
-			if err != nil {
-				return nil, err
-			}
-			for _, e := range list.Own {
-				if e.On.holds(m.Reason == ReasonSucceeded) {
-					lists[m.JobID] = append(lists[m.JobID], e)
-				}
-			}
-			if len(lists[m.JobID]) > 0 && m.RunID == "" && j.Attempt > 0 {
+			if next := lists[m.JobID]; len(next.Own)+len(next.Kind) > 0 && m.RunID == "" && j.Attempt > 0 {
 				unread = append(unread, m.JobID)
 			}
 		}
@@ -669,7 +868,7 @@ func enqueueOnEnd(ctx context.Context, ex Executor, moved []transition, ended []
 		for _, i := range chunk {
 			m := &moved[i]
 			next := lists[m.JobID]
-			if len(next) == 0 {
+			if len(next.Own)+len(next.Kind) == 0 {
 				continue
 			}
 			run, read := runs[m.JobID]
@@ -678,13 +877,59 @@ func enqueueOnEnd(ctx context.Context, ex Executor, moved []transition, ended []
 			}
 			e := endedJobOf(jobs[m.JobID], run, m.Reason)
 			e.AttemptMayRun = m.attemptMayRun()
-			if rows, err = b.matching(ctx, rows, next, jobs[m.JobID], m.Reason == ReasonSucceeded, e); err != nil {
+			entries := append(next.Own, b.unrepeated(ctx, next.Kind, e)...)
+			if rows, err = b.matching(ctx, rows, entries, jobs[m.JobID], m.Reason == ReasonSucceeded, e); err != nil {
 				return nil, err
 			}
 		}
-		if err := insertContinuations(ctx, ex, rows); err != nil {
+		if err := b.insert(ctx, ex, rows); err != nil {
 			return nil, err
 		}
 	}
 	return groups, nil
+}
+
+// readEnded reads the jobs that ended, the moves at the indexes in chunk, on ex: each by
+// its id, and the entries of its on_end that follow the end it had.
+//
+// A job whose kind declares a list that it lacks gets it first (Defaults). That is a job
+// which nobody who knows the worker has touched before: its insert didn't, and no runner
+// lived to write it, as when a process dies between a claim and its first write.
+func (b *continuationBuilder) readEnded(
+	ctx context.Context, ex Executor, moved []transition, chunk []int,
+) (jobs map[string]followedJob, lists map[string]onEndList, err error) {
+	jobIDs := make([]string, len(chunk))
+	for k, i := range chunk {
+		jobIDs[k] = moved[i].JobID
+	}
+	lists = make(map[string]onEndList, len(chunk))
+	for added := false; ; added = true {
+		if jobs, err = readFollowed(ctx, ex, jobIDs); err != nil {
+			return nil, nil, err
+		}
+		lacking := map[string][]string{}
+		for _, i := range chunk {
+			m, j := &moved[i], jobs[moved[i].JobID]
+			list, err := onEndOf(j.OnEnd)
+			if err != nil {
+				return nil, nil, err
+			}
+			if len(list.Kind) == 0 && b.reg.follows(j.Kind) {
+				lacking[j.Kind] = append(lacking[j.Kind], j.ID)
+			}
+			unmatched := func(e storedContinuation) bool { return !e.On.holds(m.Reason == ReasonSucceeded) }
+			list.Own, list.Kind = slices.DeleteFunc(list.Own, unmatched), slices.DeleteFunc(list.Kind, unmatched)
+			lists[m.JobID] = list
+		}
+		if added || len(lacking) == 0 {
+			return jobs, lists, nil
+		}
+		for _, kind := range slices.Sorted(maps.Keys(lacking)) {
+			if err := addKindList(ctx, ex, kindList(kind, b.reg), func(a *sqlArgs) string {
+				return "id IN " + a.bindList(lacking[kind])
+			}); err != nil {
+				return nil, nil, err
+			}
+		}
+	}
 }

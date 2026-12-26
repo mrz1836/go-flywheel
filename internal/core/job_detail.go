@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"time"
 )
 
@@ -41,8 +42,9 @@ type JobDetail struct {
 	// LeasedUntil is when the running attempt's lease expires; nil when no
 	// attempt holds the job.
 	LeasedUntil *time.Time `json:"leased_until,omitempty"`
-	// OnEnd is what follows the job's end (InsertOpts.OnEnd), and OnChildrenEnd what
-	// follows the end of its children (Result.OnChildrenEnd). They are still here after
+	// OnEnd is what follows the job's end, by its insert (InsertOpts.OnEnd) and by its kind
+	// (Defaults, ContinuationView.FromKind), and OnChildrenEnd what follows the end of its
+	// children (Result.OnChildrenEnd). They are still here after
 	// what they name was enqueued, since a job that is retried can end again.
 	OnEnd         []ContinuationView `json:"on_end,omitempty"`
 	OnChildrenEnd []ContinuationView `json:"on_children_end,omitempty"`
@@ -77,6 +79,9 @@ type ContinuationView struct {
 	MaxAttempts   int             `json:"max_attempts,omitempty"`
 	TimeoutMs     int             `json:"timeout_ms,omitempty"`
 	Tags          []string        `json:"tags,omitempty"`
+	// FromKind is true for an entry of JobDetail.OnEnd that the job's kind declares
+	// (Defaults), rather than whoever inserted the job.
+	FromKind bool `json:"from_kind,omitempty"`
 }
 
 // GetJobOpts configures GetJobWithOptions. The zero value loads args of up to
@@ -203,6 +208,10 @@ func jobDetailFromRow(row jobDetailRow, bound int) JobDetail {
 	// hand-written row, and it reads as none.
 	if list, err := onEndOf(job.OnEnd); err == nil {
 		detail.OnEnd = continuationViews(list.Own)
+		for _, view := range continuationViews(list.Kind) {
+			view.FromKind = true
+			detail.OnEnd = append(detail.OnEnd, view)
+		}
 	}
 	if list, err := childrenEndOf(job.OnChildrenEnd); err == nil {
 		detail.OnChildrenEnd = continuationViews(list.Next)
@@ -216,7 +225,8 @@ func jobDetailFromRow(row jobDetailRow, bound int) JobDetail {
 	return detail
 }
 
-// continuationViews returns a stored list as JobDetail shows it, nil for an empty one.
+// continuationViews returns a stored list as JobDetail and KindInfo show it, a copy, nil
+// for an empty one.
 func continuationViews(list []storedContinuation) []ContinuationView {
 	if len(list) == 0 {
 		return nil
@@ -224,8 +234,8 @@ func continuationViews(list []storedContinuation) []ContinuationView {
 	views := make([]ContinuationView, len(list))
 	for i, e := range list {
 		views[i] = ContinuationView{
-			On: e.On, Kind: e.Kind, Args: e.Args, Queue: e.Queue, Priority: e.Priority,
-			ExecutorClass: ExecutorClass(e.ExecutorClass), MaxAttempts: e.MaxAttempts, TimeoutMs: e.TimeoutMs, Tags: e.Tags,
+			On: e.On, Kind: e.Kind, Args: slices.Clone(e.Args), Queue: e.Queue, Priority: e.Priority,
+			ExecutorClass: ExecutorClass(e.ExecutorClass), MaxAttempts: e.MaxAttempts, TimeoutMs: e.TimeoutMs, Tags: slices.Clone(e.Tags),
 		}
 	}
 	return views

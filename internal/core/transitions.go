@@ -18,8 +18,10 @@ type transition struct {
 	// Reason is why the job ended, when the move ended it.
 	Reason EndReason
 	// HasNext is whether the job has a list of what follows it, on_end or
-	// on_children_end, read back by the update that moved it (hasNextSQL). Without one,
-	// the job's own end sends no statement.
+	// on_children_end, read back by the update that moved it (hasNextSQL), or has none and
+	// is of a kind that declares one, by the Registry of whoever moved it: the job gets that
+	// list as it ends (continuationBuilder.readEnded). Without either, the job's own end
+	// sends no statement.
 	HasNext bool
 	// RunID, ErrorClass and Error are how the job's last attempt went, when a finalize
 	// or the sweep ended the job: they know, and a finalize writes its run after the

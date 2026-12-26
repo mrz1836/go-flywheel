@@ -67,14 +67,15 @@ func main() {
 		os.Exit(1)
 	}
 
-	client := flywheel.NewClient(db)
+	runner := runnerConfig(db, logger)
+	client := flywheel.NewClientWithOptions(db, flywheel.ClientOpts{Registry: runner.Registry})
 	if _, err := flywheel.Insert(ctx, client, GreetArgs{Name: "world"}, flywheel.InsertOpts{}); err != nil {
 		logger.Error("enqueue", "error", err)
 		os.Exit(1)
 	}
 
 	node, err := flywheel.NewNode(flywheel.NodeConfig{
-		Runners:   []flywheel.RunnerConfig{runnerConfig(db, logger)},
+		Runners:   []flywheel.RunnerConfig{runner},
 		Scheduler: &flywheel.SchedulerConfig{DB: db, Client: client},
 		Logger:    logger,
 	})

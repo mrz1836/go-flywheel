@@ -835,6 +835,11 @@
                     "name": "published_at",
                     "not_null": true,
                     "type": "datetime"
+                },
+                {
+                    "name": "on_end",
+                    "not_null": false,
+                    "type": "JSON"
                 }
             ],
             "name": "job_kinds",

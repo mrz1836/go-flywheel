@@ -329,6 +329,7 @@ const (
 	BulkResume               = core.BulkResume
 	BulkRetry                = core.BulkRetry
 	BulkSkipActiveKey        = core.BulkSkipActiveKey
+	BulkSkipFollowsCancel    = core.BulkSkipFollowsCancel
 	BulkSkipNotTerminal      = core.BulkSkipNotTerminal
 	BulkSkipRunning          = core.BulkSkipRunning
 	BulkSkipState            = core.BulkSkipState

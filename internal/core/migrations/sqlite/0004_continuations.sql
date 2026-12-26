@@ -7,6 +7,28 @@ ALTER TABLE jobs ADD COLUMN on_end JSON;
 ALTER TABLE jobs ADD COLUMN on_children_end JSON;
 ALTER TABLE jobs ADD COLUMN source_job_id text;
 
+-- A kind in the published catalog has the on_end its worker declares. A database whose
+-- first migration was cut short may not have the catalog yet.
+CREATE TABLE IF NOT EXISTS job_kinds (
+    kind               text,
+    description        text NOT NULL DEFAULT '',
+    args_schema        JSON,
+    example_args       JSON,
+    queue              text NOT NULL DEFAULT '',
+    priority           integer NOT NULL DEFAULT 0,
+    max_attempts       integer NOT NULL DEFAULT 0,
+    timeout_ms         integer,
+    executor_class     text NOT NULL DEFAULT '',
+    validates_args     numeric NOT NULL DEFAULT false,
+    custom_backoff     numeric NOT NULL DEFAULT false,
+    classifies_errors  numeric NOT NULL DEFAULT false,
+    published_by       text NOT NULL DEFAULT '',
+    first_published_at datetime NOT NULL,
+    published_at       datetime NOT NULL,
+    PRIMARY KEY (kind)
+);
+ALTER TABLE job_kinds ADD COLUMN on_end JSON;
+
 -- From here on the file converts barrier_kind and barrier_spec, one continuation for
 -- the end of a job's children, and drops them. These statements can run again on a
 -- database that has the two columns again: each leaves alone what is converted.

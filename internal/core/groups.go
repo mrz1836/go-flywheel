@@ -38,6 +38,9 @@ type openGate struct {
 	declared bool
 	// unsettled is whether one may appear while the transaction runs.
 	unsettled bool
+	// snapshot is whether the transaction is stricter than READ COMMITTED, so that every
+	// read of it goes by the view it began with.
+	snapshot bool
 }
 
 // readGates is the first look at the groups of some children that ended, by the ids of
@@ -57,7 +60,7 @@ func readGates(ctx context.Context, ex Executor, parentIDs []string) (map[string
 	)
 	if dialectOf(ex) == DialectPostgres {
 		query = fmt.Sprintf(groupGatePostgresSQL, liveStatesSQL(), a.bindList(parentIDs))
-		dest = append(dest, &g.unsettled)
+		dest = append(dest, &g.unsettled, &g.snapshot)
 	} else {
 		query = fmt.Sprintf(groupGateSQL, a.bindList(parentIDs))
 	}
@@ -91,15 +94,24 @@ func readGates(ctx context.Context, ex Executor, parentIDs []string) (map[string
 //
 // A transaction stricter than READ COMMITTED goes by its snapshot, in which the
 // parent may read finished though it has been retried since. It takes the lock
-// whatever the parent's state reads. That fails when a list was declared since the
-// snapshot, with a serialization failure, which costs the attempt nothing
-// (groupChangedError). A renewal of the parent's lease since then fails nothing.
+// whatever the parent's state reads, and takes a share lock, which fails when the row
+// has changed at all since the snapshot, with a serialization failure, which costs the
+// attempt nothing (groupChangedError). A key-share lock would let the change of a parent
+// that has declared a list by: PostgreSQL marks it as one that key-share lockers must
+// heed only when the declaring transaction held no other lock on the row before
+// (lockDeclaring), and a host's own statement may well take one. The price is that a
+// renewal of the parent's lease fails such a child too, and that the child, once it has
+// looked, holds the renewals up until it commits.
 func groupDeclared(ctx context.Context, ex Executor, parentID string, gate openGate) (bool, error) {
 	if gate.declared || !gate.unsettled {
 		return gate.declared, nil
 	}
+	query := groupKeyShareSQL
+	if gate.snapshot {
+		query = groupShareSQL
+	}
 	var declared bool
-	err := ex.QueryRow(ctx, groupKeyShareSQL, parentID).Scan(&declared)
+	err := ex.QueryRow(ctx, query, parentID).Scan(&declared)
 	if err != nil && !errors.Is(err, sql.ErrNoRows) {
 		return false, fmt.Errorf("jobs: read what follows a parent's children: %w", asGroupChange(err))
 	}
@@ -185,11 +197,12 @@ func endGroup(ctx context.Context, ex Executor, g group, ending string) error {
 		return err
 	}
 	ended.Children, ended.Skipped, ended.ends = children, list.Skipped, list.Ends
-	rows, err := newContinuationBuilder(ctx, ex).matching(ctx, nil, list.Next, parent, succeeded, ended)
+	b := newContinuationBuilder(ctx, ex)
+	rows, err := b.matching(ctx, nil, list.Next, parent, succeeded, ended)
 	if err != nil {
 		return err
 	}
-	return insertContinuations(ctx, ex, rows)
+	return b.insert(ctx, ex, rows)
 }
 
 // endedGroup is the parent of a group as it is now, with how its last attempt went,
@@ -365,10 +378,13 @@ func lockLiveChildren(ctx context.Context, ex Executor, parentID string) error {
 // child that has looked and not committed makes it wait, and has then ended by the time
 // the parent looks for a live child.
 //
-// The update that writes the list leaves the job's id alone, so by itself it would
-// conflict with no key-share lock. PostgreSQL marks the version it replaces with the
-// stronger of the update and the lock the same transaction holds on it. A child that
-// comes later therefore waits, and one with an older snapshot fails.
+// The lock is held until the transaction ends, so a child that comes later waits for the
+// commit, and then reads the list. The update that writes the list leaves the job's id
+// alone, so by itself it would conflict with no key-share lock. That matters after the
+// commit alone, to a child whose snapshot is older: PostgreSQL marks the row's old version
+// as one it must fail on only when this lock and the update are the first the transaction
+// has on the row. In a CompleteTx the worker's transaction may hold another one, by a
+// foreign key or a lock of its own, so such a child takes a stronger lock (groupDeclared).
 func lockDeclaring(ctx context.Context, ex Executor, parentID string) error {
 	var one int
 	switch err := ex.QueryRow(ctx, lockDeclaringSQL, parentID).Scan(&one); {
@@ -412,11 +428,15 @@ const (
 	// groupGatePostgresSQL is the same on PostgreSQL, which also reads whether the
 	// answer can still change under the transaction: the parent is live (%[1]s is the
 	// live states), or the transaction goes by a snapshot.
-	groupGatePostgresSQL = `SELECT id, on_children_end IS NOT NULL, state IN %[1]s OR ` +
-		`current_setting('transaction_isolation') IN ('repeatable read', 'serializable') FROM jobs WHERE id IN %[2]s`
+	groupGatePostgresSQL = `SELECT id, on_children_end IS NOT NULL, state IN %[1]s OR strict, strict FROM jobs, ` +
+		`(SELECT current_setting('transaction_isolation') IN ('repeatable read', 'serializable') AS strict) AS tx ` +
+		`WHERE id IN %[2]s`
 	// groupKeyShareSQL looks again, and locks the parent's row against the finalize that
 	// would declare a list on it (lockDeclaringSQL).
 	groupKeyShareSQL = `SELECT on_children_end IS NOT NULL FROM jobs WHERE id = $1 FOR KEY SHARE`
+	// groupShareSQL is the same in a transaction that goes by a snapshot: it fails when
+	// the row has changed since.
+	groupShareSQL = `SELECT on_children_end IS NOT NULL FROM jobs WHERE id = $1 FOR SHARE`
 	// lockDeclaringSQL locks a job's own row before its finalize declares a list on it.
 	// Of the locks on a job that stays, it is the only one a key-share lock conflicts with.
 	lockDeclaringSQL = `SELECT 1 FROM jobs WHERE id = $1 FOR UPDATE`

@@ -246,7 +246,7 @@ func (r *Runner) claimByID(ctx context.Context, id string, queues []string) (Raw
 		where = "id = (SELECT id FROM jobs WHERE " + where + lockToUpdate + " SKIP LOCKED)"
 	}
 	rows, err := queryAll(ctx, ex, claimedDest, "UPDATE jobs SET state = 'running', attempt = attempt + 1, "+set+
-		" WHERE "+where+" RETURNING "+claimedColumns, a.vals...)
+		" WHERE "+where+" RETURNING "+claimedColumns(dialectOf(ex)), a.vals...)
 	if err != nil || len(rows) == 0 {
 		return RawJob{}, false, err
 	}

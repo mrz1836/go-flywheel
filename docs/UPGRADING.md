@@ -94,6 +94,8 @@ outputs, err := flywheel.ChildOutputs(ctx, db, ended.JobID, flywheel.ListRunsPar
 - **A deleted parent's continuation doesn't wait for `RestoreJob`.** It is enqueued when the children have ended.
 - **A finished parent's `updated_at` moves** when a child ends, if something follows the children.
 - **`DriverOpts.FollowUpChunkSize` stops at 3,276** on PostgreSQL and at 1,638 on SQLite, where it was 3,640 and 1,820.
+- **A kind can't begin with `flywheel:`,** which the runtime keeps for its own. `Register` panics for one, and an insert or
+  a schedule of one is refused. Rename it before you upgrade, and let its last jobs finish.
 - **SQLite must be 3.35.5 or later.** It was 3.35.0, whose `DROP COLUMN` could corrupt a file. The drivers this module
   uses bring a newer one.
 
@@ -104,9 +106,13 @@ outputs, err := flywheel.ChildOutputs(ctx, db, ended.JobID, flywheel.ListRunsPar
    and nothing reports it. Its `Migrate` also puts the two old columns back.
 2. **Back up the database.** There is no way back to the old release but this.
 3. **Migrate,** with `flywheel migrate`, `flywheel.Migrate`, or your own tool and `0004_continuations.sql`, then the
-   indexes. PostgreSQL reads `jobs` through a few times in one transaction, so allow for that on a large table. Two things
-   make it fail, and change nothing: a view of yours on `barrier_kind` or `barrier_spec`, and a deferred constraint on
-   `jobs`. Drop them first.
+   indexes. PostgreSQL reads `jobs` through a few times in one transaction, so allow for that on a large table. Some
+   things of yours in the same database make it fail, and it then changes nothing. Drop them first, and create them again
+   without the two old columns:
+   - on PostgreSQL, a view that uses `barrier_kind` or `barrier_spec`, a `SELECT * FROM jobs` view among them, a trigger on
+     either column, and a deferred constraint on `jobs`;
+   - on SQLite, a view, an index or a trigger that uses either column, and any view in the file that is broken already,
+     whatever it reads.
 4. **Start the new release.**
 
 **What was under way goes on.** A barrier that waits becomes an `OnChildrenEnd` with `EndAny`. A continuation the old

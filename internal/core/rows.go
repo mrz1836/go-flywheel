@@ -343,7 +343,8 @@ type jobAuditRow struct {
 // registry reported for it, who published it last and when, and when it was
 // first published. PublishKinds upserts it and never deletes it, so a kind no
 // release registers any more stays listed with an old published_at. TimeoutMs
-// is NULL when the kind declares no timeout. The times are UTC.
+// is NULL when the kind declares no timeout, and OnEnd, a list of ContinuationView, when
+// it declares nothing to follow its jobs. The times are UTC.
 type jobKindRow struct {
 	Kind             string
 	Description      string
@@ -360,6 +361,7 @@ type jobKindRow struct {
 	PublishedBy      string
 	FirstPublishedAt time.Time
 	PublishedAt      time.Time
+	OnEnd            jsonText
 }
 
 // jobErrorGroupHourlyRow is one hour of one error group: the failed attempts of

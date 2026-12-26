@@ -397,7 +397,9 @@ func rerunBatch(again func(err error) bool, run func() error) error {
 func retryableBatchError(err error) bool { return isUniqueViolation(err) || isTxConflict(err) }
 
 // auditScope is what bounded a replay's cohort, which its entries record: via is
-// "parent", with the parent's id, for ReplayByParent, and "replay" for Replay.
+// "parent", with the parent's id, for ReplayByParent, and "replay" for Replay. A batch
+// takes the parent's id as its jobs hold it, since the caller may have written it another
+// way (controlLockedJob).
 type auditScope struct {
 	via         string
 	parentJobID string
@@ -422,6 +424,8 @@ type replayCandidate struct {
 	ID              string
 	UniqueActiveKey *string
 	Held            bool
+	// ParentJobID is the job's parent, nil for none.
+	ParentJobID *string
 }
 
 // replayBatch selects and replays one bounded batch inside a single transaction,
@@ -461,6 +465,9 @@ func replayBatch(
 			return nil
 		}
 		b.last = rows[b.selected-1].ID
+		if audit.parentJobID != "" {
+			audit.parentJobID = deref(rows[0].ParentJobID)
+		}
 
 		live := liveReplayCandidates(rows)
 		b.skippedActiveKey = int64(b.selected - len(live))
@@ -538,11 +545,11 @@ func readReplayBatch(
 	if cursor != "" {
 		conds = append(conds, "id > "+a.bind(cursor))
 	}
-	inner := "SELECT id, unique_active_key FROM jobs WHERE " + strings.Join(conds, " AND ") +
+	inner := "SELECT id, unique_active_key, parent_job_id FROM jobs WHERE " + strings.Join(conds, " AND ") +
 		" AND deleted_at IS NULL ORDER BY id " + limitSQL(&a, dialectOf(ex), batchSize)
 	return queryAll(ctx, ex, func(c *replayCandidate) []any {
-		return []any{&c.ID, &c.UniqueActiveKey, &c.Held}
-	}, "SELECT batch.id, batch.unique_active_key, "+activeKeyHeld("batch")+
+		return []any{&c.ID, &c.UniqueActiveKey, &c.ParentJobID, &c.Held}
+	}, "SELECT batch.id, batch.unique_active_key, batch.parent_job_id, "+activeKeyHeld("batch")+
 		" AS held FROM ("+inner+") AS batch ORDER BY batch.id", a.vals...)
 }
 

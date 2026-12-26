@@ -131,9 +131,10 @@ res, err := flywheel.BulkJobs(ctx, db, spec)
 batches, read-only, and classifies every job. `Changed` is how many the action would change, and `Skipped`
 counts the rest by reason: `running` (no action touches a running job), `terminal` (a finished job, which
 only a forced retry or a delete acts on), `not_terminal` (a waiting job a delete leaves alone), `state`
-(already in the action's target state: a pause of a paused job, a resume of one that isn't paused), and
+(already in the action's target state: a pause of a paused job, a resume of one that isn't paused),
 `active_key` (a finished job a forced retry leaves finished because another live job holds its
-`UniqueActiveKey`, or an earlier job in the run takes it). The `Sample` holds up to 20 of the jobs it would
+`UniqueActiveKey`, or an earlier job in the run takes it), and `follows_cancel` (a waiting job a cancel leaves alone
+because it follows a cancel, [below](#bulk-controls-by-filter)). The `Sample` holds up to 20 of the jobs it would
 change, newest first, as `JobView`s, never their args. Its `ResumeAfter` is the newest id it matched.
 
 **Pin the apply to the preview with `MaxJobs` and `MaxID`.** An apply first counts its selection up to
@@ -185,8 +186,13 @@ under the context's actor: `retried`, `cancelled`, `deleted`, `rescheduled`, `pa
 `via: bulk`, the spec's `operation_id`, the state the job changed from, and the details its single-job
 control records. A skipped job gets none, and a `WithAuditHook` hook runs once per batch, its error rolling
 that batch back. A bulk cancel enqueues what follows each job it ends, and each group it ends the last job of
-([What runs next](what-runs-next.md)). It never cancels a continuation created since it began, even when the filter
-matches it.
+([What runs next](what-runs-next.md)).
+
+**A bulk cancel leaves the undos of a cancel alone.** When you cancel a queue, the refunds of the charges it cancels often
+wait on that same queue. A waiting job that follows a cancelled job, or a group with a cancelled child, is left as it is
+and counted as `follows_cancel`, whoever made that cancel, so a run you resume doesn't undo the first part's undos either.
+Such a job counts neither in `Matched` nor toward `MaxJobs`. To cancel them as well, name them: by `IDs`, or by their
+`Kinds` in the query.
 
 **A preview walks its whole selection.** A dry run reads every match up to `MaxJobs`, so its cost grows with the
 selection. A filter rare along the id order walks far without its explorer index: a dry run over 1% of a million

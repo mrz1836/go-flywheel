@@ -108,14 +108,15 @@ func main() {
 	db := flywheel.WrapSQL(conn)     // use it for your own writes too
 	check(flywheel.Migrate(ctx, db)) // create flywheel's tables
 
+	registry := flywheel.NewRegistry()
+	flywheel.RegisterFunc(registry, sendReceipt)
+
 	// Enqueue a job.
-	client := flywheel.NewClient(db)
+	client := flywheel.NewClientWithOptions(db, flywheel.ClientOpts{Registry: registry})
 	_, err = flywheel.Insert(ctx, client, SendReceipt{Order: 1042}, flywheel.InsertOpts{})
 	check(err)
 
 	// Run jobs until Ctrl+C.
-	registry := flywheel.NewRegistry()
-	flywheel.RegisterFunc(registry, sendReceipt)
 	node, err := flywheel.NewNode(flywheel.NodeConfig{
 		Runners: []flywheel.RunnerConfig{{
 			DB: db, Registry: registry,

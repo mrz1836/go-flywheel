@@ -66,11 +66,24 @@ type kindDefaults struct {
 	timeout       time.Duration
 	executorClass ExecutorClass
 	tags          []string
+	// onEnd is the kind's own list of what follows the end of its jobs, as a row stores
+	// it. It is no option an insert may leave zero: every job of the kind has it, beside
+	// what its insert names (jobs.on_end), so applyTo leaves it alone.
+	onEnd []storedContinuation
 }
 
-// kindDefaultsOf keeps the fields of opts an insert reads from Defaults. The
-// tags are copied, so a worker that reuses its slice cannot change them later.
-func kindDefaultsOf(opts InsertOpts) *kindDefaults {
+// kindDefaultsOf keeps the fields of opts, the Defaults of kind, that an insert reads.
+// The tags are copied and the args of the OnEnd list encoded, so a worker that reuses
+// what it returned cannot change them later. It refuses an OnEnd that no job of the kind
+// could store, and one that names kind itself: each of its jobs would start another.
+func kindDefaultsOf(kind string, opts InsertOpts) (*kindDefaults, error) {
+	onEnd, err := storeContinuations("on_end", opts.OnEnd)
+	if err != nil {
+		return nil, err
+	}
+	if slices.ContainsFunc(onEnd, func(e storedContinuation) bool { return e.Kind == kind }) {
+		return nil, newValidationError("on_end", "names the kind itself, so each of its jobs would start another")
+	}
 	return &kindDefaults{
 		queue:         opts.Queue,
 		priority:      opts.Priority,
@@ -78,7 +91,8 @@ func kindDefaultsOf(opts InsertOpts) *kindDefaults {
 		timeout:       opts.Timeout,
 		executorClass: opts.ExecutorClass,
 		tags:          slices.Clone(opts.Tags),
-	}
+		onEnd:         onEnd,
+	}, nil
 }
 
 // applyTo fills each field opts leaves zero from d, and returns opts with
@@ -131,7 +145,9 @@ func NewRegistry() *Registry {
 // (Describer, ArgsSchemer, ArgsExampler, ArgsValidator). It panics the same way,
 // naming the kind and what failed, when w's args schema fails to build or is not
 // valid JSON, or its example args are not valid JSON, and the kind is not
-// registered. So it does when w's Defaults return an OnEnd, which nothing would read.
+// registered. So it does when w's Defaults return an OnEnd that no job could store, or
+// that names w's own kind, and when the kind begins with "flywheel:", which the runtime
+// keeps for its own.
 func Register[A Args](reg *Registry, w Worker[A]) {
 	kind := w.Kind()
 
@@ -139,6 +155,9 @@ func Register[A Args](reg *Registry, w Worker[A]) {
 	defer reg.mu.Unlock()
 	if _, exists := reg.entries[kind]; exists {
 		panic(fmt.Sprintf("jobs: duplicate worker registration for kind %q", kind))
+	}
+	if err := checkKind(kind); err != nil {
+		panic(fmt.Sprintf("jobs: worker registration for kind %q: %v", kind, err))
 	}
 
 	entry := registryEntry{
@@ -175,11 +194,11 @@ func Register[A Args](reg *Registry, w Worker[A]) {
 		entry.retryable = r
 	}
 	if d, ok := any(w).(Defaults); ok {
-		opts := d.Defaults()
-		if len(opts.OnEnd) > 0 {
-			panic(fmt.Sprintf("jobs: the Defaults of kind %q return OnEnd, which only an insert or a FollowUp can name", kind))
+		defaults, err := kindDefaultsOf(kind, d.Defaults())
+		if err != nil {
+			panic(fmt.Sprintf("jobs: the Defaults of kind %q: %v", kind, err))
 		}
-		entry.defaults = kindDefaultsOf(opts)
+		entry.defaults = defaults
 	}
 	if to, ok := any(w).(Timeouter); ok {
 		entry.timeouter = to
@@ -265,6 +284,13 @@ func (reg *Registry) defaultsFor(kind string) *kindDefaults {
 	}
 	e, _ := reg.lookup(kind)
 	return e.defaults
+}
+
+// follows reports whether something follows every job of kind, by its worker's Defaults
+// in reg, which may be nil.
+func (reg *Registry) follows(kind string) bool {
+	d := reg.defaultsFor(kind)
+	return d != nil && len(d.onEnd) > 0
 }
 
 // kindRegistryKey carries a Registry on the context a Runner finalizes on, a Scheduler

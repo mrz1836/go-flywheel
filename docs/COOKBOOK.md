@@ -656,11 +656,12 @@ the wake is a hint: without one, the runners find the job at their next poll.
 ## 10. Undo a job that failed for good — `InsertOpts.OnEnd`
 
 A charge that is discarded, cancelled, or lost with its process may have taken the money. Its own worker can't give it
-back, since nothing of it runs any more. Name the undo when you enqueue the job:
+back, since nothing of it runs any more. Declare the undo in the `Defaults` of the charge's worker, and every charge has
+it ([What runs next](guides/what-runs-next.md#when-a-job-ends)). Or name it for one job, when you enqueue that:
 
 <!-- snippet:undo -->
 ```go
-_, err := flywheel.Insert(ctx, client, ChargeInvoice{InvoiceID: id}, flywheel.InsertOpts{
+_, err := flywheel.Insert(ctx, client, ChargeArgs{InvoiceID: id}, flywheel.InsertOpts{
     OnEnd: []flywheel.Continuation{{On: flywheel.EndFailure, Kind: "refund_invoice"}}, // gets the same args
 })
 ```

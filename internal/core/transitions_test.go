@@ -111,7 +111,7 @@ func (e *moveEnv) child(t *testing.T, state JobState) string {
 // stored is e.onEnd as a row holds it.
 func (e *moveEnv) stored(t *testing.T) jsonText {
 	t.Helper()
-	list, err := storeOnEnd(e.onEnd)
+	list, err := storeOnEnd("move.child", e.onEnd)
 	require.NoError(t, err)
 	return list
 }

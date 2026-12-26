@@ -3,10 +3,12 @@ package core
 import (
 	"context"
 	"database/sql"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"slices"
+	"strings"
 	"time"
 )
 
@@ -128,10 +130,18 @@ const progressCountsSQL = "SELECT state, count(*) AS n FROM jobs WHERE parent_jo
 // rather than being absent: that is what lets a caller distinguish "no children"
 // (Total zero, ParentState set) from "unknown parent" (Total zero, ParentState
 // empty). OldestPendingAge is left zero on every entry — see BatchProgress.
+//
+// The entries are under the ids as they were given, in whatever form.
 func ProgressMany(ctx context.Context, db Executor, parentJobIDs []string) (map[string]BatchProgress, error) {
 	out := make(map[string]BatchProgress, len(parentJobIDs))
+	// The database returns an id its own way: asked says which entries it is for.
+	asked := make(map[string][]string, len(parentJobIDs))
 	for _, id := range parentJobIDs {
+		if _, again := out[id]; again {
+			continue
+		}
 		out[id] = BatchProgress{ParentJobID: id, CountsByState: map[string]int{}}
+		asked[canonicalID(id)] = append(asked[canonicalID(id)], id)
 	}
 	if len(parentJobIDs) == 0 {
 		return out, nil
@@ -144,10 +154,12 @@ func ProgressMany(ctx context.Context, db Executor, parentJobIDs []string) (map[
 	if err != nil {
 		return nil, fmt.Errorf("flywheel: progress-many parent states: %w", err)
 	}
-	for id, state := range states {
-		bp := out[id]
-		bp.ParentState = state
-		out[id] = bp
+	for parentID, state := range states {
+		for _, id := range asked[canonicalID(parentID)] {
+			bp := out[id]
+			bp.ParentState = state
+			out[id] = bp
+		}
 	}
 
 	// The children's counts across every requested parent, in one GROUP BY.
@@ -158,19 +170,37 @@ func ProgressMany(ctx context.Context, db Executor, parentJobIDs []string) (map[
 		return nil, fmt.Errorf("flywheel: progress-many counts: %w", err)
 	}
 	for _, r := range rows {
-		bp := out[r.group]
-		bp.CountsByState[r.state] = r.n
-		bp.Total += r.n
-		if isTerminalStateString(r.state) {
-			bp.Terminal += r.n
+		for _, id := range asked[canonicalID(r.group)] {
+			bp := out[id]
+			bp.CountsByState[r.state] = r.n
+			bp.Total += r.n
+			if isTerminalStateString(r.state) {
+				bp.Terminal += r.n
+			}
+			out[id] = bp
 		}
-		out[r.group] = bp
 	}
 	for id, bp := range out {
 		bp.Pending = bp.Total - bp.Terminal
 		out[id] = bp
 	}
 	return out, nil
+}
+
+// canonicalID returns id as PostgreSQL writes it when it is a uuid in one of the forms
+// PostgreSQL reads, and any other id as it is. It is for holding a caller's id against one
+// the database returned, and for putting callers' ids in the database's order; what goes
+// to the database is always the caller's own.
+func canonicalID(id string) string {
+	digits := strings.ReplaceAll(strings.TrimSuffix(strings.TrimPrefix(id, "{"), "}"), "-", "")
+	if len(digits) != 32 {
+		return id
+	}
+	if _, err := hex.DecodeString(digits); err != nil {
+		return id
+	}
+	d := strings.ToLower(digits)
+	return d[:8] + "-" + d[8:12] + "-" + d[12:16] + "-" + d[16:20] + "-" + d[20:]
 }
 
 // readParentStates reads the state of each of ids that is a live job, in one

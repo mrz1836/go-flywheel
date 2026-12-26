@@ -57,10 +57,14 @@ func conversionStatements(t *testing.T, d Dialect) []string {
 	files, err := schemaFiles(d)
 	require.NoError(t, err)
 	statements := splitStatements(files[beforeContinuations].sql)
-	for _, stmt := range statements[:3] {
-		require.Contains(t, stmt, "ADD COLUMN")
+	last := 0
+	for i, stmt := range statements {
+		if strings.Contains(stmt, "ADD COLUMN") {
+			last = i
+		}
 	}
-	return statements[3:]
+	require.NotZero(t, last)
+	return statements[last+1:]
 }
 
 // upgradedJob is what the upgrade tests compare of a continuation once it has run, or

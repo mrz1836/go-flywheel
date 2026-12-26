@@ -59,7 +59,7 @@ func main() {
 	flywheel.Register(reg, workers.PythonWorker{})
 	flywheel.Register(reg, workers.MageWorker{})
 
-	client := flywheel.NewClient(db)
+	client := flywheel.NewClientWithOptions(db, flywheel.ClientOpts{Registry: reg})
 	dir := scriptsDir()
 
 	// 1) A shell script. sh is universal, so this always runs. Enqueue one now for

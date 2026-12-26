@@ -55,11 +55,16 @@ func softDeleteInventory() map[string]softDeleteHandling {
 		"continuations.go lastRunsSQL": {
 			unscoped: "it reads how a job ended whose end is followed, soft-deleted or not",
 		},
+		"continuations.go addKindListSQL": {
+			unscoped: "it writes the jobs its caller names: one the runner has just claimed and that is not deleted, or some that the transaction has just ended",
+		},
+		"continuations.go addKindListPostgresSQL": {unscoped: "as addKindListSQL, on PostgreSQL"},
 		"groups.go groupGateSQL": {
 			unscoped: "a soft-deleted parent's group is judged as any other",
 		},
 		"groups.go groupGatePostgresSQL":  {unscoped: "as groupGateSQL, on PostgreSQL"},
 		"groups.go groupKeyShareSQL":      {unscoped: "as groupGateSQL, of which it is a second, locked read"},
+		"groups.go groupShareSQL":         {unscoped: "as groupKeyShareSQL"},
 		"groups.go lockDeclaringSQL":      {unscoped: "the finalize's fence, right after it, finds no deleted job"},
 		"groups.go groupLockSQL":          {unscoped: "as groupGateSQL"},
 		"groups.go setListCount #1":       {unscoped: "it writes the row of a parent the transaction has updated, soft-deleted or not"},

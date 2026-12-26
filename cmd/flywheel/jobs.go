@@ -669,7 +669,8 @@ func writeJSON(w io.Writer, v any) error {
 }
 
 // nextJobs names the kinds of a list of continuations, each with the queue it names, if
-// any, and the end it follows: "refund_invoice (failure), email_receipt on mail (success)".
+// any, and the end it follows: "refund_invoice (failure, by its kind), email_receipt on
+// mail (success)". The first is one that the job's own kind declares.
 func nextJobs(list []flywheel.ContinuationView) string {
 	names := make([]string, len(list))
 	for i, next := range list {
@@ -677,7 +678,11 @@ func nextJobs(list []flywheel.ContinuationView) string {
 		if next.Queue != "" {
 			name += " on " + next.Queue
 		}
-		names[i] = fmt.Sprintf("%s (%s)", name, next.On)
+		by := ""
+		if next.FromKind {
+			by = ", by its kind"
+		}
+		names[i] = fmt.Sprintf("%s (%s%s)", name, next.On, by)
 	}
 	return strings.Join(names, ", ")
 }

@@ -1382,7 +1382,7 @@ func TestBulkCancelOfTheLastPendingChildrenEndsTheirGroups(t *testing.T) {
 		res, err := BulkJobs(ctx, db, BulkSpec{Query: work, Action: BulkCancel, BatchSize: 3})
 		require.NoError(t, err)
 		assert.EqualValues(t, 3, res.Changed)
-		assert.Empty(t, res.Skipped)
+		assert.Equal(t, map[BulkSkipReason]int64{BulkSkipFollowsCancel: 1}, res.Skipped)
 		assert.True(t, res.Done)
 		require.EqualValues(t, 1, countJobsOfKind(t, db, "rollup"))
 		assert.Equal(t, string(StateAvailable), jobRowOfKind(t, db, "rollup").State,
