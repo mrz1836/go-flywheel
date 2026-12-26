@@ -90,6 +90,10 @@ claim has expired and the sweep gets to the file first: the late finalize is the
 `github.com/mattn/go-sqlite3`, whose errors the runner can't tell apart, a finalize that meets a file held by another
 program is tried once.
 
+**On PostgreSQL, a finished job outlives a conflict.** A finalize that PostgreSQL fails for the sake of another
+transaction, with a deadlock (SQLSTATE 40P01) or a serialization failure (40001), has written nothing. The runner tries it
+again for about one `LeaseDuration` too, under the same fence, and doesn't call the worker again.
+
 **A result that cannot be stored does not run the work again.** A follow-up fan-out over
 `DriverOpts.FollowUpLimit`, a barrier over `DriverOpts.BarrierMaxChildren` or with no children, a follow-up with
 invalid tags or metadata, or an output JSON cannot encode is refused the same way every time. So a successful
@@ -100,7 +104,8 @@ is not refused: a marker with its size and first bytes is stored in its place.
 **A worker's verdict is explicit, and its order is fixed.** A worker steers its job by what it returns. In
 order of precedence: a job cancelled under the attempt; `Result.Cancel`; `Result.Snooze`; a returned
 `flywheel.Cancel`, `flywheel.Snooze` or `flywheel.Permanent` error, found with `errors.As` so wrapping
-keeps it (Cancel first, then Snooze, then Permanent, when one error wraps several); then
+keeps it (Cancel first, then Snooze, then Permanent, when one error wraps several); then a `CompleteTx` that
+[lost to another job of its group](#completing-a-job-inside-your-own-transaction), which is a snooze; then
 `ErrDecodeArgs`, the kind's `Classifier`, an `ErrValidation` default, and the timeout override. A snooze
 spends no attempt, and a zero or negative delay makes the job claimable at once. `Permanent` is not
 overridden by the `Classifier` or by a deadline.
@@ -369,6 +374,16 @@ PostgreSQL, and the database's write lock on SQLite, so the attempt's own lease 
 a renewal that waits too long logs `lease renewal failed` and retries. On SQLite every other write to the file waits for
 your transaction as well. Once the commit lands, the heartbeat stops quietly: a claim the attempt completed is not a lost
 one.
+
+**Use READ COMMITTED.** It is PostgreSQL's default, and the level for a transaction that ends in `CompleteTx`. Under
+`REPEATABLE READ` your transaction keeps the view it began with. When the job is one of a group that a `Barrier` waits
+for, and another job of the group ends meanwhile, `CompleteTx` fails with SQLSTATE 40001: your transaction can't know who
+is last. Roll back and return the error, wrapped or not. The Runner snoozes the job for a random time of up to a second,
+with the error on its run, so no attempt is spent, and your write is made again. In a wide group that can happen several
+times; it stops as the others finish. What your worker says of the job itself still counts: a returned `Cancel`, `Snooze`,
+`Permanent` or `ErrValidation`, and a panic. Any other 40001 is an ordinary error that spends an attempt: on a row of your
+own, or on the job's row, which a lease renewal changes during a long transaction. So is one that comes at your own
+commit, as it can under `SERIALIZABLE`.
 
 **The finish is your statement's time.** On PostgreSQL the job's and the run's finish are the start of
 `CompleteTx`'s own statement (`statement_timestamp()`), not the start of your transaction, which may have

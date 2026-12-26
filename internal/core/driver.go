@@ -51,6 +51,8 @@ type Driver interface {
 	//
 	// The Runner calls InsertRunStub and Finalize again after an error whose Code()
 	// method says SQLITE_BUSY, so a Driver may return one only when it wrote nothing.
+	// So it calls Finalize after one whose SQLState() method says 40P01 or 40001:
+	// PostgreSQL failed the transaction for the sake of another.
 	InsertRunStub(ctx context.Context, runID string, raw RawJob, startedAt time.Time, class ExecutorClass, execID string) error
 
 	// Finalize runs, in one transaction, the run-row outcome update, the

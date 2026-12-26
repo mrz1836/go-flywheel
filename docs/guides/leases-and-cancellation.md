@@ -111,7 +111,8 @@ every attempt (see the [cookbook](../COOKBOOK.md#5a-make-an-external-call-happen
 database (a state change, a ledger row, an aggregate), `flywheel.CompleteTx(ctx, tx, job, result)` completes the
 job on the worker's own transaction, under the same fence, so the write and the completion commit together or
 not at all and no dedup table is needed. Call it last, just before the commit; if the commit lands, the Runner
-reports a normal success (no supersede, no `lease claim lost`) and finalizes nothing. See
+reports a normal success (no supersede, no `lease claim lost`) and finalizes nothing. Keep the transaction
+`READ COMMITTED`, PostgreSQL's default: under a stricter level it can lose to another job of the same group. See
 [Completing a job inside your own transaction](../CONTRACT.md#completing-a-job-inside-your-own-transaction).
 
 <br>

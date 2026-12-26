@@ -369,7 +369,7 @@ func TestAttemptOutcomeMatchesTheRecordedVerdict(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
 			ctx := cmp.Or(tc.ctx, context.Background())
-			res, err := r.settle(ctx, registryEntry{classifier: tc.classifier}, raw, tc.res, tc.err)
+			res, err := r.settle(ctx, registryEntry{classifier: tc.classifier}, raw, tc.res, tc.err, nil)
 			plan := planFinalize(raw, res, err, time.Now())
 			var recorded ErrorClass
 			if plan.errorClass != nil {

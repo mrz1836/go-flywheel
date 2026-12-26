@@ -500,13 +500,33 @@ func isDataException(err error) bool {
 	return errors.As(err, &pg) && strings.HasPrefix(pg.SQLState(), "22")
 }
 
+// isTxConflict reports whether err is PostgreSQL failing a transaction because of
+// another one: a deadlock (SQLSTATE 40P01), or a serialization failure (40001), which
+// is how a transaction stricter than READ COMMITTED meets a row changed since its
+// snapshot. The transaction has rolled back whole, at the commit too, so running it
+// again is safe, and is the way past it. The code is read as isUniqueViolation reads
+// it. SQLite raises neither: its writers take turns.
+func isTxConflict(err error) bool {
+	return isSerializationFailure(err) || hasSQLState(err, "40P01")
+}
+
+// isSerializationFailure reports whether err is PostgreSQL's 40001 (isTxConflict).
+func isSerializationFailure(err error) bool { return hasSQLState(err, "40001") }
+
+// hasSQLState reports whether err carries the SQLSTATE state, which it reads through
+// the SQLState method pgconn.PgError has, so the runtime does not import the driver
+// for it.
+func hasSQLState(err error, state string) bool {
+	var coded interface{ SQLState() string }
+	return errors.As(err, &coded) && coded.SQLState() == state
+}
+
 // isUniqueViolation reports whether err carries a unique-constraint violation in
 // a driver-neutral way: a PostgreSQL SQLSTATE 23505 through SQLState(), or one of
 // SQLite's unique / primary-key constraint codes through Code(). It imports
 // neither driver.
 func isUniqueViolation(err error) bool {
-	var pg interface{ SQLState() string }
-	if errors.As(err, &pg) && pg.SQLState() == "23505" {
+	if hasSQLState(err, "23505") {
 		return true
 	}
 	var lite interface{ Code() int }

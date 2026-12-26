@@ -1609,8 +1609,9 @@ func (r *Runner) claimAndDispatch(ctx context.Context, queues []string, reserved
 // superseded finalize all return the permit.
 //
 // Its writes, and the read that confirms a completion, are tried again while the
-// SQLite database is busy, for as long as patience says (busyRetry). The permit
-// and the slot are held meanwhile, and the heartbeat goes on.
+// SQLite database is busy, and those after the worker's return also when they lost to
+// another transaction, for as long as patience says (busyRetry). The permit and the
+// slot are held meanwhile, and the heartbeat goes on.
 func (r *Runner) dispatch(ctx context.Context, raw RawJob, releasePermit func(), patience time.Duration) error {
 	defer releasePermit()
 
@@ -1750,7 +1751,7 @@ func (r *Runner) dispatch(ctx context.Context, raw RawJob, releasePermit func(),
 		}
 	}
 
-	result, finalErr := r.settle(workCtx, entry, raw, result, workErr)
+	result, finalErr := r.settle(workCtx, entry, raw, result, workErr, hooks.completion)
 	// Finalize first, then report what was actually persisted. Emitting the
 	// outcome before the driver has applied it means a superseded attempt is
 	// reported as a success it never had.
@@ -1832,7 +1833,7 @@ type attemptTimes struct {
 // built-in driver stamps the database's now(), or on SQLite the clock's once it has
 // the file, in place of at.finished, and measures duration_ms from at.started to
 // at.finished. It fills in at's finishedOn and finalizeDuration, which includes the
-// time it waited for a busy database.
+// time it spent on tries that failed.
 func (r *Runner) finalize(
 	ctx context.Context, raw RawJob, runID string, result Result, finalErr error, at *attemptTimes, busy busyRetry,
 ) (FinalizeOutcome, error) {
@@ -2056,10 +2057,14 @@ func (r *Runner) runWork(
 // settle turns what an attempt returned into the result and error its finalize
 // records, with the Runner's retry delay on a classified failure.
 func (r *Runner) settle(
-	workCtx context.Context, entry registryEntry, raw RawJob, result Result, workErr error,
+	workCtx context.Context, entry registryEntry, raw RawJob, result Result, workErr error, completion *txCompletion,
 ) (Result, error) {
-	return settle(workCtx, result, workErr, func(err error) error { return r.classify(entry, err, raw) })
+	return settle(workCtx, result, workErr, completion, func(err error) error { return r.classify(entry, err, raw) })
 }
+
+// groupConflictSnooze is the longest an attempt that lost to its group waits before
+// the job is due again. The wait is random, so that jobs which met don't meet again.
+const groupConflictSnooze = time.Second
 
 // settle is the verdict an attempt's return comes to: the Result and error the
 // finalize records, which planFinalize maps onto the job's state. The Runner's
@@ -2079,7 +2084,16 @@ func (r *Runner) settle(
 // first, then Snooze, then Permanent) steers the job before classify runs, so
 // neither the worker's Classifier nor the deadline override reaches an outcome
 // the worker asked for by name.
-func settle(workCtx context.Context, result Result, workErr error, classify func(error) error) (Result, error) {
+//
+// completion is the attempt's (nil for none). When its last CompleteTx lost to
+// another job of the group (lostToGroup), the work was done and only its timing was
+// wrong, so the job is snoozed for a moment rather than failed, with the error on its
+// run. That holds whatever the error the worker returned says, and whatever its
+// Classifier makes of it, unless the worker's return is a verdict on the job itself
+// (judgesTheJob).
+func settle(
+	workCtx context.Context, result Result, workErr error, completion *txCompletion, classify func(error) error,
+) (Result, error) {
 	switch {
 	case workErr == nil:
 		return result, nil
@@ -2104,8 +2118,24 @@ func settle(workCtx context.Context, result Result, workErr error, classify func
 				return result, &classifiedError{cause: workErr, class: ErrorPermanent}
 			}
 		}
+		if completion.lostToGroup() && !judgesTheJob(workErr) {
+			wait := rand.N(groupConflictSnooze) //nolint:gosec // jitter, not security
+			result.Snooze = &wait
+			return result, workErr
+		}
 	}
 	return result, classify(workErr)
+}
+
+// judgesTheJob reports whether a worker's error is a verdict on its job that a
+// conflict in its CompleteTx doesn't explain: the input is invalid, which no other
+// run changes, or the worker panicked, which is a fault of its own.
+func judgesTheJob(workErr error) bool {
+	if errors.Is(workErr, ErrValidation) || errors.Is(workErr, ErrDecodeArgs) {
+		return true
+	}
+	_, panicked := errors.AsType[*panicError](workErr)
+	return panicked
 }
 
 // classify wraps a worker error with the Runner's verdict — the error class

@@ -175,7 +175,7 @@ func fireBarrierIfCompleteOn(
 	case errors.Is(err, sql.ErrNoRows):
 		return false, nil
 	case err != nil:
-		return false, fmt.Errorf("jobs: lock barrier parent: %w", err)
+		return false, fmt.Errorf("jobs: lock barrier parent: %w", asGroupChange(err))
 	}
 	if kind == nil {
 		return false, nil // a concurrent write already fired and cleared it
@@ -276,9 +276,31 @@ func updateLiveChildren(ctx context.Context, ex Executor, parentID string) (int6
 	set := setList(&a, map[string]any{"updated_at": clockOf(ctx, ex).value()})
 	n, err := ex.Exec(ctx, fmt.Sprintf(updateLiveChildrenSQL, parent, liveStatesSQL(), set), a.vals...)
 	if err != nil {
-		return 0, fmt.Errorf("jobs: update the live children: %w", err)
+		return 0, fmt.Errorf("jobs: update the live children: %w", asGroupChange(err))
 	}
 	return n, nil
+}
+
+// groupChangedError marks a serialization failure that a transaction met on the row
+// of a parent or of a parent's live child: another job of the group ended, or renewed
+// its lease, after the transaction had fixed what it sees. Running again is all it
+// takes, and it can't go on for ever: the failures stop when the others have stopped.
+// Its text is the cause's own.
+type groupChangedError struct{ cause error }
+
+// Error returns the cause's message unchanged.
+func (e *groupChangedError) Error() string { return e.cause.Error() }
+
+// Unwrap exposes the cause, whose SQLSTATE the callers that rerun a transaction read.
+func (e *groupChangedError) Unwrap() error { return e.cause }
+
+// asGroupChange marks err as a groupChangedError when it is a serialization failure,
+// and returns any other error as it is.
+func asGroupChange(err error) error {
+	if !isSerializationFailure(err) {
+		return err
+	}
+	return &groupChangedError{cause: err}
 }
 
 // The statements of a barrier: its parent's, each on that row by its id, and the

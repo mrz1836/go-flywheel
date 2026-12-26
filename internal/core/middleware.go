@@ -87,7 +87,8 @@ func (a Attempt) MetadataValue(key string) (any, bool) {
 // say, before the finalize writes them. A middleware reads it to set a span's
 // status or a log line's level, rather than re-deriving the verdict, which the
 // worker's Classifier, its returned Permanent, Snooze or Cancel, ErrValidation,
-// the execution timeout and a cooperative cancel all steer.
+// the execution timeout, a cooperative cancel and a conflict in CompleteTx all
+// steer.
 //
 // ctx is the context the attempt ran on: the one the middleware received, or
 // one derived from it, so a cancel under the attempt is seen. The class is empty
@@ -104,7 +105,11 @@ func (a Attempt) MetadataValue(key string) (any, bool) {
 // commit it reports the failure the error alone would be, not the success the
 // Runner records.
 func (a Attempt) Outcome(ctx context.Context, res Result, err error) (RunOutcome, ErrorClass) {
-	res, err = settle(ctx, res, err, func(workErr error) error {
+	var completion *txCompletion
+	if a.in != nil {
+		completion = a.in.Completion
+	}
+	res, err = settle(ctx, res, err, completion, func(workErr error) error {
 		return &classifiedError{cause: workErr, class: errorClassOf(a.classifier, workErr)}
 	})
 	plan := planFinalize(RawJob{Attempt: a.Attempt, MaxAttempts: a.MaxAttempts}, res, err, time.Time{})

@@ -874,7 +874,8 @@ type scopeTransition struct {
 // exactly like the lease sweep. A held child leaves the claimable scope, so the
 // loop terminates on a short batch with no cursor. Cancellation is checked between
 // batches and committed batches are kept, so a cancelled pause is partial progress,
-// returned alongside the wrapped context error.
+// returned alongside the wrapped context error. A batch that deadlocks with another
+// transaction, or fails to serialize, rolls back and runs again, at most three times.
 //
 // Each batch locks the children it selected, in id order (FOR UPDATE on
 // PostgreSQL), and writes one AuditPaused entry per child it changed, in its own
@@ -1008,8 +1009,15 @@ func scopeByParent(
 				"flywheel: %s by parent cancelled after %d changed: %w", t.op, result.Changed, err,
 			)
 		}
-		selected, changed, fired, err := scopeBatch(ctx, db, parentJobID, t, batchSize, actor)
-		if err != nil {
+		var (
+			selected int
+			changed  int64
+			fired    bool
+		)
+		if err := rerunBatch(isTxConflict, func() (err error) {
+			selected, changed, fired, err = scopeBatch(ctx, db, parentJobID, t, batchSize, actor)
+			return err
+		}); err != nil {
 			return result, fmt.Errorf("flywheel: %s by parent: %w", t.op, err)
 		}
 		result.Changed += changed

@@ -627,18 +627,12 @@ func (r *bulkRun) apply(ctx context.Context, db Executor, read []bulkCandidate) 
 		hook(ids)
 	}
 	var out bulkApplied
-	for races := 0; ; races++ {
-		err := inTx(ctx, db, func(ex Executor) error {
-			var err error
+	if err := rerunBatch(retryableBatchError, func() error {
+		return inTx(ctx, db, func(ex Executor) (err error) {
 			out, err = r.applyBatch(ctx, ex, ids)
 			return err
 		})
-		if err == nil {
-			break
-		}
-		if races < replayBatchRetries && retryableBatchError(err) {
-			continue
-		}
+	}); err != nil {
 		return err
 	}
 	r.tally(out.rows, out.skips)

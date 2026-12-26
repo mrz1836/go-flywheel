@@ -53,6 +53,16 @@ import (
 // their queues only after the commit: through tx's AfterCommitter when it has
 // one, otherwise from the Runner once its read confirms the commit.
 //
+// Use READ COMMITTED on PostgreSQL, its default. In a stricter transaction, a
+// CompleteTx of a job in a group that a Barrier waits for fails with SQLSTATE 40001
+// when another job of the group has changed since the transaction began. Roll back
+// and return the error, wrapped in any way: the Runner snoozes the job for a random
+// time of up to a second, with the error on its run, and spends no attempt. A
+// returned Cancel, Snooze, Permanent or ErrValidation still decides, as does a panic,
+// and a later call to CompleteTx takes the place of this one. Any other 40001 is an
+// error like any other, one on the job's own row or at the worker's own commit
+// included.
+//
 // It returns ErrClaimLost, wrapped, when the attempt no longer holds its
 // claim: the lease sweep reclaimed the job, or an operator cancelled or retried
 // it. Roll back and return; the job belongs to another attempt now. It returns
@@ -118,6 +128,10 @@ type txCompletion struct {
 	started time.Time
 
 	state atomic.Int32
+	// groupChanged is set while the last CompleteTx failed on a groupChangedError. It
+	// is what the Runner goes by, since the worker may return the error wrapped in any
+	// way, or as text (settle).
+	groupChanged atomic.Bool
 	// returned is set once the worker has returned: from then on the Runner settles
 	// the attempt and reports how it ended.
 	returned atomic.Bool
@@ -157,9 +171,12 @@ func (c *txCompletion) complete(ctx context.Context, tx Executor, result Result)
 		return newValidationError("job", "is already completed in its transaction, or a CompleteTx for it "+
 			"is still running")
 	}
+	c.groupChanged.Store(false)
 	finished := processNow(ctx)
 	finishedOn, err := c.write(ctx, tx, result, finished)
 	if err != nil {
+		_, changed := errors.AsType[*groupChangedError](err)
+		c.groupChanged.Store(changed)
 		c.state.Store(completionIdle)
 		return fmt.Errorf("jobs: complete in transaction: %w", err)
 	}
@@ -216,6 +233,12 @@ func (c *txCompletion) write(ctx context.Context, tx Executor, result Result, fi
 // the attempt's own end, or a loss the Runner is about to find and report itself.
 func (c *txCompletion) settling() bool {
 	return c != nil && c.returned.Load()
+}
+
+// lostToGroup reports whether the attempt's last CompleteTx failed because another
+// job of its group had changed since the worker's transaction began.
+func (c *txCompletion) lostToGroup() bool {
+	return c != nil && c.groupChanged.Load()
 }
 
 // done reports whether a CompleteTx of the attempt has succeeded. It says

@@ -2,7 +2,6 @@ package core
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"slices"
 	"strings"
@@ -306,23 +305,20 @@ func replay(
 	// row so a re-guard skip, or a job left terminal for its key, leaves only a
 	// negligible gap in the distribution rather than shifting the jobs after it.
 	var cursor string
-	placed, races := 0, 0
+	placed := 0
 	for {
 		if err := ctx.Err(); err != nil {
 			return result, fmt.Errorf("flywheel: %s cancelled after %d changed: %w", label, result.Changed, err)
 		}
-		b, err := replayBatch(ctx, db, scope, stateStrs, opts, cursor, batchSize, now, base, total, placed, actor, audit)
-		if err != nil {
-			// A batch that lost a race for a key rolled back whole, so running it
-			// again is safe, and the rerun reads the new holder and leaves that job
-			// terminal.
-			if races < replayBatchRetries && retryableBatchError(err) {
-				races++
-				continue
-			}
+		// The rerun of a batch that lost a race for a key reads the new holder and
+		// leaves that job terminal.
+		var b replayBatchResult
+		if err := rerunBatch(retryableBatchError, func() (err error) {
+			b, err = replayBatch(ctx, db, scope, stateStrs, opts, cursor, batchSize, now, base, total, placed, actor, audit)
+			return err
+		}); err != nil {
 			return result, fmt.Errorf("flywheel: %s: %w", label, err)
 		}
-		races = 0
 		result.Changed += b.changed
 		result.SkippedActiveKey += b.skippedActiveKey
 		placed += b.selected
@@ -367,11 +363,23 @@ func countReplayScope(ctx context.Context, ex Executor, scope replayScope, more 
 	return n, err
 }
 
-// replayBatchRetries bounds how many times in a row a replay reruns a batch that
-// lost a race (retryableBatchError), so a key that keeps changing hands ends the
-// replay with the error rather than looping. A batch that commits resets the
-// count, so the budget is per batch.
+// replayBatchRetries bounds how many times in a row a batched control reruns a batch
+// that lost a race (rerunBatch), so a key that keeps changing hands ends a replay
+// with the error rather than looping. The budget is per batch.
 const replayBatchRetries = 3
+
+// rerunBatch calls run, one batch in a transaction of its own, and calls it again
+// while it fails with an error that again reports, at most replayBatchRetries times
+// more. It returns run's last error. A batch that failed rolled back whole, so its
+// rerun starts from what the database holds by then.
+func rerunBatch(again func(err error) bool, run func() error) error {
+	for races := 0; ; races++ {
+		err := run()
+		if err == nil || races == replayBatchRetries || !again(err) {
+			return err
+		}
+	}
+}
 
 // retryableBatchError reports whether a replay batch failed in a way that running
 // it again resolves. The batch's transaction rolls back on any error, so none of
@@ -386,22 +394,7 @@ const replayBatchRetries = 3
 //     whose cohorts share keys can meet the same way.
 //   - a serialization failure (40001), the form the same conflict takes when the
 //     host runs transactions at a stricter isolation level.
-//
-// The SQLSTATE is read through the SQLState method pgconn.PgError carries, so the
-// runtime does not import the driver for it.
-func retryableBatchError(err error) bool {
-	if isUniqueViolation(err) {
-		return true
-	}
-	var coded interface{ SQLState() string }
-	if errors.As(err, &coded) {
-		switch coded.SQLState() {
-		case "40P01", "40001":
-			return true
-		}
-	}
-	return false
-}
+func retryableBatchError(err error) bool { return isUniqueViolation(err) || isTxConflict(err) }
 
 // auditScope is what bounded a replay's cohort, which its entries record: via is
 // "parent", with the parent's id, for ReplayByParent, and "replay" for Replay.
