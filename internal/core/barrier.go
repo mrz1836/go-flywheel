@@ -6,8 +6,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"maps"
-	"slices"
 	"time"
 )
 
@@ -102,10 +100,10 @@ func resolveBarrierColumns(ctx context.Context, ex Executor, raw RawJob, b *Barr
 // fireBarrierIfCompleteOn enqueues a parent's barrier continuation when the
 // child that just became terminal in ex's transaction was the last of the
 // generation still pending, and reports whether it did. Every path that makes a
-// child terminal runs it in the transaction that does so — the child's finalize,
-// the lease sweep's discard, CancelJob, and each CancelByParent batch — so the
-// enqueue is atomic with the child's own state change, and the continuation runs
-// whichever way the last child ended.
+// child terminal runs it in the transaction that does so, through
+// afterTransitions, so the enqueue is atomic with the child's own state change, and
+// the continuation runs whichever way the last child ended. RestoreJob runs it on
+// the job it brings back.
 //
 // The overwhelmingly common case — a parent that declared no barrier — returns at
 // the fast gate, having taken no lock and issued no completion count. When a barrier
@@ -122,15 +120,13 @@ func resolveBarrierColumns(ctx context.Context, ex Executor, raw RawJob, b *Barr
 // and the clear (clearBarrierSQL). The clear and the continuation are stamped by
 // clockOf: the database's now on PostgreSQL, else the context's clock.
 //
-// The finalize that declares a barrier runs it too, on its own job, when some of
-// the children collided with existing unique keys (recordAttempt).
-//
-// spawnedBy is the job whose transition this check follows, that child or the
-// declaring job itself, which an InsertHook on ctx's Client sees as the
-// continuation's InsertInfo.SpawnedBy; a control's context carries no Client, so it runs no hook. spawnedByMetadata is
-// that job's metadata when a finalize runs the check, so the continuation
-// inherits its trace context; the sweep and the controls pass nil, and the
-// continuation they fire inherits none. It is decoded only when the
+// spawnedBy is the job whose move this check follows: the child that ended, the
+// job that declared the barrier when its own end is what is checked, or the job a
+// restore brought back. An InsertHook on ctx's Client sees it as the continuation's
+// InsertInfo.SpawnedBy; a control's context carries no Client, so it runs no hook.
+// spawnedByMetadata is that job's metadata when a finalize runs the check, so the
+// continuation inherits its trace context; the sweep and the controls pass nil, and
+// the continuation they fire inherits none. It is decoded only when the
 // continuation is built.
 //
 // fired is true when this call fired the barrier: it inserted the continuation,
@@ -244,28 +240,6 @@ const (
 	// (setList), the second the parent's id.
 	clearBarrierSQL = `UPDATE jobs SET %s WHERE id = %s AND deleted_at IS NULL`
 )
-
-// fireDiscardedParentsBarriers runs the barrier check once for each distinct
-// parent of the jobs a sweep batch discarded, in the batch's transaction: a
-// discard is a terminal transition like a finalize's, so it may complete its
-// parent's generation. The parents are checked in id order, so two sweeps whose
-// batches share parents lock those parent rows in the same order. jobs is in
-// reclaim order, and a continuation is spawned by the last of its parent's
-// children the batch discarded. The checks run on ex, the batch's transaction.
-func fireDiscardedParentsBarriers(ctx context.Context, ex Executor, jobs []reclaimedJob) error {
-	lastDiscarded := map[string]string{}
-	for _, j := range jobs {
-		if j.State == string(StateDiscarded) && j.ParentJobID != nil {
-			lastDiscarded[*j.ParentJobID] = j.ID
-		}
-	}
-	for _, parentID := range slices.Sorted(maps.Keys(lastDiscarded)) {
-		if _, err := fireBarrierIfCompleteOn(ctx, ex, parentID, lastDiscarded[parentID], nil); err != nil {
-			return err
-		}
-	}
-	return nil
-}
 
 // followUpFromBarrierSpec reconstructs the continuation FollowUp, and the
 // defaults it is built with, from a parent's stored barrier columns. Parent is

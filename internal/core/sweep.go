@@ -128,7 +128,7 @@ type reclaimFunc func(ctx context.Context, ex Executor, now, cutoff time.Time, l
 
 // reclaimedJob is one job a reclaim batch took from an expired lease: the state
 // the reclaim left it in, and what the sweep needs to crash its run stub, report
-// it, and check its parent's barrier.
+// it, and act on its move (afterTransitions).
 type reclaimedJob struct {
 	ID, State, Kind, Queue string
 	Attempt, MaxAttempts   int
@@ -236,11 +236,11 @@ func (d *baseDriver) sweep(ctx context.Context, now time.Time, reclaim reclaimFu
 }
 
 // sweepBatch reclaims one bounded batch, crashes its stale run stubs, and runs
-// the barrier check for the parents of the jobs it discarded, inside a single
-// transaction, so a batch can never leave a job available or discarded with its
-// audit row still reading started, or end a generation without its continuation.
-// It returns the batch's jobs in reclaim order, each with its crashed run and the
-// state the reclaim applied.
+// what the jobs' moves set off (afterTransitions), inside a single transaction, so
+// a batch can never leave a job available or discarded with its audit row still
+// reading started, or end a generation without its continuation. It returns the
+// batch's jobs in reclaim order, each with its crashed run and the state the
+// reclaim applied.
 //
 // inTx opens the transaction on the driver's executor, holding SQLite's write
 // lock from its BEGIN, and every statement in it is plain SQL on its executor.
@@ -269,7 +269,11 @@ func (d *baseDriver) sweepBatch(
 		if err != nil {
 			return fmt.Errorf("jobs: crash stale stubs: %w", err)
 		}
-		if err := fireDiscardedParentsBarriers(ctx, ex, jobs); err != nil {
+		moves := make([]transition, len(jobs))
+		for i, j := range jobs {
+			moves[i] = transition{JobID: j.ID, ParentJobID: j.ParentJobID, From: StateRunning, To: JobState(j.State)}
+		}
+		if _, err := afterTransitions(ctx, ex, moves); err != nil {
 			return err
 		}
 		noteReclaimed(ctx, ex, jobs)

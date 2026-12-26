@@ -610,7 +610,7 @@ type bulkApplied struct {
 	skips []BulkSkipReason
 	// changed is the rows the batch changed, in id order.
 	changed []bulkCandidate
-	// fired is the parents whose barrier a cancel batch fired.
+	// fired is the parents whose barrier the batch fired (afterTransitions).
 	fired []string
 }
 
@@ -676,8 +676,8 @@ func (r *bulkRun) applyBatch(ctx context.Context, ex Executor, ids []string) (bu
 	if wakes {
 		r.noteRunnable(ctx, ex, out.changed, moved, queues)
 	}
-	if r.spec.Action == BulkCancel {
-		if out.fired, err = fireParentsBarriers(ctx, ex, out.changed); err != nil {
+	if moves := r.transitions(out.changed); len(moves) > 0 {
+		if out.fired, err = afterTransitions(ctx, ex, moves); err != nil {
 			return bulkApplied{}, err
 		}
 	}
@@ -745,32 +745,24 @@ func rowsIn(rows []bulkCandidate, ids []string) []bulkCandidate {
 	return out
 }
 
-// fireParentsBarriers runs the barrier check, on ex, once for each distinct
-// parent of the jobs a cancel batch cancelled, in id order, as each
-// CancelByParent batch does, so a batch that ends a generation's last pending
-// children enqueues its continuation from the spec the barrier stored. It
-// returns the parents whose barrier fired.
-func fireParentsBarriers(ctx context.Context, ex Executor, cancelled []bulkCandidate) ([]string, error) {
-	seen := map[string]bool{}
-	var parents []string
-	for _, c := range cancelled {
-		if c.ParentJobID != nil && !seen[*c.ParentJobID] {
-			seen[*c.ParentJobID] = true
-			parents = append(parents, *c.ParentJobID)
-		}
+// transitions returns the moves a batch made to the changed jobs, in id order, for
+// a cancel and a retry, the two actions that end a job or bring a finished one
+// back, and nil for any other.
+func (r *bulkRun) transitions(changed []bulkCandidate) []transition {
+	var to JobState
+	switch r.spec.Action {
+	case BulkCancel:
+		to = StateCancelled
+	case BulkRetry:
+		to = StateAvailable
+	default:
+		return nil
 	}
-	slices.Sort(parents)
-	var fired []string
-	for _, parent := range parents {
-		ok, err := fireBarrierIfCompleteOn(ctx, ex, parent, "", nil)
-		if err != nil {
-			return nil, err
-		}
-		if ok {
-			fired = append(fired, parent)
-		}
+	moves := make([]transition, len(changed))
+	for i, c := range changed {
+		moves[i] = transition{JobID: c.ID, ParentJobID: c.ParentJobID, From: JobState(c.State), To: to}
 	}
-	return fired, nil
+	return moves
 }
 
 // continuation reports whether c is the barrier continuation of a parent this

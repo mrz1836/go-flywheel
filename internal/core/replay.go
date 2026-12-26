@@ -512,6 +512,13 @@ func replayBatch(
 		if wakes {
 			noteRunnable(ctx, ex, distinctQueues(queues)...)
 		}
+		moves := make([]transition, len(replayed))
+		for i, id := range replayed {
+			moves[i] = transition{JobID: id, From: states[id], To: StateAvailable}
+		}
+		if _, err := afterTransitions(ctx, ex, moves); err != nil {
+			return err
+		}
 		return recordAudit(ctx, ex, actor, clockOf(ctx, ex), replayChanges(replayed, states, opts, audit))
 	})
 	return b, err

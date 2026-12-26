@@ -557,6 +557,11 @@ func RetryJobWithOptions(ctx context.Context, db Executor, id string, opts Retry
 		if wakes {
 			noteRunnable(ctx, ex, queue)
 		}
+		if _, err := afterTransitions(ctx, ex, []transition{{
+			JobID: id, ParentJobID: job.ParentJobID, From: from, To: StateAvailable,
+		}}); err != nil {
+			return err
+		}
 		return recordAudit(ctx, ex, actor, now, []auditChange{{
 			target: AuditTargetJob, targetID: id, action: AuditRetried, details: retryDetails(from, opts),
 		}})
@@ -766,10 +771,10 @@ func CancelJob(ctx context.Context, db Executor, id string) error {
 		}, false); err != nil {
 			return err
 		}
-		if job.ParentJobID != nil {
-			if _, err := fireBarrierIfCompleteOn(ctx, ex, *job.ParentJobID, id, nil); err != nil {
-				return err
-			}
+		if _, err := afterTransitions(ctx, ex, []transition{{
+			JobID: id, ParentJobID: job.ParentJobID, From: from, To: StateCancelled,
+		}}); err != nil {
+			return err
 		}
 		return recordAudit(ctx, ex, actor, now, []auditChange{{
 			target: AuditTargetJob, targetID: id, action: AuditCancelled,
@@ -845,17 +850,13 @@ func (o ScopeOpts) batchSize() int {
 }
 
 // scopeTransition is one parent-scoped operation's state machine: the states it
-// moves children out of, the columns it writes, and whether the move can end the
-// parent's generation. The three operations differ only in these and share
-// scopeByParent's batched, guarded loop.
+// moves children out of and the columns it writes. The three operations differ
+// only in these and share scopeByParent's batched, guarded loop.
 type scopeTransition struct {
 	op      string
 	action  AuditAction
 	source  []string
 	updates func(now dbClock) map[string]any
-	// fireBarrier runs the parent's barrier check after each batch that changed a
-	// child. Only a transition into a terminal state sets it: the cancel.
-	fireBarrier bool
 	// wakes wakes the queues of the children each batch changed, once it
 	// commits, when the context carries a hub: the resume. The batch reads no
 	// scheduled_at, so a child paused while deferred costs a woken runner one
@@ -951,7 +952,6 @@ func CancelByParent(ctx context.Context, db Executor, parentJobID string, opts S
 				"leased_until": nil, "lease_token": nil, "updated_at": now.value(),
 			}
 		},
-		fireBarrier: true,
 	})
 }
 
@@ -1028,8 +1028,8 @@ func scopeByParent(
 // scopeBatch moves one bounded batch of a parent's source-state children to the
 // target inside a single transaction, and records one entry per child it changed,
 // attributed to actor. It returns how many rows it selected (which drives the
-// loop's termination), how many it actually changed, and, for a transition that
-// runs the barrier check, whether the batch fired the parent's barrier.
+// loop's termination), how many it actually changed, and, for a cancel, whether
+// ending the children fired the parent's barrier (afterTransitions).
 //
 // The UPDATE re-guards on the source states — WHERE id IN ? AND state IN ? — rather
 // than trusting the ids the SELECT found: without SKIP LOCKED a concurrent operation
@@ -1078,10 +1078,16 @@ func scopeBatch(
 		if wakes {
 			noteRunnable(ctx, ex, distinctQueues(queues)...)
 		}
-		if t.fireBarrier {
-			if fired, e = fireBarrierIfCompleteOn(ctx, ex, parentJobID, "", nil); e != nil {
+		if t.action == AuditCancelled {
+			moves := make([]transition, len(moved))
+			for i, id := range moved {
+				moves[i] = transition{JobID: id, ParentJobID: &parentJobID, From: states[id], To: StateCancelled}
+			}
+			parents, e := afterTransitions(ctx, ex, moves)
+			if e != nil {
 				return e
 			}
+			fired = len(parents) > 0
 		}
 		changes := make([]auditChange, len(moved))
 		for i, id := range moved {

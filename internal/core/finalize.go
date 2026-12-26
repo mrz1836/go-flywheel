@@ -368,8 +368,8 @@ func marshalRunOutput(output any, maxBytes int) (jsonText, error) {
 // Its own statements are plain SQL on the transaction inTx opens: the stub's
 // start (runStartedSQL), then advanceAttempt's (the barrier's declaration and
 // the fenced state advance), the state a superseding claim left
-// (liveJobStateSQL), and recordAttempt's (the follow-up inserts, the barrier's
-// completion check, and the run row with its finish entry). CompleteTx runs the
+// (liveJobStateSQL), and recordAttempt's (the follow-up inserts, what the job's
+// move sets off, and the run row with its finish entry). CompleteTx runs the
 // same two halves on a worker's own transaction.
 //
 // When the Runner made the call (callClock), on PostgreSQL the database's now()
@@ -545,44 +545,42 @@ func advanceAttempt(
 }
 
 // recordAttempt is the second half of a finalize, on ex: the follow-up inserts
-// and the barrier's completion check of an attempt that was not superseded,
-// then the run row with its finish entry, stamped with finished. It reports how
-// many follow-ups were enqueued.
+// of an attempt that was not superseded and what the job's move sets off
+// (afterTransitions), then the run row with its finish entry, stamped with
+// finished. It reports how many follow-ups were enqueued.
 //
 // The finishing job's metadata goes to every row it inserts, so each inherits
 // its trace context; it is decoded only when one is built.
 //
-// The barrier completion check: when this finalize moves a child to a terminal
-// state, its parent's barrier — if it declared one — may now be complete. It
-// runs for any terminal transition (success, failure, or cancel), so a
-// half-failed generation still gets its finalizer, but never for a retry or
-// snooze (the child is still pending) or a superseded finalize: a cancel or a
-// sweep discard that took the claim ran the check itself, in the transaction
-// that made the child terminal.
+// The move is reported for every outcome, a retry's and a snooze's too. When it
+// ends the job, its parent's barrier, if it declared one, may now be complete:
+// whichever way the job ended, so a half-failed generation still gets its
+// finalizer. A superseded finalize moved nothing: a cancel or a sweep discard that
+// took the claim reported the move itself, in the transaction that made it.
 //
 // A finalize that declares a barrier and inserts fewer follow-ups than it
-// returned also checks its own: with every child's unique key already taken, no
-// child of the generation is left to finish and run the check. A child it did
-// insert is pending, and keeps the barrier waiting as ever.
+// returned has its own barrier checked too (transition.FollowUpCollided): with every
+// child's unique key already taken, no child of the generation is left to finish
+// and run the check. A child it did insert is pending, and keeps the barrier
+// waiting as ever.
 func recordAttempt(
 	ctx context.Context, ex Executor, opts DriverOpts, raw RawJob, runID string, plan finalizePlan,
 	result Result, workErr error, finished dbClock, durationMs int, superseded bool,
 ) (int, error) {
 	enqueued := 0
-	if plan.followUps && !superseded {
-		var err error
-		if enqueued, err = insertFollowUps(ctx, ex, opts, result.FollowUps, raw.ID, raw.Metadata); err != nil {
-			return 0, err
-		}
-		if result.Barrier != nil && enqueued < len(result.FollowUps) {
-			if _, err := fireBarrierIfCompleteOn(ctx, ex, raw.ID, raw.ID, raw.Metadata); err != nil {
+	if !superseded {
+		collided := false
+		if plan.followUps {
+			var err error
+			if enqueued, err = insertFollowUps(ctx, ex, opts, result.FollowUps, raw.ID, raw.Metadata); err != nil {
 				return 0, err
 			}
+			collided = result.Barrier != nil && enqueued < len(result.FollowUps)
 		}
-	}
-
-	if !superseded && raw.ParentJobID != nil && isTerminalStateString(string(plan.jobState)) {
-		if _, err := fireBarrierIfCompleteOn(ctx, ex, *raw.ParentJobID, raw.ID, raw.Metadata); err != nil {
+		if _, err := afterTransitions(ctx, ex, []transition{{
+			JobID: raw.ID, ParentJobID: raw.ParentJobID, From: StateRunning, To: plan.jobState,
+			Metadata: raw.Metadata, FollowUpCollided: collided,
+		}}); err != nil {
 			return 0, err
 		}
 	}
