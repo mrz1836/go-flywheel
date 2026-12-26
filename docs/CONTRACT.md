@@ -75,6 +75,9 @@ foreign-key target a side-effect row can reference. You always know an attempt h
 died. The sweep crashes only the run of the attempt it reclaimed: an older attempt that a retry with
 `AllowRunning` left running keeps its stub `started` until it returns, so one crash is recorded once.
 
+**A worker starts only if its attempt still holds the claim.** The stub is written under the finalize's fence. When the
+job was purged, cancelled or reclaimed between its claim and its start, there is no stub and the worker doesn't run.
+
 **An outcome, once recorded, survives shutdown.** The finalize transaction detaches from context
 cancellation (`context.WithoutCancel`), so a shutdown that cancels the runner's context mid-finalize does not
 roll back the outcome the worker already produced.
@@ -83,7 +86,9 @@ roll back the outcome the worker already produced.
 connection's busy timeout, the runner tries the finalize again for about one `LeaseDuration`, and doesn't call the
 worker again. A finalize that is given up after that, or that fails for any other reason, leaves the job to the sweep,
 and it runs again ([What a runner runs](DATABASE.md#what-a-runner-runs)). So it does when the file stays busy until the
-claim has expired and the sweep gets to the file first: the late finalize is then superseded.
+claim has expired and the sweep gets to the file first: the late finalize is then superseded. With
+`github.com/mattn/go-sqlite3`, whose errors the runner can't tell apart, a finalize that meets a file held by another
+program is tried once.
 
 **A result that cannot be stored does not run the work again.** A follow-up fan-out over
 `DriverOpts.FollowUpLimit`, a barrier over `DriverOpts.BarrierMaxChildren` or with no children, a follow-up with
@@ -362,8 +367,8 @@ stands`) and ignores the `Result` returned with it. The job and your write are c
 **Call it last.** From its state advance until your commit, your transaction holds the job's row on
 PostgreSQL, and the database's write lock on SQLite, so the attempt's own lease renewal waits for the commit;
 a renewal that waits too long logs `lease renewal failed` and retries. On SQLite every other write to the file waits for
-your transaction as well. Once the commit lands, the heartbeat
-stops quietly: a claim the attempt completed is not a lost one.
+your transaction as well. Once the commit lands, the heartbeat stops quietly: a claim the attempt completed is not a lost
+one.
 
 **The finish is your statement's time.** On PostgreSQL the job's and the run's finish are the start of
 `CompleteTx`'s own statement (`statement_timestamp()`), not the start of your transaction, which may have

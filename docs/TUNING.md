@@ -108,7 +108,8 @@ independently, so a slow job occupies one slot rather than stalling the batch be
   count, because a claimed job the runner cannot immediately start is a job leased and not running.
 - **On SQLite, leave the pool uncapped, or cap it no lower than the slots and a few more.** A worker that reads from the
   file, or has a transaction open on it, uses a connection of its own meanwhile, and the runtime needs one to write and a
-  few to read. On a pool of one, each read, yours included, holds up the claims, renewals and finalizes behind it.
+  few to read. On a pool of one, each read, yours included, holds up the claims, renewals and finalizes behind it, and
+  each of those fails when it finds no connection free for five seconds.
 - **More slots help jobs that wait or compute.** On SQLite they do little for jobs that mostly write to the file their
   own jobs are in, since those writes take turns too ([Choosing the number of
   slots](guides/workers-and-concurrency.md#choosing-the-number-of-slots)).
@@ -143,6 +144,9 @@ the claim's shape.
   job scheduled ahead in it, as does a claim whose due jobs sit at a higher priority number than the backlog:
   21–24 ms per million scheduled jobs. There, keep a deep scheduled backlog on a queue of its own, with a
   longer poll interval, or move to 18.
+- **On SQLite each poll takes a turn at the file's write lock,** an empty one too. It is held for a moment, so it is
+  many runners on one file that add up, not many slots: give one runner more `Concurrency` before you add another, or
+  poll less often.
 - **With wake-ups listening, the poll is a floor, not the pick-up path.** A runner whose hub listens is woken for
   work due now, so an idle poll of seconds costs it nothing in latency ([Wake-ups](#wake-ups)).
 - **When the database is unavailable, consecutive poll failures climb an exponential ladder** from
@@ -271,7 +275,8 @@ is how many missed buckets one fire enqueues after downtime, and how late a `Cat
   missed buckets each matter, to cover the longest outage you expect: an hourly rollup that must survive
   a day down needs 24. Every replayed bucket is a job that runs at once, so a large cap is also a burst on
   the definition's queue. 1,000 is the ceiling, so one fire's work stays bounded whatever a row says.
-  `CatchUpLatest` and `CatchUpNone` fire one bucket at most and take no cap.
+  `CatchUpLatest` and `CatchUpNone` fire one bucket at most and take no cap. With `OverlapSkip`, `CatchUpMissed` fires
+  one too, whatever the cap: the oldest of the buckets it would have fired.
 - **The `CatchUpNone` grace (no setting).** A bucket fires only within the longest of one minute, twice
   `TickInterval`, and, with the election on, `LeaderLease + LeaderPollInterval` of its due time: one
   minute at the defaults. The grace grows with the settings that delay a tick, so a restart or a takeover
@@ -306,8 +311,9 @@ fails at depth: it binds one parameter per row, and PostgreSQL rejects a stateme
   sweep drained a million jobs with no client transaction held longer than 76 ms.
 - **A smaller batch bounds lock-hold time; a larger one cuts round trips.** Tighten the batch when a
   maintenance pass contends with live traffic; widen it when the database is quiet and you want the
-  backlog cleared faster. Bound the first retention prune against an old database with `RetentionMaxBatches`
-  so it does not run unboundedly ([Bounded retention](RUNBOOK.md#bounded-retention)).
+  backlog cleared faster. On SQLite a batch holds the whole file, and every claim, renewal and finalize waits for it.
+  Bound the first retention prune against an old database with `RetentionMaxBatches` so it does not run unboundedly
+  ([Bounded retention](RUNBOOK.md#bounded-retention)).
 - **The sweep, retention, the parent-scoped controls, replay and `BulkJobs` take at most 5,000 jobs a
   batch.** A larger `BatchSize`, `SweepBatchSize` or `RetentionBatchSize` reads as 5,000, which keeps every
   statement under both databases' bind limits. A retention pass capped by `RetentionMaxBatches` therefore

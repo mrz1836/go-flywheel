@@ -69,6 +69,9 @@ sequenceDiagram
     DB-->>R: the job
 ```
 
+That is PostgreSQL. On SQLite the first claim gets no answer until your transaction ends, since both need [the file's
+write lock](#writers-on-sqlite).
+
 | Your transaction | Single insert | Bulk (`InsertMany`) | Seeded run (`SeedRun`) | Adapter |
 |---|---|---|---|---|
 | `pgx.Tx`, `*pgx.Conn`, `*pgxpool.Pool` | `InsertOpts.Exec` | `BatchOpts.Exec` | its `db` argument | `pgxexec.Wrap(tx)` |
@@ -234,22 +237,22 @@ How a transaction ends:
   any error here too. `Commit` or `Rollback` then returns an error that says `no transaction is active`.
 
 **What has no part in the turns:** another process, another `*sql.DB` on the same file, a write sent on the `*sql.DB`
-itself, with `sqlDB.ExecContext` or in a transaction from `sqlDB.BeginTx`, your ORM's included, and a write that begins
-with `WITH`. The file's own lock keeps them apart, and each waits for it up to its connection's busy timeout. That lock
-has no queue: a connection that finds it taken sleeps and tries again. So the more writers go around the turns, the
-longer each waits, and the slower all of them get, the runtime's included.
+itself, with `sqlDB.ExecContext` or in a transaction from `sqlDB.BeginTx`, your ORM's included, a write that begins
+with `WITH`, and `Migrate`. The file's own lock keeps them apart, and each waits for it up to its connection's busy
+timeout. That lock has no queue: a connection that finds it taken sleeps and tries again. So the more writers go around
+the turns, the longer each waits, and the slower all of them get, the runtime's included.
 
 - **Over a `*sql.Conn`,** all of this holds for the writers of that one executor: they take turns of their own, so a
   write from one goroutine never lands in a transaction another has open there. The same goes for a single goroutine.
   While a transaction from the executor's `Begin` is open, or the rows of an `UPDATE … RETURNING` or another write it
   sent, a write on the executor waits five seconds and fails. Run it on the transaction, or close the rows first. Wrap a
-  connection once, since two executors over it don't know of each other. Pass `WithDialect(DialectSQLite)`: without it, `WrapSQL` takes the
-  connection for PostgreSQL, and `Begin` takes no lock. The end of a transaction leaves your connection open, and
-  `Close` on the connection waits for that end.
+  connection once, since two executors over it don't know of each other. Pass `WithDialect(DialectSQLite)`: without
+  it, `WrapSQL` takes the connection for PostgreSQL, and `Begin` takes no lock. The end of a transaction leaves your
+  connection open, and `Close` on the connection waits for that end.
 - **A transaction begun with `sqlDB.BeginTx`** begins as your DSN says. Put `_txlock=immediate` in the DSN if it reads
   before it writes.
-- **To read several things as they were at one moment** without holding up the writers, use `sqlDB.BeginTx` on a DSN
-  without `_txlock=immediate`.
+- **To read several things as they were at one moment** without holding up the writers, use `sqlDB.BeginTx` with
+  `&sql.TxOptions{ReadOnly: true}`. `mattn/go-sqlite3` ignores that option and needs a DSN without `_txlock=immediate`.
 - **A database in memory needs a pool of one connection,** `sqlDB.SetMaxOpenConns(1)`: each connection to `:memory:`
   opens a database of its own, and two connections to a shared cache get in each other's way in ways a busy timeout
   doesn't cover. `NewSQLiteDriver` refuses a larger pool.
@@ -413,10 +416,10 @@ again: after 50 ms, then twice as long each time, up to a second. The finalize a
 `LeaseDuration` after the first failure, also while the runner stops. A try in line can take three waits for the file:
 the rest of the one it came into, and two more. So against a file that is never released, a finalize ends within a lease
 and three busy timeouts of its first failure, however many wait beside it. The stub, before which nothing has run, is
-not tried again later than a third of the lease after the claim, or once its context has ended. The worker is never called again. When a finalize is
-given up, the lease sweep recovers the job, which runs again. A renewal has its own retry
-([Lease and heartbeat sizing](TUNING.md#lease-and-heartbeat-sizing)), and `CompleteTx` returns the error to the worker,
-whose transaction it is.
+not tried again later than a third of the lease after the claim, or once its context has ended. The worker is never
+called again. When a finalize is given up, the lease sweep recovers the job, which runs again. A renewal has its own
+retry ([Lease and heartbeat sizing](TUNING.md#lease-and-heartbeat-sizing)), and `CompleteTx` returns the error to the
+worker, whose transaction it is.
 
 `CompleteTx` runs the finalize's own code on the transaction a worker hands it, so a worker's write and its
 job's completion commit together; it reads no stub start, because the runner's start reading is at hand. When
@@ -455,7 +458,7 @@ transaction:
 
 | Call | PostgreSQL | SQLite |
 |---|---|---|
-| `Scheduler.Tick` | the `SELECT` of the definitions that are active, not paused and due, in the order they were due, then by slug; for each, one job `INSERT … ON CONFLICT DO NOTHING` per bucket its catch-up policy keeps, through the scheduler's `Client` (with `OverlapSkip` the row also carries the schedule's `unique_active_key`, so a live fire refuses it in the same statement, with no read); when at least one landed, `BEGIN`, the definition's `SELECT … FOR UPDATE`, one `UPDATE` of its next fire, `last_enqueued_at` and history, `COMMIT`; when every bucket collided or was skipped, one `UPDATE` of the next fire; when an `INSERT` fails after others landed, the same transaction without the next fire, which the next tick takes up. The next fire is written only while the definition's cron and interval are the ones the first `SELECT` read: the transaction compares them with the row it locked, and the lone `UPDATE` in its `WHERE` | the same, without `FOR UPDATE` |
+| `Scheduler.Tick` | the `SELECT` of the definitions that are active, not paused and due, in the order they were due, then by slug; for each, one job `INSERT … ON CONFLICT DO NOTHING` per bucket its catch-up policy keeps, through the scheduler's `Client` (with `OverlapSkip` none after the first that lands, and the row also carries the schedule's `unique_active_key`, so a live fire refuses it in the same statement, with no read); when at least one landed, `BEGIN`, the definition's `SELECT … FOR UPDATE`, one `UPDATE` of its next fire, `last_enqueued_at` and history, `COMMIT`; when every bucket collided or was skipped, one `UPDATE` of the next fire; when an `INSERT` fails after others landed, the same transaction without the next fire, which the next tick takes up. The next fire is written only while the definition's cron and interval are the ones the first `SELECT` read: the transaction compares them with the row it locked, and the lone `UPDATE` in its `WHERE` | the same, without `FOR UPDATE` |
 | `UpsertPeriodic`, and a `Scheduler`'s start-up apply | the definition's `SELECT` by slug, then an `INSERT … ON CONFLICT DO NOTHING` for a new slug or an `UPDATE` by id, whose `WHERE` checks that the cron and interval are still the ones read; when another writer got in between, so that either changed no row, it starts again from the `SELECT`, up to 100 times | the same |
 | `Scheduler.ReplacePeriodics` | `BEGIN`; for each definition it declares or switches off, in slug order, its `SELECT … FOR UPDATE`, then an upsert's `INSERT` or `UPDATE` as above, or for one to switch off that is still on, its `UPDATE`; for each it switched on or off, the control history's `INSERT`; `COMMIT` | the same, without `FOR UPDATE` |
 | `Scheduler.ReconcilePeriodics` | one `SELECT slug … WHERE slug IN (…)` of the declared slugs; one `INSERT … ON CONFLICT DO NOTHING` for each missing one | the same |
@@ -533,7 +536,7 @@ the call is handed your transaction:
 | A retention batch | before the first batch, the type of `parent_job_id` from `pg_attribute`; then `BEGIN`; a page of the batch size, `SELECT id, … FROM jobs WHERE state IN (…) AND finalized_at IS NOT NULL AND …`, after the previous page's last id, `ORDER BY id LIMIT` the batch size, `FOR UPDATE SKIP LOCKED`, so a job a retry holds is passed over, each row with whether its barrier waits on an unfinished child, a probe of `jobs_parent_state` for a parent that declared one; a page that holds a parent that waits is rolled back and read again by a `WITH` that locks only the jobs it takes, as every page after it is until one holds none; for the jobs it took, its runs' finish keys, every run read `FOR UPDATE`; `DELETE FROM job_run_finishes WHERE (finished_at, run_id) IN (($1, $2), …)`, 1,000 keys a statement; the `DELETE` of the batch's run-log lines, runs and jobs, each by `IN (…)`; `COMMIT`. With retention rules, the cutoff is a `CASE` over kind and state that compares `finalized_at` with the most specific rule's cutoff | the same, without the type's read; the page is cut in a derived table before its rows are tested, and nothing is locked or read again |
 | A control-history prune batch | `BEGIN`; up to a batch of ids created before the cutoff, oldest first by `(created_at, id)`; their `DELETE`; `COMMIT` | the same |
 | `RetentionStatus` | the rollup progress read; the type of `parent_job_id` from `pg_attribute`; for each row, the oldest finished job of each state it decides, `ORDER BY finalized_at LIMIT 1`, and its due jobs, less the parents a waiting barrier keeps, counted in a subquery capped at the cap plus one; past the cap, the planner's estimate from `EXPLAIN (FORMAT JSON)` | the same, without the type's read or the estimate |
-| A rolled hour | the window's `SELECT` over `job_run_finishes` and the hour's enqueue counts over the jobs primary key; `BEGIN`; `SELECT pg_advisory_xact_lock($1, $2)`, keyed on the hour; with the guard (`RebuildStats`, a backfill's re-roll), the stored total's `SELECT`; the hour's `DELETE` and, when the recompute has rows, one multi-row `INSERT … ON CONFLICT (key) DO UPDATE` in `job_stats_hourly`, then the same in `job_error_groups_hourly`, more than one only past the rows a statement can bind (2,259 and 6,553; on SQLite 1,129 and 3,276); the progress `UPDATE`; `COMMIT` | the same, without the lock: SQLite has one writer |
+| A rolled hour | the window's `SELECT` over `job_run_finishes` and the hour's enqueue counts over the jobs primary key; `BEGIN`; `SELECT pg_advisory_xact_lock($1, $2)`, keyed on the hour; with the guard (`RebuildStats`, a backfill's re-roll), the stored total's `SELECT`; the hour's `DELETE` and, when the recompute has rows, one multi-row `INSERT … ON CONFLICT (key) DO UPDATE` in `job_stats_hourly`, then the same in `job_error_groups_hourly`, more than one only past the rows a statement can bind (2,259 and 6,553; on SQLite 1,129 and 3,276); the progress `UPDATE`; `COMMIT` | the same, without the lock: SQLite has one writer at a time |
 | A rollup pass | the progress `SELECT`; on a first pass, the progress row's `INSERT … ON CONFLICT DO NOTHING`; the retention boundary's `UPDATE` when it moved, and the progress `SELECT` after it; for each stretch, an ordered probe of `job_run_finishes` and one of the jobs primary key, then a rolled hour for an hour with activity or the progress `UPDATE` across a quiet stretch; the progress `SELECT`; one `DELETE` per rollup table below the retention | the same |
 | `BackfillRunFinishes` | a `LIMIT 1` probe for a run with no finish entry; when there is one, a walk of `job_runs` 1,000 ids at a time, each batch's unlogged runs, and their entries' `INSERT … ON CONFLICT DO NOTHING`; a guarded re-roll of each covered hour it added runs to | the same, after `NormalizeRunTimestamps` |
 | `NormalizeRunTimestamps`, also in `Migrate` and before a process's first claim, sweep or tick on a handle | nothing | the tables' columns; one `SELECT` that reads each table once, up to the first time not in the stored form; for each table with one, batches of up to 500 rows in primary-key order, each its `SELECT`, `BEGIN`, one `UPDATE` per row, `COMMIT` |
@@ -650,7 +653,7 @@ leaves that transaction usable on PostgreSQL; a batched control opens one per ba
 locks the child before its parent. A batch locks its rows in id order, every batch of every control, so two
 operators acting at once on overlapping jobs wait for each other rather than deadlock:
 `TestConcurrentCancelByParentDoesNotDeadlockPostgres` runs two `CancelByParent` calls on one parent's children
-at once. On SQLite there is no `FOR UPDATE`: the transaction serializes writers.
+at once. On SQLite there is no `FOR UPDATE`: the transaction holds the file's write lock.
 
 **The control history** is written in the change's transaction: multi-row `INSERT`s of up to 500 entries,
 every column named, so a batch of more is two statements or more in it. The context's `AuditHook` runs after
@@ -759,8 +762,8 @@ so a partial index can match them, and every other value is bound.
 
 ## Dialect rules
 
-- **Locking.** `FOR UPDATE SKIP LOCKED` and `FOR UPDATE` are PostgreSQL's. SQLite serializes writers, and
-  every transaction the core begins takes the write lock up front, so it needs neither.
+- **Locking.** `FOR UPDATE SKIP LOCKED` and `FOR UPDATE` are PostgreSQL's. On SQLite every transaction the core
+  begins takes the file's write lock up front, so it needs neither.
 - **JSON.** `args`, `metadata` and `tags` are bound as text: PostgreSQL parses them as `jsonb`, SQLite
   stores them as written.
 - **Timestamps on SQLite are text,** compared as text, so their exact bytes decide sort order and range
@@ -897,7 +900,9 @@ duplicate is accepted.
 
 A busy SQLite database is recognized by `Code()` too, with 5 (`SQLITE_BUSY`) as its primary code, by the runner that
 sends the write again ([What a runner runs](#what-a-runner-runs)). `mattn/go-sqlite3`'s errors have a `Code` field and
-no such method, so with that driver each write is tried once: give its connections a long busy timeout.
+no such method, so with that driver each write is tried once: give its connections a long busy timeout. To tell a busy
+database in your own code, ask for the same method: `errors.As` with an `interface{ Code() int }`, whose `Code() & 0xff`
+is 5.
 
 An empty result is `sql.ErrNoRows` on every adapter (`pgxexec` maps pgx's own). Every other database error is
 returned as the driver reported it, wrapped with `%w` under a `jobs:` or `flywheel:` prefix that names the
@@ -1187,7 +1192,8 @@ session-level advisory lock for the current schema throughout, so two processes 
 after the other and the second finds nothing to do. It then ends that connection rather than return it to the
 pool ([Writing an adapter](#writing-an-adapter)). Handed any other executor, a transaction or an adapter
 without `ConnPinner`, it migrates without the lock: on your transaction, each file is a savepoint in it, and
-serializing the callers is yours. SQLite takes no such lock: it has one writer at a time.
+serializing the callers is yours. SQLite has no such lock. Of two processes that migrate one file at the same moment, one
+can fail on a table or a column that the other just added: run `Migrate` again, and it finds the work done.
 
 **What `Migrate` runs, in order:**
 

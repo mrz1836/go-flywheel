@@ -1055,7 +1055,8 @@ flywheel schedule ls --json | jq -r --arg r "$STOP" '.[] | select(.paused_by.rea
   [Lowering a limit during an incident](#lowering-a-limit-during-an-incident).
 - **A resumed schedule drops the fires it missed** and goes on from the next one. Run one you need
   with `flywheel schedule trigger <slug>`. If every missed fire must run, leave the schedules alone and pause
-  only the queues: their jobs then wait in the queue.
+  only the queues: their jobs then wait in the queue. That takes `overlap: allow`. A schedule that skips, as one in
+  `flywheel.yaml` does by default, keeps one job waiting and leaves out the rest.
 - **Confirm** that `flywheel queues` and `flywheel schedule ls --json` show no pause with the stop's reason, and
   that the lag falls.
 
@@ -1508,7 +1509,9 @@ outage say, see [Skipping fires a schedule missed](#skipping-fires-a-schedule-mi
 - **To start it again,** resume it: `flywheel schedule resume <slug> --reason "provider is back"`. The fires it missed
   while paused are not run.
 - **To run it now,** paused or disabled too, trigger it: `flywheel schedule trigger <slug> --reason "the fix is in"`. Its
-  pause and next fire stay as they are, and `flywheel schedule history <slug>` shows how the run ended.
+  pause and next fire stay as they are, and `flywheel schedule history <slug>` shows how the run ended. When its last job
+  failed and waits for a retry, run that one instead, with `flywheel jobs retry <id>`: a schedule that skips, as one in
+  `flywheel.yaml` does by default, refuses the trigger until the job has finished, and names it.
 
 `flywheel schedule ls` shows whether each schedule is active, and whether it is paused and by whom.
 [Periodic jobs](guides/periodic-jobs.md) has the rules behind these, and the calls that do the same in Go.
@@ -1525,9 +1528,11 @@ outage say, see [Skipping fires a schedule missed](#skipping-fires-a-schedule-mi
 ```
 
 `differs` names what the file and the row disagree on: `kind`, `schedule` (the cron or the interval),
-`queue`, and `policy`, any of `overlap`, `catch_up`, and `max_catch_up` (a key the file leaves out counts as
-its default). It doesn't compare the args: a schedule whose command, URL or `env` changed reads `in sync`, and
-`serve` updates it all the same.
+`queue`, and `policy`, any of `overlap`, `catch_up`, and `max_catch_up`. A key the file leaves out counts as its
+default, and for `overlap` that is `skip`, or `allow` beside `catch_up: missed` or a `max_catch_up` above 1. So `policy`
+can differ though the entry sets none: after an upgrade from a release whose default was `allow`, or a
+`flywheel schedule add` of the same slug. The args are not compared: a schedule whose command, URL or `env` changed reads
+`in sync`, and `serve` updates it all the same.
 
 **Log lines.**
 
@@ -1551,8 +1556,9 @@ reports the missing index.
 
 After an outage a schedule fires the buckets it missed, as its catch-up policy says: the most recent ones,
 up to `MaxCatchUp` (or `BackfillCap`, 10), with `CatchUpMissed`, the default; the newest alone with
-`CatchUpLatest`; and with `CatchUpNone`, nothing, unless the newest is barely late. When a schedule's
-backlog should not run (the reports it would send are stale, or the service it calls is not ready for a
+`CatchUpLatest`; and with `CatchUpNone`, nothing, unless the newest is barely late. With `OverlapSkip`, which a
+schedule in `flywheel.yaml` has unless it says otherwise, `CatchUpMissed` fires one bucket, the oldest of those. When
+a schedule's backlog should not run (the reports it would send are stale, or the service it calls is not ready for a
 burst), skip it:
 
 ```bash
@@ -1570,15 +1576,15 @@ and nothing is recorded. Jobs already enqueued are not touched: cancel them to s
 the skip while no scheduler runs, or pause the schedule first: a resume, too, moves the next fire past now
 without running what was missed. A schedule that should never replay what it missed wants a catch-up
 policy instead (`catch_up: none` or `latest` in `flywheel.yaml`, `CatchUp` in code), and one that should
-never run twice at once wants `OverlapSkip`, which a schedule in `flywheel.yaml` has unless it says otherwise
-([Overlap and catch-up](guides/periodic-jobs.md#overlap-and-catch-up)).
+never run twice at once wants `OverlapSkip` ([Overlap and catch-up](guides/periodic-jobs.md#overlap-and-catch-up)).
 
 **Reading the skips.** Each bucket a policy skips is logged at debug as `jobs: periodic fire skipped`, with
 `slug`, `bucket`, and `reason`. A steady run of `overlap` for one schedule means its jobs take longer than
 its interval: widen the interval, or make the work faster. A `catch-up` after a restart is the policy doing
-its job. Under `OverlapSkip` a manual run is refused while a fire is live:
-`flywheel schedule trigger` fails with `jobs: already enqueued` and names the live job, as `TriggerPeriodic`'s
-`*AlreadyEnqueuedError` does. Wait until that job has finished.
+its job. Under `OverlapSkip` a manual run is refused while a fire is live, and `flywheel schedule trigger` names the
+live job, as `TriggerPeriodic`'s `*AlreadyEnqueuedError` does. If that job waits for a retry, run it now with
+`flywheel jobs retry <id>`; if it is paused, resume it with `flywheel jobs resume <id>`. Otherwise wait until it has
+finished.
 
 <br>
 
@@ -1771,8 +1777,9 @@ file:/path/to/app.db?_journal_mode=WAL&_busy_timeout=5000&_synchronous=NORMAL&_f
 **The pool.** Leave it uncapped for a file. The writes a process sends through `WrapSQL` take turns, in the order they
 come, so more connections don't make them fight over the file, and a slow read holds up no write. Send your own writes
 through it too: those on the `*sql.DB` itself take no turn, and slow the others down
-([Writers on SQLite](DATABASE.md#writers-on-sqlite)). If you do cap it, a read inside your own open transaction still
-needs a connection of its own, unless it is sent on that transaction.
+([Writers on SQLite](DATABASE.md#writers-on-sqlite)). If you do cap it, a write fails when no connection is free for five
+seconds, and a read inside your own open transaction needs a connection of its own, unless it is sent on that
+transaction.
 
 **A database in memory needs exactly one connection,** `sqlDB.SetMaxOpenConns(1)`: another one would open a database of
 its own. `NewSQLiteDriver` refuses a larger pool.

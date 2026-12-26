@@ -69,7 +69,7 @@ To test the jobs of your own program, see [Testing your jobs](guides/testing.md)
 |---|---|
 | [Enqueueing](guides/enqueueing.md) | Tags and metadata, bulk enqueue, and waiting on a job. Read it when you write a producer. |
 | [Enqueue cookbook](COOKBOOK.md) | Recipes for deduplication, joining a job in flight, and side effects that must happen once. Read it when you choose a unique key. |
-| [Database layers](DATABASE.md) | The executor every call takes, enqueueing inside your transaction, using an ORM, and the schema files. Read it when you wire the database. |
+| [Database layers](DATABASE.md) | The executor every call takes, enqueueing inside your transaction, how writers share a SQLite file, using an ORM, and the schema files. Read it when you wire the database. |
 | [Workers and concurrency](guides/workers-and-concurrency.md) | Registering a worker, the ready-made ones, slots, claims, backoff, errors that are not retried, and draining. Read it when you write a worker or configure a runner. |
 | [Deploys and job kinds](guides/deploys-and-kinds.md) | Shipping a new kind, describing kinds, and worker defaults. Read it before a deploy that adds a worker. |
 | [Leases and cancellation](guides/leases-and-cancellation.md) | Crash recovery, the heartbeat, the fence, and stopping a running job. Read it when jobs run for longer than a few seconds. |

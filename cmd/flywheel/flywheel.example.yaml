@@ -57,7 +57,8 @@ secrets:
 # one goes on is left out, and downtime is made up for with one run. Optional on every entry
 # (schema version 3; serve migrates to it):
 #   overlap: skip | allow            — allow starts a run beside the last one, and, unless catch_up
-#                                      says latest or none, makes up for every missed run
+#                                      says latest or none, makes up for missed runs, up to
+#                                      max_catch_up
 #   catch_up: missed | latest | none — which runs missed during downtime are done when serve is back
 #   max_catch_up: 24                 — the most `missed` does (unset = 10)
 # catch_up: missed and a max_catch_up above 1 ask for several missed runs, so they set overlap

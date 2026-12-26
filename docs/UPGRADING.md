@@ -20,6 +20,240 @@ you run, or a later one.
 
 ## From v0.50.0
 
+SQLite now runs several jobs at once, as PostgreSQL does. Most programs need no change. Find what you do in the table:
+
+| You | Read |
+|---|---|
+| run `flywheel serve`, on SQLite or on PostgreSQL | [`serve` runs four jobs at once](#serve-runs-four-jobs-at-once), and [A schedule in the file waits for its last run](#a-schedule-in-the-file-waits-for-its-last-run) |
+| run jobs on SQLite from Go | [Jobs on SQLite](#jobs-on-sqlite) |
+| give the runtime an executor or a `Driver` of your own | [An executor or a driver of your own](#an-executor-or-a-driver-of-your-own) |
+| alert on log lines | [Two log lines](#two-log-lines) |
+| import `flywheeltest` | [The test helpers](#the-test-helpers) |
+
+The schema stays as it is. During a deploy the old release can run beside the new one on the same database, on one SQLite
+file too, as long as the old one's DSN has `_txlock=immediate`, as `flywheel serve`'s has.
+
+### `serve` runs four jobs at once
+
+Without `runtime.concurrency`, `flywheel serve` ran one job at a time. It now runs four, and on PostgreSQL four for each
+queue. So two commands that never met before can run side by side, such as two scripts that write the same file. To run one
+after another, as before:
+
+```yaml
+runtime:
+  concurrency: 1
+```
+
+On PostgreSQL `serve` also opens more connections: with the two default queues it makes room for 11, where it needed 5.
+Check that against the server's `max_connections` ([The PostgreSQL pool](../cmd/flywheel/README.md#the-postgresql-pool)).
+
+On SQLite the config may now ask for any number. More than 1 was refused.
+
+### A schedule in the file waits for its last run
+
+An entry of `schedules:` without an `overlap` was stored with `allow`. It is now stored with `skip`, unless it asks for
+every missed run, with `catch_up: missed` or a `max_catch_up` above 1. With `skip`:
+
+- **A run that comes due while the last one has not finished is left out.** A job that waits for its next retry has not
+  finished either, so one that keeps failing holds its schedule until its attempts are spent, about 20 minutes at the
+  defaults.
+- **After downtime the schedule does one run.** It did up to ten.
+- **`flywheel schedule trigger` is refused meanwhile,** and names the job in the way. If that one waits for a retry,
+  `flywheel jobs retry <id>` runs it at once.
+
+If each run is work of its own, keep the old policy on that entry:
+
+```diff
+ schedules:
+   - slug: hourly-import
+     every: 1h
++    overlap: allow
+     worker: shell
+     shell:
+       script: /usr/local/bin/import.sh
+```
+
+**Before you upgrade, let the scheduled jobs that are waiting finish, or cancel them.** `flywheel jobs ls` lists them. A
+job that the old release enqueued doesn't hold its schedule, so several queued runs of one schedule could start side by
+side, and the next run beside them. If you can't wait, start the new release with `concurrency: 1` until they are done.
+
+**The new `serve` changes the stored schedules at its first start.** Until then `flywheel doctor` shows them as
+`differs (policy)`, also when you never set a policy. An old `serve` that starts later puts `allow` back.
+
+`flywheel schedule add`, and `PeriodicSpec.Overlap` in Go, still default to `allow`.
+
+### Jobs on SQLite
+
+#### `ErrSQLiteConcurrency` is gone
+
+`NewRunner` accepts any `Concurrency` on SQLite. Zero is still 1. Delete the branch that handled the error.
+
+Before:
+
+```go
+runner, err := flywheel.NewRunner(cfg)
+if errors.Is(err, flywheel.ErrSQLiteConcurrency) {
+    cfg.Concurrency = 1
+    runner, err = flywheel.NewRunner(cfg)
+}
+```
+
+After:
+
+<!-- snippet:sqlite-concurrency -->
+```go
+runner, err := flywheel.NewRunner(cfg) // cfg.Concurrency jobs at once, on SQLite too
+```
+
+If your program went through that branch, its workers now run beside each other, so what they share must be safe for that.
+[Choosing the number of slots](guides/workers-and-concurrency.md#choosing-the-number-of-slots) says how many to ask for.
+
+#### A database in memory needs a pool of one connection
+
+`NewSQLiteDriver` returns `ErrSQLitePragma` for a database in memory whose pool may open a second connection, and so do
+`NewRunner`, `NewScheduler` and `Sweep` when they build the driver themselves.
+
+Before:
+
+```go
+sqlDB, err := sql.Open("sqlite", ":memory:")
+if err != nil {
+    return nil, err
+}
+return flywheel.WrapSQL(sqlDB), nil
+```
+
+After:
+
+<!-- snippet:in-memory -->
+```go
+sqlDB, err := sql.Open("sqlite", ":memory:")
+if err != nil {
+    return nil, err
+}
+sqlDB.SetMaxOpenConns(1) // each connection to :memory: is a database of its own
+return flywheel.WrapSQL(sqlDB), nil
+```
+
+The check took a file opened with `journal_mode(MEMORY)` for a database in memory, and let it through. It now refuses it,
+as it does any file that is not in WAL: put `_pragma=journal_mode(WAL)` in the DSN.
+
+#### Send every write on the transaction that is open
+
+The writes that a process sends through `WrapSQL` now take turns, and a transaction has its turn until it ends. A write
+that waits five seconds for one fails with `database is locked (5) (SQLITE_BUSY): waited 5s for another write transaction
+of this process to end`. Often it waits for its own caller:
+
+| A write sent, while your transaction is open, | used to |
+|---|---|
+| on the pool, with `SetMaxOpenConns(1)` | hang for ever |
+| on the executor over a `*sql.Conn` that began the transaction | become part of the transaction |
+
+Before:
+
+```go
+tx, err := db.(flywheel.Beginner).Begin(ctx) // db is flywheel.WrapSQL(sqlDB)
+if err != nil {
+    return err
+}
+// ... your own writes on tx ...
+if _, err := flywheel.Insert(ctx, client, SendEmail{To: to}, flywheel.InsertOpts{}); err != nil { // on db
+    return err
+}
+```
+
+After:
+
+<!-- snippet:insert-on-tx -->
+```go
+if _, err := flywheel.Insert(ctx, client, SendEmail{To: to}, flywheel.InsertOpts{Exec: tx}); err != nil {
+    return err
+}
+```
+
+Two more things about a transaction from the executor's `Begin`:
+
+- **It takes the write lock at once, whatever the DSN says,** also when it only reads, and holds up every job on the file
+  until it ends. To read for longer, use `sqlDB.BeginTx` with `&sql.TxOptions{ReadOnly: true}`, and with
+  `github.com/mattn/go-sqlite3` a DSN without `_txlock=immediate`.
+- **`Commit` rolls back, and returns an error,** when its own context has ended, or when a statement before it was
+  interrupted. Roll back after any error, as before.
+
+[Writers on SQLite](DATABASE.md#writers-on-sqlite) has all the rules.
+
+#### Drop `SetMaxOpenConns(1)` for a file
+
+The guides asked for a pool of one connection. For a database in a file, take that line out:
+
+```diff
+ sqlDB, err := sql.Open("sqlite", "file:app.db?_pragma=journal_mode(WAL)&_pragma=busy_timeout(5000)&_txlock=immediate")
+ if err != nil {
+     return err
+ }
+-sqlDB.SetMaxOpenConns(1)
+ db := flywheel.WrapSQL(sqlDB)
+```
+
+With one connection, a write beside a slow read used to wait for as long as the read took. It now fails after five
+seconds, with `database is locked (5) (SQLITE_BUSY): waited 5s for a free connection of the pool`. The runner tries the
+result of a finished job again for about a lease, 30 seconds by default. A longer read than that costs the job its result,
+and it runs again.
+
+You can drop `_txlock=immediate` too, since the runtime no longer needs it. Keep it if a transaction of yours, or of your
+ORM, begins with `BeginTx` and reads before it writes.
+
+When you raise `Concurrency`, send your workers' writes through `db` too, with its `Exec` or its `Begin`. A write on
+`sqlDB` takes no turn, and slows all the others down.
+
+### An executor or a driver of your own
+
+#### On SQLite, `Begin` takes the write lock
+
+The runtime's transactions read before they write. In one that didn't take the write lock as it began, the first write
+can fail at once with `database is locked (517)`, and a finished job then runs again. `WrapSQL` sees to that over a
+`*sql.DB` and a `*sql.Conn`. An executor with a `Begin` of its own must do it too, and nothing checks it at run time.
+
+Before:
+
+```go
+func (p *myPool) Begin(ctx context.Context) (flywheel.TxExecutor, error) {
+    tx, err := p.sqlDB.BeginTx(ctx, nil) // takes the lock only with _txlock=immediate in the DSN
+    if err != nil {
+        return nil, err
+    }
+    return &myTx{tx}, nil
+}
+```
+
+After, over a `*sql.DB`:
+
+<!-- snippet:adapter-begin -->
+```go
+func (p *myPool) Begin(ctx context.Context) (flywheel.TxExecutor, error) {
+    return flywheel.WrapSQL(p.sqlDB).(flywheel.Beginner).Begin(ctx)
+}
+```
+
+If your transactions have a type of their own, put it around the one this returns. Or keep the first form, with
+`_txlock=immediate` in the DSN. A value of any other type with a `BeginTx`, given to `WrapSQL`, needs that DSN too. Without
+`database/sql`, begin with `BEGIN IMMEDIATE`. Then run the conformance suite, [`executortest`](../flywheeltest/executortest),
+on a pool that can open a second connection: its case `begin takes the write lock` checks this.
+
+#### The runner may call a `Driver` twice
+
+- **After a busy error,** one whose `Code()` method returns `SQLITE_BUSY`, the runner calls `InsertRunStub` or `Finalize`
+  again for the same attempt. Your `Driver`, a wrapper included, may return such an error only when nothing was written.
+- **`InsertRunStub` returns an error wrapping `ErrClaimLost` for any claim that is gone,** on both databases: the job was
+  cancelled, reclaimed or claimed again, where it was only a purged one. The runner then doesn't start the worker. A
+  `Driver` that writes the run itself should refuse the same.
+
+### Two log lines
+
+| Line | What changed |
+|---|---|
+| `jobs: claim lost before the job started; not running it` | Replaces `jobs: claimed job is gone; not running it`, and also covers a job that was cancelled or reclaimed |
+| `jobs: database is busy; trying the write again` | New, on SQLite: a job's start or its result waits for a file that something else holds. A finished job used to run again then ([`database is locked`](RUNBOOK.md#symptom-database-is-locked)) |
+
 ### The test helpers
 
 Only the tests that import `flywheeltest` change. The compiler finds each place in the table, but a file with a build tag
@@ -239,8 +473,9 @@ parameters your SQLite driver reads:
 | `github.com/mattn/go-sqlite3` | `file:app.db?_journal_mode=WAL&_busy_timeout=5000&_txlock=immediate` |
 
 [The SQLite checklist](RUNBOOK.md#embedder-sqlite-checklist) has the rest of them. An in-memory database needs no
-WAL. `NewSQLiteDriver` also refuses a nil executor, and one on a transaction, with a `*ValidationError` naming
-`DB`: build it on the pool. So is a PostgreSQL executor: choose the driver by dialect before you build one.
+WAL, but [a pool of one connection](#a-database-in-memory-needs-a-pool-of-one-connection). `NewSQLiteDriver` also
+refuses a nil executor, and one on a transaction, with a `*ValidationError` naming `DB`: build it on the pool. So is a
+PostgreSQL executor: choose the driver by dialect before you build one.
 
 `Sweep`, and `NewScheduler` with no `Driver`, build the driver themselves and return the same errors. If you set up
 the connection by other means, `SQLiteOpts.SkipPragmaCheck` in `NewSQLiteDriverWithOptions` skips the check; pass
@@ -356,8 +591,8 @@ A dry run that runs to its end and matches nothing now returns the nil UUID
 
 #### Wrapping a `Driver`
 
-Give a `Driver` that wraps a built-in one an `Unwrap() flywheel.Driver` method. `CompleteTx` and `NewRunner` use it
-to find the built-in driver's limits, which a wrapper hid from them.
+Give a `Driver` that wraps a built-in one an `Unwrap() flywheel.Driver` method. Through it, `CompleteTx` finds the
+built-in driver's limits, and `NewRunner` one that was built on a transaction. A wrapper hid both.
 
 ### Database
 

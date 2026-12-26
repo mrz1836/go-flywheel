@@ -113,8 +113,8 @@ err := flywheel.MigrateWithOptions(ctx, db, flywheel.MigrateOpts{
 `flywheel migrate` prints each addition (`added: job_runs.progress, …`), and a re-run prints
 nothing new — an up-to-date schema issues no DDL at all. Both options are no-ops on SQLite. Each step
 commits on its own, so a lock timeout fails only the statement that could not get its lock: everything
-before it is applied, and a re-run completes the rest. Two migrations of one schema run one after the
-other.
+before it is applied, and a re-run completes the rest. On PostgreSQL, two migrations of one schema run one after the
+other. On SQLite, run one at a time ([The migration lock](DATABASE.md#the-schema-in-sql-files)).
 
 `Migrate` builds a new database from versioned SQL files embedded in the module, and records each file it
 applies in `job_schema_migrations`
@@ -308,12 +308,8 @@ schema too.
 
 ### Rolling deploys
 
-On SQLite, stop every process of the previous release before the first one of this release starts: a release
-that stored times in the clock's zone misreads the ones this release rewrites in UTC
-([Time](DATABASE.md#time)). The rest of this section is about PostgreSQL.
-
-During a rolling deploy both releases run against the migrated database. A process of the previous
-release never reads or writes what the release added, so it keeps working; turn on a feature that writes
+During a rolling deploy both releases run against the migrated database, on PostgreSQL or on one SQLite file. A process
+of the previous release never reads or writes what the release added, so it keeps working; turn on a feature that writes
 something new once the deploy has replaced the previous release's processes. A schedule's overlap and
 catch-up policies, for one, take effect once every scheduler runs the release that brings them: a
 scheduler of the previous release that leads meanwhile fires every schedule as `allow` and `missed`.
@@ -321,6 +317,10 @@ scheduler of the previous release that leads meanwhile fires every schedule as `
 A deploy that adds a job kind has its own overlap to plan for: a runner of the previous release can claim
 a job of the new kind. See
 [Rolling deploys and new job kinds](guides/deploys-and-kinds.md#rolling-deploys-and-new-job-kinds).
+
+On SQLite there is one exception. v0.47.0 and older releases stored times in the clock's zone, and misread the ones that
+later releases store in UTC ([Time](DATABASE.md#time)). Stop every process of such a release before the first one of a
+later release starts.
 
 ### Verifying
 

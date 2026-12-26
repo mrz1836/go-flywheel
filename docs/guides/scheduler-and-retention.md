@@ -62,6 +62,9 @@ is the wrapper you passed here. Give a wrapper an `Unwrap() flywheel.Driver` met
 Without one, the runtime can't see that driver: `CompleteTx` applies the default `DriverOpts` limits instead of yours,
 and a PostgreSQL driver built on a transaction, which could never commit a claim, isn't refused.
 
+On SQLite, the runner calls `InsertRunStub` or `Finalize` again when the file was busy, so a wrapper can see more than one
+call for an attempt. It may return an error whose `Code()` says `SQLITE_BUSY` only when nothing was written.
+
 On SQLite, a scheduler first rewrites in UTC any time an earlier release stored in another zone, and starts no
 activity until that has succeeded ([Time](../DATABASE.md#time)).
 
