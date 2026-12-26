@@ -263,7 +263,13 @@ func completeTxConflictSuite(t *testing.T, open dbOpener) {
 		},
 		"a deadlock": {
 			fails: parentLockSQL, with: sqlStateError("40P01"), work: returns(Result{}, opaque),
-			state: StateDiscarded, outcome: OutcomeError, class: ErrorTransient,
+			state: StateScheduled, outcome: OutcomeSnooze,
+			text: "post the entry: jobs: complete in transaction: jobs: lock barrier parent: sqlstate 40P01",
+		},
+		"a deadlock on the job's own row": {
+			fails: ownRowSQL, with: sqlStateError("40P01"), work: returns(Result{}, opaque),
+			state: StateScheduled, outcome: OutcomeSnooze,
+			text: "post the entry: jobs: complete in transaction: jobs: advance job state: sqlstate 40P01",
 		},
 		"a conflict on the job's own row": {
 			fails: ownRowSQL, work: returns(Result{}, opaque),

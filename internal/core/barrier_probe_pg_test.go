@@ -4,6 +4,7 @@ package core
 
 import (
 	"fmt"
+	"slices"
 	"strings"
 	"testing"
 
@@ -11,32 +12,61 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// TestLiveChildProbeUsesTheParentIndexPostgres is TestLiveChildProbeUsesTheParentIndex
-// on PostgreSQL, whose statistics say here that almost the whole table is one parent's
-// live children, as it was until they ended. It holds for a plan made for the parent
-// and for the generic plan a prepared statement keeps.
-func TestLiveChildProbeUsesTheParentIndexPostgres(t *testing.T) {
+// TestReadsOfChildrenUseTheParentIndexPostgres is TestReadsOfChildrenUseTheParentIndex
+// on PostgreSQL, for a plan made for the parent and for the generic one that a
+// prepared statement keeps.
+func TestReadsOfChildrenUseTheParentIndexPostgres(t *testing.T) {
+	t.Parallel()
+	for _, schema := range postgresIDSchemas() {
+		for _, when := range childStatistics() {
+			t.Run(schema.name+"/"+when, func(t *testing.T) {
+				t.Parallel()
+				db := schema.open(t)
+				mustExec(t, db, `ALTER TABLE jobs SET (autovacuum_enabled = false)`)
+				reads := readsOfChildren(t, db, when, `ANALYZE jobs`)
+				require.Len(t, reads, 3, "the parent's probe, its lock on the children it found, and the child's probe")
+				require.Contains(t, reads[1].query, "FOR UPDATE")
+				if when == statsFilled {
+					// Then only the probe is sure of its index. The lock, which the probe
+					// keeps from a parent without a live child, may scan the table.
+					reads = slices.Delete(reads, 1, 2)
+				}
+				for i, read := range reads {
+					tx := beginTx(t, db)
+					name := fmt.Sprintf("read_%d", i)
+					mustExec(t, tx, `PREPARE `+name+` AS `+read.query)
+					for _, mode := range []string{"force_custom_plan", "force_generic_plan"} {
+						mustExec(t, tx, `SET LOCAL plan_cache_mode = `+mode)
+						lines, err := queryStrings(t.Context(), tx,
+							inlineSQL(`EXPLAIN (COSTS OFF) EXECUTE `+name+`(`+placeholderList(len(read.args))+`)`, read.args))
+						require.NoError(t, err)
+						assertScansOnly(t, strings.Join(lines, "\n"), "jobs_parent_state", read.query+" "+mode)
+					}
+					require.NoError(t, tx.Rollback(t.Context()))
+				}
+			})
+		}
+	}
+}
+
+// assertScansOnly checks that plan reads the jobs table, and through no index but
+// the one named.
+func assertScansOnly(t *testing.T, plan, index, msg string) {
+	t.Helper()
+	assert.Contains(t, plan, index, msg)
+	for line := range strings.Lines(plan) {
+		if strings.Contains(line, "Scan") && !strings.Contains(line, "Subquery Scan") && !strings.Contains(line, "Bitmap Heap Scan") {
+			assert.Contains(t, line, index, "%s\n%s", msg, plan)
+		}
+	}
+}
+
+func TestProbeFindsAChildInEveryLiveStatePostgres(t *testing.T) {
 	t.Parallel()
 	for _, schema := range postgresIDSchemas() {
 		t.Run(schema.name, func(t *testing.T) {
 			t.Parallel()
-			db := schema.open(t)
-			mustExec(t, db, `ALTER TABLE jobs SET (autovacuum_enabled = false)`)
-			parentID := seedWideGeneration(t, db, 5000)
-			mustExec(t, db, `ANALYZE jobs`)
-			mustExec(t, db, `UPDATE jobs SET state = 'succeeded' WHERE parent_job_id = $1`, parentID)
-
-			tx := beginTx(t, db)
-			mustExec(t, tx, `PREPARE live_child AS `+fmt.Sprintf(liveChildSQL, liveStatesSQL()))
-			for _, mode := range []string{"force_custom_plan", "force_generic_plan"} {
-				mustExec(t, tx, `SET LOCAL plan_cache_mode = `+mode)
-				lines, err := queryStrings(t.Context(), tx, `EXPLAIN (COSTS OFF) EXECUTE live_child('`+parentID+`', '`+parentID+`')`)
-				require.NoError(t, err)
-				plan := strings.Join(lines, "\n")
-				assert.Contains(t, plan, "Scan Backward using jobs_parent_state on jobs", mode)
-				assert.Contains(t, plan, "(state = ANY (", "%s: the live states are part of the index condition", mode)
-				assert.NotContains(t, plan, "Sort", mode)
-			}
+			probeStatesSuite(t, schema.open)
 		})
 	}
 }

@@ -515,19 +515,16 @@ func jobGone(ctx context.Context, ex Executor, id string) (bool, error) {
 // too-wide or childless barrier fails the whole finalize rather than
 // half-declaring itself.
 //
-// On PostgreSQL the live children the job already has are updated before its own
-// row is (updateLiveChildren): one that is ending has then either committed, or
-// waits and finds the barrier. A finalize that enqueues no child updates them once
-// more, after its own row (hasLiveChild), and this first update is needed all the
-// same, for two reasons. The first is the lock order. A child of a retried parent
-// that still has its first run's barrier locks its own row and then the parent's, so
-// a parent that locked its own row first and then waited for that child would
-// deadlock with it. The second is a child in a REPEATABLE READ transaction, which
-// goes by its old snapshot, and so misses the barrier, unless its own row has
-// changed. When this finalize does enqueue a child, nothing else changes it.
+// On PostgreSQL the live children the job already has are locked before its own row
+// is written (lockLiveChildren): one that is ending has then either committed, or
+// waits and finds the barrier. It matters for a child of a retried job, which may have
+// looked for the barrier while the job was finished, before its retry, and not have
+// committed yet. The children come first because a child's finalize locks its own row
+// and then its parent's: a parent that took its own first and then waited for that
+// child would deadlock with it.
 //
 // On SQLite the finalize's transaction has the file, so no child is ending beside
-// it, and nothing is updated.
+// it, and nothing is locked.
 //
 // Its times are c's. Finalize and CompleteTx both run it, so the two cannot
 // drift on what a completion writes to the job.
@@ -551,7 +548,7 @@ func advanceAttempt(
 		upd["barrier_kind"] = kind
 		upd["barrier_spec"] = jsonOrNull(specJSON)
 		if c.postgres {
-			if _, err := updateLiveChildren(ctx, ex, raw.ID); err != nil {
+			if err := lockLiveChildren(ctx, ex, raw.ID); err != nil {
 				return false, nil, err
 			}
 		}

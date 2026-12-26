@@ -112,7 +112,8 @@ database (a state change, a ledger row, an aggregate), `flywheel.CompleteTx(ctx,
 job on the worker's own transaction, under the same fence, so the write and the completion commit together or
 not at all and no dedup table is needed. Call it last, just before the commit; if the commit lands, the Runner
 reports a normal success (no supersede, no `lease claim lost`) and finalizes nothing. Keep the transaction
-`READ COMMITTED`, PostgreSQL's default: under a stricter level it can lose to another job of the same group. See
+`READ COMMITTED`, PostgreSQL's default: under a stricter level it loses to every other job of the same group that ends
+meanwhile. See
 [Completing a job inside your own transaction](../CONTRACT.md#completing-a-job-inside-your-own-transaction).
 
 <br>

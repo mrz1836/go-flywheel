@@ -55,10 +55,16 @@ func softDeleteInventory() map[string]softDeleteHandling {
 		"finalize.go attemptJobStateSQL": {
 			unscoped: "a worker hears that its job was cancelled even when the job was deleted since",
 		},
-		"barrier.go liveChildSQL":             {filters: true},
-		"barrier.go updateLiveChildrenSQL #1": {filters: true},
-		"barrier.go updateLiveChildrenSQL #2": {filters: true},
-		"barrier.go clearBarrierSQL":          {filters: true},
+		"barrier.go liveChildSQL":        {filters: true},
+		"barrier.go liveChildInStateSQL": {filters: true},
+		"barrier.go lockLiveChildrenSQL": {filters: true},
+		"barrier.go barrierGatePostgresSQL": {
+			unscoped: "as barrierGateSQL, on PostgreSQL",
+		},
+		"barrier.go barrierShareSQL": {
+			unscoped: "as barrierGateSQL, of which it is a second, locked read",
+		},
+		"barrier.go clearBarrierSQL": {filters: true},
 		"sweep.go crashStaleStubs": {
 			unscoped: "the job ids come from the reclaim, which already left soft-deleted jobs out",
 		},

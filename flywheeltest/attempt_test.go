@@ -259,7 +259,7 @@ func attemptRequireMessage(t *testing.T, db flywheel.Executor) {
 
 	// The error is what PostgreSQL's driver returns to a transaction stricter than
 	// READ COMMITTED. The job is due again at a random time within a second.
-	t.Run("a CompleteTx that lost to another job of its group", func(t *testing.T) {
+	t.Run("a CompleteTx that lost to another transaction", func(t *testing.T) {
 		parent := flywheeltest.Work(newEnv(t, db, give(flywheel.Result{
 			FollowUps: []flywheel.FollowUp{{Kind: "send_receipt", Args: sendReceipt{OrderID: 7}, Parent: true}},
 			Barrier:   &flywheel.Barrier{Kind: "resize_image"},
@@ -278,7 +278,7 @@ func attemptRequireMessage(t *testing.T, db flywheel.Executor) {
 		got := newEnv(t, losing, completeAndCommit(losing, nil)).RunJob(child)
 		message := failure(t, func(tb testing.TB) { got.Require(tb, flywheel.StateSucceeded) })
 		assert.Contains(t, message, "is scheduled, want succeeded\n"+
-			"  attempt 1 spent nothing: its CompleteTx met a change by another job of its group: "+
+			"  attempt 1 spent nothing: its CompleteTx lost to another transaction: "+
 			"jobs: complete in transaction: jobs: lock barrier parent: could not serialize access\n")
 	})
 

@@ -626,10 +626,10 @@ func sweepChildrenStatementSuite(t *testing.T, open dbOpener) {
 		{Kind: "child", Queue: "count-barrier", Parent: true},
 	}
 	// declaring is how a finalize that declares a barrier begins: the stub's start,
-	// the parent's routing, on PostgreSQL the update of the live children it has, the
+	// the parent's routing, on PostgreSQL the lock on the live children it has, the
 	// fence, and the follow-ups.
 	declaring := both(
-		[]string{"SELECT", "SELECT", "WITH", "UPDATE", "INSERT"},
+		[]string{"SELECT", "SELECT", "SELECT", "UPDATE", "INSERT"},
 		[]string{"SELECT", "SELECT", "UPDATE", "INSERT"},
 	)
 	finalize(claimOneFrom(t, d, ctx, "count-declare"), Result{FollowUps: children, Barrier: &Barrier{Kind: "finalize"}})
@@ -648,9 +648,8 @@ func sweepChildrenStatementSuite(t *testing.T, open dbOpener) {
 	_, err = Enqueue(ctx, NewClient(db), "count.parent", []byte(`{}`), InsertOpts{Queue: "count-declare"})
 	require.NoError(t, err)
 	finalize(claimOneFrom(t, d, ctx, "count-declare"), Result{FollowUps: []FollowUp{taken}, Barrier: &Barrier{Kind: "finalize"}})
-	assert.Equal(t, tx(seq(declaring, both([]string{"SELECT", "UPDATE", "WITH", "INSERT", "UPDATE"}, barrierFire), runRow)...),
-		log.take(), "every declared child collides: the job's own barrier is checked, with the live children "+
-			"updated again on PostgreSQL, and fires")
+	assert.Equal(t, tx(seq(declaring, barrierFire, runRow)...), log.take(),
+		"every declared child collides: the job's own barrier is checked, and fires")
 
 	_, err = Enqueue(ctx, NewClient(db), "count.parent", []byte(`{}`), InsertOpts{Queue: "count-follow"})
 	require.NoError(t, err)
@@ -664,6 +663,13 @@ func sweepChildrenStatementSuite(t *testing.T, open dbOpener) {
 	finalize(claimOneFrom(t, d, ctx, "count-gate"), Result{})
 	assert.Equal(t, tx(seq([]string{"SELECT", "UPDATE", "SELECT"}, runRow)...), log.take(),
 		"a child of a parent with no barrier: the gate alone")
+
+	running := insertJob(t, db, jobRow{Kind: "count.parent", State: string(StateRunning)})
+	_, err = Enqueue(ctx, NewClient(db), "child", []byte(`{}`), InsertOpts{Queue: "count-running", Parent: &running.ID})
+	require.NoError(t, err)
+	finalize(claimOneFrom(t, d, ctx, "count-running"), Result{})
+	assert.Equal(t, tx(seq([]string{"SELECT", "UPDATE", "SELECT"}, both([]string{"SELECT"}, nil), runRow)...), log.take(),
+		"a child of a running parent with no barrier: the gate, and on PostgreSQL the gate again with a share lock")
 
 	finalize(claimOneFrom(t, d, ctx, "count-barrier"), Result{})
 	assert.Equal(t, tx(seq([]string{"SELECT", "UPDATE", "SELECT", "UPDATE", "SELECT"}, runRow)...), log.take(),

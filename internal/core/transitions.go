@@ -63,9 +63,8 @@ func afterTransitions(ctx context.Context, ex Executor, moved []transition) (fir
 
 	// checks pairs each parent to check with the move that asks for it, by index.
 	type check struct {
-		parentID  string
-		by        int
-		declaring bool
+		parentID string
+		by       int
 	}
 	var checks []check
 	for i := range moved {
@@ -73,10 +72,10 @@ func afterTransitions(ctx context.Context, ex Executor, moved []transition) (fir
 			continue
 		}
 		if moved[i].NoChildEnqueued {
-			checks = append(checks, check{parentID: moved[i].JobID, by: i, declaring: true})
+			checks = append(checks, check{moved[i].JobID, i})
 		}
 		if moved[i].ParentJobID != nil {
-			checks = append(checks, check{parentID: *moved[i].ParentJobID, by: i})
+			checks = append(checks, check{*moved[i].ParentJobID, i})
 		}
 	}
 	slices.SortStableFunc(checks, func(a, b check) int { return strings.Compare(a.parentID, b.parentID) })
@@ -85,7 +84,7 @@ func afterTransitions(ctx context.Context, ex Executor, moved []transition) (fir
 			continue // The last of the parent's children to have moved spawns its continuation.
 		}
 		by := moved[c.by]
-		ok, err := fireBarrierIfCompleteOn(ctx, ex, c.parentID, by.JobID, by.Metadata, c.declaring)
+		ok, err := fireBarrierIfCompleteOn(ctx, ex, c.parentID, by.JobID, by.Metadata)
 		if err != nil {
 			return nil, err
 		}

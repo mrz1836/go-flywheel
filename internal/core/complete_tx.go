@@ -53,15 +53,16 @@ import (
 // their queues only after the commit: through tx's AfterCommitter when it has
 // one, otherwise from the Runner once its read confirms the commit.
 //
-// Use READ COMMITTED on PostgreSQL, its default. In a stricter transaction, a
-// CompleteTx of a job in a group that a Barrier waits for fails with SQLSTATE 40001
-// when another job of the group has changed since the transaction began. Roll back
-// and return the error, wrapped in any way: the Runner snoozes the job for a random
-// time of up to a second, with the error on its run, and spends no attempt. A
-// returned Cancel, Snooze, Permanent or ErrValidation still decides, as does a panic,
-// and a later call to CompleteTx takes the place of this one. Any other 40001 is an
-// error like any other, one on the job's own row or at the worker's own commit
-// included.
+// On PostgreSQL a CompleteTx can lose to another transaction: with a deadlock
+// (SQLSTATE 40P01), or, when tx is stricter than READ COMMITTED, with a serialization
+// failure (40001) because the job's parent, or another child of the same parent, has
+// changed since tx began. Roll back and return the error, wrapped in any way: the
+// Runner snoozes the job for a random time of up to a second, with the error on its
+// run, and spends no attempt. A returned Cancel, Snooze, Permanent or ErrValidation
+// still decides, as does a panic, and a later call to CompleteTx takes the place of
+// this one. Any other 40001 is an error like any other, one on the job's own row or
+// at the worker's own commit included. READ COMMITTED, PostgreSQL's default, meets
+// none of the 40001s: use it.
 //
 // It returns ErrClaimLost, wrapped, when the attempt no longer holds its
 // claim: the lease sweep reclaimed the job, or an operator cancelled or retried
@@ -76,7 +77,10 @@ import (
 // From its state advance until the commit, tx holds the job's row lock on
 // PostgreSQL, and the write lock on SQLite, so the attempt's lease renewal
 // waits for the commit, and one that waits past its deadline logs a failed
-// renewal and retries; that is why CompleteTx comes last. On SQLite every other
+// renewal and retries; that is why CompleteTx comes last. On PostgreSQL the renewals
+// of two others can wait for the commit as well: those of the live children the job
+// already has, when result declares a Barrier, since tx then holds their rows, and
+// that of the job's parent while the parent runs. On SQLite every other
 // write to the file waits for the commit too: the claims, and the renewals and
 // finalizes of the other jobs. Begin tx there with the Runner's own executor (a
 // Beginner), so that it takes its turn among them. A *sql.Tx takes none, and needs
@@ -128,10 +132,11 @@ type txCompletion struct {
 	started time.Time
 
 	state atomic.Int32
-	// groupChanged is set while the last CompleteTx failed on a groupChangedError. It
+	// conflicted is set while the last CompleteTx failed on a groupChangedError or a
+	// deadlock: it lost to another transaction, and running again is all it takes. It
 	// is what the Runner goes by, since the worker may return the error wrapped in any
 	// way, or as text (settle).
-	groupChanged atomic.Bool
+	conflicted atomic.Bool
 	// returned is set once the worker has returned: from then on the Runner settles
 	// the attempt and reports how it ended.
 	returned atomic.Bool
@@ -171,12 +176,12 @@ func (c *txCompletion) complete(ctx context.Context, tx Executor, result Result)
 		return newValidationError("job", "is already completed in its transaction, or a CompleteTx for it "+
 			"is still running")
 	}
-	c.groupChanged.Store(false)
+	c.conflicted.Store(false)
 	finished := processNow(ctx)
 	finishedOn, err := c.write(ctx, tx, result, finished)
 	if err != nil {
 		_, changed := errors.AsType[*groupChangedError](err)
-		c.groupChanged.Store(changed)
+		c.conflicted.Store(changed || isDeadlock(err))
 		c.state.Store(completionIdle)
 		return fmt.Errorf("jobs: complete in transaction: %w", err)
 	}
@@ -235,10 +240,11 @@ func (c *txCompletion) settling() bool {
 	return c != nil && c.returned.Load()
 }
 
-// lostToGroup reports whether the attempt's last CompleteTx failed because another
-// job of its group had changed since the worker's transaction began.
-func (c *txCompletion) lostToGroup() bool {
-	return c != nil && c.groupChanged.Load()
+// lostConflict reports whether the attempt's last CompleteTx lost to another
+// transaction: a job of its group had changed since the worker's transaction began,
+// or the two deadlocked.
+func (c *txCompletion) lostConflict() bool {
+	return c != nil && c.conflicted.Load()
 }
 
 // done reports whether a CompleteTx of the attempt has succeeded. It says

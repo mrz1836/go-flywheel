@@ -2062,9 +2062,10 @@ func (r *Runner) settle(
 	return settle(workCtx, result, workErr, completion, func(err error) error { return r.classify(entry, err, raw) })
 }
 
-// groupConflictSnooze is the longest an attempt that lost to its group waits before
-// the job is due again. The wait is random, so that jobs which met don't meet again.
-const groupConflictSnooze = time.Second
+// conflictSnooze is the longest an attempt whose CompleteTx lost to another
+// transaction waits before the job is due again. The wait is random, so that jobs
+// which met don't meet again.
+const conflictSnooze = time.Second
 
 // settle is the verdict an attempt's return comes to: the Result and error the
 // finalize records, which planFinalize maps onto the job's state. The Runner's
@@ -2086,7 +2087,7 @@ const groupConflictSnooze = time.Second
 // the worker asked for by name.
 //
 // completion is the attempt's (nil for none). When its last CompleteTx lost to
-// another job of the group (lostToGroup), the work was done and only its timing was
+// another transaction (lostConflict), the work was done and only its timing was
 // wrong, so the job is snoozed for a moment rather than failed, with the error on its
 // run. That holds whatever the error the worker returned says, and whatever its
 // Classifier makes of it, unless the worker's return is a verdict on the job itself
@@ -2118,8 +2119,8 @@ func settle(
 				return result, &classifiedError{cause: workErr, class: ErrorPermanent}
 			}
 		}
-		if completion.lostToGroup() && !judgesTheJob(workErr) {
-			wait := rand.N(groupConflictSnooze) //nolint:gosec // jitter, not security
+		if completion.lostConflict() && !judgesTheJob(workErr) {
+			wait := rand.N(conflictSnooze) //nolint:gosec // jitter, not security
 			result.Snooze = &wait
 			return result, workErr
 		}

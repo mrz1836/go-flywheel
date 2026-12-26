@@ -44,7 +44,7 @@ func TestCompleteTxConflictIsASnoozePostgres(t *testing.T) {
 // TestReplayRetriesABatchThatLosesAKeyDeadlockPostgres explains.
 func losesADeadlock(t *testing.T, db *testDB, held, wanted string, call func() error) (lost bool, err error) {
 	t.Helper()
-	const lock = `SELECT id FROM jobs WHERE id = $1 FOR UPDATE`
+	const lock = `SELECT id FROM jobs WHERE id = $1 FOR NO KEY UPDATE` // so a run stub, which shares the key, gets by
 	ctx := context.Background()
 	host := beginTx(t, db)
 	pid := backendPID(t, host)
@@ -277,7 +277,7 @@ func TestCompleteTxConflictOnItsOwnRowSpendsAnAttemptPostgres(t *testing.T) {
 	ctx := context.Background()
 	id, err := Enqueue(ctx, NewClient(db), raceArgs{}.Kind(), []byte(`{}`), InsertOpts{MaxAttempts: 1})
 	require.NoError(t, err)
-	held := newRepeatableReadRunner(t, db).hold(t)
+	held := newRepeatableReadRunner(t, db, "default").hold(t)
 	mustExec(t, db, `UPDATE jobs SET updated_at = now() WHERE id = $1`, id)
 	held.finish(t)
 
@@ -287,4 +287,47 @@ func TestCompleteTxConflictOnItsOwnRowSpendsAnAttemptPostgres(t *testing.T) {
 	assert.Equal(t, string(OutcomeError), runs[0].Outcome)
 	require.NotNil(t, runs[0].ErrorMessage)
 	assert.Contains(t, *runs[0].ErrorMessage, "40001")
+}
+
+// TestCompleteTxDeadlockSpendsNoAttemptPostgres deadlocks the CompleteTx of a parent
+// that declares a barrier, which locks its live child and then its own row, with a
+// transaction that takes the two in id order, as a batched control over both does.
+// The parent's only attempt isn't spent for it.
+func TestCompleteTxDeadlockSpendsNoAttemptPostgres(t *testing.T) {
+	t.Parallel()
+	untilLost(t, func(t *testing.T) bool {
+		t.Helper()
+		db := NewPostgresIsolatedDB(t)
+		same := func(*testing.T) *testDB { return db }
+		e := newLedgerEnv(t, same, func(ctx context.Context, e *ledgerEnv, job *Job[ledgerArgs]) (Result, error) {
+			return Result{}, e.postAndComplete(ctx, job, Result{
+				FollowUps: barrierFollowUps("child", 1), Barrier: &Barrier{Kind: "finalize"},
+			})
+		}, InsertOpts{MaxAttempts: 1}, func(c *RunnerConfig) {
+			// A renewal would wait for the job's row too, and be taken for the CompleteTx.
+			c.LeaseDuration, c.HeartbeatInterval = time.Minute, 20*time.Second
+		})
+		child := insertJob(t, db, jobRow{Kind: "child", Queue: "elsewhere", ParentJobID: &e.jobID})
+
+		raw := claimOne(t, driverForTest(t, db), context.Background())
+		require.Equal(t, e.jobID, raw.ID)
+		lost, err := losesADeadlock(t, db, e.jobID, child.ID, func() error {
+			return e.runner.dispatch(context.Background(), raw, func() {}, time.Minute)
+		})
+		if !lost {
+			return false
+		}
+		require.NoError(t, err)
+		assert.Equal(t, string(StateScheduled), jobState(t, db, e.jobID))
+		run := e.onlyRun(t)
+		assert.Equal(t, string(OutcomeSnooze), run.Outcome)
+		require.NotNil(t, run.Error)
+		assert.Contains(t, *run.Error, "40P01")
+
+		require.NoError(t, RetryJob(context.Background(), db, e.jobID))
+		e.run(t)
+		assert.Equal(t, string(StateSucceeded), jobState(t, db, e.jobID))
+		assert.EqualValues(t, 1, ledgerRows(t, db, e.jobID), "the write that was rolled back is made once")
+		return true
+	})
 }

@@ -407,9 +407,9 @@ return flywheel.Result{}, tx.Commit()
   returned with it.
 - **`ErrClaimLost` means roll back.** The sweep reclaimed the job, or an operator cancelled or retried it,
   and the fence refused the completion.
-- **Keep the transaction READ COMMITTED,** PostgreSQL's default. Under a stricter level `CompleteTx` can fail with
-  SQLSTATE 40001 when another child of the same parent ends at the same time. Return the error: the job is snoozed for a
-  moment, and no attempt is spent.
+- **Return the error of a conflict as it is.** On PostgreSQL `CompleteTx` can fail with a deadlock (40P01), or, in a
+  transaction stricter than `READ COMMITTED`, with SQLSTATE 40001 when another child of the same parent ends at the same
+  time. The job is snoozed for a moment, and no attempt is spent. Keep the transaction `READ COMMITTED`, the default.
 - **Successes only.** Return a snooze, a retry or a cancel from `Work`, as always.
 - **Call it last.** Until your commit, your transaction holds the job's row (on SQLite, the write lock), and
   the attempt's lease renewal waits for it.

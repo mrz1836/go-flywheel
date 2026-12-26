@@ -105,7 +105,7 @@ is not refused: a marker with its size and first bytes is stored in its place.
 order of precedence: a job cancelled under the attempt; `Result.Cancel`; `Result.Snooze`; a returned
 `flywheel.Cancel`, `flywheel.Snooze` or `flywheel.Permanent` error, found with `errors.As` so wrapping
 keeps it (Cancel first, then Snooze, then Permanent, when one error wraps several); then a `CompleteTx` that
-[lost to another job of its group](#completing-a-job-inside-your-own-transaction), which is a snooze; then
+[lost to another transaction](#completing-a-job-inside-your-own-transaction), which is a snooze; then
 `ErrDecodeArgs`, the kind's `Classifier`, an `ErrValidation` default, and the timeout override. A snooze
 spends no attempt, and a zero or negative delay makes the job claimable at once. `Permanent` is not
 overridden by the `Classifier` or by a deadline.
@@ -371,19 +371,23 @@ stands`) and ignores the `Result` returned with it. The job and your write are c
 
 **Call it last.** From its state advance until your commit, your transaction holds the job's row on
 PostgreSQL, and the database's write lock on SQLite, so the attempt's own lease renewal waits for the commit;
-a renewal that waits too long logs `lease renewal failed` and retries. On SQLite every other write to the file waits for
+a renewal that waits too long logs `lease renewal failed` and retries. On PostgreSQL other renewals can wait for it too: a
+result that declares a `Barrier` also holds the rows of the live children the job already has, and a child whose parent
+still runs holds the parent's against changes. On SQLite every other write to the file waits for
 your transaction as well. Once the commit lands, the heartbeat stops quietly: a claim the attempt completed is not a lost
 one.
 
-**Use READ COMMITTED.** It is PostgreSQL's default, and the level for a transaction that ends in `CompleteTx`. Under
-`REPEATABLE READ` your transaction keeps the view it began with. When the job is one of a group that a `Barrier` waits
-for, and another job of the group ends meanwhile, `CompleteTx` fails with SQLSTATE 40001: your transaction can't know who
-is last. Roll back and return the error, wrapped or not. The Runner snoozes the job for a random time of up to a second,
-with the error on its run, so no attempt is spent, and your write is made again. In a wide group that can happen several
-times; it stops as the others finish. What your worker says of the job itself still counts: a returned `Cancel`, `Snooze`,
-`Permanent` or `ErrValidation`, and a panic. Any other 40001 is an ordinary error that spends an attempt: on a row of your
-own, or on the job's row, which a lease renewal changes during a long transaction. So is one that comes at your own
-commit, as it can under `SERIALIZABLE`.
+**A conflict costs no attempt.** On PostgreSQL `CompleteTx` can lose to another transaction: with a deadlock (SQLSTATE
+40P01), or, under `REPEATABLE READ`, with a serialization failure (40001). Your transaction then keeps the view it began
+with. When the job's parent, or another child of it, has changed since, `CompleteTx` can't tell whether this job is the
+last of its group, and fails. Roll back and return the error, wrapped or not. The Runner snoozes the job for a random time
+of up to a second, with the error on its run, so no attempt is spent, and your write is made again. In a wide group that
+can happen several times; it stops as the others finish. What your worker says of the job itself still counts: a returned
+`Cancel`, `Snooze`, `Permanent` or `ErrValidation`, and a panic.
+
+**Use READ COMMITTED.** It is PostgreSQL's default, and meets none of the 40001s. Under a stricter level some do cost an
+attempt: one on a row of your own, one on the job's row, which a lease renewal changes during a long transaction, and one
+that comes at your own commit, as it can under `SERIALIZABLE`.
 
 **The finish is your statement's time.** On PostgreSQL the job's and the run's finish are the start of
 `CompleteTx`'s own statement (`statement_timestamp()`), not the start of your transaction, which may have

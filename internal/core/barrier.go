@@ -6,6 +6,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
+	"strings"
 	"time"
 )
 
@@ -105,11 +107,12 @@ func resolveBarrierColumns(ctx context.Context, ex Executor, raw RawJob, b *Barr
 // the continuation runs whichever way the last child ended. RestoreJob runs it on
 // the job it brings back.
 //
-// The overwhelmingly common case — a parent that declared no barrier — returns at
-// the fast gate, having taken no lock and looked at no child. When a barrier
-// is declared, the check updates the parent row before it looks for a live child, so
-// that concurrent checks take turns on that row: without it, two children becoming
-// terminal at once could each see the other as still pending and neither fire.
+// The overwhelmingly common case — a finished parent that declared no barrier —
+// returns at the gate (barrierDeclared), having taken no lock and looked at no
+// child. When a barrier is declared, the check updates the parent row before it
+// looks for a live child, so that concurrent checks take turns on that row: without
+// it, two children becoming terminal at once could each see the other as still
+// pending and neither fire.
 //
 // The turn is taken with an UPDATE because a SELECT … FOR UPDATE holds only under
 // READ COMMITTED. A child that completes in its worker's REPEATABLE READ transaction
@@ -120,7 +123,7 @@ func resolveBarrierColumns(ctx context.Context, ex Executor, raw RawJob, b *Barr
 // truth. updated_at is in no index, so the update stays cheap.
 //
 // Its statements are plain SQL on ex, and a soft-deleted parent's barrier does not
-// fire: the gate (barrierGateSQL), the update that locks the parent and reads the
+// fire: the gate (barrierDeclared), the update that locks the parent and reads the
 // barrier back (barrierLockSQL), the look for a live child (hasLiveChild), the
 // continuation's insert (conflictInsertChunk), and the clear (clearBarrierSQL). Each
 // is a statement of its own, so that under READ COMMITTED the look sees what
@@ -136,37 +139,24 @@ func resolveBarrierColumns(ctx context.Context, ex Executor, raw RawJob, b *Barr
 // the continuation they fire inherits none. It is decoded only when the
 // continuation is built.
 //
-// declaring is set for the job's own barrier when its finalize declares it and
-// enqueued none of the children (transition.NoChildEnqueued). It changes how a live
-// child is looked for (hasLiveChild).
-//
 // fired is true when this call fired the barrier: it inserted the continuation,
 // or found it already enqueued, and cleared the barrier. A caller that keeps
 // writing the parent's children after a fire must stop: the continuation is now
 // the parent's one pending child.
 func fireBarrierIfCompleteOn(
-	ctx context.Context, ex Executor, parentID, spawnedBy string, spawnedByMetadata []byte, declaring bool,
+	ctx context.Context, ex Executor, parentID, spawnedBy string, spawnedByMetadata []byte,
 ) (fired bool, err error) {
-	// Fast gate: a plain read of the parent's barrier_kind by primary key. A parent
-	// with no barrier — every parent that did not declare one — returns here, having
-	// touched nothing else.
-	var kind *string
-	switch err := ex.QueryRow(ctx, barrierGateSQL, parentID).Scan(&kind); {
-	case errors.Is(err, sql.ErrNoRows):
-		return false, nil // the parent row is gone (pruned); nothing to fire
-	case err != nil:
-		return false, fmt.Errorf("jobs: read barrier gate: %w", err)
-	}
-	if kind == nil {
-		return false, nil
+	if declared, err := barrierDeclared(ctx, ex, parentID); err != nil || !declared {
+		return false, err
 	}
 
-	// A barrier is declared. Update the parent row so concurrent completion checks
-	// take turns on it, and read the barrier back: a concurrent finalize may have
-	// fired and cleared it between the gate read and this one's turn.
+	// Update the parent row so concurrent completion checks take turns on it, and
+	// read the barrier back: a concurrent finalize may have fired and cleared it
+	// between the gate and this one's turn.
 	now := clockOf(ctx, ex)
 	var (
 		l         sqlArgs
+		kind      *string
 		spec      []byte
 		deletedAt *time.Time
 	)
@@ -190,7 +180,7 @@ func fireBarrierIfCompleteOn(
 
 	// This child's own terminal state is already applied in this transaction, so
 	// with no live child left it was the last of the generation.
-	switch live, err := hasLiveChild(ctx, ex, parentID, declaring); {
+	switch live, err := hasLiveChild(ctx, ex, parentID); {
 	case err != nil:
 		return false, err
 	case live:
@@ -221,31 +211,97 @@ func fireBarrierIfCompleteOn(
 	return true, nil
 }
 
+// barrierDeclared is the gate: it reports whether parentID has a barrier, by a plain
+// read of its row on ex. A missing parent, one that was pruned, has none.
+//
+// On PostgreSQL a parent without one may be declaring it right now, in a finalize
+// that is not committed. Its own children wait for that commit before they can end,
+// but not a child that joined since the finalize looked at them: one inserted under
+// the parent, retried or replayed meanwhile. Such a child would find no barrier and
+// leave, while the others, once the parent has committed, see it as live and leave
+// the end to it. So a parent that has not finished is read again with a share lock:
+//
+//   - A finalize that has updated the parent makes the read wait for its commit, and
+//     return what it wrote.
+//   - One that has not is made to wait for this child's commit. Its own look at the
+//     children, a later statement, then finds this one ended.
+//
+// Share locks don't wait for each other, so the children of a running parent end
+// side by side. The parent's own writes do wait for them, its lease renewals and its
+// finalize, and a child that comes while one waits gets in ahead of it.
+//
+// The lock is taken in a savepoint when it has to wait, and dropped with it when a
+// barrier has appeared, since the child then updates the parent's row. Children that
+// waited together would otherwise each keep the others from that update, and deadlock.
+//
+// A transaction stricter than READ COMMITTED goes by its snapshot, in which the
+// parent may read finished though it has been retried since. It takes the lock
+// whatever the parent's state reads, and fails when the row has changed, with a
+// serialization failure, which costs the attempt nothing (groupChangedError).
+//
+// On SQLite the transaction has the file, so no finalize runs beside it.
+func barrierDeclared(ctx context.Context, ex Executor, parentID string) (bool, error) {
+	var kind *string
+	if dialectOf(ex) != DialectPostgres {
+		err := ex.QueryRow(ctx, barrierGateSQL, parentID).Scan(&kind)
+		return kind != nil, gateError(err)
+	}
+	var unsettled bool
+	gate := fmt.Sprintf(barrierGatePostgresSQL, liveStatesSQL())
+	if err := ex.QueryRow(ctx, gate, parentID).Scan(&kind, &unsettled); err != nil {
+		return false, gateError(err)
+	}
+	if kind != nil || !unsettled {
+		return kind != nil, nil
+	}
+	err := ex.QueryRow(ctx, barrierShareSQL+" SKIP LOCKED", parentID).Scan(&kind)
+	if errors.Is(err, sql.ErrNoRows) { // Somebody is writing the row.
+		err = inTx(ctx, ex, func(ex Executor) error {
+			if err := ex.QueryRow(ctx, barrierShareSQL, parentID).Scan(&kind); err != nil {
+				return err
+			}
+			if kind != nil {
+				return errBarrierAppeared
+			}
+			return nil
+		})
+		if errors.Is(err, errBarrierAppeared) {
+			err = nil
+		}
+	}
+	return kind != nil, gateError(asGroupChange(err))
+}
+
+// errBarrierAppeared rolls back the savepoint barrierDeclared waited in.
+var errBarrierAppeared = errors.New("a barrier has appeared")
+
+// gateError is what barrierDeclared returns for err, the error of one of its reads:
+// nil for a missing parent, which has no barrier.
+func gateError(err error) error {
+	if err == nil || errors.Is(err, sql.ErrNoRows) {
+		return nil
+	}
+	return fmt.Errorf("jobs: read barrier gate: %w", err)
+}
+
 // hasLiveChild reports whether parentID has a child that has not ended, on ex. A
 // soft-deleted child doesn't count.
 //
-// It is one probe of jobs_parent_state for the first live child it meets
-// (liveChildSQL), so it costs the same however many children there are.
-//
-// A parent that is declaring its barrier, with none of the declared children
-// enqueued, updates its live children instead (updateLiveChildren), on PostgreSQL.
-// No child was made to wait by this finalize: one added since its first update of
-// them may be ending right now, uncommitted. The probe would read that child as
-// live and leave the end to it, while the child, which can't see the uncommitted
-// barrier, leaves it to nobody. The update waits for the child instead, and then
-// finds it ended; or it comes first, and the child waits and finds the barrier.
-//
-// This update comes after the parent's own row was locked, so a child that a retried
-// parent was given since its first one, and that ends under the barrier of its first
-// run, can meet it the other way round. PostgreSQL then fails one of the two with a
-// deadlock, and neither end is lost: that transaction rolls back whole.
-func hasLiveChild(ctx context.Context, ex Executor, parentID string, declaring bool) (bool, error) {
-	if declaring && dialectOf(ex) == DialectPostgres {
-		n, err := updateLiveChildren(ctx, ex, parentID)
-		return n > 0, err
+// It looks for the first live child in jobs_parent_state, one short search for each
+// live state on PostgreSQL (liveChildPostgresSQL) and one in all on SQLite
+// (liveChildSQL), so the children that have ended cost it nothing once PostgreSQL has
+// cleaned up after them. Until then the index has an entry for each live state an
+// ended child was in. The first probe that passes over an entry nobody can see any
+// longer marks it, and the next ones skip it. While an older transaction is open
+// anywhere in the database nothing can be marked, and every probe reads the row
+// behind each entry it passes.
+func hasLiveChild(ctx context.Context, ex Executor, parentID string) (bool, error) {
+	query := fmt.Sprintf(liveChildSQL, liveStatesSQL())
+	if dialectOf(ex) == DialectPostgres {
+		query = liveChildPostgresSQL()
 	}
 	var one int
-	switch err := ex.QueryRow(ctx, fmt.Sprintf(liveChildSQL, liveStatesSQL()), parentID, parentID).Scan(&one); {
+	switch err := ex.QueryRow(ctx, query, parentID).Scan(&one); {
 	case errors.Is(err, sql.ErrNoRows):
 		return false, nil
 	case err != nil:
@@ -254,38 +310,44 @@ func hasLiveChild(ctx context.Context, ex Executor, parentID string, declaring b
 	return true, nil
 }
 
-// updateLiveChildren stamps updated_at on every live child of parentID, on ex, and
-// returns how many there were. Only the finalize of a parent that declares a barrier
-// runs it, on PostgreSQL, so that no child the parent already has ends unseen. Few
-// parents have one: a retried parent whose first run's children are still at work,
-// or a parent that a host's own insert gave a child.
+// lockLiveChildren locks every live child of parentID, on ex, a PostgreSQL
+// transaction. Only the finalize of a parent that declares a barrier runs it, before
+// it writes the parent's own row (advanceAttempt), so that no child the parent
+// already has ends unseen. Few parents have one: a retried parent whose first run's
+// children are still at work, or a parent that a host's own insert gave a child.
 //
-// A child whose end is not committed yet makes the update wait, and has then ended
-// and is left out. A child that has not begun to end waits for the parent to commit,
-// and then finds the barrier. Updating the rows is what holds for a child in a
-// REPEATABLE READ transaction too: with a lock alone, its own update would succeed
-// once the parent had committed, and it would go on to read the parent as it was
-// before the barrier. After an update it fails with a serialization failure, as in
-// fireBarrierIfCompleteOn, and its retry finds the barrier.
+// A child whose end is not committed yet makes the lock wait, and has then ended. A
+// child that has not begun to end waits for the parent to commit, and then finds the
+// barrier. In a REPEATABLE READ transaction of the parent's own the lock fails with a
+// serialization failure when a child has changed since the snapshot.
+//
+// The rows are only locked. A new version of a child's row would make the child's own
+// REPEATABLE READ transaction fail on that row, which spends its attempt; it fails at
+// the gate instead (barrierDeclared), which doesn't.
 //
 // The rows are taken in id order, the order in which every batched control takes
-// them. advanceAttempt says why they are taken before the parent's own row.
-func updateLiveChildren(ctx context.Context, ex Executor, parentID string) (int64, error) {
-	var a sqlArgs
-	parent := a.bind(parentID)
-	set := setList(&a, map[string]any{"updated_at": clockOf(ctx, ex).value()})
-	n, err := ex.Exec(ctx, fmt.Sprintf(updateLiveChildrenSQL, parent, liveStatesSQL(), set), a.vals...)
-	if err != nil {
-		return 0, fmt.Errorf("jobs: update the live children: %w", asGroupChange(err))
+// them.
+//
+// It probes for a live child first. Most parents have none, and the statement that
+// locks them can cost a scan of the table (lockLiveChildrenSQL). Nothing is missed for
+// it: a child whose end is not committed still reads as live, and one that is made
+// live after the probe has not looked at the parent yet.
+func lockLiveChildren(ctx context.Context, ex Executor, parentID string) error {
+	if found, err := hasLiveChild(ctx, ex, parentID); err != nil || !found {
+		return err
 	}
-	return n, nil
+	var live int64
+	if err := ex.QueryRow(ctx, fmt.Sprintf(lockLiveChildrenSQL, liveStatesSQL()), parentID).Scan(&live); err != nil {
+		return fmt.Errorf("jobs: lock the live children: %w", asGroupChange(err))
+	}
+	return nil
 }
 
 // groupChangedError marks a serialization failure that a transaction met on the row
-// of a parent or of a parent's live child: another job of the group ended, or renewed
-// its lease, after the transaction had fixed what it sees. Running again is all it
-// takes, and it can't go on for ever: the failures stop when the others have stopped.
-// Its text is the cause's own.
+// of a parent or of a parent's live child: another job of the group ended, was
+// retried, or renewed its lease, after the transaction had fixed what it sees. Running
+// again is all it takes, and it can't go on for ever: the failures stop when the
+// others have stopped. Its text is the cause's own.
 type groupChangedError struct{ cause error }
 
 // Error returns the cause's message unchanged.
@@ -312,40 +374,70 @@ const (
 	// fence, so it reads a job deleted under its attempt too: the fence is what
 	// finds that claim lost.
 	barrierRoutingSQL = `SELECT executor_class, priority FROM jobs WHERE id = $1 LIMIT 1`
-	// barrierGateSQL is the fast gate: whether the parent declared a barrier.
+	// barrierGateSQL is the gate on SQLite: whether the parent declared a barrier.
 	barrierGateSQL = `SELECT barrier_kind FROM jobs WHERE id = $1 LIMIT 1`
+	// barrierGatePostgresSQL is the gate on PostgreSQL, which also reads whether the
+	// answer can still change under the transaction: the parent is live (%s is the live
+	// states), or the transaction goes by a snapshot.
+	barrierGatePostgresSQL = `SELECT barrier_kind, state IN %s OR ` +
+		`current_setting('transaction_isolation') IN ('repeatable read', 'serializable') FROM jobs WHERE id = $1 LIMIT 1`
+	// barrierShareSQL reads the gate again, and locks the parent's row against the
+	// finalize that would declare a barrier on it. With SKIP LOCKED after it, it returns
+	// no row instead of waiting for a transaction that is writing the row.
+	barrierShareSQL = `SELECT barrier_kind FROM jobs WHERE id = $1 FOR SHARE`
 	// barrierLockSQL locks the parent's row by updating it, and reads back the
 	// barrier and whether the parent is deleted: the first %s is the SET list
 	// (setList), updated_at alone, the second the parent's id.
 	barrierLockSQL = `UPDATE jobs SET %s WHERE id = %s RETURNING barrier_kind, barrier_spec, deleted_at`
-	// liveChildSQL finds one live child of a parent, whose id is both $1 and $2:
-	// %s is the live states (liveStatesSQL).
+	// liveChildSQL finds one live child of $1 on SQLite: %s is the live states
+	// (liveStatesSQL). Without the ORDER BY, SQLite scans the table once ANALYZE has
+	// told it that much of it is one parent's live children, though they may have ended
+	// since. In this order it reads jobs_parent_state, which has it.
+	liveChildSQL = `SELECT 1 FROM jobs WHERE parent_job_id = $1 AND state IN %s AND deleted_at IS NULL ` +
+		`ORDER BY parent_job_id DESC, state DESC LIMIT 1`
+	// liveChildInStateSQL finds one child of $1 in the state %[1]s on PostgreSQL. It is
+	// written for the planner, whose statistics may be older than the whole generation.
+	// With the plain conditions it reads jobs_state when they say that few jobs are
+	// live, and passes every other live job, or scans the table when they say that much
+	// of it is this parent's live children, and passes every ended one.
 	//
-	// The ORDER BY is there for the planner. Asked for any one row, both dialects
-	// scan the table when their statistics say that much of it is this parent's live
-	// children, expecting to meet one at once. Statistics date from before the
-	// children ended, and the scan then reads past every ended one. Only
-	// jobs_parent_state returns rows in the order asked for here, so that is what
-	// they read, whatever the statistics say. PostgreSQL drops a column compared
-	// with one value from an ORDER BY, and any index on state would do for what is
-	// left, so the parent is an IN of its id twice.
+	// A comparison of the pair (parent_job_id, state) can be searched only in an index
+	// that begins with it, and the bounds here leave one key. The ORDER BY keeps the
+	// planner from a scan: it would have to read and sort the whole table first.
 	//
-	// The order is descending because of what PostgreSQL has not vacuumed yet. The
-	// index still has an entry for each live state an ended child was in, and equal
-	// entries are kept in the order of their rows. Children are claimed in the order
-	// they were inserted, so the live ones are among the last.
-	liveChildSQL = `SELECT 1 FROM jobs WHERE parent_job_id IN ($1, $2) AND state IN %s ` +
-		`AND deleted_at IS NULL ORDER BY parent_job_id DESC, state DESC LIMIT 1`
-	// updateLiveChildrenSQL updates a parent's live children, locked in id order:
-	// the first %s is the parent's id, the second the live states, the third the SET
-	// list (setList). PostgreSQL checks the state again on a row it waited for, so a
-	// child that ended meanwhile is left out.
-	updateLiveChildrenSQL = `WITH live AS (SELECT id FROM jobs WHERE parent_job_id = %s AND state IN %s ` +
-		`AND deleted_at IS NULL ORDER BY id FOR UPDATE) UPDATE jobs SET %s FROM live WHERE jobs.id = live.id`
+	// The order is descending because of the entries that are not cleaned up yet
+	// (hasLiveChild). Equal entries are kept in the order of their rows, and children
+	// are claimed in the order they were inserted, so the live ones are among the last.
+	liveChildInStateSQL = `SELECT 1 FROM (SELECT 1 FROM jobs WHERE (parent_job_id, state) >= ($1, '%[1]s') ` +
+		`AND (parent_job_id, state) <= ($1, '%[1]s') AND parent_job_id IS NOT NULL AND deleted_at IS NULL ` +
+		`ORDER BY parent_job_id DESC, state DESC LIMIT 1) AS %[1]s`
+	// lockLiveChildrenSQL locks the live children of $1 in id order, and counts them:
+	// %s is the live states. PostgreSQL checks the state again on a row it waited for,
+	// so a child that ended meanwhile is left out.
+	//
+	// The state is written as an expression so that no index on state can serve it: with
+	// old statistics the planner would read every live job through jobs_state. As it is,
+	// it reads the parent's children, the ended ones too, through jobs_parent_state, or
+	// scans the table when its statistics say that the table holds little else.
+	lockLiveChildrenSQL = `SELECT count(*) FROM (SELECT 1 FROM jobs WHERE parent_job_id = $1 AND state || '' IN %s ` +
+		`AND deleted_at IS NULL ORDER BY id FOR UPDATE) AS live`
 	// clearBarrierSQL clears a fired barrier: the first %s is the SET list
 	// (setList), the second the parent's id.
 	clearBarrierSQL = `UPDATE jobs SET %s WHERE id = %s AND deleted_at IS NULL`
 )
+
+// liveChildPostgresSQL is the probe for one live child of $1 on PostgreSQL: a search
+// for each live state (liveChildInStateSQL), of which the first to find a child is the
+// last to run. available comes last, since a generation near its end has none left but
+// the most entries that are not cleaned up yet.
+func liveChildPostgresSQL() string {
+	states := nonTerminalStateStrings()
+	probes := make([]string, 0, len(states))
+	for _, state := range slices.Backward(states) {
+		probes = append(probes, fmt.Sprintf(liveChildInStateSQL, state))
+	}
+	return strings.Join(probes, " UNION ALL ") + " LIMIT 1"
+}
 
 // followUpFromBarrierSpec reconstructs the continuation FollowUp, and the
 // defaults it is built with, from a parent's stored barrier columns. Parent is

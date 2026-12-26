@@ -277,7 +277,7 @@ func RestoreJob(ctx context.Context, db Executor, id string) error {
 			}
 			// The children that finished while the job was deleted found no parent
 			// to check.
-			if _, err := fireBarrierIfCompleteOn(ctx, ex, job.ID, job.ID, nil, false); err != nil {
+			if _, err := fireBarrierIfCompleteOn(ctx, ex, job.ID, job.ID, nil); err != nil {
 				return nil, false, err
 			}
 			return map[string]any{

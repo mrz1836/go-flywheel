@@ -259,8 +259,8 @@ message on the run. Each survives wrapping (`errors.As`), so a helper several ca
 without the worker translating it. A zero or negative `Snooze` delay makes the job available at once. When
 several apply, the order is: a job cancelled under the attempt, `Result.Cancel`, `Result.Snooze`, a returned
 `Cancel`, `Snooze`, then `Permanent` (which the worker's `Classifier` and the timeout override do not
-change), then a `CompleteTx` that [lost to another job of its
-group](../CONTRACT.md#completing-a-job-inside-your-own-transaction), which snoozes the job for a moment, then
+change), then a `CompleteTx` that [lost to another
+transaction](../CONTRACT.md#completing-a-job-inside-your-own-transaction), which snoozes the job for a moment, then
 `ErrDecodeArgs`, the `Classifier`, and the timeout override. See the
 [cookbook](../COOKBOOK.md#8-stop-retrying-snooze-or-cancel-from-deep-inside-a-helper).
 

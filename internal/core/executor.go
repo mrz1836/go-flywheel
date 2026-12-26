@@ -507,8 +507,11 @@ func isDataException(err error) bool {
 // again is safe, and is the way past it. The code is read as isUniqueViolation reads
 // it. SQLite raises neither: its writers take turns.
 func isTxConflict(err error) bool {
-	return isSerializationFailure(err) || hasSQLState(err, "40P01")
+	return isSerializationFailure(err) || isDeadlock(err)
 }
+
+// isDeadlock reports whether err is PostgreSQL's 40P01 (isTxConflict).
+func isDeadlock(err error) bool { return hasSQLState(err, "40P01") }
 
 // isSerializationFailure reports whether err is PostgreSQL's 40001 (isTxConflict).
 func isSerializationFailure(err error) bool { return hasSQLState(err, "40001") }

@@ -389,8 +389,8 @@ begins on it:
 | Progress, when it changed | `UPDATE job_runs SET progress, progress_at` by id | 1 | 1 |
 | Finalize | in one transaction: the stub's start, the job's state under the fence, the run row and its finish entry | 5 | 6 |
 | … with follow-ups | in the same transaction: one `INSERT … ON CONFLICT DO NOTHING RETURNING id` per chunk of `DriverOpts.FollowUpChunkSize` | +1 per chunk | +1 per chunk |
-| … declaring a barrier | in the same transaction, before the fence: the job's own `executor_class` and `priority`, which the continuation falls back on, and on PostgreSQL an `UPDATE` of `updated_at` on the live children the job already has, locked in id order; when none of the declared children was enqueued, since other jobs hold their unique keys, also the check a child runs (next row), on the job itself, where on PostgreSQL the same `UPDATE` takes the place of the probe | +2, or +5 or +7 | +1, or +4 or +6 |
-| … of a child | in the same transaction: the parent's `barrier_kind`; with a barrier declared, an `UPDATE` of the parent's `updated_at` that locks its row and returns the barrier, and a probe of `jobs_parent_state` for one child still live; for the last child, the continuation's `INSERT` and the barrier's clear | +1, +3 or +5 | +1, +3 or +5 |
+| … declaring a barrier | in the same transaction, before the fence: the job's own `executor_class` and `priority`, which the continuation falls back on, and on PostgreSQL a probe for a live child the job already has, and when there is one, a lock on all of them (`FOR UPDATE`), in id order; when none of the declared children was enqueued, since other jobs hold their unique keys, also the check a child runs (next row), on the job itself | +2 or +3, or +3 or +5 more | +1, or +4 or +6 |
+| … of a child | in the same transaction: the parent's `barrier_kind`; on PostgreSQL, with none on a parent that is still live, or in a transaction stricter than `READ COMMITTED`, the same again with `FOR SHARE SKIP LOCKED`, since the parent may be declaring one, and when another transaction is writing its row, with `FOR SHARE` in a savepoint; with a barrier declared, an `UPDATE` of the parent's `updated_at` that locks its row and returns the barrier, and a probe of `jobs_parent_state` for one child still live; for the last child, the continuation's `INSERT` and the barrier's clear | +1 or +2, or +2 or +4 more | +1, +3 or +5 |
 | `CompleteTx`, on the worker's transaction | in a savepoint: the job's state under the fence, the run row and its finish entry, with the follow-ups, a barrier's declaration and a child's barrier check as a finalize's | 4 (`SAVEPOINT`, `UPDATE`, `WITH`, `RELEASE`) | 5 (`SAVEPOINT`, `UPDATE`, `UPDATE`, `INSERT`, `RELEASE`) |
 | … the runner's confirmation, after the worker's `CompleteTx` | `SELECT outcome, superseded FROM job_runs` by id, in place of the finalize when the worker's commit landed, and on a renewal that finds the claim gone | 1 | 1 |
 | State read after a lost claim, with `CooperativeCancel` | `SELECT state FROM jobs` by id, deleted or not | 1 | 1 |
@@ -401,7 +401,9 @@ finalize touch a job only while it is running under the attempt's own claim ([th
 finalize whose claim was lost reads the job's state once more, and writes no follow-up and checks no barrier.
 A barrier locks its parent by updating it, not with `FOR UPDATE`: a child that completes in a `REPEATABLE READ`
 transaction older than a sibling's end then fails with SQLSTATE 40001, rather than reading that sibling as still
-running, and its retry sees the truth. A soft-deleted parent's barrier does not
+running, and its retry sees the truth. The probe costs the same however many children have ended, once PostgreSQL has
+cleaned up after them. While an old transaction is open anywhere in the database it can't, and each probe then reads the
+row behind an index entry of every child that ended since. A soft-deleted parent's barrier does not
 fire, but its row is still locked, so a finishing child and a `RestoreJob` of the parent take turns and one of
 them fires it; the clear stamps `updated_at` as every other write does: the database's `now()` on PostgreSQL,
 the call's clock on SQLite ([Time](#time)). On PostgreSQL the claim compares due times with the database's
@@ -658,12 +660,17 @@ leaves that transaction usable on PostgreSQL; a batched control opens one per ba
 | `RequestDrain` | the drain request's `UPDATE`, guarded on a running node with none; the `INSERT`, or, when it changed nothing, the node's `SELECT … LIMIT 1` | 2 |
 | `ListQueues` | `QueueDepths`' four reads, then every `job_queues` row by name, no transaction | 5 |
 
-**The lock order is fixed.** A single-job control locks its job's row before it changes anything, and a cancel
-locks the child before its parent, as a finalize does, and a finalize that declares a barrier locks the live children
-its job already has before the job's own row. A batch locks its rows in id order, every batch of every control, so two
+**The lock order is fixed, in two ways.** A batch locks its rows in id order, every batch of every control, so two
 operators acting at once on overlapping jobs wait for each other rather than deadlock:
 `TestConcurrentCancelByParentDoesNotDeadlockPostgres` runs two `CancelByParent` calls on one parent's children
-at once. On SQLite there is no `FOR UPDATE`: the transaction holds the file's write lock.
+at once. Whatever ends one job goes up from a child to its parent: a single-job control or a finalize locks its job's
+row before the parent's, and a finalize that declares a barrier locks the live children its job already has before the
+job's own row. A parent's id usually sorts before its children's, so a `BulkJobs` or `Replay` batch that holds both takes them
+the other way round, and can deadlock with a job that is just ending. Nothing is lost: PostgreSQL rolls one of the two
+back, and it runs again, the batch at most three times, the runner's finalize for one lease, and a `CompleteTx` as a
+snoozed job ([Completing a job inside your own
+transaction](CONTRACT.md#completing-a-job-inside-your-own-transaction)). A `CancelJob` returns the error to its caller.
+On SQLite there is no `FOR UPDATE`: the transaction holds the file's write lock.
 
 **The control history** is written in the change's transaction: multi-row `INSERT`s of up to 500 entries,
 every column named, so a batch of more is two statements or more in it. The context's `AuditHook` runs after

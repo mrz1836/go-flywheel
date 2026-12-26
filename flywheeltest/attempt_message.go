@@ -43,7 +43,7 @@ func (a Attempt) whatItDid() string {
 	case outcome == core.OutcomeSnooze && a.ranNothing:
 		return attempt + " ran nothing: " + a.noWorker()
 	case outcome == core.OutcomeSnooze && !a.askedToSnooze():
-		return attempt + " spent nothing: its CompleteTx met a change by another job of its group" + a.because()
+		return attempt + " spent nothing: its CompleteTx lost to another transaction" + a.because()
 	case outcome == core.OutcomeSnooze && a.Run.Superseded:
 		return attempt + " asked to snooze the job" + a.because()
 	case outcome == core.OutcomeSnooze:

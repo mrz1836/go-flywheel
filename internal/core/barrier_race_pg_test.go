@@ -5,7 +5,9 @@ package core
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"fmt"
+	"log/slog"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -78,8 +80,7 @@ type raceArgs struct{}
 // Kind implements Args.
 func (raceArgs) Kind() string { return "race.child" }
 
-// heldChild is a child's first attempt, held once its transaction has its
-// snapshot.
+// heldChild is a child's attempt, held once its transaction has its snapshot.
 type heldChild struct {
 	jobID string
 	// let has the attempt go on to complete the job.
@@ -89,15 +90,17 @@ type heldChild struct {
 }
 
 // repeatableReadRunner runs children whose worker completes them with CompleteTx in
-// a REPEATABLE READ transaction. A first attempt is held after its first read,
-// which fixes what the transaction sees, and before CompleteTx.
+// a REPEATABLE READ transaction. The first attempt it makes of each job is held
+// after its first read, which fixes what the transaction sees, and before
+// CompleteTx.
 type repeatableReadRunner struct {
 	runner *Runner
 	held   chan *heldChild
+	seen   sync.Map
 }
 
-// newRepeatableReadRunner builds the runner over db.
-func newRepeatableReadRunner(t *testing.T, db *testDB) *repeatableReadRunner {
+// newRepeatableReadRunner builds the runner over queue on db.
+func newRepeatableReadRunner(t *testing.T, db *testDB, queue string) *repeatableReadRunner {
 	t.Helper()
 	r := &repeatableReadRunner{held: make(chan *heldChild)}
 	reg := NewRegistry()
@@ -111,7 +114,7 @@ func newRepeatableReadRunner(t *testing.T, db *testDB) *repeatableReadRunner {
 		if _, err := readCount(ctx, ex, `SELECT count(*) FROM jobs`); err != nil {
 			return Result{}, err
 		}
-		if job.Attempt == 1 {
+		if _, again := r.seen.LoadOrStore(job.ID, true); !again {
 			h := &heldChild{jobID: job.ID, let: make(chan struct{})}
 			r.held <- h
 			<-h.let
@@ -121,7 +124,7 @@ func newRepeatableReadRunner(t *testing.T, db *testDB) *repeatableReadRunner {
 		}
 		return Result{}, tx.Commit()
 	})
-	r.runner = rwRunner(t, db, reg)
+	r.runner = rwRunner(t, db, reg, func(c *RunnerConfig) { c.Queues = []string{queue} })
 	return r
 }
 
@@ -182,7 +185,8 @@ func awaitRace(t *testing.T, done <-chan error) error {
 
 // assertConflictThenContinuation runs again, when it did not finish, the child
 // whose transaction was stale, and checks that the parent's continuation is
-// enqueued and that the child's first attempt failed with a serialization failure.
+// enqueued, and that the stale attempt failed with a serialization failure and was
+// not counted.
 func (r *repeatableReadRunner) assertConflictThenContinuation(t *testing.T, db *testDB, parentID, childID string) {
 	t.Helper()
 	ctx := context.Background()
@@ -196,9 +200,11 @@ func (r *repeatableReadRunner) assertConflictThenContinuation(t *testing.T, db *
 	assertBarrierFired(t, db, parentID)
 
 	runs := runsOf(t, db, childID)
-	require.Len(t, runs, 2, "the stale attempt, and the one that completed the job")
-	require.NotNil(t, runs[0].ErrorMessage)
-	assert.Contains(t, *runs[0].ErrorMessage, "40001")
+	require.GreaterOrEqual(t, len(runs), 2, "the stale attempt, and the one that completed the job")
+	stale := runs[len(runs)-2]
+	assert.Equal(t, string(OutcomeSnooze), stale.Outcome, "the stale attempt is not counted")
+	require.NotNil(t, stale.ErrorMessage)
+	assert.Contains(t, *stale.ErrorMessage, "40001")
 }
 
 // TestRepeatableReadChildDoesNotLoseTheContinuationPostgres completes children in
@@ -220,7 +226,7 @@ func TestRepeatableReadChildDoesNotLoseTheContinuationPostgres(t *testing.T) {
 				FollowUps: barrierFollowUps(raceArgs{}.Kind(), 2), Barrier: &Barrier{Kind: "finalize"},
 			}, nil)
 
-			r := newRepeatableReadRunner(t, db)
+			r := newRepeatableReadRunner(t, db, "default")
 			first, stale := r.hold(t), r.hold(t)
 			first.finish(t)
 			require.Equal(t, string(StateSucceeded), jobState(t, db, first.jobID))
@@ -242,7 +248,7 @@ func TestRepeatableReadChildDoesNotLoseTheContinuationPostgres(t *testing.T) {
 				InsertOpts{Parent: &parentID, UniqueKey: "race-child"})
 			require.NoError(t, err)
 
-			r := newRepeatableReadRunner(t, db)
+			r := newRepeatableReadRunner(t, db, "default")
 			stale := r.hold(t)
 			finalizeJob(t, d, ctx, parent, Result{
 				FollowUps: []FollowUp{{Kind: raceArgs{}.Kind(), UniqueKey: "race-child", Parent: true}},
@@ -267,7 +273,7 @@ func TestRepeatableReadChildDoesNotLoseTheContinuationPostgres(t *testing.T) {
 			_, err = Enqueue(ctx, NewClient(db), raceArgs{}.Kind(), []byte(`{}`), InsertOpts{Parent: &parentID})
 			require.NoError(t, err)
 
-			r := newRepeatableReadRunner(t, db)
+			r := newRepeatableReadRunner(t, db, "default")
 			stale := r.hold(t)
 			finalizeJob(t, d, ctx, parent, Result{
 				FollowUps: barrierFollowUps("child", 1), Barrier: &Barrier{Kind: "finalize"},
@@ -505,4 +511,266 @@ func declareRaceSuite(t *testing.T, open dbOpener) {
 		finalizeJob(t, d, ctx, claimOne(t, d, ctx), Result{}, nil)
 		assertBarrierFired(t, r.db, r.parent.ID)
 	})
+}
+
+// joins are the ways a job becomes a live child of a parent that is finishing. Each
+// readies the job on db, before the parent begins to finish, and returns what makes
+// it live.
+func joins(kind string) map[string]func(t *testing.T, db *testDB, parentID string) (join func(t *testing.T)) {
+	opts := func(parentID string) InsertOpts { return InsertOpts{Queue: "joining", Parent: &parentID} }
+	finished := func(t *testing.T, db *testDB, parentID string) string {
+		t.Helper()
+		id, err := Enqueue(t.Context(), NewClient(db), kind, []byte(`{}`), opts(parentID))
+		require.NoError(t, err)
+		d := driverForTest(t, db)
+		finalizeJob(t, d, t.Context(), claimOneFrom(t, d, t.Context(), "joining"), Result{}, nil)
+		return id
+	}
+	return map[string]func(t *testing.T, db *testDB, parentID string) (join func(t *testing.T)){
+		"inserted": func(_ *testing.T, db *testDB, parentID string) func(t *testing.T) {
+			return func(t *testing.T) {
+				t.Helper()
+				_, err := Enqueue(t.Context(), NewClient(db), kind, []byte(`{}`), opts(parentID))
+				require.NoError(t, err)
+			}
+		},
+		"retried": func(t *testing.T, db *testDB, parentID string) func(t *testing.T) {
+			t.Helper()
+			id := finished(t, db, parentID)
+			return func(t *testing.T) {
+				t.Helper()
+				require.NoError(t, RetryJobWithOptions(t.Context(), db, id, RetryOpts{Force: true}))
+			}
+		},
+		"replayed": func(t *testing.T, db *testDB, parentID string) func(t *testing.T) {
+			t.Helper()
+			finished(t, db, parentID)
+			return func(t *testing.T) {
+				t.Helper()
+				res, err := ReplayByParent(t.Context(), db, parentID, ReplayOpts{
+					States: []JobState{StateSucceeded}, RetryOpts: RetryOpts{Force: true},
+				})
+				require.NoError(t, err)
+				require.EqualValues(t, 1, res.Changed)
+			}
+		},
+	}
+}
+
+// ownChild is the result of a parent that declares a barrier over one child it
+// enqueues.
+func ownChild() Result {
+	return Result{
+		FollowUps: []FollowUp{{Kind: "child", Queue: "own", Parent: true}}, Barrier: &Barrier{Kind: "finalize"},
+	}
+}
+
+// TestChildThatJoinsWhileItsParentFinishesPostgres makes a job a live child of a
+// parent whose finalize has declared a barrier and is not committed, and ends it.
+// The parent's own child, which ends after that commit, sees the other as live and
+// leaves the end to it. So the other must not end without having seen the barrier.
+func TestChildThatJoinsWhileItsParentFinishesPostgres(t *testing.T) {
+	t.Parallel()
+	for _, schema := range postgresIDSchemas() {
+		for how, ready := range joins("child") {
+			t.Run(schema.name+"/"+how, func(t *testing.T) {
+				t.Parallel()
+				r := newDeclareRace(t, schema.open(t))
+				d := driverForTest(t, r.db)
+				join := ready(t, r.db, r.parent.ID)
+				parentHeld := holdBefore(t, r.parents, "COMMIT")
+				parentDone := r.finalize(t, r.parents, r.parent, ownChild())
+				parentHeld.await(t, parentDone)
+
+				join(t)
+				childHeld := holdBefore(t, r.childDB, "COMMIT")
+				childDone := r.finalize(t, r.childDB, claimOneFrom(t, d, t.Context(), "joining"), Result{})
+				// The child has either looked at its parent, and reached its commit, or waits.
+				looked := make(chan error, 1)
+				go func() {
+					<-childHeld.reached
+					looked <- nil
+				}()
+				assert.True(t, blockedBy(t, r.db, parentHeld.pid, looked), "the child waits for what its parent declares")
+				parentHeld.let()
+				require.NoError(t, awaitRace(t, parentDone))
+				childHeld.await(t, childDone)
+
+				own := r.finalize(t, r.db, claimOneFrom(t, d, t.Context(), "own"), Result{})
+				blockedBy(t, r.db, childHeld.pid, own)
+				childHeld.let()
+				require.NoError(t, awaitRace(t, childDone))
+				require.NoError(t, awaitRace(t, own))
+				assertBarrierFired(t, r.db, r.parent.ID)
+			})
+		}
+
+		for how, ready := range joins(raceArgs{}.Kind()) {
+			t.Run(schema.name+"/"+how+", REPEATABLE READ", func(t *testing.T) {
+				t.Parallel()
+				r := newDeclareRace(t, schema.open(t))
+				d := driverForTest(t, r.db)
+				join := ready(t, r.db, r.parent.ID)
+				parentHeld := holdBefore(t, r.parents, "COMMIT")
+				parentDone := r.finalize(t, r.parents, r.parent, ownChild())
+				parentHeld.await(t, parentDone)
+
+				join(t)
+				children := newRepeatableReadRunner(t, r.db, "joining")
+				stale := children.hold(t)
+				parentHeld.let()
+				require.NoError(t, awaitRace(t, parentDone))
+				finalizeJob(t, d, t.Context(), claimOneFrom(t, d, t.Context(), "own"), Result{}, nil)
+				assert.Zero(t, countJobsOfKind(t, r.db, "finalize"), "the other child still runs")
+				stale.finish(t)
+
+				children.assertConflictThenContinuation(t, r.db, r.parent.ID, stale.jobID)
+			})
+		}
+	}
+}
+
+// TestChildrenThatJoinTogetherPostgres ends ten children that all joined a parent
+// while it was finishing, and wait for it together. Each then updates the parent, one
+// after the other, without a deadlock.
+func TestChildrenThatJoinTogetherPostgres(t *testing.T) {
+	t.Parallel()
+	const joining = 10
+	r := newDeclareRace(t, NewPostgresIsolatedDB(t))
+	d := driverForTest(t, r.db)
+	ctx := t.Context()
+	parentHeld := holdBefore(t, r.parents, "COMMIT")
+	parentDone := r.finalize(t, r.parents, r.parent, ownChild())
+	parentHeld.await(t, parentDone)
+	for range joining {
+		_, err := Enqueue(ctx, NewClient(r.db), "child", []byte(`{}`), InsertOpts{Queue: "joining", Parent: &r.parent.ID})
+		require.NoError(t, err)
+	}
+
+	var calls atomic.Int32
+	reg := NewRegistry()
+	RegisterFunc(reg, func(context.Context, *Job[siblingArgs]) (Result, error) {
+		calls.Add(1)
+		return Result{}, nil
+	})
+	logs := &captureHandler{}
+	runner := rwRunner(t, r.db, reg, func(c *RunnerConfig) { c.Logger = slog.New(logs) })
+	claimed, err := d.Dequeue(ctx, []string{"joining"}, AnyClass, true, joining, time.Minute)
+	require.NoError(t, err)
+	require.Len(t, claimed, joining)
+	errs := make([]error, joining)
+	var ending sync.WaitGroup
+	for i, raw := range claimed {
+		ending.Go(func() { errs[i] = runner.dispatch(ctx, raw, func() {}, time.Minute) })
+	}
+	require.Eventually(t, func() bool {
+		return countRows(t, r.db, `pg_stat_activity WHERE query LIKE 'SELECT barrier_kind%'
+			AND $1 = ANY(pg_blocking_pids(pid))`, parentHeld.pid) >= 1 &&
+			countRows(t, r.db, `pg_locks WHERE granted AND locktype = 'relation' AND mode = 'RowShareLock' AND relation = 'jobs'::regclass`) >= joining
+	}, raceWait, 5*time.Millisecond, "every child waits for the parent")
+	parentHeld.let()
+	require.NoError(t, awaitRace(t, parentDone))
+	ending.Wait()
+	require.NoError(t, errors.Join(errs...))
+	assert.EqualValues(t, joining, calls.Load(), "no work is run twice")
+	assert.Empty(t, logs.recordsFor(conflictRetryMessage), "none deadlocked")
+	assert.Zero(t, countJobsOfKind(t, r.db, "finalize"), "the parent's own child is left")
+	finalizeJob(t, d, ctx, claimOneFrom(t, d, ctx, "own"), Result{}, nil)
+	assertBarrierFired(t, r.db, r.parent.ID)
+}
+
+// TestChildrenOfARunningParentEndSideBySidePostgres ends two children of a running
+// parent that declared nothing, the second while the first is not committed. Neither
+// waits for the other, also when both had to wait for the parent's lease renewal.
+func TestChildrenOfARunningParentEndSideBySidePostgres(t *testing.T) {
+	t.Parallel()
+	for name, renewing := range map[string]bool{"the parent is left alone": false, "the parent renews its lease": true} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			r := newDeclareRace(t, NewPostgresIsolatedDB(t))
+			first, second := r.child(t), r.child(t)
+			renewal := beginTx(t, r.db)
+			pid := backendPID(t, renewal)
+			if renewing {
+				mustExec(t, renewal, `UPDATE jobs SET updated_at = now() WHERE id = $1`, r.parent.ID)
+			}
+			firstHeld := holdBefore(t, r.childDB, "COMMIT")
+			firstDone := r.finalize(t, r.childDB, first, Result{})
+			if renewing {
+				require.True(t, blockedBy(t, r.db, pid, firstDone), "the first child waits for the renewal")
+			}
+			secondDone := r.finalize(t, r.db, second, Result{})
+			if renewing {
+				require.Eventually(t, func() bool {
+					return countRows(t, r.db, `pg_stat_activity WHERE pid IN (SELECT pid FROM pg_locks WHERE NOT granted)
+						AND query LIKE 'SELECT barrier_kind%' AND $1 = ANY(pg_blocking_pids(pid))`, pid) == 2
+				}, raceWait, 5*time.Millisecond, "both wait for the renewal")
+			}
+			require.NoError(t, renewal.Commit(t.Context()))
+			firstHeld.await(t, firstDone)
+			assert.False(t, blockedBy(t, r.db, firstHeld.pid, secondDone), "the second does not wait for the first")
+			require.NoError(t, awaitRace(t, secondDone))
+			firstHeld.let()
+			require.NoError(t, awaitRace(t, firstDone))
+		})
+	}
+}
+
+// TestChildOfAParentThatIsRetriedPostgres ends a child that looked at its parent
+// when the parent had finished without a barrier. The parent is then retried, and
+// its second run declares one.
+func TestChildOfAParentThatIsRetriedPostgres(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	// finishAndRetry finishes the parent, runs meanwhile, and claims it again.
+	finishAndRetry := func(t *testing.T, r *declareRace, meanwhile func()) {
+		t.Helper()
+		d := driverForTest(t, r.db)
+		finalizeJob(t, d, ctx, r.parent, Result{}, nil)
+		meanwhile()
+		require.NoError(t, RetryJobWithOptions(ctx, r.db, r.parent.ID, RetryOpts{Force: true}))
+		r.parent = claimOneFrom(t, d, ctx, "race-parent")
+	}
+	for _, schema := range postgresIDSchemas() {
+		t.Run(schema.name+"/it has looked and not committed", func(t *testing.T) {
+			t.Parallel()
+			r := newDeclareRace(t, schema.open(t))
+			child := r.child(t)
+			held := holdBefore(t, r.childDB, "COMMIT")
+			var childDone chan error
+			finishAndRetry(t, r, func() {
+				childDone = r.finalize(t, r.childDB, child, Result{})
+				held.await(t, childDone)
+			})
+			parentDone := r.finalize(t, r.parents, r.parent, declares())
+			assert.True(t, blockedBy(t, r.db, held.pid, parentDone), "the parent waits for the child it is about to judge")
+			held.let()
+
+			require.NoError(t, awaitRace(t, childDone))
+			require.NoError(t, awaitRace(t, parentDone))
+			assertBarrierFired(t, r.db, r.parent.ID)
+		})
+
+		for name, result := range map[string]Result{"declares nothing new": declares(), "declares a child": ownChild()} {
+			t.Run(schema.name+"/its REPEATABLE READ snapshot is from then, and the parent "+name, func(t *testing.T) {
+				t.Parallel()
+				r := newDeclareRace(t, schema.open(t))
+				d := driverForTest(t, r.db)
+				_, err := Enqueue(ctx, NewClient(r.db), raceArgs{}.Kind(), []byte(`{}`),
+					InsertOpts{Queue: "joining", Parent: &r.parent.ID})
+				require.NoError(t, err)
+				children := newRepeatableReadRunner(t, r.db, "joining")
+				var stale *heldChild
+				finishAndRetry(t, r, func() { stale = children.hold(t) })
+				finalizeJob(t, d, ctx, r.parent, result, nil)
+				if name == "declares a child" {
+					finalizeJob(t, d, ctx, claimOneFrom(t, d, ctx, "own"), Result{}, nil)
+				}
+				assert.Zero(t, countJobsOfKind(t, r.db, "finalize"), "the first child still runs")
+				stale.finish(t)
+
+				children.assertConflictThenContinuation(t, r.db, r.parent.ID, stale.jobID)
+			})
+		}
+	}
 }
