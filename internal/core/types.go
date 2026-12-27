@@ -145,12 +145,11 @@ type Classifier interface {
 	Classify(err error) ErrorClass
 }
 
-// Defaults is an optional worker interface that declares a kind's routing once,
-// on its worker, and what follows its jobs. Register calls Defaults once and keeps seven
-// of the fields it returns: Queue, Priority, MaxAttempts, Timeout, ExecutorClass, Tags,
-// and OnEnd. Every other field
-// (UniqueKey, UniqueActiveKey, ScheduleAt, Parent, Exec, RequestID, Metadata) is
-// ignored.
+// Defaults is an optional worker interface that declares a kind's routing once, on its
+// worker, and what follows its jobs. Register calls Defaults once and keeps seven of
+// the fields it returns: Queue, Priority, MaxAttempts, Timeout, ExecutorClass, Tags,
+// and OnEnd. Every other field (UniqueKey, UniqueActiveKey, ScheduleAt, Parent, Exec,
+// RequestID, Metadata) is ignored.
 //
 // An insert that knows the worker's Registry fills each of the first six it leaves
 // zero from them, so a field the call sets always wins. These inserts know it:
@@ -309,11 +308,10 @@ type RawJob struct {
 	// ScheduledAt is when this attempt became claimable. A retry or a snooze
 	// moves it forward, so it is not the enqueue time.
 	ScheduledAt time.Time
-	// Metadata is the raw jobs.metadata JSON blob. The Runner threads its
-	// request_id through to the worker's ctx and slog attrs, hands the whole
-	// object to the worker as Job.Metadata and to every Middleware as
-	// Attempt.Metadata, and the finalize reads its trace context for the
-	// follow-ups it inserts. A worker reads the request
+	// Metadata is the raw jobs.metadata JSON blob. The Runner threads its request_id
+	// through to the worker's ctx and slog attrs, hands the whole object to the worker
+	// as Job.Metadata and to every Middleware as Attempt.Metadata, and the finalize
+	// reads its trace context for the follow-ups it inserts. A worker reads the request
 	// id via [ctxutil.RequestIDFrom] rather than parsing it.
 	Metadata []byte
 

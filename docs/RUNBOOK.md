@@ -204,18 +204,6 @@ hunt. Two lines do belong to it:
   then returned an error. The job stays `succeeded` and the error is not recorded on the run; whatever failed
   after the commit is the worker's to handle.
 
-**`jobs: a continuation was enqueued without part of what was asked for`** (warn, with `kind` and `reason`) is a job that
-[runs after another](guides/what-runs-next.md) and lacks what an `InsertHook` or its kind's `Defaults` would have added.
-The `reason` says which of the two failed and why. The end of a job never waits for either, so the continuation was
-enqueued all the same: fix the hook or the `Defaults`, and look at the jobs of that `kind` if they needed the metadata,
-the queue or the attempts that were left out. The line is logged once for a finalize, a sweep batch or a control,
-however many continuations it concerns.
-
-**`jobs: a continuation was left out, since its kind is already in the chain that led to it`** (warn, with `kind`, `job_id`
-and `chain`) means that the workers of some kinds name each other in their `Defaults`, in a circle, and every one of the
-kinds in `chain` has ended the same way. The runtime ran each of them once and stopped. `chain` lists them in order: look
-at why the last one, `job_id`, ended as it did, and take the circle out of the `Defaults` if it isn't meant.
-
 <br>
 
 ## The database is down or failing over
@@ -359,7 +347,8 @@ spent: fix the cause while they are still retrying.
 
 **Every error line is lost work.** Read its `error` and `error_class`, fix the cause, then replay the
 job. A job of a kind no runner registers is discarded the same way and also logs the runner's own line
-(next section).
+(next section). To have a program of yours act on each one, with an alert or an undo, name that job in the
+`Defaults` of the kind's worker ([What runs next](guides/what-runs-next.md#hear-about-any-failure-of-a-kind)).
 
 **The error text is logged as the worker returned it.** Keep secrets and personal data out of worker
 errors, or wrap them before returning. The ready-made workers
@@ -573,12 +562,10 @@ flywheel jobs restore <job-id> --reason "the wrong job"          # brings a dele
 flywheel jobs delete <job-id> --purge --reason "erasure request" # erases it and its runs, for good
 ```
 
-In code they are `RescheduleJob`, `SetJobPriority`, `PauseJob`, `ResumeJob`, `DeleteJob`,
-`RestoreJob`, and `PurgeJob`. Each one that
-changes the job records an entry in its history (`flywheel jobs history <job-id>`). One that finds nothing
-to change — pausing a paused job, resuming one that isn't paused, restoring one that isn't deleted, the
-priority it already has — changes
-nothing and records nothing.
+In code they are `RescheduleJob`, `SetJobPriority`, `PauseJob`, `ResumeJob`, `DeleteJob`, `RestoreJob`, and
+`PurgeJob`. Each one that changes the job records an entry in its history (`flywheel jobs history <job-id>`). One that
+finds nothing to change — pausing a paused job, resuming one that isn't paused, restoring one that isn't deleted, the
+priority it already has — changes nothing and records nothing.
 
 - **Refused with `flywheel: job is running` (`ErrJobRunning`).** None of them touches a running job: its row
   belongs to the attempt in flight. Wait for the attempt to finish, or cancel the job
@@ -613,13 +600,58 @@ nothing and records nothing.
 
 <br>
 
+## Symptom: what should follow a job didn't run
+
+A job has ended, or a batch is done, and the job that [runs next](guides/what-runs-next.md), a refund or a report, isn't
+there or hasn't run.
+
+**1. See whether it was enqueued.** The first command lists every job that followed this one, whatever became of it. The
+second prints what is to follow it, on the lines `when it ends:` and `when its children end:`:
+
+```bash
+flywheel jobs ls --source <job-id>       # for a batch, or a job that split its work up: its id, not a child's
+flywheel jobs inspect <job-id>
+```
+
+**2. It is there, but hasn't run.** It is a job like any other: its queue is paused, no runner serves the queue or knows the
+kind, or it waits for a retry. An undo that is `scheduled` may be waiting for the first job's worker to run out of time.
+
+**3. It isn't there.** One of these is the reason:
+
+- **The job hasn't ended.** One that is `retryable` has attempts left. One whose process was killed stays `running` until the
+  lease sweep finds it, so a [scheduler](#the-scheduler-elects-a-leader) has to run. A batch or a parent isn't done while one child is
+  unfinished, a paused one included: `flywheel jobs ls --parent <job-id> --state paused` finds those.
+- **It asked for the other end.** `inspect` prints `success`, `failure` or `any` after each kind. A batch fails when one item
+  does, and a cancelled job didn't succeed.
+- **Nothing names it.** The worker's `Defaults` may do so, and the job was cancelled before it had
+  [its kind's list](guides/what-runs-next.md#a-kinds-own-list).
+- **Its kind had run in the chain already.** `jobs: a continuation was left out, since its kind is already in the chain that
+  led to it` (warn, with `kind`, `job_id` and `chain`) means that the workers of some kinds name each other in their
+  `Defaults`, in a circle. The runtime ran each of them once and stopped. `chain` lists them in order: look at why the last
+  one, `job_id`, ended as it did, and take the circle out of the `Defaults` if it isn't meant.
+- **It has been removed since.** Retention and a delete take a continuation that has finished, like any other job.
+- **Something else ended the job:** an `UPDATE` of your own on `jobs`, or
+  [an older release](#symptom-an-older-release-has-migrated-the-database-since).
+
+<a name="enqueue-it-by-hand"></a>**Enqueue what is missing by hand, with care.** A job that you enqueue follows nothing: its
+`job.Ended()` returns false, and it is given only the args you write. A worker that goes on all the same with an empty id
+finds nothing, and `ChildOutputs` then returns no children and no error. Make sure that the worker checks the second value
+of `Ended`, and do by hand what needs the first job's id.
+
+**It ran, but lacks something.** `jobs: a continuation was enqueued without part of what was asked for` (warn, with `kind` and
+`reason`) names what an `InsertHook` or the kind's `Defaults` would have added, and why it couldn't. The end of a job never
+waits for either. Fix the hook or the `Defaults`, and look at the jobs of that `kind` if they needed the metadata, the queue
+or the attempts that were left out. The line is logged once for a finalize, a sweep batch or a control, however many jobs it
+concerns.
+
+<br>
+
 ## Symptom: a job can't be deleted
 
 `flywheel jobs delete` is refused with `flywheel: job is still needed by what follows it` (`ErrStillNeeded`, or 409
 `job_still_needed` from the operator API), a bulk delete counts the job as `still_needed`, or retention keeps passing a job
 that is long past its age. The job has finished, but something that hasn't
 [needs it](guides/what-runs-next.md#what-is-kept): an undo of it, a job that follows its batch, or a live job in that batch.
-A job of the kind `flywheel:batch` stands for a whole batch, and stays until every item of it has finished.
 
 **1. Find what holds it.** For a job of a batch, take the parent: `flywheel jobs inspect <job-id> --json` prints its
 `parent_job_id`. Then look at the whole family, down to what follows it:
@@ -632,22 +664,91 @@ Any line in a state other than `succeeded`, `cancelled` or `discarded` holds the
 is a continuation, and the rest are children. The tree of a wide batch is cut short, so ask for what hasn't finished:
 
 ```bash
-flywheel jobs ls --source <parent-id or job-id> --state available --state running --state retryable --state scheduled --state paused
-flywheel jobs ls --parent <parent-id> --state available --state running --state retryable --state scheduled --state paused
+flywheel jobs ls --source <parent-id or job-id> \
+  --state available --state running --state retryable --state scheduled --state paused
+flywheel jobs ls --parent <parent-id> \
+  --state available --state running --state retryable --state scheduled --state paused
 ```
 
-**2. See why it waits.** Usually it runs by itself within moments, and the delete then works. If it doesn't, it is paused, its
-queue is paused, no runner knows its kind, or it waits for a retry. Remove that cause, and let it finish: an undo that is
-cancelled undoes nothing.
+**2. See why it waits.** Usually it runs by itself within moments, and the delete then works. If it doesn't, it is paused,
+its queue is paused, no runner knows its kind, or it waits for a retry. Remove that cause, and let it finish: an undo that
+is cancelled undoes nothing.
 
-**3. Or give it up.** When nobody needs the work that follows, cancel the live jobs of the group first, then what follows,
-and delete the job after that. The order matters: the end of the last child enqueues what follows.
+**3. Or give it up.** When nobody needs the work that follows, cancel that, and delete the job then. A job of a batch takes
+the whole batch along, below.
 
 ```bash
-flywheel jobs cancel <child-id> --reason "the batch was given up"
-flywheel jobs cancel <continuation-id> --reason "the batch was given up"
-flywheel jobs delete <job-id> --reason "the batch was given up"
+flywheel jobs cancel <continuation-id> --reason "nobody needs it"
+flywheel jobs delete <job-id> --reason "nobody needs it"
 ```
+
+<br>
+
+## Giving up on a batch
+
+A batch, or a job that split its work up, is given up in up to four steps. The id of the whole is the batch's id, or the
+parent's.
+
+**1. Pause the queue of what follows, if that should not run.** The end of the last item enqueues it, and a cancelled item
+counts as a failure. `inspect` names it on the line `when its children end:`, with its queue when one was named. Otherwise
+that is the queue in its kind's `Defaults`, or the batch's own. A pause holds every other job of the queue as well, and
+every runner heeds it within five seconds (`RunnerConfig.QueueStateRefresh`), so wait that long:
+
+```bash
+batch=<batch-id>
+flywheel jobs inspect "$batch"
+flywheel queues pause <queue> --reason "giving up on a batch"
+sleep 5
+```
+
+**2. Cancel what hasn't finished of the batch.** `flywheel jobs cancel` takes one job at a time, and refuses the id of a
+batch, whose own row has finished. So cancel its items, 200 at a time:
+
+```bash
+live() {
+  flywheel jobs ls "$@" --state available --state scheduled --state retryable --state paused --state running \
+    --limit 200 --json | jq -r '.items[].id'
+}
+while [ -n "$(live --parent "$batch")" ]; do
+  live --parent "$batch" | xargs -n 1 flywheel jobs cancel --reason "the batch was given up"
+done
+```
+
+That starts the command once for each item. In Go one call cancels every item that waits, `CancelByParent`. Those that are
+running go on: wait for them, or cancel each with `CancelJob`. Over HTTP it is `POST /v1/jobs/{id}/children/cancel`.
+
+**An item may have an undo of its own,** which its cancel enqueues. It follows the item and not the batch, so
+`flywheel jobs tree` shows it under the item. Let it run.
+
+**3. Cancel what follows the batch, if you paused for it,** and let the queue go on:
+
+```bash
+live --source "$batch" | xargs -n 1 flywheel jobs cancel --reason "the batch was given up"
+flywheel queues resume <queue> --reason "the batch is given up"
+```
+
+**4. Delete it, if it should go at once.** Retention removes it otherwise. `DeleteJob` on the batch's id deletes the one row
+that stands for it, and none of its items, so that row goes last:
+
+<!-- snippet:delete-batch -->
+```go
+for _, part := range []flywheel.JobQuery{{SourceJobID: batchID}, {ParentJobID: batchID}} { // what followed it, and its items
+    res, err := flywheel.BulkJobs(ctx, db, flywheel.BulkSpec{Action: flywheel.BulkDelete, Query: part})
+    if err != nil {
+        return err
+    }
+    if len(res.Skipped) > 0 { // such as map[still_needed:3]: the undos of three items have not finished
+        return fmt.Errorf("jobs of the batch %s can't be deleted yet: %v", batchID, res.Skipped)
+    }
+}
+if err := flywheel.DeleteJob(ctx, db, batchID); !errors.Is(err, flywheel.ErrJobNotFound) {
+    return err
+}
+return nil // an earlier run deleted it
+```
+
+It stops at what has not finished, or is still needed by an item's undo, and can be run again. The undos themselves stay
+until retention takes them. A delete keeps the data for as long: to erase a job, call `PurgeJob`.
 
 <br>
 
@@ -656,14 +757,18 @@ flywheel jobs delete <job-id> --reason "the batch was given up"
 When an outage discards thousands of jobs, replay them with a previewed bulk retry: count what the filter
 matches, then apply exactly that, spread over a window so the recovered dependency is not hit at once.
 
+**Look first whether these jobs have been undone.** The example replays emails, which nothing undoes. A charge that was
+refunded must not be replayed: it ends `succeeded`, and nobody has paid.
+[Has it been undone?](guides/replay.md#has-it-been-undone) shows how to find such jobs, and what to do instead.
+
 **1. Preview.** A dry run changes nothing and reports what the retry would do:
 
 <!-- snippet:bulk-preview -->
 ```go
-ctx = flywheel.WithActor(ctx, flywheel.Actor{Type: flywheel.ActorUser, ID: operator, Reason: "replay the payments outage"})
+ctx = flywheel.WithActor(ctx, flywheel.Actor{Type: flywheel.ActorUser, ID: operator, Reason: "replay the mail outage"})
 spec := flywheel.BulkSpec{
     Query: flywheel.JobQuery{
-        Kinds:         []string{"charge_card"},
+        Kinds:         []string{"send_invoice"},
         States:        []flywheel.JobState{flywheel.StateDiscarded},
         FinalizedFrom: outageStart,
         FinalizedTo:   outageEnd,
@@ -681,7 +786,7 @@ preview, err := flywheel.BulkJobs(ctx, db, spec)
 - **`Skipped`** names what the retry leaves alone: `running` jobs are still in flight, a cancelled one
   among them while its cancelled attempt still runs; `active_key` jobs share a `UniqueActiveKey` that
   another live job holds, and run once that job finishes. A bulk cancel also has `follows_cancel`, the undos of
-  what was cancelled, which it [leaves to run](guides/job-controls.md#bulk-controls-by-filter). To stop those too, set
+  what was cancelled, which it [leaves to run](guides/job-controls.md#a-bulk-cancel-and-the-undos). To stop those too, set
   `IncludeFollowers` (`include_followers`).
 - **`MatchedCapped`** means more jobs matched than `MaxJobs` (10,000 by default). Narrow the filter, a
   tighter window or one kind, rather than raising `MaxJobs` toward its 100,000 ceiling: a smaller
@@ -692,7 +797,7 @@ preview, err := flywheel.BulkJobs(ctx, db, spec)
   ```bash
   curl -sX POST "$OPS/v1/bulk/retry/preview" -H "Authorization: Bearer $TOKEN" \
     -H 'Content-Type: application/json' -d '{
-      "query": {"kinds": ["charge_card"], "states": ["discarded"], "error_classes": ["transient"],
+      "query": {"kinds": ["send_invoice"], "states": ["discarded"], "error_classes": ["transient"],
                 "finalized_from": "2026-12-21T09:00:00Z", "finalized_to": "2026-12-21T10:30:00Z"},
       "retry": {"force": true, "reset_attempts": true, "budget": 3}}'
   ```
@@ -723,8 +828,8 @@ operation id:
 ```bash
 curl -sX POST "$OPS/v1/bulk/retry" -H "Authorization: Bearer $TOKEN" \
   -H 'Content-Type: application/json' -H "Idempotency-Key: $INCIDENT_ID" -d '{
-    "reason": "replay the payments outage",
-    "query": {"kinds": ["charge_card"], "states": ["discarded"], "error_classes": ["transient"],
+    "reason": "replay the mail outage",
+    "query": {"kinds": ["send_invoice"], "states": ["discarded"], "error_classes": ["transient"],
               "finalized_from": "2026-12-21T09:00:00Z", "finalized_to": "2026-12-21T10:30:00Z"},
     "retry": {"force": true, "reset_attempts": true, "budget": 3},
     "max_jobs": 4210, "max_id": "<resume_after from the preview>", "stagger": "15m"}'
@@ -764,9 +869,9 @@ Its committed batches stay, each with its entries; the batch in flight rolled ba
 `Done` is false, and `ResumeAfter` is the last job id the run passed.
 
 - **Continue with the same spec, `After` set to `ResumeAfter`, and `MaxID` to the result's `MaxID`.** The run picks up past
-  that id, and no job is repeated or skipped. The resumed run counts only the jobs past `After`. A cancel with
-  `IncludeFollowers` is refused without the `MaxID`, since it couldn't tell the undos that the first part enqueued. The
-  `MaxID` tells them as well as [the clocks of your processes agree](guides/job-controls.md#bulk-controls-by-filter).
+  that id, and no job is repeated or skipped. The resumed run counts only the jobs past `After`.
+- **A cancel with `IncludeFollowers` is refused without the `MaxID`,** since it couldn't tell
+  [the undos that the first part enqueued](guides/job-controls.md#a-bulk-cancel-and-the-undos).
 - **Keep `ResumeAfter` where the next attempt can read it.** The call returns it only when it returns, so
   the process running the operation records it with the operation id before it exits.
 - **Any failure returns the same partial result.** A database error or an audit hook's error ends the run
@@ -962,9 +1067,9 @@ declared schedule, stop the process rather than leave it drained.
 **3. Deploy the fix, or the previous release.** Stop the drained processes and start the good build. Confirm it
 with `flywheel nodes`: every live node shows the good version. The previous release runs on the newer schema,
 so going back needs no migration ([Stats and the upgrade that brings them](#stats-and-the-upgrade-that-brings-them)).
-There are two exceptions: v0.50.0 and older must never run on a database that a later release has migrated
-([Barriers are now continuations](UPGRADING.md#barriers-are-now-continuations)), and neither must a release that stores its
-times in another zone on a SQLite file ([Upgrading](UPGRADING.md#sqlite-times-are-in-utc)).
+There are two exceptions. v0.50.0 and older must never run on a database that a later release has migrated
+([the upgrade guide](UPGRADING.md#stop-everything-then-migrate)), and neither must a release that stores its times in another
+zone on a SQLite file ([Upgrading](UPGRADING.md#sqlite-times-are-in-utc)).
 
 **Rolling back past a new kind discards its jobs.** The previous release doesn't register a kind the bad one
 added, and a runner discards a job of an unknown kind once it is older than `RunnerConfig.UnknownKindGrace`,
@@ -986,7 +1091,8 @@ billing 1`) and clear the cap once the first jobs succeed.
 **5. Repair what the bad build did.** Jobs still waiting to retry run by themselves. The rest depends on how
 they ended:
 
-- **Discarded.** Replay them, previewed first, as in [A large recovery](#a-large-recovery), with the bad
+- **Discarded.** Look first [whether they have been undone](guides/replay.md#has-it-been-undone). Replay the others,
+  previewed first, as in [A large recovery](#a-large-recovery), with the bad
   build's window as `FinalizedFrom` and `FinalizedTo`. A bad build's failures are often `permanent` or
   `validation`: drop `ErrorClasses` or name those.
 - **Succeeded, but wrong, and safe to run again.** The same, with `States` set to `StateSucceeded`. Only
@@ -994,7 +1100,7 @@ they ended:
   the preview's `Sample` and narrow the window until it holds only the jobs you mean.
 - **Succeeded, with a wrong effect outside the database.** A replay does not redo it. It runs the same job, so
   `Job.EffectKey` returns the same keys, and a provider or a ledger that saw them the first time answers with
-  what it already did. That is what makes replaying the discarded jobs safe, and it is why redoing a wrong
+  what it already did. That is what keeps a replay from repeating an effect, and it is why redoing a wrong
   effect, a charge for the wrong amount say, takes **a new job**, whose keys are new, and usually one that
   reverses the first. See [CONTRACT](CONTRACT.md#what-is-not-guaranteed).
 
@@ -1313,8 +1419,8 @@ counts once, under the rule that decides it. It reads a range per terminal state
 it rather than on a timer.
 
 **What a continuation needs stays,** whatever its age, and isn't counted as due
-([a job can't be deleted](#symptom-a-job-cant-be-deleted)). A window shorter than your longest parent runs still takes
-children that finished early, before their parent has said what follows them.
+([a job can't be deleted](#symptom-a-job-cant-be-deleted)). Keep the window longer than your longest parent runs, or it
+takes children that finished before their parent has said what follows them.
 
 **Captured log lines go with their runs.** A job's run-log lines (`RunnerConfig.CaptureLogs`) are deleted
 with its runs, before them, so a Scheduler with `RetentionMaxAge` set refuses to start without
@@ -1668,7 +1774,7 @@ migrate before deploying this binary: …
 
 and claims nothing. Migrate and restart it. A binary of the previous release is fine against the migrated
 schema, so the rollback is a redeploy, except to v0.50.0 or older
-([Barriers are now continuations](UPGRADING.md#barriers-are-now-continuations)), and on SQLite across the release that
+([the upgrade guide](UPGRADING.md#stop-everything-then-migrate)), and on SQLite across the release that
 moved its times to UTC ([Upgrading](UPGRADING.md#sqlite-times-are-in-utc)).
 
 **`flywheel doctor` after an upgrade** reports what the migration added, index parity, and the rollup's
@@ -1736,7 +1842,7 @@ jobs.barrier_kind and jobs.barrier_spec: stop every process of that release, the
 ```
 
 v0.50.0 or an older release has run `Migrate`, `flywheel serve` or `flywheel doctor` on a database that this release had
-migrated. It took the two columns that [the upgrade converts and drops](UPGRADING.md#barriers-are-now-continuations) for
+migrated. It took the two columns that [the upgrade converts and drops](UPGRADING.md#stop-everything-then-migrate) for
 missing, and added them. If it is still running, it ends jobs without enqueueing what follows them, and reports nothing.
 
 **1. Stop every process of the older release,** and find what started it: a rollback, a host or a scheduled job that was
@@ -1764,7 +1870,7 @@ ORDER BY finalized_at;
 
 Only those from while the older release ran matter. Some of them rightly have no follower: a continuation asked for the
 other end, or it has been deleted since. `flywheel jobs inspect <id> --json` shows what each asked for, under `on_end` and
-`on_children_end`. Enqueue what should have run by hand.
+`on_children_end`. Enqueue what should have run by hand, [with care](#enqueue-it-by-hand).
 
 A program that calls `Migrate` at every start isn't refused: its start converts the columns, whether the older release still
 runs or not. That one then fails where it reads them, on the jobs of a batch, until it puts them back at a start of its own.

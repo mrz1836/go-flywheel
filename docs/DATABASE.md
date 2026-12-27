@@ -72,10 +72,32 @@ sequenceDiagram
 That is PostgreSQL. On SQLite the first claim gets no answer until your transaction ends, since both need [the file's
 write lock](#writers-on-sqlite).
 
+**Begin it on the executor you already have.** This works on PostgreSQL and on SQLite, where it is the way to begin one:
+
+<!-- snippet:begin -->
+```go
+tx, err := db.(flywheel.Beginner).Begin(ctx) // db is pgxexec.Wrap(pool), or flywheel.WrapSQL(sqlDB)
+if err != nil {
+    return err
+}
+defer func() { _ = tx.Rollback(ctx) }() // does nothing once the commit has landed
+if _, err := tx.Exec(ctx, "INSERT INTO recipients (email) VALUES ($1)", "a@example.com"); err != nil {
+    return err
+}
+if _, err := flywheel.Insert(ctx, client, SendEmail{To: "a@example.com"}, flywheel.InsertOpts{Exec: tx}); err != nil {
+    return err
+}
+return tx.Commit(ctx) // the job exists if and only if this commits
+```
+
+A transaction that something else began, your code or an ORM, is wrapped, and goes in the same places:
+
 | Your transaction | Single insert | Bulk (`InsertMany`) | Batch (`InsertBatch`) | Seeded run (`SeedRun`) | Adapter |
 |---|---|---|---|---|---|
 | `pgx.Tx`, `*pgx.Conn`, `*pgxpool.Pool` | `InsertOpts.Exec` | `BatchOpts.Exec` | `BatchSpec.Exec` | its `db` argument | `pgxexec.Wrap(tx)` |
-| `*sql.Tx`, `*sql.DB`, `*sql.Conn` | `InsertOpts.Exec` | `BatchOpts.Exec` | `BatchSpec.Exec` | its `db` argument | `flywheel.WrapSQL(tx)` |
+| `*sql.Tx`, `*sql.DB`, `*sql.Conn` | `InsertOpts.Exec` | `BatchOpts.Exec` | `BatchSpec.Exec` | its `db` argument | `flywheel.WrapSQL(tx)`; a `*sql.Tx` or a `*sql.Conn` of SQLite needs `flywheel.WithDialect(flywheel.DialectSQLite)` beside it |
+
+Without that, `WrapSQL` takes the transaction for PostgreSQL, and SQLite refuses the insert with `no such function: now`.
 
 An ORM over `database/sql` has a `*sql.Tx` under its own transaction type: take that and wrap it with
 `WrapSQL` ([Using an ORM](#using-an-orm)).
@@ -192,25 +214,8 @@ says:
 - **Any other read takes no turn.** It runs beside an open transaction, and sees what was committed before it. It
   needs a connection all the same, and waits for one until its context ends.
 
-**While your transaction is open, run every statement on it,** the runtime's calls too:
-
-<!-- snippet:sqlite-begin -->
-```go
-tx, err := db.(flywheel.Beginner).Begin(ctx) // db is flywheel.WrapSQL(sqlDB)
-if err != nil {
-    return err
-}
-defer func() { _ = tx.Rollback(ctx) }() // does nothing once the commit has landed
-if _, err := tx.Exec(ctx, "INSERT INTO recipients (email) VALUES ($1)", "a@example.com"); err != nil {
-    return err
-}
-if _, err := flywheel.Insert(ctx, client, SendEmail{To: "a@example.com"}, flywheel.InsertOpts{Exec: tx}); err != nil {
-    return err
-}
-return tx.Commit(ctx) // the job exists if and only if this commits
-```
-
-A statement sent on the pool instead doesn't see what the transaction has written. A write also gets in the way of the
+**While your transaction is open, run every statement on it,** the runtime's calls too, as
+[above](#enqueueing-in-your-transaction). A statement sent on the pool instead doesn't see what the transaction has written. A write also gets in the way of the
 transaction, and how depends on what began it:
 
 | Your transaction | The write on the pool |
@@ -314,7 +319,7 @@ A batch and a seeded run take the same executor:
 
 <!-- snippet:batch-tx -->
 ```go
-ex := pgxexec.Wrap(tx) // or flywheel.WrapSQL(tx)
+ex := pgxexec.Wrap(tx) // or a *sql.Tx, wrapped as above
 res, err := flywheel.InsertMany(ctx, client, items, flywheel.BatchOpts{Exec: ex})
 if err != nil {
     return err
@@ -364,12 +369,15 @@ read naming the holders only when a row collided and `BatchOpts.SkipDuplicates` 
 
 `InsertBatch` runs, in its one transaction or savepoint, the insert of the batch's own row, which lands finished, and then
 the chunks of its items, at the default chunk size. With `BEGIN` and `COMMIT` that is 13 statements for 10,000 items on
-PostgreSQL, and 23 on SQLite. The inserts are the check for a held key. When one row doesn't land, everything is rolled back,
-and one read per chunk of keys names the holders. A key that another transaction is inserting makes the batch wait for that
-transaction, as any insert would. On PostgreSQL the items are inserted in the order of their keys, first `UniqueKey`, then
-`UniqueActiveKey`, whatever order they came in, so batches that share keys take them in one order and don't deadlock. Two
-items with a key of each kind can still cross, and so can a batch and an `InsertMany` in a transaction of yours. A batch that
-is failed for a deadlock inserts again, and finds the keys held.
+PostgreSQL, and 23 on SQLite.
+
+- **The inserts are the check for a held key.** When one row doesn't land, everything is rolled back, and one read per chunk
+  of keys names the holders. A key that another transaction is inserting makes the batch wait for that transaction, as any
+  insert would.
+- **On PostgreSQL the items are inserted in the order of their keys,** first `UniqueKey`, then `UniqueActiveKey`, whatever
+  order they came in. So batches that share keys take them in one order, and don't deadlock.
+- **Two items with a key of each kind can still cross,** and so can a batch and an `InsertMany` in a transaction of yours. A
+  batch that is failed for a deadlock inserts again, and finds the keys held.
 
 On PostgreSQL a row's `created_at`, `updated_at` and `scheduled_at` are each written
 `COALESCE($n::timestamptz, now())`, and bound `NULL` unless the context carries a clock or
@@ -399,9 +407,7 @@ begins on it:
 | Progress, when it changed | `UPDATE job_runs SET progress, progress_at` by id | 1 | 1 |
 | Finalize | in one transaction: the stub's start, the job's state under the fence, the run row and its finish entry | 5 | 6 |
 | … with follow-ups | in the same transaction: one `INSERT … ON CONFLICT DO NOTHING RETURNING id` per chunk of `DriverOpts.FollowUpChunkSize` | +1 per chunk | +1 per chunk |
-| … that ends a job with an `OnEnd` | in the same transaction: the job's row with its lists, and one `INSERT` of the continuations when an entry matches the end, in a savepoint when an `InsertHook` had a hand in them, so that it can be made again without the hook. That a job has a list comes back with the state's `UPDATE`, so a job without one costs nothing more. A job that ends without the list its kind declares, whose runner died before it could write it, gets it here: an `UPDATE`, and the row read again | +1 or +2; +2 more for a list it lacked | the same |
-| … that returns an `OnChildrenEnd` | in the same transaction: on PostgreSQL, before the fence, a probe for a live child the job already has, and when there is one, a lock on all of them (`FOR NO KEY UPDATE`), in id order, and then a lock on the job's own row (`FOR UPDATE`); after the follow-ups, the job's row with its lists, and a probe of `jobs_parent_state` for one child still live. When unique keys of other jobs kept children out, also who holds those keys, and an `UPDATE` that counts the ones outside the group. When no child is live, the end of the group as a child's (next row), from the count on | +4 or +5; keys held elsewhere +1 or +2; the end of the group +2 to +4 | +2; the same for the rest |
-| … of a child | in the same transaction: whether its parent has a list; on PostgreSQL, with none on a parent that is still live, or in a transaction stricter than `READ COMMITTED`, the same again with `FOR KEY SHARE`, or `FOR SHARE` in the latter, which waits for a parent that is writing one; with a list, an `UPDATE` of the parent's `updated_at` that locks its row, and a probe of `jobs_parent_state` for one child still live; for the last child, the parent's row with the list, the count of its children by state, the `UPDATE` that counts the group's end, and when an entry matches, the parent's last run, for a child that didn't succeed a look for an attempt that may still run, and the `INSERT` | +1 or +2; +3 with a list; the last child +6, or +8 or +9 when an entry matches | +1; the same for the rest |
+| … of a job that something follows, or of a child | in the same transaction: [what the end of a job adds](#what-the-end-of-a-job-adds) | | |
 | `CompleteTx`, on the worker's transaction | in a savepoint: the job's state under the fence, the run row and its finish entry, with the follow-ups and what runs next as a finalize's | 4 (`SAVEPOINT`, `UPDATE`, `WITH`, `RELEASE`) | 5 (`SAVEPOINT`, `UPDATE`, `UPDATE`, `INSERT`, `RELEASE`) |
 | … the runner's confirmation, after the worker's `CompleteTx` | `SELECT outcome, superseded FROM job_runs` by id, in place of the finalize when the worker's commit landed, and on a renewal that finds the claim gone | 1 | 1 |
 | State read after a lost claim, with `CooperativeCancel` | `SELECT state FROM jobs` by id, deleted or not | 1 | 1 |
@@ -409,20 +415,70 @@ begins on it:
 
 The fence is `id = $1 AND state = 'running' AND lease_token = $2 AND deleted_at IS NULL`: the renewal and the
 finalize touch a job only while it is running under the attempt's own claim ([the contract](CONTRACT.md)). A
-finalize whose claim was lost reads the job's state once more, and writes no follow-up and enqueues nothing.
-A child that ends locks its parent by updating it, not with `FOR UPDATE`: a child that completes in a `REPEATABLE READ`
-transaction older than a sibling's end then fails with SQLSTATE 40001, rather than reading that sibling as still
-running, and its retry sees the truth. [The locks](#the-locks-on-a-job) say what waits for what. The probe costs the same however many children have ended, once
-PostgreSQL has cleaned up after them. While an old transaction is open anywhere in the database it can't, and each probe then reads the
-row behind an index entry of every child that ended since. A soft-deleted parent is locked and read like any other. The
-lock stamps `updated_at` as every other write does: the database's `now()` on PostgreSQL,
-the call's clock on SQLite ([Time](#time)). On PostgreSQL the claim compares due times with the database's
-`now()` and leases from it, and the stub, the renewal and the fenced finalize, when the runner makes them,
-stamp it too and return what they stored (`RETURNING`), so the counts are the same whoever's clock decides.
-`RunUntilIdle` counts the pending jobs after each claim that comes back empty, and every
+finalize whose claim was lost reads the job's state once more, and writes no follow-up and enqueues nothing. On SQLite it may
+send the `UPDATE` of the state twice first ([below](#what-the-end-of-a-job-adds)).
+
+On PostgreSQL the claim compares due times with the database's `now()` and leases from it, and the stub, the renewal and the
+fenced finalize, when the runner makes them, stamp it too and return what they stored (`RETURNING`), so the counts are the
+same whoever's clock decides. `RunUntilIdle` counts the pending jobs after each claim that comes back empty, and every
 `RunnerConfig.QueueStateRefresh` a runner reads its queues' pauses and caps from `job_queues`, one statement
 each. `TestHotPathStatementCounts` and `TestSweepAndChildrenStatementCounts` pin these counts on both
 dialects, and `TestCompleteTxStatementCounts` pins `CompleteTx`'s and the confirmation.
+
+### What the end of a job adds
+
+A finalize, a `CompleteTx`, a cancel and a sweep's discard all run these, in the transaction that ends the job, for
+[what runs next](guides/what-runs-next.md). A job without a list and without a parent costs nothing: whether it has a list
+comes back with the `UPDATE` of its state.
+
+On SQLite, reading that back would cost a finalize about a tenth of its time. So the claim's `SELECT` says whether the job has
+a list, and for one without, the finalize and `CompleteTx` send a plain `UPDATE` under the fence and `on_end IS NULL AND
+on_children_end IS NULL`. That it matched says that nothing follows. When it matches nothing, the claim was lost, or
+the job was given a list since, which only the repair of `Migrate`
+([What `Migrate` runs](#the-schema-in-sql-files)) does to a running job. The `UPDATE` that reads it back is then sent as well,
+and tells which. For a job from a `Driver` of your own, which doesn't say, that is the one that is sent.
+
+**A job with an `OnEnd`,** the same on both databases:
+
+| Statement | When | Count |
+|---|---|---|
+| the job's row, with its lists | always | 1 |
+| one `INSERT` of the continuations, in a savepoint when an `InsertHook` had a hand in them, so that it can be made again without the hook | when an entry matches the end | 1 |
+| an `UPDATE` that adds the list its kind declares, and the row read again | when the job lacks it, because its runner died before it could write it | 2 |
+
+**A job that returns an `OnChildrenEnd`:**
+
+| Statement | When | PostgreSQL | SQLite |
+|---|---|---|---|
+| before the fence, a probe for a live child the job already has | always | 1 | |
+| a lock on all of those, in id order (`FOR NO KEY UPDATE`) | when there is one | 1 | |
+| a lock on the job's own row (`FOR UPDATE`) | always | 1 | |
+| after the follow-ups, the job's row with its lists, and a probe of `jobs_parent_state` for one child still live | always | 2 | 2 |
+| who holds the unique keys that kept children out, and an `UPDATE` that counts the ones outside the group | when a key was held | 1 or 2 | 1 or 2 |
+| the end of the group, from the count on (below) | when no child is live | 2 to 4 | 2 to 4 |
+
+**A child:**
+
+| Statement | When | PostgreSQL | SQLite |
+|---|---|---|---|
+| whether its parent has a list | always | 1 | 1 |
+| the same with `FOR KEY SHARE`, which waits for a parent that is writing one | when it has none and is still live. In a transaction stricter than `READ COMMITTED` always, with `FOR SHARE` | 1 | |
+| an `UPDATE` of the parent's `updated_at`, which locks its row, and a probe of `jobs_parent_state` for one child still live | when the parent has a list | 2 | 2 |
+| the parent's row with the list, the count of its children by state, and the `UPDATE` that counts the group's end | for the last child | 3 | 3 |
+| the parent's last run, which a batch's row doesn't have, and the `INSERT` | when an entry matches | 2 | 2 |
+| a look for an attempt that may still run | then, when a child didn't succeed | 1 | 1 |
+
+**A child locks its parent by updating it,** not with `FOR UPDATE`. A child that completes in a `REPEATABLE READ` transaction
+older than a sibling's end then fails with SQLSTATE 40001, rather than reading that sibling as still running, and its retry
+sees the truth. The update stamps `updated_at` as every other write does: the database's `now()` on PostgreSQL, the call's
+clock on SQLite ([Time](#time)). [The locks](#the-locks-on-a-job) say what waits for what. A soft-deleted parent is locked and
+read like any other.
+
+**The probe costs the same however many children have ended,** once PostgreSQL has cleaned up after them. While an old
+transaction is open anywhere in the database it can't, and each probe then reads the row behind an index entry of every child
+that ended since.
+
+### When a write has to wait
 
 **A busy SQLite file is waited for.** The run stub, the finalize and the confirmation of a `CompleteTx` that meet a busy
 file, one that another program or a transaction left open keeps locked for longer than the connection waits, are sent
@@ -457,7 +513,7 @@ transaction the core begins on it, which on SQLite holds the write lock from its
 | Call | PostgreSQL | SQLite |
 |---|---|---|
 | A sweep batch | `BEGIN`; `WITH expired AS (SELECT … FOR NO KEY UPDATE SKIP LOCKED) UPDATE jobs … RETURNING`, which returns each expired job to available or discards it, counting its earlier crashes when `DriverOpts.MaxCrashes` is set; then, for each state it applied, one `WITH u AS (UPDATE job_runs …) INSERT INTO job_run_finishes …` for the stubs at the jobs' attempts; `COMMIT` | `BEGIN`; the expired leases' `SELECT`; with a crash budget, a grouped count of the jobs' earlier crashes; one `UPDATE jobs` for each state it applied; the stubs' `SELECT`, one `UPDATE job_runs` for each state, and their finish entries' `INSERT`; `COMMIT` |
-| … that discards a job | what a finalize runs for what follows the job and its group ([What a runner runs](#what-a-runner-runs)), the reads once for up to 100 jobs with a list, the parents' first look once for the batch | the same |
+| … that discards a job | [what the end of a job adds](#what-the-end-of-a-job-adds), the reads once for up to 100 jobs with a list, the parents' first look once for the batch | the same |
 | `DBLimiter.Acquire` | `BEGIN`; the bucket's `INSERT … ON CONFLICT DO NOTHING` and its `SELECT … FOR UPDATE`; with a concurrency cap, the `DELETE` of the resource's expired holds and the `SUM` of the rest; the bucket's `UPDATE`; for a positive grant under a concurrency cap, the hold's `INSERT`; `COMMIT` | the same, without `FOR UPDATE` |
 | `DBLimiter.Release` | `BEGIN`; `UPDATE limiter_holds SET n = n - $1` by token; the `DELETE` of the hold once it has none; `COMMIT` | the same |
 | `DBLimiter.Sweep`, each batch | `BEGIN`; up to 1,000 tokens of expired or drained holds; their `DELETE`; `COMMIT` | the same |
@@ -557,7 +613,7 @@ the call is handed your transaction:
 
 | Call | PostgreSQL | SQLite |
 |---|---|---|
-| A retention batch | before the first batch, the types of `id`, `parent_job_id` and `source_job_id` from `pg_attribute`; then `BEGIN`; [`SET LOCAL jit = off`](#whether-a-job-is-still-needed); a page of the batch size, `SELECT id, … FROM jobs WHERE state IN (…) AND finalized_at IS NOT NULL AND …`, after the previous page's last id, `ORDER BY id LIMIT` the batch size, `FOR UPDATE SKIP LOCKED`, so a job a retry holds is passed over, each row with [whether it is still needed](#whether-a-job-is-still-needed); a page that holds a job that is kept is rolled back and read again by a `WITH` that locks only the jobs it takes, as every page after it is until one holds none; for the jobs it took, its runs' finish keys, every run read `FOR UPDATE`; `DELETE FROM job_run_finishes WHERE (finished_at, run_id) IN (($1, $2), …)`, 1,000 keys a statement; the `DELETE` of the batch's run-log lines, runs and jobs, each by `IN (…)`; `COMMIT`. With retention rules, the cutoff is a `CASE` over kind and state that compares `finalized_at` with the most specific rule's cutoff | the same, without the types' read or the `SET`; the page is cut in a derived table before its rows are tested, and nothing is locked or read again |
+| A retention batch | before the first batch, the types of three id columns; then `BEGIN`, a page of jobs, its runs' finish keys, the `DELETE`s, `COMMIT` ([below](#a-retention-batch)) | the same, without the types' read |
 | A control-history prune batch | `BEGIN`; up to a batch of ids created before the cutoff, oldest first by `(created_at, id)`; their `DELETE`; `COMMIT` | the same |
 | `RetentionStatus` | in one transaction, after a `SET LOCAL jit = off`: the rollup progress read; the types of the three ids, as for a retention batch; for each row, the oldest finished job of each state it decides, `ORDER BY finalized_at LIMIT 1`, and its due jobs, less those that are [still needed](#whether-a-job-is-still-needed), counted in a subquery capped at the cap plus one; past the cap, the planner's estimate from `EXPLAIN (FORMAT JSON)` | the same, with no transaction, types' read or estimate |
 | A rolled hour | the window's `SELECT` over `job_run_finishes` and the hour's enqueue counts over the jobs primary key; `BEGIN`; `SELECT pg_advisory_xact_lock($1, $2)`, keyed on the hour; with the guard (`RebuildStats`, a backfill's re-roll), the stored total's `SELECT`; the hour's `DELETE` and, when the recompute has rows, one multi-row `INSERT … ON CONFLICT (key) DO UPDATE` in `job_stats_hourly`, then the same in `job_error_groups_hourly`, more than one only past the rows a statement can bind (2,259 and 6,553; on SQLite 1,129 and 3,276); the progress `UPDATE`; `COMMIT` | the same, without the lock: SQLite has one writer at a time |
@@ -565,6 +621,23 @@ the call is handed your transaction:
 | `BackfillRunFinishes` | a `LIMIT 1` probe for a run with no finish entry; when there is one, a walk of `job_runs` 1,000 ids at a time, each batch's unlogged runs, and their entries' `INSERT … ON CONFLICT DO NOTHING`; a guarded re-roll of each covered hour it added runs to | the same, after `NormalizeRunTimestamps` |
 | `NormalizeRunTimestamps`, also in `Migrate` and before a process's first claim, sweep or tick on a handle | nothing | the tables' columns; one `SELECT` that reads each table once, up to the first time not in the stored form; for each table with one, batches of up to 500 rows in primary-key order, each its `SELECT`, `BEGIN`, one `UPDATE` per row, `COMMIT` |
 | A queue sample | `QueueDepths`' reads; `BEGIN`; one `INSERT … ON CONFLICT DO NOTHING` of a row for every queue, more than one only past the rows a statement can bind (9,362 queues; on SQLite 4,680); the `DELETE` of the samples older than `QueueSampleRetention`; `COMMIT` | the same |
+
+<a name="a-retention-batch"></a>**A retention batch,** statement by statement:
+
+1. **Before the first batch,** on PostgreSQL, the types of `id`, `parent_job_id` and `source_job_id` from `pg_attribute`.
+2. `BEGIN`, and on PostgreSQL [`SET LOCAL jit = off`](#whether-a-job-is-still-needed).
+3. **A page of the batch size:** `SELECT id, … FROM jobs WHERE state IN (…) AND finalized_at IS NOT NULL AND …`, after the
+   previous page's last id, `ORDER BY id LIMIT` the batch size, each row with
+   [whether it is still needed](#whether-a-job-is-still-needed). With retention rules, the cutoff is a `CASE` over kind and
+   state that compares `finalized_at` with the most specific rule's.
+   - On PostgreSQL it is read `FOR UPDATE SKIP LOCKED`, so a job a retry holds is passed over. A page that holds a job that is
+     kept is rolled back and read again by a `WITH` that locks only the jobs it takes, as every page after it is until one
+     holds none.
+   - On SQLite the page is cut in a derived table before its rows are tested, and nothing is locked or read again.
+4. **The runs' finish keys** of the jobs it took, every run read `FOR UPDATE` on PostgreSQL.
+5. **The deletes:** `DELETE FROM job_run_finishes WHERE (finished_at, run_id) IN (($1, $2), …)`, 1,000 keys a statement, and
+   then the batch's run-log lines, runs and jobs, each by `IN (…)`.
+6. `COMMIT`.
 
 <a name="whether-a-job-is-still-needed"></a>**Whether a job is still needed.** Retention, `RetentionStatus`, `DeleteJob`,
 `PurgeJob` and a bulk delete ask one condition of each finished job, made of short searches for a single row:
@@ -681,16 +754,30 @@ leaves that transaction usable on PostgreSQL; a batched control opens one per ba
 | `RestoreJob` | the job's locked `SELECT`, deleted or not: a job that is not deleted stops there; the `UPDATE` that clears `deleted_at`; the `INSERT` | 3, or 1 |
 | `PurgeJob` | the job's locked `SELECT` (`FOR UPDATE` on PostgreSQL), deleted or not; what a `DeleteJob` asks; its runs' finish keys, every run locked (`FOR UPDATE` on PostgreSQL); the finish entries (when there are any), run-log lines, runs and the job's row, each a `DELETE`, the row's hard; the `INSERT` | 7 or more; on PostgreSQL 1 to 3 more |
 | `RetryJob`, `RetryJobWithOptions` | the locked `SELECT`, whose state `IfState` is compared with: a mismatch stops there; with `Force` on a cancelled job, unless `AllowRunning`, a count of its attempt's runs still `started`; the guarded `UPDATE`; for a finished job that something follows, a look for a live child, and when there is none, the `UPDATE` that clears its `on_children_end`; the `INSERT`. An `UPDATE` a newer live job's `UniqueActiveKey` refuses rolls the savepoint back, then the job's key and its holder are read on the executor the retry was given | 3 or 4, 1 or 2 more with a list; refused by a key, 2 or 3, then 2 |
-| `CancelJob` | the locked `SELECT`; the guarded `UPDATE`; what follows the job, and for a child its group, as a finalize runs them ([What a runner runs](#what-a-runner-runs)), with one read more of the job's last run when an entry of its `OnEnd` matches; the `INSERT` | 3, or 4 and up |
+| `CancelJob` | the locked `SELECT`; the guarded `UPDATE`; [what the end of a job adds](#what-the-end-of-a-job-adds), with one read more of the job's last run when an entry of its `OnEnd` matches; the `INSERT` | 3, or 4 and up |
 | `PauseByParent`, `ResumeByParent`, `CancelByParent` | before the first batch and outside any transaction, the running and the terminal children counted; then each batch: up to `BatchSize` source-state children's ids, `LIMIT` bound on PostgreSQL; their states, `ORDER BY id` (`FOR NO KEY UPDATE` on PostgreSQL); the `UPDATE` guarded on the source states, `RETURNING id`; for a cancel, what follows the jobs and their group; one `INSERT` of an entry per changed child. A batch that deadlocks or fails to serialize runs again, at most three times | 2, then 4 a batch, 5 a cancel's |
 | `ReplayByParent`, `Replay` | before the first batch, the running and the untargeted terminal jobs counted; with cancelled jobs targeted, those whose attempt still runs; with `Stagger`, the jobs it can change; then each batch: a read of the next batch past the cursor, cut to the batch in a derived table and read back with whether another live job holds each one's key; the replayable rows locked in id order; the `UPDATE` guarded on the states and the key, `RETURNING id`; for finished jobs that something follows, what a retry runs for them; the entries. A batch that loses a key race, deadlocks or fails to serialize runs again, at most three times | 2 to 4, then 4 a batch |
-| `BulkJobs` | the selection counted up to `MaxJobs + 1`; each batch read in id order past the cursor (a forced dry run's with its two flags over a derived table); in each apply batch's transaction, the batch re-read through the selection in id order, `FOR NO KEY UPDATE` on PostgreSQL; the `UPDATE` guarded through the selection again, `RETURNING id`; for a cancel, what follows the jobs and their groups, and for a retry, what a single one runs; the entries; for a delete, what a `DeleteJob` asks, once for every 500 jobs of a batch after its lock, with the types read once for the run; for a cancel, every one of these leaves the waiting jobs that follow a cancel out, and one more counts them by state and kind before the walk, among the waiting jobs that follow another; with `IncludeFollowers` they leave out what follows a job and was created since the run began, and without a `MaxID` one more finds the newest id the selection has; past `MaxJobs`, a probe for one more match; a dry run's sample. A dry run opens no transaction and takes no lock: it sends only `SELECT`s | 1, a cancel 2, then 1 a batch read and 3 an apply batch; a delete 1 more for every 500 jobs, and on PostgreSQL 1 more a run, and 1 or more a batch that holds children |
+| `BulkJobs` | the selection counted up to `MaxJobs + 1`; each batch read in id order past the cursor; in each apply batch's transaction, the batch re-read under a lock, the `UPDATE` and the entries ([below](#a-bulk-run)). A dry run opens no transaction and takes no lock: it sends only `SELECT`s | 1, then 1 a batch read and 3 an apply batch; a cancel and a delete send more |
 | `PauseQueue` | the queue's row `INSERT … ON CONFLICT (queue) DO NOTHING`; the pause's `UPDATE`, guarded on `paused_at IS NULL`; the `INSERT` | 3, or 2 |
 | `ResumeQueue` | the `UPDATE`, guarded on `paused_at IS NOT NULL`; the `INSERT` | 2, or 1 |
 | `SetQueueConcurrency` | with a cap, the row's `INSERT … ON CONFLICT (queue) DO NOTHING`; the cap's `SELECT … LIMIT 1` (`FOR UPDATE` on PostgreSQL); the `UPDATE`; the `INSERT` | 4, or 3 to clear |
 | `SetLimiterBudget` | the bucket's `SELECT … LIMIT 1`, as an `Acquire` reads it (`FOR UPDATE` on PostgreSQL); the `UPDATE` of the three overrides and `updated_at`; the `INSERT` | 3, or 1 |
 | `RequestDrain` | the drain request's `UPDATE`, guarded on a running node with none; the `INSERT`, or, when it changed nothing, the node's `SELECT … LIMIT 1` | 2 |
 | `ListQueues` | `QueueDepths`' four reads, then every `job_queues` row by name, no transaction | 5 |
+
+<a name="a-bulk-run"></a>**A bulk run** re-reads each apply batch through the selection, in id order, `FOR NO KEY UPDATE` on
+PostgreSQL, and guards the `UPDATE`, which returns the ids it changed, through the selection again. Past `MaxJobs` it probes
+for one more match, and a dry run reads its sample. A forced dry run reads each batch with its two flags, over a derived
+table. Some actions add to that:
+
+- **A cancel** leaves the waiting jobs that follow a cancel out of every one of these, and counts them once, before the walk,
+  by state and kind, among the waiting jobs that follow another. Each batch then runs
+  [what the end of a job adds](#what-the-end-of-a-job-adds).
+- **A cancel with `IncludeFollowers`** leaves out what follows a job and was created since the run began. Without a `MaxID` it
+  first reads the newest id the selection has.
+- **A retry** runs for each finished job what a single one does.
+- **A delete** asks what a `DeleteJob` asks, after the batch's lock, once for every 500 jobs, and one or more for the parents
+  of a batch that holds children. On PostgreSQL it reads the types of the id columns once for the run.
 
 <a name="the-locks-on-a-job"></a>**The locks on a job.** On PostgreSQL whoever changes a job's row takes `FOR NO KEY UPDATE` on
 it, or the same lock by its `UPDATE`: a claim, a renewal, a finalize, the sweep and every control. They wait for each
@@ -715,32 +802,35 @@ other, or pass the job over. Five locks differ:
 - **`PurgeJob` and retention take `FOR UPDATE` on what they are about to delete,** and wait for the same children, or pass
   the job over.
 
-**The lock order is fixed, in two ways.** A batch locks its rows in id order, every batch of every control, so two
-operators acting at once on overlapping jobs wait for each other rather than deadlock:
-`TestConcurrentCancelByParentDoesNotDeadlockPostgres` runs two `CancelByParent` calls on one parent's children
-at once. Whatever ends one job goes up from a child to its parent: a single-job control or a finalize locks its job's
-row before the parent's, and a finalize with an `OnChildrenEnd` locks the live children its job already has before the
-job's own row. What ends several jobs at once goes on to their parents from the highest id to the lowest, which is from
-children up to their ancestors too. A parent's id usually sorts before its children's, so a `BulkJobs` or `Replay` batch
-that holds both takes them the other way round, and can deadlock with a job that is just ending. Nothing is lost:
-PostgreSQL rolls one of the two back, and it runs again, a batch at most three times, the sweep's included, the runner's
-finalize for one lease, and a `CompleteTx` as a snoozed job ([Completing a job inside your own
-transaction](CONTRACT.md#completing-a-job-inside-your-own-transaction)). A `CancelJob` returns the error to its caller.
-SQLite has no row locks: the transaction holds the file's write lock.
+**The lock order is fixed.** SQLite has no row locks: a transaction holds the file's write lock. On PostgreSQL:
+
+- **A batch locks its rows in id order,** every batch of every control. So two operators acting at once on overlapping jobs
+  wait for each other rather than deadlock: `TestConcurrentCancelByParentDoesNotDeadlockPostgres` runs two `CancelByParent`
+  calls on one parent's children at once.
+- **Whatever ends one job goes up from a child to its parent.** A single-job control or a finalize locks its job's row before
+  the parent's, and a finalize with an `OnChildrenEnd` locks the live children its job already has before the job's own row.
+- **What ends several jobs at once goes on to their parents from the highest id to the lowest,** which is from children up to
+  their ancestors too.
+
+**Two of these can still cross.** A parent's id usually sorts before its children's, so a `BulkJobs` or `Replay` batch that
+holds both takes them the other way round, and can deadlock with a job that is just ending. Nothing is lost: PostgreSQL rolls
+one of the two back, and it runs again. A batch does so at most three times, the sweep's included, the runner's finalize for
+one lease, and a `CompleteTx` [as a snoozed job](CONTRACT.md#completing-a-job-inside-your-own-transaction). A `CancelJob`
+returns the error to its caller.
 
 **The control history** is written in the change's transaction: multi-row `INSERT`s of up to 500 entries,
 every column named, so a batch of more is two statements or more in it. The context's `AuditHook` runs after
 them, with an executor on that transaction (the control's own, or its savepoint in yours), so a row the hook
 writes commits and rolls back with the change, and its error rolls the change back.
 
-**Soft delete, limits and stamps.** Every statement on `jobs` leaves soft-deleted jobs out, the `UPDATE`s
-included, but `RestoreJob`'s and `PurgeJob`'s, which act on a deleted job, the reads and the lock of a job that something follows, and
-the check whether another job holds a key, since `jobs_unique_active_key` has no `deleted_at` condition. A
-batch's limit is bound on PostgreSQL and written into the text on SQLite. Every stamp a control writes, its
-history entries' included, is the database's `now()` on PostgreSQL, in the statement, unless the context
-carries a clock; the entries' `INSERT` returns it, for the entries handed to the `AuditHook`. A bulk action
-and a replay read `now()` once first, `SELECT now()`, and spread their due times from it. On SQLite every
-stamp is the call's clock. `TestControlStatementCounts` pins these statements on both dialects.
+**Soft delete, limits and stamps.** Every statement on `jobs` leaves soft-deleted jobs out, the `UPDATE`s included,
+with three exceptions: `RestoreJob`'s and `PurgeJob`'s, which act on a deleted job; the reads and the lock of a job
+that something follows; and the check whether another job holds a key, since `jobs_unique_active_key` has no
+`deleted_at` condition. A batch's limit is bound on PostgreSQL and written into the text on SQLite. Every stamp a
+control writes, its history entries' included, is the database's `now()` on PostgreSQL, in the statement, unless the
+context carries a clock; the entries' `INSERT` returns it, for the entries handed to the `AuditHook`. A bulk action
+and a replay read `now()` once first, `SELECT now()`, and spread their due times from it. On SQLite every stamp is the
+call's clock. `TestControlStatementCounts` pins these statements on both dialects.
 
 ## What the wake-ups run
 
@@ -1193,15 +1283,18 @@ internal/core/migrations/
     └── 0004_continuations.sql
 ```
 
-`0001_baseline.sql` creates the fifteen tables the runtime had when the files began.
-`0002_leader_election.sql` adds `job_leaders`, the lease the Schedulers elect their leader through
-([What the election runs](#what-the-election-runs)). `0003_periodic_policies.sql` adds three columns to
-`job_periodics`, a schedule's overlap and catch-up policies (`overlap_policy`, `catch_up_policy`,
-`max_catch_up`), each `NOT NULL` with a default that keeps an existing schedule firing as it did.
-`0004_continuations.sql` adds `on_end`, `on_children_end` and `source_job_id` to `jobs`: what follows a job, what follows
-its children, and the job this one follows ([What runs next](guides/what-runs-next.md)), and an `on_end` to `job_kinds`,
-what a kind declares. It converts what `barrier_kind` and `barrier_spec` of `jobs` held, and drops both. What the files
-build is held to the expected catalogs generated from them (below).
+- **`0001_baseline.sql`** creates the fifteen tables the runtime had when the files began.
+- **`0002_leader_election.sql`** adds `job_leaders`, the lease the Schedulers elect their leader through
+  ([What the election runs](#what-the-election-runs)).
+- **`0003_periodic_policies.sql`** adds three columns to `job_periodics`, a schedule's overlap and catch-up policies
+  (`overlap_policy`, `catch_up_policy`, `max_catch_up`), each `NOT NULL` with a default that keeps an existing schedule
+  firing as it did.
+- **`0004_continuations.sql`** adds to `jobs` what follows a job (`on_end`), what follows its children (`on_children_end`),
+  and the job this one follows (`source_job_id`), and to `job_kinds` what a kind declares (`on_end`): see
+  [What runs next](guides/what-runs-next.md). It converts what `barrier_kind` and `barrier_spec` of `jobs` held, and drops
+  both.
+
+What the files build is held to the expected catalogs generated from them (below).
 
 **The rules for a schema file:**
 
@@ -1234,9 +1327,10 @@ database has either the files' tables and the record of them, or neither. Before
 file was edited after it was applied, and `Migrate` fails without changing the database, naming the file
 and both checksums. A recorded version it doesn't carry is accepted: a later release migrated the
 database, its schema only adds to this release's, and an older binary that runs `Migrate` at start during
-a rolling deploy must keep starting. The releases up to v0.50.0 accept version 4 too, which is not safe for them:
-[stop them first](UPGRADING.md#barriers-are-now-continuations). Their gap check, the second step below, then puts
-`barrier_kind` and `barrier_spec` back.
+a rolling deploy must keep starting.
+
+The releases up to v0.50.0 accept version 4 too, and must not run on it: their gap check, the second step below, puts
+`barrier_kind` and `barrier_spec` back. [Stop them first](UPGRADING.md#stop-everything-then-migrate).
 
 **What stays declarative.** Indexes stay in `IndexSet` and storage parameters in `StorageParameterSet`,
 applied after the files. The index step compares each definition with the catalog, reports or
@@ -1262,15 +1356,15 @@ internal/core/catalogs/
     └── 0004_continuations.json
 ```
 
-Each lists the runtime's tables as the catalog reads them back once the files up to that one are applied:
-every column in order, with its type as the catalog spells it (`int8`, `timestamptz`, `jsonb` on
-PostgreSQL; the declared type on SQLite), whether it is `NOT NULL`, its default as read back (`'{}'::jsonb`),
-PostgreSQL's length and time precision, and each table's primary key. `InspectSchema`, `Migrate`'s gap check
-and the runtime's startup check compare a database with the last one's; `SchemaDiff` compares it with the
-first's, and leaves out a column that a later file drops when the table already has a column a later file adds. They are generated, never written by hand: `TestExpectedCatalogsMatchTheSchemaFiles` and its
-PostgreSQL mirror apply the files to a scratch database, read its catalog, and require the JSON to match, and
-with `FLYWHEEL_UPDATE_GOLDEN=1` they write it instead. They sit outside `migrations/`, so that directory holds
-SQL alone.
+Each lists the runtime's tables as the catalog reads them back once the files up to that one are applied: every column
+in order, with its type as the catalog spells it (`int8`, `timestamptz`, `jsonb` on PostgreSQL; the declared type on
+SQLite), whether it is `NOT NULL`, its default as read back (`'{}'::jsonb`), PostgreSQL's length and time precision,
+and each table's primary key. `InspectSchema`, `Migrate`'s gap check and the runtime's startup check compare a
+database with the last one's; `SchemaDiff` compares it with the first's, and leaves out a column that a later file
+drops when the table already has a column a later file adds. The catalogs are generated, never written by hand:
+`TestExpectedCatalogsMatchTheSchemaFiles` and its PostgreSQL mirror apply the files to a scratch database, read its
+catalog, and require the JSON to match, and with `FLYWHEEL_UPDATE_GOLDEN=1` they write it instead. They sit outside
+`migrations/`, so that directory holds SQL alone.
 
 **The migration lock.** On PostgreSQL, handed an executor that is a `ConnPinner` (`WrapSQL` over a `*sql.DB`,
 `pgxexec.Wrap` over a `*pgxpool.Pool`), `Migrate` runs on one connection the pool lends, which holds a
@@ -1397,13 +1491,14 @@ There is no option to accept an incompatible difference. Each one changes how th
 that fails, times that sort wrong, a number that overflows, an insert that fails. The fix is the host's own
 DDL, and [the runbook](RUNBOOK.md#symptom-migrate-refuses-an-incompatible-schema) gives it for each type.
 
-**Inspecting without migrating.** `InspectSchema` reports the missing tables and columns, and the ones an older release
-has put back (`SchemaDriftObsolete`), from the same catalog query and the last expected catalog.
+**Inspecting without migrating.** `InspectSchema` reports the missing tables and columns, and the ones an older
+release has put back (`SchemaDriftObsolete`), from the same catalog query and the last expected catalog.
 `InspectSchemaWithOptions` with `Strict` also reports each type, default, nullability and primary-key difference, with
-`Compatible` set by the table above. Neither needs `job_schema_migrations`, so both serve a host-owned schema too. The startup check a
-Runner, a Scheduler and a Node run is the same comparison, over only the tables each one writes, and stops
-with `ErrSchemaOutdated` on a gap or an obsolete column. `flywheel serve` and `flywheel doctor` look for an obsolete column
-before they migrate, and stop with the same error rather than convert it under a release that may still run.
+`Compatible` set by the table above. Neither needs `job_schema_migrations`, so both serve a host-owned schema too. The
+startup check a Runner, a Scheduler and a Node run is the same comparison, over only the tables each one writes, and
+stops with `ErrSchemaOutdated` on a gap or an obsolete column. `flywheel serve` and `flywheel doctor` look for an
+obsolete column before they migrate, and stop with the same error rather than convert it under a release that may
+still run.
 
 ## How the schema ships
 

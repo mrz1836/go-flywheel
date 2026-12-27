@@ -736,15 +736,14 @@ func applyRetryBudget(upd map[string]any, opts RetryOpts) {
 // must never overwrite a recorded outcome or its finalized_at stamp. It returns
 // ErrJobNotFound when no live job has the id.
 //
-// The update and what follows it run in a transaction of their own — a
-// savepoint when db is a caller's transaction. In it the cancel reads the job under a row lock (FOR
-// UPDATE on PostgreSQL), so a concurrent change commits first, refuses from the
-// state it read, and writes one AuditCancelled entry to the control history:
-// attributed to the context's actor (WithActor; the system when there is none),
-// and recording the state the job changed from and whether its attempt was
-// running. A caller's rollback removes the entry with the cancel. An actor the
-// history can't record is refused with a *ValidationError before anything is
-// read.
+// The update and what follows it run in a transaction of their own — a savepoint when
+// db is a caller's transaction. In it the cancel reads the job under a row lock (FOR NO
+// KEY UPDATE on PostgreSQL), so a concurrent change commits first, refuses from the
+// state it read, and writes one AuditCancelled entry to the control history: attributed
+// to the context's actor (WithActor; the system when there is none), and recording the
+// state the job changed from and whether its attempt was running. A caller's rollback
+// removes the entry with the cancel. An actor the history can't record is refused with
+// a *ValidationError before anything is read.
 func CancelJob(ctx context.Context, db Executor, id string) error {
 	actor, err := resolveActor(ctx)
 	if err != nil {

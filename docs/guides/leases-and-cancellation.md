@@ -24,9 +24,11 @@ returns the job to the queue for another runner. A crash spends the attempt it i
 attempt was the job's last (`attempt >= max_attempts`) the sweep discards the job instead: a job whose worker
 takes its process down on every attempt ends after `max_attempts` crashes rather than looping. To bound
 crashes on their own, set `DriverOpts.MaxCrashes`: the sweep then also discards a job on its `MaxCrashes`-th
-crash, counted over the job's life, however many attempts it has left. The sweep reports each job it reclaimed
-in `SweepEvent.Jobs`, the slog observer logs each crashed attempt as it logs any failed one, and
-`MetricsObserver` counts the jobs each pass discarded in `flywheel_sweep_discarded_total`.
+crash, counted over the job's life, however many attempts it has left. A job it discards has failed, so
+[what follows a failure](what-runs-next.md), an undo for instance, is enqueued though the process is gone.
+
+The sweep reports each job it reclaimed in `SweepEvent.Jobs`, the slog observer logs each crashed attempt as it logs
+any failed one, and `MetricsObserver` counts the jobs each pass discarded in `flywheel_sweep_discarded_total`.
 
 ```mermaid
 sequenceDiagram
@@ -112,8 +114,8 @@ database (a state change, a ledger row, an aggregate), `flywheel.CompleteTx(ctx,
 job on the worker's own transaction, under the same fence, so the write and the completion commit together or
 not at all and no dedup table is needed. Call it last, just before the commit; if the commit lands, the Runner
 reports a normal success (no supersede, no `lease claim lost`) and finalizes nothing. Keep the transaction
-`READ COMMITTED`, PostgreSQL's default: under a stricter level it loses to every other job of the same group that ends
-meanwhile. See
+`READ COMMITTED`, PostgreSQL's default: under a stricter level it loses to any other job of the same
+[group](what-runs-next.md#groups) that ends meanwhile. See
 [Completing a job inside your own transaction](../CONTRACT.md#completing-a-job-inside-your-own-transaction).
 
 <br>

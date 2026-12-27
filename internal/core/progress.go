@@ -348,8 +348,9 @@ type ChildOutputsOpts struct {
 // That zero is the one list read MaxReadLimit does not cap, on purpose: a
 // continuation that folded only the first MaxReadLimit children would act on
 // part of its group as though it were the whole. A positive p.Limit is applied as
-// given; a caller that pages children for display passes one, and a continuation of a
-// very wide group may page with one too.
+// given; a caller that shows children passes one. p.Before can't page among children
+// that one transaction inserted, such as the follow-ups of one result or the items of a
+// batch: they share a created_at. ListChildren pages any children, by id.
 //
 // The outputs come from a second read keyed by the page's child ids, 5,000 children
 // a statement, rather than a SQL join, mirroring RecentFailures: the runs are loaded
@@ -368,8 +369,8 @@ func ChildOutputs(ctx context.Context, db Executor, parentJobID string, p ListRu
 // with its latest recorded attempt's number and output, reading through db. It
 // reads what ChildOutputs reads, children newest first by created_at and id,
 // opts.Before and opts.Limit applied the same way, but in any states: with the
-// running and retryable states, a caller sees what a generation has produced
-// before the whole of it has finished. A running child reports its current
+// running and retryable states, a caller sees what a group has produced
+// before the whole of it has ended. A running child reports its current
 // attempt, whose output is empty until it finishes; a child never claimed
 // reports a zero Attempt.
 //

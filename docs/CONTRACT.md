@@ -94,12 +94,12 @@ program is tried once.
 transaction, with a deadlock (SQLSTATE 40P01) or a serialization failure (40001), has written nothing. The runner tries it
 again for about one `LeaseDuration` too, under the same fence, and doesn't call the worker again.
 
-**A result that cannot be stored does not run the work again.** A follow-up fan-out over
-`DriverOpts.FollowUpLimit`, an `OnChildrenEnd` with no children, a follow-up or a continuation with
-invalid tags, metadata or args, or an output JSON cannot encode is refused the same way every time. So a successful
-attempt that returns one is discarded, with the reason on its run, and none of its follow-ups is enqueued. An
-attempt that failed, snoozed or was cancelled keeps its own outcome. An output over `DriverOpts.MaxOutputBytes`
-is not refused: a marker with its size and first bytes is stored in its place.
+**A result that cannot be stored does not run the work again.** It is refused the same way every time: a follow-up
+fan-out over `DriverOpts.FollowUpLimit`, an `OnChildrenEnd` with no children, a follow-up or a continuation with
+invalid tags, metadata or args, or an output JSON cannot encode. So a successful attempt that returns one is
+discarded, with the reason on its run, and none of its follow-ups is enqueued. An attempt that failed, snoozed or
+was cancelled keeps its own outcome. An output over `DriverOpts.MaxOutputBytes` is not refused: a marker with its
+size and first bytes is stored in its place.
 
 **A worker's verdict is explicit, and its order is fixed.** A worker steers its job by what it returns. In
 order of precedence: a job cancelled under the attempt; `Result.Cancel`; `Result.Snooze`; a returned
@@ -138,28 +138,32 @@ or SERIALIZABLE, a collision with a holder that committed after your transaction
 PostgreSQL's serialization failure (SQLSTATE 40001), which such a caller already has to retry; the retried
 transaction sees the holder and gets the `*AlreadyEnqueuedError`. See [`COOKBOOK.md`](COOKBOOK.md).
 
-**A batch is inserted whole, or not at all.** `InsertBatch` writes the jobs, the row that stands for them and what follows
-them in one transaction, or in a savepoint of yours. When a job holds any of its keys, nothing is written, and the
-`*AlreadyEnqueuedError` comes with the holder for every item, also when the holder was inserted at the same moment. No runner
-sees a part of a batch, so no item ends before what follows the batch is known. In your own transaction the terms are those
-of an insert, above ([Start a batch from anywhere](guides/what-runs-next.md#start-a-batch-from-anywhere)).
+**A batch is inserted whole, or not at all.** [`InsertBatch`](guides/what-runs-next.md#start-a-batch-from-anywhere) writes
+the jobs, the row that stands for them and what follows them in one transaction, or in a savepoint of yours. No runner sees
+a part of a batch, so no item ends before what follows the batch is known. When a job holds any of its keys, nothing is
+written, and the `*AlreadyEnqueuedError` comes with the holder for every item, also when the holder was inserted at the same
+moment. In your own transaction the terms are those of an insert, above.
 
-**What follows a job is enqueued in the transaction that ends it.** `InsertOpts.OnEnd` names the jobs to enqueue when a
-job succeeds or fails, and `Result.OnChildrenEnd` those to enqueue when all of its children have ended, as
-`BatchSpec.OnEnd` does for the items of a batch. Whatever ends the
-job inserts them, with the state it writes: a finalize, `CompleteTx`, the lease sweep that gives up on a job whose process
-died, or a cancel. So each is enqueued once for each end, and never without it. The children of one parent take turns on
-its row, so when several end at once exactly one of them is the last. A retry, a snooze and a reclaim are no ends. A
-finished job that somebody retries by hand can end again, and what follows it is then enqueued again.
-[What runs next](guides/what-runs-next.md) has the rules.
+**What follows a job is enqueued in the transaction that ends it.** Whatever ends the job inserts its
+[continuations](guides/what-runs-next.md) with the state it writes: a finalize, `CompleteTx`, a cancel, or the lease sweep
+that gives up on a job whose process died. So each is enqueued exactly once for each end, and no end goes without it. The
+same holds for the end of a parent's children, and of a batch: the children take turns on the parent's row, so when several
+end at once, exactly one of them is the last. Its limits:
 
-**What a continuation needs is kept until it has finished.** No finished job of a group can be deleted, purged or pruned
-while the group is open and something follows its end, and none that an unfinished job follows, nor that job's children. So
-the end of a group counts every child it had, and the job that follows finds each one. A removal that meets the last end of
-a group is refused, or comes first, and is then not counted. `DeleteJob` and `PurgeJob` return `ErrStillNeeded`, a bulk
-delete skips the job, and retention passes it over. The row of a batch is kept in the same way while one of its items has
-not finished, whether something follows the batch or not, so its `UniqueKey` holds for as long. What this does not cover: a child that finished before its parent
-declared what follows can be removed until it does, and a statement of your own that deletes from `jobs` asks nobody.
+- **A retry, a snooze and a reclaim are no ends.** A finished job that somebody retries by hand can end again, and what
+  follows it is then enqueued again.
+- **What is enqueued is a job like any other.** Its worker can run more than once, and it can fail.
+- **What a kind declares in its `Defaults`** reaches a job through somebody who knows the worker, which can come too late
+  for a cancel ([A kind's own list](guides/what-runs-next.md#a-kinds-own-list)).
+- **A statement of your own that changes a job's `state`** enqueues nothing.
+
+**What a continuation needs is kept until it has finished.** Nobody can delete, purge or prune a finished job while
+something is still to follow it or its group, or while what follows has not finished ([What is
+kept](guides/what-runs-next.md#what-is-kept)). So the end of a group counts every child it had, and the job that
+follows finds each one. A removal that meets the last end of a group is refused, or comes first, and is then not
+counted. The row of a batch is kept until its items have finished, so its `UniqueKey` holds for as long. Two things
+are not covered: a child that finished before its parent declared what follows can be removed until it does, and a
+statement of your own that deletes from `jobs` asks nobody.
 
 **Each wall-clock time a cron names is one fire, even when the clocks change.** In the cron's zone, a time the
 clocks skip fires at the first moment after the gap, and a time they repeat fires the first time only. Skipped
@@ -258,8 +262,8 @@ discards whatever the worker returns. A claim lost to anything but a cancel (the
 cancels a worker only under `RunnerConfig.CancelOnLostClaim`.
 
 **What follows a cancelled or crashed job may run beside its worker.** Neither a cancel nor the lease sweep waits for the
-attempt that held the job. `EndedJob.AttemptMayRun` tells the job that follows, and `EndedJob.StillEnded` whether somebody
-has retried the first one since: an undo asks before it undoes anything.
+attempt that held the job. `EndedJob.AttemptMayRun` says so to the job that follows. Nor does a retry of the first job stop
+what follows it already: an undo asks `EndedJob.StillEnded` before it undoes anything.
 
 **A lowered limit holds back new work; it never revokes work already admitted.** A `SetLimiterBudget`
 override below what a limiter has granted grants nothing new until enough permits are released or expire,
@@ -368,9 +372,10 @@ if err := flywheel.CompleteTx(ctx, tx, job, flywheel.Result{}); err != nil {
 return flywheel.Result{}, tx.Commit(ctx)
 ```
 
-A pgx transaction of your own goes in as `pgxexec.Wrap(tx)`, and a `*sql.Tx` as `flywheel.WrapSQL(tx)`
-([Cookbook](COOKBOOK.md#5b-commit-a-database-write-and-the-jobs-completion-together--completetx)). On SQLite a `*sql.Tx`
-takes no turn among the writers ([Writers on SQLite](DATABASE.md#writers-on-sqlite)).
+A transaction that your own code began goes in wrapped: a pgx one as `pgxexec.Wrap(tx)`, and a `*sql.Tx` as
+`flywheel.WrapSQL(tx)`, which on SQLite needs `flywheel.WithDialect(flywheel.DialectSQLite)` as well
+([Cookbook](COOKBOOK.md#5b-commit-a-database-write-and-the-jobs-completion-together--completetx)). There it takes no turn
+among the writers ([Writers on SQLite](DATABASE.md#writers-on-sqlite)), so prefer `Begin`.
 
 **The guarantee.** `CompleteTx` writes on your transaction what the Runner's finalize writes for a success,
 through the same code: the job's state advance, `Result.FollowUps` and `Result.OnChildrenEnd`, what follows the
@@ -397,29 +402,34 @@ logs it at warn (`jobs: worker returned an error after completing its job in its
 stands`) and ignores the `Result` returned with it. The job and your write are committed.
 
 **Call it last.** From its state advance until your commit, your transaction holds the job's row on
-PostgreSQL, and the database's write lock on SQLite, so the attempt's own lease renewal waits for the commit;
-a renewal that waits too long logs `lease renewal failed` and retries. On PostgreSQL other jobs can wait for it too: a
-result with an `OnChildrenEnd` also holds the rows of the live children the job already has, the last children of one
-parent take turns on its row, and a parent that returns an `OnChildrenEnd` waits for a child that is just ending. Nothing
-else that happens to a running parent waits for its children. On SQLite every other write to the file waits for
-your transaction as well. Once the commit lands, the heartbeat stops quietly: a claim the attempt completed is not a lost
-one.
+PostgreSQL, and the database's write lock on SQLite. Until then:
+
+- **The attempt's own lease renewal waits.** One that waits too long logs `lease renewal failed` and retries. Once the
+  commit lands, the heartbeat stops quietly: a claim the attempt completed is not a lost one.
+- **On PostgreSQL, jobs of the same [group](guides/what-runs-next.md#groups) can wait.** When something follows the children
+  of a parent, those that end take turns on its row. A result with an `OnChildrenEnd` also holds the live children the job
+  already has, and waits for one that is just ending. A running parent waits for a child only when it was retried and still
+  has the list of its run before.
+- **On SQLite, every other write to the file waits.**
 
 **A conflict costs no attempt.** On PostgreSQL `CompleteTx` can lose to another transaction: with a deadlock (SQLSTATE
-40P01), or, under `REPEATABLE READ`, with a serialization failure (40001). Your transaction then keeps the view it began
-with. When something follows the parent's children, and the parent or another child has changed since, `CompleteTx` can't
-tell whether this job is the last of its group, and fails. Roll back and return the error, wrapped or not. The Runner
-snoozes the job for a random time of up to a second, with the error on its run, so no attempt is spent, and your write is
-made again. In a wide group that can happen several times; it stops as the others finish. What your worker says of the job
-itself still counts: a returned `Cancel`, `Snooze`, `Permanent` or `ErrValidation`, and a panic.
+40P01), or, in a transaction stricter than `READ COMMITTED`, with a serialization failure (40001). Such a transaction keeps
+the view it began with. When something follows the parent's children, and the parent or another child has changed since,
+`CompleteTx` can't tell whether this job is the last of its group, and fails.
 
-**Use READ COMMITTED.** It is PostgreSQL's default, and meets none of the 40001s. Under a stricter level some do cost an
-attempt: one on a row of your own, one on the job's row, which a lease renewal changes during a long transaction, and one
-that comes at your own commit, as it can under `SERIALIZABLE`. A child's `CompleteTx` also fails when its parent, still
-running, has only renewed its lease since your transaction began, and runs again as above. So a transaction that takes
-longer than the parent's renewal interval can be snoozed for as long as the parent runs. And a parent that names what
-follows its children judges them by the view its own transaction began with, without an error: it can miss one that was
-added, retried or replayed since.
+Roll back and return the error, wrapped or not. The Runner snoozes the job for a random time of up to a second, with the
+error on its run, so no attempt is spent, and your write is made again. In a wide group that can happen several times; it
+stops as the others finish. What your worker says of the job itself still counts: a returned `Cancel`, `Snooze`,
+`Permanent` or `ErrValidation`, and a panic.
+
+**Use `READ COMMITTED`.** It is PostgreSQL's default, and meets none of the 40001s. Under a stricter level:
+
+- **Some of them do cost an attempt:** one on a row of your own, one on the job's row, which a lease renewal changes during a
+  long transaction, and one that comes at your own commit, as it can under `SERIALIZABLE`.
+- **A child also loses to its parent's lease renewal.** While the parent runs, a transaction that takes longer than the
+  parent's renewal interval is snoozed again and again.
+- **A parent can miss a child.** One that names what follows its children judges them by the view its transaction began
+  with, without an error, so it doesn't see a child that was added, retried or replayed since.
 
 **The finish is your statement's time.** On PostgreSQL the job's and the run's finish are the start of
 `CompleteTx`'s own statement (`statement_timestamp()`), not the start of your transaction, which may have
@@ -437,6 +447,7 @@ Which tool for which effect:
 | A call to another system: a payment API, an email, another service | `Job.EffectKey(name)` as its idempotency key | The call can repeat; the key makes its effect happen once |
 | A write to the database go-flywheel's tables are in | `CompleteTx` on the transaction that makes the write | The write and the job's completion commit together, so neither happens without the other |
 | More work that must follow the job | `Result.FollowUps`, returned from `Work` or given to `CompleteTx` | It is enqueued in the transaction that completes the job, by either path |
+| An effect that must be taken back when the job fails for good | `OnEnd` with `EndFailure`, in the worker's `Defaults` or at the insert ([an undo](guides/what-runs-next.md#undo-a-job-that-failed-for-good)) | It is enqueued in the transaction that ends the job, also when its process was killed |
 
 <br>
 

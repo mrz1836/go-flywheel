@@ -95,15 +95,14 @@ func (reg *Registry) Validate(kind string, args []byte) error {
 	return entry.validate(args)
 }
 
-// Enqueue is a validated Enqueue: it checks kind and args with Validate, fills
-// each field opts leaves zero from the kind's Defaults (see Defaults), adds what follows
+// Enqueue is a validated Enqueue: it checks kind and args with Validate, fills each
+// field opts leaves zero from the kind's Defaults (see Defaults), adds what follows
 // every job of the kind, fills what each entry of either list leaves empty from the
-// Defaults of the kind it names, and then
-// enqueues through c exactly as Enqueue does, so c's own ClientOpts apply and a
-// unique-key collision is an *AlreadyEnqueuedError. A kind the registry does
-// not register, or args Validate refuses, is refused at once and writes no row,
-// rather than waiting out a Runner's RunnerConfig.UnknownKindGrace or failing
-// its first attempt. Enqueue itself stays the unvalidated seed seam.
+// Defaults of the kind it names, and then enqueues through c exactly as Enqueue does,
+// so c's own ClientOpts apply and a unique-key collision is an *AlreadyEnqueuedError. A
+// kind the registry does not register, or args Validate refuses, is refused at once and
+// writes no row, rather than waiting out a Runner's RunnerConfig.UnknownKindGrace or
+// failing its first attempt. Enqueue itself stays the unvalidated seed seam.
 func (reg *Registry) Enqueue(ctx context.Context, c *Client, kind string, args []byte, opts InsertOpts) (string, error) {
 	if err := reg.Validate(kind, args); err != nil {
 		return "", err

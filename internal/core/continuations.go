@@ -27,9 +27,8 @@ const MaxContinuations = 4
 type EndCondition string
 
 // The conditions of a Continuation. For the end of a group (Result.OnChildrenEnd and
-// BatchSpec.OnEnd),
-// it is the children that decide: success is every one of them succeeded, and
-// failure at least one did not.
+// BatchSpec.OnEnd), it is the children that decide: success is every one of them
+// succeeded, and failure at least one did not.
 const (
 	// EndSuccess follows a job that succeeded.
 	EndSuccess EndCondition = "success"
@@ -82,14 +81,13 @@ func (r EndReason) Valid() bool {
 	}
 }
 
-// Continuation is a job the runtime enqueues when something ends, in the
-// transaction that ends it: when one job ends (InsertOpts.OnEnd, FollowUp.OnEnd, and the
-// OnEnd of its worker's Defaults),
-// or when a job's children have all ended (Result.OnChildrenEnd), or the items of a batch
-// (BatchSpec.OnEnd). It is enqueued
-// also when the process that ran the job was killed, once for every end that On
-// names. The runtime's own retries are not ends; a finished job that somebody
-// retries can end again.
+// Continuation is a job the runtime enqueues when something ends, in the transaction
+// that ends it: when one job ends (InsertOpts.OnEnd, FollowUp.OnEnd, and the OnEnd of
+// its worker's Defaults), or when a job's children have all ended
+// (Result.OnChildrenEnd), or the items of a batch (BatchSpec.OnEnd). It is enqueued
+// also when the process that ran the job was killed, once for every end that On names.
+// The runtime's own retries are not ends; a finished job that somebody retries can end
+// again.
 //
 // Its worker finds what it follows with Job.Ended. It is not a child of the job it
 // follows, and has no ParentJobID.

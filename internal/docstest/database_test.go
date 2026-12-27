@@ -111,8 +111,8 @@ func databaseSQLTx(ctx context.Context, sqlDB *sql.DB, client *flywheel.Client) 
 
 func databaseSQLiteBegin(ctx context.Context, db flywheel.Executor, client *flywheel.Client) error {
 	type SendEmail = databaseSendEmail
-	// snippet:sqlite-begin
-	tx, err := db.(flywheel.Beginner).Begin(ctx) // db is flywheel.WrapSQL(sqlDB)
+	// snippet:begin
+	tx, err := db.(flywheel.Beginner).Begin(ctx) // db is pgxexec.Wrap(pool), or flywheel.WrapSQL(sqlDB)
 	if err != nil {
 		return err
 	}
@@ -131,7 +131,7 @@ func databaseBatchTx(
 	ctx context.Context, tx pgx.Tx, client *flywheel.Client, items []flywheel.BatchItem, jobID string,
 ) error {
 	// snippet:batch-tx
-	ex := pgxexec.Wrap(tx) // or flywheel.WrapSQL(tx)
+	ex := pgxexec.Wrap(tx) // or a *sql.Tx, wrapped as above
 	res, err := flywheel.InsertMany(ctx, client, items, flywheel.BatchOpts{Exec: ex})
 	if err != nil {
 		return err

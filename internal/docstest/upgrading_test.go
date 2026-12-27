@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"testing"
 	"time"
 
@@ -253,4 +254,68 @@ func upgradedInsertChild(
 	id, err := flywheel.Enqueue(ctx, client, "thumbnail", payload, flywheel.InsertOpts{Exec: tx, Parent: &parentID})
 	// end snippet
 	return id, err
+}
+
+// TestUpgradingCancelsWhatFollows cancels a parent's children, and the job that this enqueues
+// after them: the parent alone reaches the first, and the bulk action the second.
+func TestUpgradingCancelsWhatFollows(t *testing.T) {
+	t.Parallel()
+	db := flywheeltest.NewDB(t)
+	ctx, client := t.Context(), flywheel.NewClient(db)
+	batch, err := flywheel.InsertBatch(ctx, client, flywheel.BatchSpec{
+		Items: []flywheel.BatchItem{{Kind: "page", Args: []byte(`{}`)}},
+		OnEnd: []flywheel.Continuation{{On: flywheel.EndAny, Kind: "assemble_report", Args: struct{}{}}},
+	})
+	require.NoError(t, err)
+	require.NoError(t, upgradedCancel(ctx, db, batch.BatchID))
+	page, err := flywheel.QueryJobs(ctx, db, flywheel.JobQuery{SourceJobID: batch.BatchID})
+	require.NoError(t, err)
+	require.Len(t, page.Items, 1)
+	assert.Equal(t, string(flywheel.StateCancelled), page.Items[0].State)
+}
+
+// upgradedCancel cancels a parent's waiting children, and what follows them.
+func upgradedCancel(ctx context.Context, db flywheel.Executor, parentID string) error {
+	// snippet:cancel-what-follows
+	res, err := flywheel.CancelByParent(ctx, db, parentID, flywheel.ScopeOpts{})
+	if err != nil {
+		return err
+	}
+	_, err = flywheel.BulkJobs(ctx, db, flywheel.BulkSpec{
+		Action: flywheel.BulkCancel, Query: flywheel.JobQuery{SourceJobID: parentID},
+	})
+	// end snippet
+	_ = res
+	return err
+}
+
+// TestUpgradingStillNeeded deletes a job whose undo has not run, and then has.
+func TestUpgradingStillNeeded(t *testing.T) {
+	t.Parallel()
+	db := flywheeltest.NewDB(t)
+	ctx, client := t.Context(), flywheel.NewClient(db)
+	id, err := flywheel.Enqueue(ctx, client, "charge", []byte(`{}`), flywheel.InsertOpts{
+		OnEnd: []flywheel.Continuation{{On: flywheel.EndFailure, Kind: "refund"}},
+	})
+	require.NoError(t, err)
+	require.NoError(t, flywheel.CancelJob(ctx, db, id))
+	require.ErrorIs(t, flywheel.DeleteJob(ctx, db, id), flywheel.ErrStillNeeded)
+	require.NoError(t, upgradedDelete(ctx, db, id))
+	_, err = flywheel.FindJob(ctx, db, id)
+	require.NoError(t, err, "it is still there")
+	require.NoError(t, upgradedCancel(ctx, db, id))
+	require.NoError(t, upgradedDelete(ctx, db, id))
+	_, err = flywheel.FindJob(ctx, db, id)
+	require.ErrorIs(t, err, flywheel.ErrJobNotFound)
+}
+
+// upgradedDelete deletes a job, or leaves it for later while something needs it.
+func upgradedDelete(ctx context.Context, db flywheel.Executor, id string) error {
+	// snippet:still-needed
+	err := flywheel.DeleteJob(ctx, db, id)
+	if errors.Is(err, flywheel.ErrStillNeeded) {
+		return nil // something that follows it has not finished: delete it later
+	}
+	return err
+	// end snippet
 }

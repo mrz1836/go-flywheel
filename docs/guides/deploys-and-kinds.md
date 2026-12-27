@@ -166,11 +166,7 @@ case errors.Is(err, flywheel.ErrValidation): // the args are refused; the error 
 }
 ```
 
-**Where a kind's defaults apply, and in what order,** is
-[Worker defaults](#worker-defaults), below:
-`Registry.Enqueue`, a Client built with `ClientOpts.Registry`, and a Runner's follow-ups
-fill each field a call leaves zero, a caller's value always wins, and a continuation takes the
-`Continuation`'s own field, then the kind's default, then that of the job it follows.
+**Where a kind's defaults apply, and in what order,** is [Worker defaults](#worker-defaults), below.
 
 **Publish the catalog for a process without the registry.** An API or an operator tool often runs where
 no worker is registered. A node calls `PublishKinds` at startup, and any process reads the catalog back
@@ -197,9 +193,9 @@ and a Node start without it; [the upgrade](../INTEGRATING.md#upgrading-an-existi
 
 ## Worker defaults
 
-A worker can declare where its jobs run, how often they retry, and what follows them, so no producer has to repeat it.
-Implement `Defaults`, and `Register` reads seven fields from it, once: `Queue`, `Priority`, `MaxAttempts`,
-`Timeout`, `ExecutorClass`, `Tags`, and `OnEnd`. Every other `InsertOpts` field it returns is ignored.
+A worker can declare where its jobs run, how often they retry, and [what follows them](what-runs-next.md), so no producer
+has to repeat it. Implement `Defaults`, and `Register` reads seven fields from it, once: `Queue`, `Priority`,
+`MaxAttempts`, `Timeout`, `ExecutorClass`, `Tags`, and `OnEnd`. Every other `InsertOpts` field it returns is ignored.
 
 ```go
 func (WelcomeMailer) Defaults() flywheel.InsertOpts {
@@ -207,13 +203,12 @@ func (WelcomeMailer) Defaults() flywheel.InsertOpts {
 }
 ```
 
-**The others apply wherever an insert knows the registry.** Each field the call leaves zero takes the kind's
+**The first six apply wherever an insert knows the registry.** Each field the call leaves zero takes the kind's
 default, then the runtime's (queue `default`, priority 100, 25 attempts, no timeout, any executor class,
 no tags). A field the call sets always wins. Tags count as unset when the call names none, and the kind's
 then stand in whole: they are never merged with the call's.
 
-**`OnEnd` is the exception: it is added, not a default.** A job has what its kind declares beside what its insert names,
-and it gets it even from an insert that doesn't know the registry, once a runner starts it
+**`OnEnd` is added, not a default.** A job has what its kind declares beside what its insert names
 ([A kind's own list](what-runs-next.md#a-kinds-own-list)).
 
 | Insert | Takes the kind's `Defaults` |
@@ -222,7 +217,7 @@ and it gets it even from an insert that doesn't know the registry, once a runner
 | `Insert`, `Enqueue`, `InsertMany`, `InsertManyTyped`, and each item of an `InsertBatch`, on a Client built with `ClientOpts.Registry` | yes |
 | A Scheduler's periodic fires through such a Client | yes, on the periodic's queue |
 | A worker's `Result.FollowUps`, inserted by a Runner's finalize | yes, from `RunnerConfig.Registry` |
-| A [continuation](what-runs-next.md), of an `OnEnd` or an `OnChildrenEnd` | yes: from the registry of the Client or the Runner that stores the list, then from that of the Runner or the Scheduler that ends the job |
+| A [continuation](what-runs-next.md), of an `OnEnd` or an `OnChildrenEnd` | yes, below |
 | A Client built with `NewClient`, and `flywheel enqueue` | no |
 | A custom `Driver` that does not finalize through a built-in one | no |
 
@@ -239,16 +234,16 @@ if _, err := flywheel.Insert(ctx, client, WelcomeMail{UserID: id}, flywheel.Inse
 _, err := flywheel.Insert(ctx, client, WelcomeMail{UserID: id}, flywheel.InsertOpts{Queue: "urgent"})
 ```
 
-**Follow-ups take the Runner's registry.** A follow-up's empty queue,
-priority, executor class, and tags take its kind's defaults, and so do its attempts and timeout, which a
-`FollowUp` does not name. A kind the Runner does not register takes none.
+**Follow-ups take the Runner's registry.** A follow-up's empty queue, priority, executor class, and tags take its
+kind's defaults, and so do its attempts and timeout, which a `FollowUp` does not name. A kind the Runner does not
+register takes none.
 
-**A continuation takes the registry of whoever knows its kind.** Each of its queue, executor class, and priority takes the
-`Continuation`'s own value, then its kind's default, then the followed job's, and its attempts,
-timeout, and tags take the kind's default. What the registry of the Client or the Runner that stores the list says is
-stored with it. What is still empty is looked up again when the job ends, in the registry of the Runner that ends it, or
-of the Scheduler's `Client`; a control has none. A kind without `Defaults` inherits the followed job's routing, with 25
-attempts, no timeout, and no tags.
+**A continuation takes the registry of whoever knows its kind.** Its queue, priority and executor class each take the
+`Continuation`'s own value, then its kind's default, then the followed job's
+([the table](what-runs-next.md#what-a-continuation-takes-over)). The Client or the Runner that stores the list looks the
+defaults up in its registry, and stores them with it. What is still empty is looked up again when the job ends, in the
+registry of the Runner that ends it, or of the Scheduler's `Client`. A control has none, so for a job that it ends only
+what was stored counts.
 
 **A timeout from `Defaults` is stored on the job**, like `InsertOpts.Timeout`, so it overrides the worker's
 `Timeouter`. Since a zero field means "unset", a call cannot ask for the any-class wildcard on a kind whose `Defaults`

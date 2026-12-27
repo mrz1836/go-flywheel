@@ -24,12 +24,11 @@ const (
 // process stays open. Given up, a finished job would run again for a wait of a few
 // seconds. The worker is never called again: its result is in hand.
 //
-// For the same reason a write is sent again when
-// PostgreSQL failed its transaction for the sake of another one (isTxConflict). A
-// child's finalize that holds its own row and waits for its parent's can deadlock
-// with a control that holds the parent and wants the child, and where transactions
-// are REPEATABLE READ by default, two siblings that end at once conflict on the
-// parent they both update.
+// For the same reason a write is sent again when PostgreSQL failed its transaction for
+// the sake of another one (isTxConflict). A child's finalize that holds its own row and
+// waits for its parent's can deadlock with a control that holds the parent and wants
+// the child, and where transactions are REPEATABLE READ by default, two siblings that
+// end at once conflict on the parent they both update.
 //
 // A busy error is SQLITE_BUSY by its Code() (sqliteCode), so PostgreSQL never
 // meets one, and a driver whose errors have no such method, mattn/go-sqlite3 for

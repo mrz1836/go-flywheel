@@ -20,19 +20,19 @@ you run, or a later one.
 
 ## From v0.50.0
 
-**Stop every process of the old release before this upgrade,** also when you never used a barrier. Then migrate, and start
-the new one: [Barriers are now continuations](#barriers-are-now-continuations) says why. SQLite also runs several jobs at
-once now, as PostgreSQL does. Find what you do in the table:
+**Stop every process of the old release before this upgrade,** also when you never used a barrier
+([in this order](#stop-everything-then-migrate)). SQLite also runs several jobs at once now, as PostgreSQL does. Find what
+you do in the table:
 
 | You | Read |
 |---|---|
-| run anything on v0.50.0 or older | [Barriers are now continuations](#barriers-are-now-continuations): the order of the steps |
-| return a `Result.Barrier` | [Barriers are now continuations](#barriers-are-now-continuations): two changes that the compiler doesn't find |
+| run anything on v0.50.0 or older | [Stop everything, then migrate](#stop-everything-then-migrate) |
+| return a `Result.Barrier` | [Barriers are now continuations](#barriers-are-now-continuations), from its start: the compiler doesn't find two of the changes |
+| delete, purge or prune jobs, and had barriers | [A job that something still needs stays](#a-job-that-something-still-needs-stays) |
 | run `flywheel serve`, on SQLite or on PostgreSQL | [`serve` runs four jobs at once](#serve-runs-four-jobs-at-once), and [A schedule in the file waits for its last run](#a-schedule-in-the-file-waits-for-its-last-run) |
 | run jobs on SQLite from Go | [Jobs on SQLite](#jobs-on-sqlite) |
 | give the runtime an executor or a `Driver` of your own | [An executor or a driver of your own](#an-executor-or-a-driver-of-your-own) |
-| delete, purge or prune jobs, and had barriers | [A job that something still needs stays](#a-job-that-something-still-needs-stays) |
-| alert on log lines | [Two log lines](#two-log-lines) |
+| alert on log lines | [Log lines](#log-lines) |
 | import `flywheeltest` | [The test helpers](#the-test-helpers) |
 
 ### Barriers are now continuations
@@ -76,37 +76,44 @@ outputs, err := flywheel.ChildOutputs(ctx, db, ended.JobID, flywheel.ListRunsPar
 `EndAny` is what a barrier did: the job runs whatever became of the children. `EndSuccess` and `EndFailure` choose, and
 `ended.Children` counts the children by state.
 
-#### What else is gone or different
+#### What each name became
 
-| Gone | Instead |
+The compiler finds the Go names that are gone. It doesn't look at SQL, at JSON, or at what a hook sees:
+
+| Before | After |
 |---|---|
-| `Barrier`, `Result.Barrier` | `Continuation`, `Result.OnChildrenEnd` |
-| `ErrBarrierNoChildren` | `ErrNoChildren` |
-| `ErrBarrierTooWide`, `DriverOpts.BarrierMaxChildren` | nothing: a group may have any number of children. `DriverOpts.FollowUpLimit` still bounds one result |
-| `InsertSourceBarrier`, whose value was `barrier` | `InsertSourceContinuation`, whose value is `continuation`. A hook sees no parent, and the job it follows as `SpawnedBy` |
-| `JobDetail.Barrier`, `BarrierView`, and `barrier` in the operator API and in `flywheel jobs inspect --json` | `JobDetail.OnChildrenEnd`, and `on_children_end` |
-| The columns `barrier_kind` and `barrier_spec`, and the unique key `barrier:<parent id>` | `on_children_end` and `source_job_id` |
+| `Result{Barrier: &Barrier{Kind: k, Args: a}}` | `Result{OnChildrenEnd: []Continuation{{On: EndAny, Kind: k, Args: a}}}` |
+| `errors.Is(err, ErrBarrierNoChildren)` | `errors.Is(err, ErrNoChildren)` |
+| `errors.Is(err, ErrBarrierTooWide)` | nothing: a group may have any number of children |
+| `BarrierMaxChildren` in a `DriverOpts` or a `SQLiteOpts` | nothing. `FollowUpLimit` still bounds one result |
+| `InsertSourceBarrier`, or `"barrier"`, in an `InsertHook` | `InsertSourceContinuation`, or `"continuation"` |
+| `InsertInfo.ParentJobID` there, and `SpawnedBy`, the child that ended last | no parent, and `SpawnedBy` is the job it follows |
+| `job.Barrier`, a `*BarrierView`, of a `JobDetail` | `job.OnChildrenEnd`, a `[]ContinuationView`. It stays after the continuation was enqueued |
+| `barrier` in the operator API's job and in `flywheel jobs inspect --json` | `on_children_end`, a list |
+| `barrier_kind` and `barrier_spec` in SQL of your own | gone. Read `on_children_end` with `GetJob` |
+| the unique key `barrier:<parent id>` in SQL of your own | the column `source_job_id`, which holds the parent's id |
 
-- **`Progress`, `ListChildren`, `ChildOutputs`, `CancelByParent` and the other calls that take a parent leave the
-  continuation out.** To cancel or retry it, use its own id, or a bulk action on `JobQuery.SourceJobID`, the parent's.
-- **It is enqueued once for each time the children end,** not once for each parent. Replay a failed child, and the
-  continuation runs again when that one has ended.
-- **It takes its request id and its trace from the job it follows,** also when a sweep or a control ends the last child.
-- **A deleted parent's continuation doesn't wait for `RestoreJob`.** It is enqueued when the children have ended.
-- **A finished parent's `updated_at` moves** when a child ends, if something follows the children.
-- **`DriverOpts.FollowUpChunkSize` stops at 3,276** on PostgreSQL and at 1,638 on SQLite, where it was 3,640 and 1,820.
-- **A kind can't begin with `flywheel:`,** which the runtime keeps for its own. `Register` panics for one, and an insert or
-  a schedule of one is refused. Rename it before you upgrade, and let its last jobs finish.
-- **SQLite must be 3.35.5 or later.** It was 3.35.0, whose `DROP COLUMN` could corrupt a file. The drivers this module
-  uses bring a newer one.
+#### Stop everything, then migrate
 
-#### Upgrade in this order
+Two checks first:
 
-1. **Stop every process of the old release:** runners, schedulers, and whatever enqueues. Most of what it does still works
-   on the new schema, and that is the danger. It ends jobs without a look at what follows them, so those jobs never run,
-   and nothing reports it. Its `Migrate` also puts the two old columns back, and so do its `flywheel serve` and its
-   `flywheel doctor`. Take it out of everything that could start it again, such as a deploy that rolls back by itself.
-2. **Back up the database.** There is no way back to the old release but this.
+- **SQLite must be 3.35.5 or later.** It was 3.35.0, whose `DROP COLUMN` could corrupt a file. The drivers this module uses
+  bring a newer one. An older one is refused with `ErrSQLiteTooOld`.
+- **No kind may begin with `flywheel:`,** which the runtime keeps for its own. `Register` panics for one, and an insert or a
+  schedule of one is refused. Rename it on the old release, and let its last jobs finish.
+
+Then, in this order:
+
+1. **Stop every process of the old release:** runners, schedulers, whatever enqueues, and the `flywheel` command. Most of
+   what it does still works on the new schema, and that is the danger. It ends jobs without a look at what follows them, so
+   those jobs never run, and nothing reports it. An old `flywheel jobs cancel` does that too: no undo follows the job. Its
+   `Migrate` also puts the two old columns back, and so do its `flywheel serve` and its `flywheel doctor`. Replace the
+   command wherever it is installed, and take the old release out of everything that could start it again, such as a deploy
+   that rolls back by itself.
+2. **Back up the database.** There is no way back to the old release but this. On SQLite, **a copy of the file alone is no
+   backup:** in WAL mode, what was written last is in a second file beside it, whose name ends in `-wal`. Write a whole one
+   with `sqlite3 flywheel.db "VACUUM INTO 'before-upgrade.db'"`. Or copy both files, once every process has closed the
+   database.
 3. **Migrate,** with `flywheel migrate`, `flywheel.Migrate`, or your own tool and `0004_continuations.sql`, then the
    indexes. PostgreSQL reads `jobs` through a few times in one transaction, so allow for that on a large table. Some
    things of yours in the same database make it fail, and it then changes nothing. Drop them first, and create them again
@@ -117,16 +124,9 @@ outputs, err := flywheel.ChildOutputs(ctx, db, ended.JobID, flywheel.ListRunsPar
      whatever it reads.
 4. **Start the new release.**
 
-**If the old release comes back,** nothing of the new one starts once the old one has migrated the database. A runner, a
-scheduler, `flywheel serve` and `flywheel doctor` stop with `ErrSchemaOutdated`, and say that an older release has migrated
-it since. Stop that release, then run `Migrate` or `flywheel migrate`, which converts what it wrote and drops the two columns
-again. A program that calls `Migrate` at its own start converts it there and then, and isn't refused.
-[The runbook](RUNBOOK.md#symptom-an-older-release-has-migrated-the-database-since) has the steps, and how to find the
-jobs whose continuations never ran.
-
-**What was under way goes on.** A barrier that waits becomes an `OnChildrenEnd` with `EndAny`. A continuation the old
-release enqueued finds the job it follows in `job.Ended()`, whatever its state, so a worker written as above handles it
-too. Three things to know:
+**What was under way goes on.** A barrier that waits becomes an `OnChildrenEnd` with `EndAny`, and keeps the args it
+was declared with, a `null` for nil ones. A continuation the old release enqueued finds the job it follows in
+`job.Ended()`, whatever its state, so a worker written as above handles it too. Three things to know:
 
 - **Some barriers are enqueued by the migration itself.** Their children have all finished and nothing was left to enqueue
   them: the parent was deleted, or two children ended without seeing each other. If you don't want that for a deleted
@@ -134,6 +134,48 @@ too. Three things to know:
 - **A continuation that was itself deleted stays a child.** The delete cleared the key it is recognized by. Restored and
   retried, it has no `job.Ended()`.
 - **Of a parent that is gone, only the id is left** in `job.Ended()`.
+
+**If the old release comes back,** nothing of the new one starts once the old one has migrated the database. A runner, a
+scheduler, `flywheel serve` and `flywheel doctor` stop with `ErrSchemaOutdated`, and say that an older release has migrated
+it since. Stop that release, then run `Migrate` or `flywheel migrate`, which converts what it wrote and drops the two columns
+again. A program that calls `Migrate` at its own start converts it there and then, and isn't refused.
+[The runbook](RUNBOOK.md#symptom-an-older-release-has-migrated-the-database-since) has the steps, and how to find the
+jobs whose continuations never ran.
+
+#### What else is different
+
+**The calls that take a parent leave the continuation out:** `Progress`, `ListChildren`, `ChildOutputs`, `CancelByParent`,
+`PauseByParent`, `ResumeByParent` and `ReplayByParent`. To cancel, pause or retry it, use its own id, or a bulk action on the
+job it follows.
+
+Before:
+
+```go
+res, err := flywheel.CancelByParent(ctx, db, parentID, flywheel.ScopeOpts{}) // also a continuation that waits
+```
+
+After:
+
+<!-- snippet:cancel-what-follows -->
+```go
+res, err := flywheel.CancelByParent(ctx, db, parentID, flywheel.ScopeOpts{})
+if err != nil {
+    return err
+}
+_, err = flywheel.BulkJobs(ctx, db, flywheel.BulkSpec{
+    Action: flywheel.BulkCancel, Query: flywheel.JobQuery{SourceJobID: parentID},
+})
+```
+
+The rest asks nothing of most programs:
+
+- **A continuation is enqueued once for each time the children end,** not once for each parent. Replay a failed child, and
+  it runs again when that one has ended.
+- **It takes its request id and its trace from the job it follows,** also when a sweep or a control ends the last child.
+- **A deleted parent's continuation doesn't wait for `RestoreJob`.** It is enqueued when the children have ended.
+- **A finished parent's `updated_at` moves** when a child ends, if something follows the children.
+- **`DriverOpts.FollowUpChunkSize` stops at 3,276** on PostgreSQL and at 1,638 on SQLite, where it was 3,640 and 1,820. A
+  larger value reads as that maximum.
 
 ### A job that something still needs stays
 
@@ -143,13 +185,32 @@ about to read. Retention kept that parent, and deleted the children.
 
 You need to do something in two cases:
 
-- **You purge the parent of a barrier to stop the job that follows.** Cancel the children that are left, then that job, and
-  purge then.
+- **You purge the parent of a barrier to stop the job that follows.** Cancel the children that are left, then that job, as
+  above, and purge then.
 - **Your code treats every error of a delete alike.** `ErrStillNeeded` is not a failure: the same call works once what
   follows has finished. In the operator API it is a 409, `job_still_needed`.
 
+Before:
+
+```go
+if err := flywheel.DeleteJob(ctx, db, id); err != nil {
+    return err
+}
+```
+
+After:
+
+<!-- snippet:still-needed -->
+```go
+err := flywheel.DeleteJob(ctx, db, id)
+if errors.Is(err, flywheel.ErrStillNeeded) {
+    return nil // something that follows it has not finished: delete it later
+}
+return err
+```
+
 Retention passes such jobs over too, so a batch that is held up by a paused job now keeps all of its rows
-([What a continuation needs is kept](guides/what-runs-next.md#what-is-kept)).
+([What is kept](guides/what-runs-next.md#what-is-kept)).
 
 ### `serve` runs four jobs at once
 
@@ -359,18 +420,22 @@ on a pool that can open a second connection: its case `begin takes the write loc
 
 #### The runner may call a `Driver` twice
 
-- **After a busy error,** one whose `Code()` method returns `SQLITE_BUSY`, the runner calls `InsertRunStub` or `Finalize`
-  again for the same attempt. Your `Driver`, a wrapper included, may return such an error only when nothing was written.
+- **After a busy error or a lost conflict,** the runner calls `InsertRunStub` or `Finalize` again for the same attempt. That
+  is an error whose `Code()` method returns `SQLITE_BUSY`, or whose `SQLState()` returns `40P01` or `40001`. Your `Driver`, a
+  wrapper included, may return such an error only when nothing was written.
 - **`InsertRunStub` returns an error wrapping `ErrClaimLost` for any claim that is gone,** on both databases: the job was
   cancelled, reclaimed or claimed again, where it was only a purged one. The runner then doesn't start the worker. A
   `Driver` that writes the run itself should refuse the same.
 
-### Two log lines
+### Log lines
 
 | Line | What changed |
 |---|---|
 | `jobs: claim lost before the job started; not running it` | Replaces `jobs: claimed job is gone; not running it`, and also covers a job that was cancelled or reclaimed |
 | `jobs: database is busy; trying the write again` | New, on SQLite: a job's start or its result waits for a file that something else holds. A finished job used to run again then ([`database is locked`](RUNBOOK.md#symptom-database-is-locked)) |
+| `jobs: write lost to another transaction; trying it again` | New, on PostgreSQL: the same after a deadlock or a serialization failure. A finished job used to run again then too |
+| `jobs: a continuation was enqueued without part of what was asked for` | New: an `InsertHook` or a kind's `Defaults` failed while a job ended. A hook that failed used to undo the end of the job |
+| `jobs: a continuation was left out, since its kind is already in the chain that led to it` | New: kinds whose `Defaults` [name each other](guides/what-runs-next.md#a-kinds-own-list) |
 
 ### The test helpers
 

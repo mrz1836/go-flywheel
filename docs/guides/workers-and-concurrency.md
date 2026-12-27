@@ -51,13 +51,15 @@ flywheel.RegisterKindFunc(registry, "alert", func(ctx context.Context, job *flyw
 ```
 
 **A worker that declares more is a type.** A function's kind has the runtime's defaults. For its own
-[queue, attempts or timeout](deploys-and-kinds.md#worker-defaults), a [description, schema or args
+[queue, attempts or timeout](deploys-and-kinds.md#worker-defaults), a job that
+[undoes or follows each of its jobs](what-runs-next.md), a [description, schema or args
 check](deploys-and-kinds.md#describing-kinds), a `Timeouter`, a `Retryable` or a `Classifier`, write a type with a
 `Kind` and a `Work` method, add the interface's method to it, and pass it to `Register`. The runtime reads those
 interfaces from the worker, never from the args type.
 
-All of them panic at startup on a kind that is already registered. The two that take a function also panic on a nil one, an
-empty kind, and an args type that is an interface.
+All three panic at startup on a kind that is already registered, and on one that begins with `flywheel:`, which the runtime
+keeps for its own. The two that take a function also panic on a nil one, an empty kind, and an args type that is an
+interface.
 
 **To test a worker, [run a job through it](testing.md#run-one-job).** One call in an ordinary Go test runs it with your own
 runner's config, and says what became of the job.

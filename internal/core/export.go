@@ -24,23 +24,22 @@ func checkSchemaDialect(dialect string) error {
 // are the files Migrate applies, byte for byte: the SHA-256 of each is the
 // checksum Migrate records for it in job_schema_migrations.
 //
-// It is the table half of a host-owned install, for a host whose own migration
-// tool owns the database: copy the files into a migration directory of their
-// own (`flywheel schema export` writes them in the names and annotations goose
-// and golang-migrate expect), or apply them with a runner of the host's, and
-// keep their history in a table of the tool's, never job_schema_migrations. Every file is forward-only, and
-// a released file never changes: a schema change is a new file, under the same
-// name on both dialects.
+// It is the table half of a host-owned install, for a host whose own migration tool
+// owns the database: copy the files into a migration directory of their own (`flywheel
+// schema export` writes them in the names and annotations goose and golang-migrate
+// expect), or apply them with a runner of the host's, and keep their history in a table
+// of the tool's, never job_schema_migrations. Every file is forward-only, and a
+// released file never changes: a schema change is a new file, under the same name on
+// both dialects.
 //
 // The files create tables and columns, and 0004_continuations.sql also converts two
 // columns of jobs and drops them, so every process of v0.50.0 or an older release has
-// stopped before it runs. They create no
-// job_schema_migrations, which is Migrate's record, not the host's; and no index
-// and no storage parameter, which a host installs after them, at every deploy,
-// with InstallIndexes and InstallStorageParameters. Each file's statements end at
-// a semicolon that ends a line, and none of them refuses a transaction, so a tool
-// that splits a file at line ends or runs it in a transaction applies it as
-// written.
+// stopped before it runs. They create no job_schema_migrations, which is Migrate's
+// record, not the host's; and no index and no storage parameter, which a host installs
+// after them, at every deploy, with InstallIndexes and InstallStorageParameters. Each
+// file's statements end at a semicolon that ends a line, and none of them refuses a
+// transaction, so a tool that splits a file at line ends or runs it in a transaction
+// applies it as written.
 //
 // An unsupported dialect returns ErrUnsupportedDialect.
 func Migrations(dialect string) (fs.FS, error) {

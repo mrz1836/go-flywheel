@@ -6,8 +6,8 @@ import core "github.com/mrz1836/go-flywheel/internal/core"
 // Work itself. The copy's Ended returns ended, as it does for a job the runtime enqueued as a
 // continuation:
 //
-//	job := flywheeltest.WithEnded(&flywheel.Job[ChargeInvoice]{Args: ChargeInvoice{InvoiceID: 42}},
-//		flywheel.EndedJob{JobID: "charge-1", Reason: flywheel.ReasonFailed})
+//	job := flywheeltest.WithEnded(&flywheel.Job[ReserveStock]{Args: ReserveStock{OrderID: 42}},
+//		flywheel.EndedJob{JobID: "reservation-1", Attempt: 1, Reason: flywheel.ReasonFailed})
 //	_, err := worker.Work(t.Context(), job)
 //
 // Set what the worker reads, on the job as well: Logger is nil on a Job no runner built.

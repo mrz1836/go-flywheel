@@ -3,7 +3,10 @@ package docstest
 import (
 	"context"
 	"errors"
+	"fmt"
+	"os"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -25,6 +28,122 @@ const runbook = "docs/RUNBOOK.md"
 func TestRunbookSnippetsCompile(t *testing.T) {
 	t.Parallel()
 	requireSnippetsCompiled(t, runbook, "runbook_test.go")
+}
+
+// docQuery returns the first SQL block of a page after the text after, without its semicolon.
+func docQuery(t *testing.T, page, after string) string {
+	t.Helper()
+	raw, err := os.ReadFile(page) //nolint:gosec // a page of this repository
+	require.NoError(t, err)
+	_, rest, found := strings.Cut(string(raw), after)
+	require.True(t, found)
+	_, rest, found = strings.Cut(rest, "```sql\n")
+	require.True(t, found)
+	query, _, found := strings.Cut(rest, ";\n```")
+	require.True(t, found)
+	return query
+}
+
+// TestRunbookQueryFindsWhatNeverRan runs the page's query for the jobs whose continuations
+// never ran. An older release is played by an UPDATE, which ends a job as that one does. A job
+// that this release ended has what follows it, and one that nothing follows is none of them.
+func TestRunbookQueryFindsWhatNeverRan(t *testing.T) {
+	t.Parallel()
+	query := docQuery(t, runbook, "**4. Look for jobs whose continuations never ran.**")
+	db := flywheeltest.NewDB(t)
+	ctx, client := t.Context(), flywheel.NewClient(db)
+	charge := func(kind string, onEnd ...flywheel.Continuation) string {
+		id, err := flywheel.Enqueue(ctx, client, kind, []byte(`{}`), flywheel.InsertOpts{OnEnd: onEnd})
+		require.NoError(t, err)
+		return id
+	}
+	refund := flywheel.Continuation{On: flywheel.EndFailure, Kind: "refund"}
+	lost, followed, plain := charge("charge", refund), charge("charge", refund), charge("report")
+	batch, err := flywheel.InsertBatch(ctx, client, flywheel.BatchSpec{
+		Items: []flywheel.BatchItem{{Kind: "page", Args: []byte(`{}`)}},
+		OnEnd: []flywheel.Continuation{{On: flywheel.EndAny, Kind: "assemble", Args: struct{}{}}},
+	})
+	require.NoError(t, err)
+	require.NoError(t, flywheel.CancelJob(ctx, db, followed))
+	for _, id := range []string{lost, plain, batch.IDs[0]} {
+		_, err := db.Exec(ctx, `UPDATE jobs SET state = 'discarded', finalized_at = updated_at WHERE id = $1`, id)
+		require.NoError(t, err)
+	}
+
+	rows, err := db.Query(ctx, `SELECT id FROM (`+query+`) AS unfollowed`)
+	require.NoError(t, err)
+	defer func() { _ = rows.Close() }()
+	var got []string
+	for rows.Next() {
+		var id string
+		require.NoError(t, rows.Scan(&id))
+		got = append(got, id)
+	}
+	require.NoError(t, rows.Err())
+	assert.ElementsMatch(t, []string{lost, batch.BatchID}, got)
+}
+
+// TestRunbookDeletesABatch deletes a batch whose items have an undo each. While one of those
+// waits its item stays, and so does the batch's own row, so that the call can be made again.
+func TestRunbookDeletesABatch(t *testing.T) {
+	t.Parallel()
+	db := flywheeltest.NewDB(t)
+	ctx := t.Context()
+	undo := []flywheel.Continuation{{On: flywheel.EndFailure, Kind: "undo_page"}}
+	batch, err := flywheel.InsertBatch(ctx, flywheel.NewClient(db), flywheel.BatchSpec{
+		Items: []flywheel.BatchItem{
+			{Kind: "page", Args: []byte(`{}`), Opts: flywheel.InsertOpts{OnEnd: undo}},
+			{Kind: "page", Args: []byte(`{}`), Opts: flywheel.InsertOpts{OnEnd: undo}},
+		},
+		OnEnd: []flywheel.Continuation{{On: flywheel.EndAny, Kind: "assemble", Args: struct{}{}}},
+	})
+	require.NoError(t, err)
+	left := func(q flywheel.JobQuery) int64 {
+		t.Helper()
+		count, err := flywheel.CountJobs(ctx, db, q)
+		require.NoError(t, err)
+		return count.N
+	}
+	require.ErrorContains(t, runbookDeleteBatch(ctx, db, batch.BatchID), "not_terminal:2")
+	_, err = flywheel.CancelByParent(ctx, db, batch.BatchID, flywheel.ScopeOpts{})
+	require.NoError(t, err)
+	require.ErrorContains(t, runbookDeleteBatch(ctx, db, batch.BatchID), "not_terminal:1", "what follows the batch waits")
+	_, err = flywheel.BulkJobs(ctx, db, flywheel.BulkSpec{
+		Action: flywheel.BulkCancel, Query: flywheel.JobQuery{SourceJobID: batch.BatchID},
+	})
+	require.NoError(t, err)
+
+	require.ErrorContains(t, runbookDeleteBatch(ctx, db, batch.BatchID), "still_needed:2", "the undos of the items wait")
+	require.EqualValues(t, 2, left(flywheel.JobQuery{ParentJobID: batch.BatchID}))
+	_, err = flywheel.FindJob(ctx, db, batch.BatchID)
+	require.NoError(t, err, "the batch's own row goes last")
+
+	_, err = db.Exec(ctx, `UPDATE jobs SET state = 'succeeded', finalized_at = updated_at WHERE kind = 'undo_page'`)
+	require.NoError(t, err)
+	for range 2 { // the second call finds nothing left to do
+		require.NoError(t, runbookDeleteBatch(ctx, db, batch.BatchID))
+	}
+	assert.EqualValues(t, 2, left(flywheel.JobQuery{}), "the undos stay")
+	assert.EqualValues(t, 2, left(flywheel.JobQuery{Kinds: []string{"undo_page"}}))
+}
+
+// runbookDeleteBatch deletes a batch that has been given up.
+func runbookDeleteBatch(ctx context.Context, db flywheel.Executor, batchID string) error {
+	// snippet:delete-batch
+	for _, part := range []flywheel.JobQuery{{SourceJobID: batchID}, {ParentJobID: batchID}} { // what followed it, and its items
+		res, err := flywheel.BulkJobs(ctx, db, flywheel.BulkSpec{Action: flywheel.BulkDelete, Query: part})
+		if err != nil {
+			return err
+		}
+		if len(res.Skipped) > 0 { // such as map[still_needed:3]: the undos of three items have not finished
+			return fmt.Errorf("jobs of the batch %s can't be deleted yet: %v", batchID, res.Skipped)
+		}
+	}
+	if err := flywheel.DeleteJob(ctx, db, batchID); !errors.Is(err, flywheel.ErrJobNotFound) {
+		return err
+	}
+	return nil // an earlier run deleted it
+	// end snippet
 }
 
 // The bulk snippets compile here and run nowhere: BulkJobs and Replay are tested
@@ -175,10 +294,10 @@ func runbookBulkRetry(
 	ctx context.Context, db flywheel.Executor, operator, incidentID string, outageStart, outageEnd time.Time,
 ) error {
 	// snippet:bulk-preview
-	ctx = flywheel.WithActor(ctx, flywheel.Actor{Type: flywheel.ActorUser, ID: operator, Reason: "replay the payments outage"})
+	ctx = flywheel.WithActor(ctx, flywheel.Actor{Type: flywheel.ActorUser, ID: operator, Reason: "replay the mail outage"})
 	spec := flywheel.BulkSpec{
 		Query: flywheel.JobQuery{
-			Kinds:         []string{"charge_card"},
+			Kinds:         []string{"send_invoice"},
 			States:        []flywheel.JobState{flywheel.StateDiscarded},
 			FinalizedFrom: outageStart,
 			FinalizedTo:   outageEnd,

@@ -20,9 +20,9 @@ history that records who changed what, and why.
 
 ## Changing one job
 
-**A waiting job can be moved, reprioritized, held, or released in place, and a finished one deleted, restored,
-or erased.** Each of these controls changes one job by its id and keeps its id, its lineage, and its history,
-which a cancel and a fresh enqueue would lose:
+**A waiting job can be moved, reprioritized, held, released, or cancelled in place, and a finished one retried, deleted,
+restored, or erased.** Each of these controls changes one job by its id and keeps its id, its lineage, and its history,
+which a fresh enqueue would lose:
 
 <!-- snippet:reschedule-job -->
 ```go
@@ -36,8 +36,8 @@ case errors.Is(err, flywheel.ErrJobTerminal):
 case err != nil:
     return err
 }
-// SetJobPriority(ctx, db, jobID, 10), PauseJob, ResumeJob, DeleteJob,
-// RestoreJob, and PurgeJob take the same shape.
+// SetJobPriority(ctx, db, jobID, 10), PauseJob, ResumeJob, CancelJob,
+// RetryJob, DeleteJob, RestoreJob, and PurgeJob take the same shape.
 ```
 
 **Moving and reprioritizing.** `RescheduleJob` sets the `scheduled_at` of a waiting job — `available`,
@@ -50,6 +50,23 @@ the priority a job already has changes nothing.
 no runner claims it, and `ResumeJob` returns a paused job to `available` with its `scheduled_at` kept, so a job
 paused while deferred stays deferred. Pausing a paused job, or resuming one that isn't paused, changes nothing.
 `PauseByParent` and `ResumeByParent` do the same for all of a parent's children.
+
+**Cancelling and retrying.** `CancelJob` ends a job that hasn't finished, a running one too ([Cancelling a running
+job](leases-and-cancellation.md#cancelling-a-running-job)), and whatever [follows a failure of it](what-runs-next.md)
+is enqueued. `RetryJob` returns a waiting job to `available`, due at once. Both leave a finished job as it is and
+return `ErrJobTerminal`. To run one again, call `RetryJobWithOptions` with `Force`, or [replay many](replay.md).
+
+- **A retry never starts a job while its attempt still runs.** It refuses a running job with `ErrJobRunning`, and with
+  `Force` also one that was cancelled while its attempt ran, because a cancel doesn't wait for the worker. A second attempt
+  beside the first would do the job's side effects twice at once. Wait for the attempt to finish.
+- **`RetryOpts{AllowRunning: true}` re-queues it anyway.** The running attempt keeps going, its result is discarded, and the
+  work runs twice. It is also the way past a cancelled job whose process died before its attempt returned, whose run stays
+  `started`. If the new attempt then crashes, the sweep crashes only the run of that one: the older attempt keeps its run
+  `started` until it returns, so the crash is counted once.
+- **A retry can insist on the state you read.** `RetryOpts{IfState: flywheel.StateDiscarded, Force: true}` applies only if
+  the job is still `discarded` when its row is locked. Otherwise the job is left as it is and the call returns
+  `ErrJobStateChanged`, so two operators who retry it at the same moment run it once. `IfState` permits nothing by itself: a
+  finished job still needs `Force`.
 
 **Deleting, and undoing it.** `DeleteJob` deletes a finished job — `succeeded`, `cancelled`, or `discarded` —
 by setting its `deleted_at`. The job leaves every read and count of jobs and every control, and `RestoreJob`
@@ -76,36 +93,29 @@ stays: the history (with the reasons people typed, and the unique keys an earlie
 directly when a key holds data to erase), the rolled-up stats, and the sample message of an error group already
 rolled up.
 
-<a name="a-job-that-is-still-needed"></a>**A job that is still needed.** An undo reads the job it undoes, and a
-[continuation](what-runs-next.md) that follows a batch reads what the children made. So `DeleteJob` and `PurgeJob` refuse a
-finished job with `ErrStillNeeded` until what needs it has finished:
+<a name="a-job-that-is-still-needed"></a>**A job that is still needed.** An undo reads the job it undoes, and what follows a
+batch reads what its jobs made. So `DeleteJob` and `PurgeJob` refuse a finished job with `ErrStillNeeded` until whatever
+needs it has finished ([What is kept](what-runs-next.md#what-is-kept)). The runbook shows
+[how to find what holds a job](../RUNBOOK.md#symptom-a-job-cant-be-deleted), and
+[how to remove a whole batch](../RUNBOOK.md#giving-up-on-a-batch): a delete of the batch's id leaves its items.
 
-| A finished job | Is refused until |
-|---|---|
-| that something follows: an undo, an alert | that has finished |
-| that is a parent, when something follows the end of its children | the children have ended, and what follows them has finished |
-| that is a child of such a parent, or of any job that something follows | the same |
-| that is the row of a [batch](what-runs-next.md#start-a-batch-from-anywhere) | the items have ended, and what follows them has finished |
+**Only a cancel, and a retry with `AllowRunning`, touch a running job.** Its row belongs to the attempt in flight until
+that attempt finalizes, so every other control refuses it with `ErrJobRunning` and leaves the job and its lease as they
+were (a restore finds nothing to undo). A finished job is refused with `ErrJobTerminal` by all but a forced retry, a
+delete, a restore and a purge, and an id no live job has (for a restore or a purge, no job at all) with `ErrJobNotFound`.
 
-A cancelled job has finished too. So to remove a batch now, cancel its live children, then what follows them, and delete it
-then. [The runbook](../RUNBOOK.md#symptom-a-job-cant-be-deleted) shows how to find what holds a job.
-
-**None of them touches a running job.** A running job's row belongs to the attempt in flight until that
-attempt finalizes, so each control refuses it with `ErrJobRunning` and leaves the job and its lease as they
-were (a restore finds nothing to undo). A finished job is refused with `ErrJobTerminal` (by all but the last
-three), and an id no live job has (for a restore or a purge, no job at all) with `ErrJobNotFound`. Each reads
-the job under a row lock (`FOR NO KEY UPDATE` on PostgreSQL) in a transaction of its own, a savepoint inside yours,
-and decides from the state it read, so a job claimed a moment earlier is refused rather than changed under its
-attempt.
+Each control reads the job under a row lock in a transaction of its own, a savepoint inside yours, and decides from the
+state it read. So a job claimed a moment earlier is refused rather than changed under its attempt.
 
 **Each records who ran it.** A control that changes the job writes one entry to its history in the same
 transaction, under the context's actor (see [Who changed a job, and why](#who-changed-a-job-and-why)):
-`rescheduled` with the old and new time (`from`, `to`, in UTC), `reprioritized` with the old and new priority,
-`paused`, `resumed`, `deleted` with the job's `kind`, `state`, and the unique keys it had, `restored` with when
-it had been deleted, or `purged`, each with the state the job changed from (`from_state`). A call that changes
-nothing writes nothing.
+`cancelled`, `retried` with the options it was given, `rescheduled` with the old and new time (`from`, `to`, in
+UTC), `reprioritized` with the old and new priority, `paused`, `resumed`, `deleted` with the job's `kind`,
+`state`, and the unique keys it had, `restored` with when it had been deleted, or `purged`, each with the state
+the job changed from (`from_state`). A call that changes nothing writes nothing.
 
-**From the CLI.** `flywheel jobs reschedule <job-id> --at <RFC3339>`, `jobs priority <job-id> <priority>`,
+**From the CLI.** `flywheel jobs cancel <job-id>`, `jobs retry <job-id>` (with `--force` for a finished one),
+`jobs reschedule <job-id> --at <RFC3339>`, `jobs priority <job-id> <priority>`,
 `jobs pause <job-id>`, `jobs resume <job-id>`, `jobs delete <job-id>` (with `--purge` to erase it), and
 `jobs restore <job-id>`, each with `--reason`; `jobs ls --deleted` lists the deleted jobs.
 
@@ -143,16 +153,20 @@ res, err := flywheel.BulkJobs(ctx, db, spec)
 
 **A dry run changes nothing and counts what an apply would.** It walks the selection in the apply's
 batches, read-only, and classifies every job. `Changed` is how many the action would change, and `Skipped`
-counts the rest by reason: `running` (no action touches a running job), `terminal` (a finished job, which
-only a forced retry or a delete acts on, or the row of a [batch](what-runs-next.md#start-a-batch-from-anywhere), which not
-even a forced retry runs), `not_terminal` (a waiting job a delete leaves alone), `still_needed` (a
-finished job a delete leaves alone because a continuation [still needs it](#a-job-that-is-still-needed)), `state`
-(already in the action's target state: a pause of a paused job, a resume of one that isn't paused),
-`active_key` (a finished job a forced retry leaves finished because another live job holds its
-`UniqueActiveKey`, or an earlier job in the run takes it), and `follows_cancel` (a waiting job a cancel leaves alone
-because it follows a cancel, unless you name it by id or by the job it follows, or set `IncludeFollowers`,
-[below](#bulk-controls-by-filter)). The `Sample` holds up to 20 of the jobs it would
-change, newest first, as `JobView`s, never their args. Its `ResumeAfter` is the newest id it matched.
+counts the rest by reason:
+
+| Reason | The job |
+|---|---|
+| `running` | is running, which no action touches |
+| `terminal` | has finished, and only a forced retry or a delete acts on it; or it is the row of a [batch](what-runs-next.md#batches), which not even a forced retry runs |
+| `not_terminal` | is waiting, and a delete leaves it alone |
+| `still_needed` | has finished, and a delete leaves it alone because a continuation [still needs it](#a-job-that-is-still-needed) |
+| `state` | is already in the action's target state: a pause of a paused job, a resume of one that isn't paused |
+| `active_key` | stays finished under a forced retry, because another live job holds its `UniqueActiveKey`, or an earlier job in the run takes it |
+| `follows_cancel` | is the undo of a cancelled job, which [a cancel leaves to run](#a-bulk-cancel-and-the-undos) |
+
+The `Sample` holds up to 20 of the jobs it would change, newest first, as `JobView`s, never their args. Its
+`ResumeAfter` is the newest id it matched.
 
 **Pin the apply to the preview with `MaxJobs` and `MaxID`.** An apply first counts its selection up to
 `MaxJobs` plus one, and more than `MaxJobs` returns `ErrBulkTooLarge` and changes nothing. `MaxID` leaves
@@ -170,12 +184,12 @@ bulk action changes a deleted job, and an option its action doesn't read with a 
 
 **Batches, locks, and concurrent changes.** The apply walks the matches by id, `BatchSize` jobs (500 by
 default, at most 5,000) per transaction. Each batch re-reads its jobs through the filter itself under a row
-lock (`FOR NO KEY UPDATE` on PostgreSQL), classifies each by the state it reads then, and changes only the rows
-still selected and in the action's source states. A job a concurrent call moved is classified by its new
-state. One that left the filter, for example because someone retried it a moment earlier and it succeeded, is
-left alone and counted nowhere, so a forced retry never re-runs work that just finished. A batch holds its
-jobs' locks until it commits, and a finalize of one of them waits that long. A delete is a
-`DeleteJob` of each, which `RestoreJob` undoes one at a time; there is no bulk purge.
+lock, classifies each by the state it reads then, and changes only the rows still selected and in the action's
+source states. A job a concurrent call moved is classified by its new state. One that left the filter, for
+example because someone retried it a moment earlier and it succeeded, is left alone and counted nowhere, so a
+forced retry never re-runs work that just finished. A batch holds its jobs' locks until it commits, and a
+finalize of one of them waits that long. A delete is a `DeleteJob` of each, which `RestoreJob` undoes one at a
+time; there is no bulk purge.
 
 **A forced retry never doubles work.** `Retry.Force` also retries finished jobs, the incident recovery,
 but never one whose attempt still runs: a running job, or a cancelled one whose attempt hasn't
@@ -187,8 +201,8 @@ places a replay.
 
 **Resuming an interrupted run.** The context is checked between batches. An interrupted run returns what
 it did so far, `Done` false and `ResumeAfter` the last id it passed, with an error wrapping the context's;
-the batch in flight rolls back whole, and the committed ones stay. Pass `ResumeAfter` as `After` and the result's `MaxID` as
-`MaxID`, with the rest of the spec as it was, to continue: no job is repeated or skipped.
+the batch in flight rolls back whole, and the committed ones stay. To continue, pass `ResumeAfter` as `After` and the
+result's `MaxID` as `MaxID`, with the rest of the spec as it was: no job is repeated or skipped.
 
 <!-- snippet:bulk-resume -->
 ```go
@@ -206,30 +220,31 @@ control records. A skipped job gets none, and a `WithAuditHook` hook runs once p
 that batch back. A bulk cancel enqueues what follows each job it ends, and each group it ends the last job of
 ([What runs next](what-runs-next.md)).
 
-**A bulk cancel leaves the undos of a cancel alone.** When you cancel a queue, the refunds of the charges it cancels often
-wait on that same queue. A waiting job that follows a cancelled job, or a group with a cancelled child, is left as it is
-and counted as `follows_cancel`, whoever made that cancel, so a run you resume doesn't undo the first part's undos either.
-The count is of those there are when the run begins, and none of them counts in `Matched` or toward `MaxJobs`. Naming
-their kind changes nothing: a cancel of charges and refunds still leaves the refund of each charge it cancels.
+<a name="a-bulk-cancel-and-the-undos"></a>**A bulk cancel leaves the undos of a cancel alone.** When you cancel a queue, the
+refunds of the charges it cancels often wait on that same queue. So a waiting job that follows a cancelled job, or a group
+with a cancelled child, is left as it is and counted as `follows_cancel`.
 
-There are three ways to cancel them as well:
+- **It doesn't matter who made that cancel,** so a run you resume leaves the undos of its first part alone too.
+- **Naming their kind changes nothing.** A cancel of charges and refunds still leaves the refund of each charge it cancels.
+- **They are counted once, as the run begins,** and none of them counts in `Matched` or toward `MaxJobs`.
 
-- by `IDs`;
-- by the job they follow, `SourceJobID` in the query; or
-- with `IncludeFollowers`, which takes every one that the rest of the spec selects. It is for a cancel that was a mistake,
-  when the undos should stop too. It never takes one that the run itself enqueues: it leaves out what was enqueued since it
-  began, and without a `MaxID` of yours it goes no further than the newest job it matched then, and returns that id as
-  `MaxID`. A resumed run needs it, and has nothing else to know the first part's undos by. That works as well as the clocks
-  of your processes agree, since an id holds the time of the process that inserted the job. If the newest match came from
-  one that runs a second ahead, the resumed run can take the undos of the last second.
+To cancel the undos as well, name them by `IDs`, or by the job they follow, `SourceJobID` in the query. Or set
+`IncludeFollowers`, which takes every one that the rest of the spec selects: it is for a cancel that was a mistake, when the
+undos should stop too.
 
-**A preview walks its whole selection.** A dry run reads every match up to `MaxJobs`, so its cost grows with the
-selection. That of a cancel also counts the waiting jobs it leaves alone, however many there are. It looks for those among
-the waiting jobs, or among the ones that follow another, and reads none that has finished. A filter rare along the id order
-walks far without its explorer index: a dry run over 1% of a million jobs takes 1.2 s without `jobs_explore_kind` and 0.25 s
-with it, and an apply of 100,000 takes 7–8 s either way
-([measured](../BENCHMARKS.md#bulk-controls-by-filter-a-dry-run-and-an-apply-at-1000000-jobs)). `ErrorContains`
-is PostgreSQL only, as it is for `QueryJobs`.
+**`IncludeFollowers` never takes an undo that the run itself enqueued.** It leaves out what was enqueued since the run began.
+Without a `MaxID` of yours it also goes no further than the newest job it matched then, and returns that id as
+`BulkResult.MaxID`. A resumed run needs that `MaxID`, and is refused without it: it has nothing else to know the first
+part's undos by. This works as well as the clocks of your processes agree, since an id holds the time of the process that
+inserted the job. When the newest match came from a process that runs a second ahead, the resumed run can take the undos of
+that last second.
+
+**A preview walks its whole selection.** A dry run reads every match up to `MaxJobs`, so its cost grows with the selection.
+A filter rare along the id order walks far without its explorer index: a dry run over 1% of a million jobs takes 1.2 s
+without `jobs_explore_kind` and 0.25 s with it, and an apply of 100,000 takes 7–8 s either way
+([measured](../BENCHMARKS.md#bulk-controls-by-filter-a-dry-run-and-an-apply-at-1000000-jobs)). The preview of a cancel also
+counts the undos it leaves alone, however many there are, and reads no finished job for that. `ErrorContains` is PostgreSQL
+only, as it is for `QueryJobs`.
 
 <br>
 
@@ -241,7 +256,7 @@ queue, schedule, node or limiter it changes:
 
 | Target | Controls |
 |---|---|
-| One job | `RetryJob`, `RetryJobWithOptions`, `CancelJob`, and the controls of [Changing one job](#changing-one-job) |
+| One job | the controls of [Changing one job](#changing-one-job) |
 | Many jobs | `BulkJobs`, `Replay`, `ReplayByParent`, `PauseByParent`, `ResumeByParent`, `CancelByParent` |
 | A schedule | `SetPeriodicActive`, `DeletePeriodic`, `PausePeriodic`, `ResumePeriodic`, `TriggerPeriodic`, `SkipMissedFires`, and `ReplacePeriodics` for each schedule it switches on or off |
 | A queue | `PauseQueue`, `ResumeQueue`, `SetQueueConcurrency` |
@@ -272,11 +287,11 @@ Enqueues write no entry: who enqueued a job is its metadata (see
 lease sweep: its crashes are recorded in `job_runs`. Nor does applying a schedule's definition, with `UpsertPeriodic`
 or at a scheduler's start, even when it switches the schedule on or off.
 
-**The history agrees with the change.** An entry is written in the transaction that makes its change (each
-batch's, for the batched calls), so it exists exactly when the change committed, and a caller's rollback
-removes both. A control reads the job under a row lock (`FOR NO KEY UPDATE` on PostgreSQL) and records
-the state it found there, so a concurrent change commits first and the entry names the state the job
-changed from. A job that a batched call left as it was gets no entry. A call that changes nothing writes nothing.
+**The history agrees with the change.** An entry is written in the transaction that makes its change (each batch's,
+for the batched calls), so it exists exactly when the change committed, and a caller's rollback removes both. A
+control reads the job under a row lock and records the state it found there, so a concurrent change commits first and
+the entry names the state the job changed from. A job that a batched call left as it was gets no entry. A call that
+changes nothing writes nothing.
 
 **Your own record, in the same transaction.** `WithAuditHook` runs your function on the control's
 transaction after the entries are written, with those entries, so an audit row of your own commits or
@@ -326,4 +341,4 @@ deploying, because every control writes it.
 
 ---
 
-**Next: [Replaying work](replay.md)** · [All documentation](../README.md) · Related: [Replaying work](replay.md), [What runs next](what-runs-next.md), [Operator API](operator-api.md)
+**Next: [Replaying work](replay.md)** · [All documentation](../README.md) · Related: [Finding jobs](finding-jobs.md), [What runs next](what-runs-next.md), [Operator API](operator-api.md)

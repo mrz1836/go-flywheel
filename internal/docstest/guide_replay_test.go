@@ -85,3 +85,32 @@ func replayWindow(ctx context.Context, db flywheel.Executor, outageStart time.Ti
 	// end snippet
 	return res, err
 }
+
+// TestGuideReplayFindsWhatWasUndone runs the guide's query: it finds the failure that has an
+// undo, with the undo's state, and leaves out one that has none.
+func TestGuideReplayFindsWhatWasUndone(t *testing.T) {
+	t.Parallel()
+	db := flywheeltest.NewDB(t)
+	ctx, client := t.Context(), flywheel.NewClient(db)
+	fail := func(onEnd ...flywheel.Continuation) string {
+		t.Helper()
+		id, err := flywheel.Enqueue(ctx, client, "charge_invoice", []byte(`{}`), flywheel.InsertOpts{OnEnd: onEnd})
+		require.NoError(t, err)
+		require.NoError(t, flywheel.CancelJob(ctx, db, id))
+		return id
+	}
+	undone := fail(flywheel.Continuation{On: flywheel.EndFailure, Kind: "refund_invoice"})
+	fail()
+
+	rows, err := db.Query(ctx, docQuery(t, "docs/guides/replay.md", `name="has-it-been-undone"`))
+	require.NoError(t, err)
+	defer func() { _ = rows.Close() }()
+	var found []string
+	for rows.Next() {
+		var id, kind, state string
+		require.NoError(t, rows.Scan(&id, &kind, &state))
+		found = append(found, id+" "+kind+" "+state)
+	}
+	require.NoError(t, rows.Err())
+	assert.Equal(t, []string{undone + " refund_invoice available"}, found)
+}

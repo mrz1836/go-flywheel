@@ -188,7 +188,7 @@ func enqueueingBulkTx(
 	ctx context.Context, client *flywheel.Client, items []flywheel.BatchItem, tx flywheel.Executor,
 ) (flywheel.BatchResult, error) {
 	// snippet:insert-many-tx
-	// tx is your transaction, wrapped: pgxexec.Wrap(tx) or flywheel.WrapSQL(tx).
+	// tx is your transaction, from db.(flywheel.Beginner).Begin(ctx), or one of your own that is wrapped.
 	res, err := flywheel.InsertMany(ctx, client, items, flywheel.BatchOpts{Exec: tx})
 	// end snippet
 	return res, err
@@ -223,4 +223,30 @@ func enqueueingJoin(
 	// end snippet
 	*gotJob, *gotRun = job, run
 	return err
+}
+
+// TestGuideEnqueueingBands runs the guide's banding: child i of every parent
+// carries priority base+i.
+func TestGuideEnqueueingBands(t *testing.T) {
+	t.Parallel()
+	parentA, parentB := make([]flywheel.BatchItem, 3), make([]flywheel.BatchItem, 2)
+	enqueueingBand(parentA, parentB)
+	for i := range parentA {
+		assert.Equal(t, 100+i, parentA[i].Opts.Priority)
+	}
+	for i := range parentB {
+		assert.Equal(t, 100+i, parentB[i].Opts.Priority)
+	}
+}
+
+// enqueueingBand gives the n-th child of each parent the same priority.
+func enqueueingBand(parentA, parentB []flywheel.BatchItem) {
+	// snippet:banding
+	const priorityBase = 100 // the runtime's default priority; zero would mean "unset"
+	for _, children := range [][]flywheel.BatchItem{parentA, parentB} {
+		for i := range children {
+			children[i].Opts.Priority = priorityBase + i
+		}
+	}
+	// end snippet
 }

@@ -92,50 +92,22 @@ func TestApprovedInvoiceIsEmailed(t *testing.T) {
 // end snippet
 
 // snippet:test-an-undo
-// ReserveStock is a job that can be undone: release_stock gets the same arguments.
-type ReserveStock struct {
-	OrderID int `json:"order_id"`
-}
-
-func (ReserveStock) Kind() string { return "reserve_stock" }
-
-// Stock has the workers of both kinds. Refuse and Released stand in for the warehouse.
-type Stock struct {
-	DB       flywheel.Executor
-	Refuse   error
-	Released []int
-}
-
-func (s *Stock) Reserve(context.Context, *flywheel.Job[ReserveStock]) (flywheel.Result, error) {
-	return flywheel.Result{}, s.Refuse
-}
-
-func (s *Stock) Release(ctx context.Context, job *flywheel.Job[ReserveStock]) (flywheel.Result, error) {
-	if ended, ok := job.Ended(); ok {
-		if still, err := ended.StillEnded(ctx, s.DB); err != nil || !still {
-			return flywheel.Result{}, err // the reservation was retried since, so it stands
-		}
-	}
-	s.Released = append(s.Released, job.Args.OrderID)
-	return flywheel.Result{}, nil
-}
-
-// RunnerConfig is the config the program builds its runner from.
-func (s *Stock) RunnerConfig() flywheel.RunnerConfig {
-	registry := flywheel.NewRegistry()
-	flywheel.RegisterFunc(registry, s.Reserve)
-	flywheel.RegisterKindFunc(registry, "release_stock", s.Release)
-	return flywheel.RunnerConfig{DB: s.DB, Registry: registry, Queues: []string{"default"}}
-}
-
 func TestStockIsReleasedWhenTheReservationFails(t *testing.T) {
 	db := flywheeltest.NewDB(t)
-	stock := &Stock{DB: db, Refuse: flywheel.Permanent(errors.New("out of stock"))}
-	env := flywheeltest.New(t, flywheeltest.Config{Runner: stock.RunnerConfig()})
-
-	reserve := flywheeltest.Work(env, ReserveStock{OrderID: 42}, flywheel.InsertOpts{
-		OnEnd: []flywheel.Continuation{{On: flywheel.EndFailure, Kind: "release_stock"}},
+	var released []int
+	registry := flywheel.NewRegistry()
+	flywheel.Register(registry, ReserveStockWorker{Reserve: func(context.Context, int) error {
+		return flywheel.Permanent(errors.New("out of stock"))
+	}})
+	flywheel.Register(registry, ReleaseStockWorker{DB: db, Release: func(_ context.Context, orderID int) error {
+		released = append(released, orderID)
+		return nil
+	}})
+	env := flywheeltest.New(t, flywheeltest.Config{
+		Runner: flywheel.RunnerConfig{DB: db, Registry: registry, Queues: []string{"default"}},
 	})
+
+	reserve := flywheeltest.Work(env, ReserveStock{OrderID: 42}, flywheel.InsertOpts{})
 	reserve.Require(t, flywheel.StateDiscarded)
 
 	release := flywheeltest.RequireJob[ReserveStock](t, db, flywheel.JobQuery{
@@ -143,8 +115,8 @@ func TestStockIsReleasedWhenTheReservationFails(t *testing.T) {
 	})
 	env.RunJob(release.ID).Require(t, flywheel.StateSucceeded)
 
-	if !slices.Equal(stock.Released, []int{42}) {
-		t.Errorf("stock was released for the orders %v, want 42 alone", stock.Released)
+	if !slices.Equal(released, []int{42}) {
+		t.Errorf("stock was released for the orders %v, want 42 alone", released)
 	}
 }
 
@@ -249,43 +221,74 @@ func TestGuideTestingReadsAnAttempt(t *testing.T) {
 	// end snippet
 }
 
+// testingStock returns an environment in which every reservation fails for good, and the
+// orders whose stock was released.
+func testingStock(t *testing.T, db flywheel.Executor) (*flywheeltest.Env, *[]int) {
+	t.Helper()
+	released := new([]int)
+	registry := flywheel.NewRegistry()
+	flywheel.Register(registry, ReserveStockWorker{Reserve: func(context.Context, int) error {
+		return flywheel.Permanent(errors.New("out of stock"))
+	}})
+	flywheel.Register(registry, ReleaseStockWorker{DB: db, Release: func(_ context.Context, orderID int) error {
+		*released = append(*released, orderID)
+		return nil
+	}})
+	return flywheeltest.New(t, flywheeltest.Config{
+		Runner: flywheel.RunnerConfig{DB: db, Registry: registry, Queues: []string{"default"}},
+	}), released
+}
+
 // TestGuideTestingUndo runs the guide's snippet that retries a job before its undo runs.
 func TestGuideTestingUndo(t *testing.T) {
 	t.Parallel()
 	db := flywheeltest.NewDB(t)
-	stock := &Stock{DB: db, Refuse: flywheel.Permanent(errors.New("out of stock"))}
-	env := flywheeltest.New(t, flywheeltest.Config{Runner: stock.RunnerConfig()})
-	reserve := flywheeltest.Work(env, ReserveStock{OrderID: 42}, flywheel.InsertOpts{
-		OnEnd: []flywheel.Continuation{{On: flywheel.EndFailure, Kind: "release_stock"}},
-	})
+	env, orders := testingStock(t, db)
+	reserve := flywheeltest.Work(env, ReserveStock{OrderID: 42}, flywheel.InsertOpts{})
 	release := flywheeltest.RequireJob[ReserveStock](t, db, flywheel.JobQuery{SourceJobID: reserve.Job.ID})
+	released := *orders
 	// snippet:test-an-undo-too-late
 	if err := flywheel.RetryJobWithOptions(env.Context(), db, reserve.Job.ID, flywheel.RetryOpts{Force: true}); err != nil {
 		t.Fatal(err)
 	}
 	env.RunJob(release.ID).Require(t, flywheel.StateSucceeded)
-	if len(stock.Released) != 0 {
-		t.Errorf("stock was released for the orders %v, but the reservation is live again", stock.Released)
+	if len(released) != 0 {
+		t.Errorf("stock was released for the orders %v, but the reservation is live again", released)
 	}
 	// end snippet
+	if len(*orders) != 0 {
+		t.Errorf("stock was released for the orders %v, but the reservation is live again", *orders)
+	}
 }
 
-// TestGuideTestingUndoAlone runs the guide's snippet that calls an undo's worker itself.
-func TestGuideTestingUndoAlone(t *testing.T) {
-	t.Parallel()
-	// snippet:test-an-undo-alone
-	stock := &Stock{DB: flywheeltest.NewDB(t)}
-	job := flywheeltest.WithEnded(&flywheel.Job[ReserveStock]{Args: ReserveStock{OrderID: 42}}, flywheel.EndedJob{
-		JobID: "reservation-1", Kind: "reserve_stock", Reason: flywheel.ReasonFailed,
-	})
-	if _, err := stock.Release(t.Context(), job); err != nil {
+// snippet:test-an-undo-after-a-crash
+func TestStockIsReleasedAfterACrash(t *testing.T) {
+	var released []int
+	worker := ReleaseStockWorker{DB: flywheeltest.NewDB(t), Release: func(_ context.Context, orderID int) error {
+		released = append(released, orderID)
+		return nil
+	}}
+	job := &flywheel.Job[ReserveStock]{Args: ReserveStock{OrderID: 42}}
+	crashed := flywheel.EndedJob{
+		JobID: "reservation-1", Kind: "reserve_stock", Attempt: 1,
+		Reason: flywheel.ReasonCrashed, AttemptMayRun: true, EndedAt: time.Now(),
+	}
+
+	_, err := worker.Work(t.Context(), flywheeltest.WithEnded(job, crashed))
+	if _, waits := errors.AsType[*flywheel.SnoozeError](err); !waits || len(released) != 0 {
+		t.Fatalf("got the error %v and released %v, want a snooze first: the old worker may still run", err, released)
+	}
+
+	crashed.EndedAt = crashed.EndedAt.Add(-reserveTimeout) // its time is up
+	if _, err = worker.Work(t.Context(), flywheeltest.WithEnded(job, crashed)); err != nil {
 		t.Fatal(err)
 	}
-	// end snippet
-	if !slices.Equal(stock.Released, []int{42}) {
-		t.Errorf("stock was released for the orders %v, want 42 alone", stock.Released)
+	if !slices.Equal(released, []int{42}) {
+		t.Errorf("stock was released for the orders %v, want 42 alone", released)
 	}
 }
+
+// end snippet
 
 // TestGuideTestingUndoOfARealJob calls the undo's worker itself for a job that is there. With
 // the job's id alone the worker takes the reservation for retried, as the guide warns, and with
@@ -293,22 +296,23 @@ func TestGuideTestingUndoAlone(t *testing.T) {
 func TestGuideTestingUndoOfARealJob(t *testing.T) {
 	t.Parallel()
 	db := flywheeltest.NewDB(t)
-	stock := &Stock{DB: db, Refuse: flywheel.Permanent(errors.New("out of stock"))}
-	env := flywheeltest.New(t, flywheeltest.Config{Runner: stock.RunnerConfig()})
-	reserve := flywheeltest.Work(env, ReserveStock{OrderID: 42}, flywheel.InsertOpts{
-		OnEnd: []flywheel.Continuation{{On: flywheel.EndFailure, Kind: "release_stock"}},
-	})
+	env, released := testingStock(t, db)
+	reserve := flywheeltest.Work(env, ReserveStock{OrderID: 42}, flywheel.InsertOpts{})
 	release := flywheeltest.RequireJob[ReserveStock](t, db, flywheel.JobQuery{SourceJobID: reserve.Job.ID})
+	worker := ReleaseStockWorker{DB: db, Release: func(_ context.Context, orderID int) error {
+		*released = append(*released, orderID)
+		return nil
+	}}
 	for _, tc := range []struct {
 		ended flywheel.EndedJob
 		want  int
 	}{{flywheel.EndedJob{JobID: reserve.Job.ID, Reason: flywheel.ReasonFailed}, 0}, {*release.Ended, 1}} {
 		job := flywheeltest.WithEnded(&flywheel.Job[ReserveStock]{Args: release.Args}, tc.ended)
-		if _, err := stock.Release(env.Context(), job); err != nil {
+		if _, err := worker.Work(env.Context(), job); err != nil {
 			t.Fatal(err)
 		}
-		if len(stock.Released) != tc.want {
-			t.Errorf("stock was released for the orders %v, want %d of them", stock.Released, tc.want)
+		if len(*released) != tc.want {
+			t.Errorf("stock was released for the orders %v, want %d of them", *released, tc.want)
 		}
 	}
 }

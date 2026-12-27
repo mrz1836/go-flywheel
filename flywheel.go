@@ -22,6 +22,17 @@
 // DBLimiter begin transactions of their own on every claim, sweep or acquire,
 // so they take a pool, and refuse a transaction when they are built.
 //
+// # What runs next
+//
+// A job can name the jobs to enqueue when it ends, in the transaction that ends it: one
+// that undoes it when it fails for good, or one that goes on when it succeeds
+// (InsertOpts.OnEnd, and the OnEnd of its worker's Defaults). A worker that returns
+// children can name what follows them all (Result.OnChildrenEnd), and InsertBatch does
+// the same from anywhere. Continuation has the rules, and docs/guides/what-runs-next.md
+// an example of each.
+//
+// # The facade
+//
 // This package is a thin, API-stable facade over the implementation in
 // internal/core. Every exported symbol below is a type alias, a re-exported
 // sentinel, or a forwarding function, so a consumer imports
@@ -1142,9 +1153,11 @@ func RegisterFunc[A interface{ Kind() string }](
 // name none. That is the kind of a job that follows others (Continuation): an undo gets
 // the args of the job it undoes, and an alert that serves many kinds takes struct{}:
 //
-//	flywheel.RegisterKindFunc(registry, "refund_invoice", func(ctx context.Context, job *flywheel.Job[ChargeInvoice]) (flywheel.Result, error) {
-//		return flywheel.Result{}, refund(ctx, job.Args.InvoiceID)
+//	flywheel.RegisterKindFunc(registry, "release_stock", func(ctx context.Context, job *flywheel.Job[ReserveStock]) (flywheel.Result, error) {
+//		return flywheel.Result{}, release(ctx, job.Args.OrderID)
 //	})
+//
+// docs/guides/what-runs-next.md has what an undo should ask first.
 //
 // A Kind method of the args type is not read, so nothing holds the kind here against the
 // one a job is enqueued with. It panics as RegisterFunc does, and when kind is empty.

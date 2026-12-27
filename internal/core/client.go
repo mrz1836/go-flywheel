@@ -41,10 +41,10 @@ type Client struct {
 // ClientOpts configures a Client. The zero value applies no worker defaults and
 // stamps nothing, so NewClientWithOptions(db, ClientOpts{}) is NewClient(db).
 type ClientOpts struct {
-	// Registry applies each registered kind's Defaults on every insert, and gives each job
-	// what its kind declares to follow it; nil
-	// applies none. A kind the registry does not register takes the runtime's
-	// defaults. See Defaults for which fields it fills.
+	// Registry applies each registered kind's Defaults on every insert, and gives each
+	// job what its kind declares to follow it; nil applies none. A kind the registry
+	// does not register takes the runtime's defaults. See Defaults for which fields it
+	// fills.
 	Registry *Registry
 	// InsertHook is called once per job on every insert through the Client, and
 	// its keys are merged into the job's metadata; nil stamps nothing. Through

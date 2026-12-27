@@ -86,8 +86,8 @@ func controlsReschedule(
 	case err != nil:
 		return err
 	}
-	// SetJobPriority(ctx, db, jobID, 10), PauseJob, ResumeJob, DeleteJob,
-	// RestoreJob, and PurgeJob take the same shape.
+	// SetJobPriority(ctx, db, jobID, 10), PauseJob, ResumeJob, CancelJob,
+	// RetryJob, DeleteJob, RestoreJob, and PurgeJob take the same shape.
 	// end snippet
 	return nil
 }

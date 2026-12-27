@@ -53,23 +53,23 @@ var ErrAlreadyEnqueued = errors.New("jobs: already enqueued")
 // The holder is read after the collision, on the executor the write ran on — the
 // caller's transaction when InsertOpts.Exec is one. ExistingID is empty only when the
 // holder could not be identified: it left the key's scope before the read (a
-// UniqueActiveKey holder reached a terminal state, which frees the key, or
-// a delete or retention freed a UniqueKey holder's), or the read itself failed. A failed
-// read never masks the collision it follows. DeleteJob
-// clears the keys of the job it deletes, but a job a host soft-deleted with an
-// UPDATE of its own still holds its key, since neither unique index excludes
-// deleted_at, so ExistingID can then name a job FindJob reports as not found.
+// UniqueActiveKey holder reached a terminal state, which frees the key, or a delete or
+// retention freed a UniqueKey holder's), or the read itself failed. A failed read never
+// masks the collision it follows. DeleteJob clears the keys of the job it deletes, but
+// a job a host soft-deleted with an UPDATE of its own still holds its key, since
+// neither unique index excludes deleted_at, so ExistingID can then name a job FindJob
+// reports as not found.
 type AlreadyEnqueuedError struct {
 	// ExistingID is the id of the job holding Key, or empty when it could not be
 	// identified.
 	ExistingID string
 	// Key is the colliding key: the UniqueKey when a job holds it, otherwise the
-	// UniqueActiveKey a live job holds. When the read succeeded but found no
-	// holder, it is the UniqueActiveKey if the write set one, else the UniqueKey:
-	// the key freed between the collision and the read, and a live holder reaching
-	// a terminal state is what almost always frees one (a UniqueKey frees only
-	// when its holder is deleted, purged, or removed by retention). When the read failed, it is the
-	// first key the write set, UniqueKey before UniqueActiveKey.
+	// UniqueActiveKey a live job holds. When the read succeeded but found no holder, it
+	// is the UniqueActiveKey if the write set one, else the UniqueKey: the key freed
+	// between the collision and the read, and a live holder reaching a terminal state
+	// is what almost always frees one (a UniqueKey frees only when its holder is
+	// deleted, purged, or removed by retention). When the read failed, it is the first
+	// key the write set, UniqueKey before UniqueActiveKey.
 	Key string
 }
 
@@ -84,9 +84,9 @@ func (e *AlreadyEnqueuedError) Unwrap() error { return ErrAlreadyEnqueued }
 // silently dropping children would lose work with no signal, so the finalize
 // transaction rolls back and nothing is enqueued. The Runner then discards the job
 // with this error on its run, since every retry would return the same fan-out;
-// CompleteTx returns it to the worker like any other error. A fan-out larger than
-// the limit is a design error — spawn a fan-out coordinator job instead of
-// returning N children from one attempt.
+// CompleteTx returns it to the worker like any other error. A worker with more children
+// than the limit returns some and inserts the rest itself, with InsertMany and
+// InsertOpts.Parent set to its own job, or spawns jobs that each return a part.
 var ErrFollowUpLimit = errors.New("flywheel: follow-up count exceeds the configured limit")
 
 // ErrNoChildren is returned by Finalize when a worker returns a Result.OnChildrenEnd

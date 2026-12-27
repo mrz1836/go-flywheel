@@ -222,19 +222,24 @@ without an announcement release.
 BREAKING release notes, and without an announcement release.
 
 - **Barriers became [continuations](guides/what-runs-next.md).** `Result.Barrier` and every name built on it went, and the
-  compiler names each use. It can't name two changes inside the job a barrier enqueued: `job.ParentJobID` is nil there,
-  and nil `Args` pass the parent's. The upgrade guide leads with those two. A delete or a purge of a job that a continuation
-  still needs came to be refused, with an error of its own that says to do it later. No shim stood in, because the old form made
-  the enqueued job a child of the group it followed, which the new one can't be. It is also the one
-  [change to the schema](#the-schema) that an older release can't run beside, and it raised the oldest SQLite from 3.35.0
-  to 3.35.5.
-- **A runner on SQLite ran several jobs at once.** `ErrSQLiteConcurrency` had nothing left to report, and the compiler names
-  each use of it. A database in memory came to need a pool of one connection, which `NewSQLiteDriver` says when the program
-  starts. An adapter's `Begin` came to need SQLite's write lock, which the conformance suite checks. Nothing names a write
-  sent on the pool beside the program's own open transaction: it fails after five seconds, where it hung on a pool of one
-  connection. A `Driver` may now be called twice to start or to record one attempt, and must have written nothing when it
-  reports a busy file. `flywheel serve` got [new defaults](#changing-a-default) for the jobs it runs at once and for a schedule's
-  overlap, each with a setting that brings the old one back.
+  compiler names each use. It can't name two changes inside the job a barrier enqueued, so the upgrade guide leads with
+  them: `job.ParentJobID` is nil there, and nil `Args` pass the parent's. A delete or a purge of a job that a continuation
+  still needs came to be refused, with an error of its own that says to do it later. No shim stood in, because the old form
+  made the enqueued job a child of the group it followed, which the new one can't be.
+
+  It departed from the rest of this page in three places:
+  - [The schema](#the-schema) lost two columns, so every process has to stop for the upgrade.
+  - [SQLite's minimum](#supported-versions) rose without notice.
+  - The operator API's job, and the CLI's JSON of it, lost the field `barrier`, though within `/v1` fields are only added.
+    There was no barrier left to show. `on_children_end` has another name because it is a list.
+- **A runner on SQLite ran several jobs at once.** `ErrSQLiteConcurrency` had nothing left to report, and the compiler
+  names each use of it. A database in memory came to need a pool of one connection, which `NewSQLiteDriver` says when
+  the program starts. An adapter's `Begin` came to need SQLite's write lock, which the conformance suite checks.
+  Nothing names a write sent on the pool beside the program's own open transaction: it fails after five seconds, where
+  it hung on a pool of one connection. A `Driver` may now be called twice to start or to record one attempt, and must
+  have written nothing when it reports a busy file or a conflict. `flywheel serve` got [new
+  defaults](#changing-a-default) for the jobs it runs at once and for a schedule's overlap, each with a setting that
+  brings the old one back.
 - **`flywheeltest` changed for tests alone.** `NewWALFileDB` became `NewDB`, the helpers that only this module's own tests
   needed left, and a job's state came as a `flywheel.JobState`. The helper that returned it as a string got a new name with
   the new type, `StateOf`: under the old one, a comparison with a string would have compiled and checked nothing. The
@@ -256,6 +261,10 @@ Raising a minimum, which includes dropping a PostgreSQL major version from that 
 notes of the minor release before the one that raises it. When a dependency's security fix forces a newer
 Go sooner than that, the raise ships when it must, and its notes say why.
 
+**SQLite's 3.35.5 came without that notice,** in the release after v0.50.0. That release's schema file drops two columns,
+and on 3.35.0 to 3.35.4 the statement could have corrupted the file it was sent to. The SQLite drivers this module uses
+bring a newer version, so few programs meet it, and one that does is refused before anything is written.
+
 <br>
 
 ## The schema
@@ -269,11 +278,10 @@ binaries. So both can run on it during a deploy, on one SQLite file too: no job 
 Two upgrades are exceptions. Stop every process of the older release before them:
 
 - **From v0.50.0 or older, on both databases.** Schema version 4 converts the columns `barrier_kind` and `barrier_spec`
-  of `jobs` and drops them. An older release would still run on the result, and that is why it must not: it ends jobs
-  without enqueueing what follows them, and nobody would see an error. Its own `Migrate` puts the two columns back, and
-  nothing of a later release starts until `Migrate` has converted them again.
-  There is no way back to it but a backup from before the upgrade
-  ([From v0.50.0](UPGRADING.md#barriers-are-now-continuations)).
+  of `jobs` and drops them. Keeping them would not have let both releases run: an older one ends jobs without enqueueing
+  what follows them, whatever the columns, and nobody would see an error. Its own `Migrate` puts the two back, and nothing of
+  a later release starts until `Migrate` has converted them again. There is no way back to it but a backup from before the
+  upgrade ([Stop everything, then migrate](UPGRADING.md#stop-everything-then-migrate)).
 - **On SQLite, across v0.48.0,** which began storing every time in UTC ([Time](DATABASE.md#time)).
 
 `Migrate` upgrades any database that v0.44.0 or a later release has migrated. An older one goes through v0.47.0

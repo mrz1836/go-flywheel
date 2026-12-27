@@ -132,8 +132,8 @@ func Enqueued[A core.Args](t testing.TB, db core.Executor) []EnqueuedJob[A] {
 // args decoded into A. It finds the jobs RequireEnqueued can't, whose kind is not their args'
 // own: a continuation, such as an undo, gets the args of the job it follows.
 //
-//	undo := flywheeltest.RequireJob[ChargeInvoice](t, db, flywheel.JobQuery{
-//		Kinds: []string{"refund_invoice"}, SourceJobID: charge.Job.ID,
+//	undo := flywheeltest.RequireJob[ReserveStock](t, db, flywheel.JobQuery{
+//		Kinds: []string{"release_stock"}, SourceJobID: reserve.Job.ID,
 //	})
 //
 // The failure shows the jobs that match, or what there is instead: whether the job of

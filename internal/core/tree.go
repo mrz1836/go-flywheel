@@ -143,23 +143,22 @@ type JobTreeResult struct {
 	Truncated bool `json:"truncated"`
 }
 
-// JobTree walks what came of a job, breadth first, reading through db as given, with
-// no transaction of its own: its children, the jobs that follow it (Continuation), and
-// the same of each of those. Under a job it lists the jobs that follow it first, each
-// marked with Follows, and then its children, both newest first by id. It
-// lists at most p.MaxDepth levels below the root and p.MaxNodes nodes in all,
-// sets Truncated when either bound leaves a job unlisted, and reports every
-// listed node's full child count. Soft-deleted jobs are neither listed nor
-// counted, and a job that a chain comes back to is listed once. An
-// unknown root returns ErrJobNotFound.
+// JobTree walks what came of a job, breadth first, reading through db as given, with no
+// transaction of its own: its children, the jobs that follow it (Continuation), and the
+// same of each of those. Under a job it lists the jobs that follow it first, each
+// marked with Follows, and then its children, both newest first by id. It lists at most
+// p.MaxDepth levels below the root and p.MaxNodes nodes in all, sets Truncated when
+// either bound leaves a job unlisted, and reports every listed node's full child count.
+// Soft-deleted jobs are neither listed nor counted, and a job that a chain comes back
+// to is listed once. An unknown root returns ErrJobNotFound.
 //
-// The walk reads one level at a time, the same statements on every dialect: a
-// grouped count of what is under the level's jobs, then the jobs that fit the node
-// budget, which takes the level's jobs in order, and what follows a job before its
-// children, so that a wide fan-out doesn't hide what follows it.
-// That is at most three statements a level, and one more where something follows, each
-// bounded by the budget and served by jobs_parent_state or jobs_source, so a fan-out
-// of any width costs what the bounds allow and never more.
+// The walk reads one level at a time, the same statements on every dialect: a grouped
+// count of what is under the level's jobs, then the jobs that fit the node budget,
+// which takes the level's jobs in order, and what follows a job before its children, so
+// that a wide fan-out doesn't hide what follows it. That is at most three statements a
+// level, and one more where something follows, each bounded by the budget and served by
+// jobs_parent_state or jobs_source, so a fan-out of any width costs what the bounds
+// allow and never more.
 func JobTree(ctx context.Context, db Executor, rootJobID string, p JobTreeParams) (JobTreeResult, error) {
 	ex := withSQLiteTimes(db)
 	root, err := findJobView(ctx, ex, rootJobID)

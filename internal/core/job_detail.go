@@ -27,11 +27,10 @@ type JobDetail struct {
 	// ArgsOmitted reports that the args were longer than GetJobOpts.MaxArgsBytes,
 	// so they were left in the database and Args is nil.
 	ArgsOmitted bool `json:"args_omitted,omitempty"`
-	// Metadata is the job's metadata object as stored: the request id it was
-	// enqueued under, the producer's keys, an insert hook's (see InsertOpts),
-	// the trace context a follow-up inherited (see FollowUp.Metadata), and what Ended
-	// decodes, under flywheel_ended. It is
-	// {} when the stored value is empty or NULL.
+	// Metadata is the job's metadata object as stored: the request id it was enqueued
+	// under, the producer's keys, an insert hook's (see InsertOpts), the trace context
+	// a follow-up inherited (see FollowUp.Metadata), and what Ended decodes, under
+	// flywheel_ended. It is {} when the stored value is empty or NULL.
 	Metadata json.RawMessage `json:"metadata"`
 	// UniqueKey and UniqueActiveKey are the job's unique keys, empty when unset.
 	UniqueKey       string `json:"unique_key,omitempty"`
@@ -42,10 +41,10 @@ type JobDetail struct {
 	// LeasedUntil is when the running attempt's lease expires; nil when no
 	// attempt holds the job.
 	LeasedUntil *time.Time `json:"leased_until,omitempty"`
-	// OnEnd is what follows the job's end, by its insert (InsertOpts.OnEnd) and by its kind
-	// (Defaults, ContinuationView.FromKind), and OnChildrenEnd what follows the end of its
-	// children (Result.OnChildrenEnd). They are still here after
-	// what they name was enqueued, since a job that is retried can end again.
+	// OnEnd is what follows the job's end, by its insert (InsertOpts.OnEnd) and by its
+	// kind (Defaults, ContinuationView.FromKind), and OnChildrenEnd what follows the
+	// end of its children (Result.OnChildrenEnd). They are still here after what they
+	// name was enqueued, since a job that is retried can end again.
 	OnEnd         []ContinuationView `json:"on_end,omitempty"`
 	OnChildrenEnd []ContinuationView `json:"on_children_end,omitempty"`
 	// SourceJobID is the job this one was enqueued to follow, and Ended how that job
@@ -160,11 +159,10 @@ type jobDetailRow struct {
 	ArgsBytes int
 }
 
-// jobDetailDest returns where GetJob's row scans to, in its select list's
-// order: the JobView's columns, then the metadata, the unique keys, the
-// timeout, the lease, what follows it and what it follows, the args' length and the
-// args. Each JSON
-// column scans as the bytes stored, nil when NULL or, for args, not selected.
+// jobDetailDest returns where GetJob's row scans to, in its select list's order: the
+// JobView's columns, then the metadata, the unique keys, the timeout, the lease, what
+// follows it and what it follows, the args' length and the args. Each JSON column scans
+// as the bytes stored, nil when NULL or, for args, not selected.
 func jobDetailDest(r *jobDetailRow) []any {
 	return append(jobViewDest(&r.Job), (*[]byte)(&r.Job.Metadata), &r.Job.UniqueKey, &r.Job.UniqueActiveKey,
 		&r.Job.TimeoutMs, &r.Job.LeasedUntil, (*[]byte)(&r.Job.OnEnd), (*[]byte)(&r.Job.OnChildrenEnd),

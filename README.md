@@ -207,7 +207,7 @@ if _, err = flywheel.Insert(ctx, client, SendReceipt{Order: 1042}, opts); err !=
 return tx.Commit(ctx)
 ```
 
-On SQLite, begin the transaction on `db` ([Writers on SQLite](docs/DATABASE.md#writers-on-sqlite)).
+On SQLite, begin the transaction [on `db`](docs/DATABASE.md#enqueueing-in-your-transaction), which works on PostgreSQL too.
 
 </details>
 
@@ -305,7 +305,7 @@ Per process, or shared by all of them.
 <img src=".github/IMAGES/icon-batches.svg" alt="" width="36" height="36">
 
 **[What runs next](docs/guides/what-runs-next.md)**<br>
-Run a job when another one ends, or when a whole batch has.
+Undo a job that failed, or go on when a whole batch is done.
 
 </td>
 <td width="33%" valign="top">
@@ -334,7 +334,7 @@ Prometheus, OpenTelemetry, and stats in SQL.
 - **Transactional enqueue** — insert a job on your own pgx, `database/sql` or ORM transaction, and it exists if and only if that transaction commits ([Database layers](docs/DATABASE.md#enqueueing-in-your-transaction))
 - **Deduplication** — unique keys allow one job ever, or one live job per subject, and a collision names the job holding the key ([Cookbook](docs/COOKBOOK.md))
 - **Bulk enqueue** — `InsertMany` writes many jobs in bounded chunks, with the same keys and transactions ([Enqueueing](docs/guides/enqueueing.md#bulk-enqueue-and-the-follow-up-ceiling))
-- **Batches** — `InsertBatch` inserts jobs and what runs after them all, or nothing, in your transaction, and gives you one id to follow, cancel or replay them by ([What runs next](docs/guides/what-runs-next.md#start-a-batch-from-anywhere))
+- **Batches** — `InsertBatch` inserts many jobs, and one that runs after them all, in your transaction, and gives you one id to follow, cancel or replay them by ([Start a batch](docs/guides/what-runs-next.md#start-a-batch-from-anywhere))
 - **Waiting on a job** — `WaitForJob` blocks until a job finishes, bounded by your context ([Enqueueing](docs/guides/enqueueing.md#waiting-on-a-job))
 - **Priorities, delays, tags and metadata** — set per insert; an insert hook can stamp every job ([Enqueueing](docs/guides/enqueueing.md))
 
@@ -346,8 +346,8 @@ Prometheus, OpenTelemetry, and stats in SQL.
 - **Retries and timeouts** — exponential backoff with jitter, per-job and per-kind timeouts, and errors that discard, snooze or cancel a job ([What an error does](docs/guides/workers-and-concurrency.md#what-an-error-does-to-a-job))
 - **Crash recovery** — a heartbeat holds each job's lease, and the jobs of a dead process are reclaimed ([Leases and cancellation](docs/guides/leases-and-cancellation.md))
 - **Safe side effects** — `CompleteTx` commits a worker's writes and its job's completion together, and `Job.EffectKey` is an idempotency key that survives retries ([Cookbook](docs/COOKBOOK.md#5a-make-an-external-call-happen-once--jobeffectkey))
-- **Self-describing kinds** — a worker declares its default queue, retries and timeout, documents its arguments, and can refuse bad ones at enqueue; a rolling deploy defers a kind the old release lacks ([Deploys and job kinds](docs/guides/deploys-and-kinds.md))
-- **What runs next** — a job names what to enqueue when it succeeds or fails, and a worker returns child jobs and what follows them all, in the transaction that ends the last one ([What runs next](docs/guides/what-runs-next.md))
+- **Self-describing kinds** — a worker declares its default queue, retries, timeout and what follows its jobs, documents its arguments, and can refuse bad ones at enqueue; a rolling deploy defers a kind the old release lacks ([Deploys and job kinds](docs/guides/deploys-and-kinds.md))
+- **What runs next** — a job names the one that undoes it when it fails for good, or goes on when it succeeds, and a worker can split its work into child jobs and name what follows them all. It is enqueued in the transaction that ends the job, also when its process was killed ([What runs next](docs/guides/what-runs-next.md))
 - **Schedules** — cron or interval schedules declared in code and changed without a restart, with overlap and catch-up policies; a daily cron runs once a day through clock changes, and any number of schedulers elect one leader ([Periodic jobs](docs/guides/periodic-jobs.md))
 - **Routing and limits** — executor classes route jobs to pools of processes, and rate and concurrency limiters, in process or shared through the database, hold work back before it is claimed ([Executors](docs/guides/executors-and-middleware.md), [Limits](docs/guides/limits-and-admission.md))
 - **Fast pick-up** — runners poll, and an optional hub wakes them as soon as work commits, across processes with PostgreSQL's `LISTEN`/`NOTIFY` ([Faster pick-up](docs/guides/nodes-and-queues.md#faster-pick-up-with-listennotify))
@@ -426,8 +426,9 @@ From a developer laptop that also ran the database, PostgreSQL 17. The first two
 
 - **You need a web UI.** There is a [JSON operator API](docs/guides/operator-api.md) to build one on, and a
   [Grafana dashboard](docs/dashboards/README.md), but no pages to click.
-- **You need multi-step workflows** with branches and dependencies. A job can start others and
-  [continue when they finish](docs/guides/what-runs-next.md), and that is as far as it goes.
+- **You need a workflow engine,** where you draw a graph of steps and watch it run. A job can name
+  [what runs when it succeeds, when it fails, or when its children are done](docs/guides/what-runs-next.md), and that is
+  as far as it goes.
 - **Your workers are in another language.** The daemon runs them as commands, but the runtime is a Go library.
 - **You are streaming events,** or need more jobs per second than your database can write.
 
@@ -446,7 +447,7 @@ From a developer laptop that also ran the database, PostgreSQL 17. The first two
 - [The exactly-once contract](docs/CONTRACT.md)
 - [Database layers and ORMs](docs/DATABASE.md)
 - [The `flywheel` command](cmd/flywheel/README.md)
-- [Five example programs](docs/README.md#examples)
+- [Six example programs](docs/README.md#examples)
 
 </td>
 <td width="33%" valign="top">
