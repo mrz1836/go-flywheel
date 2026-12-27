@@ -298,12 +298,13 @@ func joinedIDTypes(found map[string]expectedTable) (anyUUID, anyOther bool) {
 // compareSchema compares a database's copy of the runtime's tables, as
 // readTableColumns read it, with want, and returns every difference: missing
 // tables and columns first by table, then by column, in want's order, each
-// followed by its column's other differences. Each difference other than a gap
+// followed by its column's other differences, then the obsolete columns
+// (obsoleteColumns). Each difference other than those and a gap
 // says whether it is compatible: whether the runtime's SQL works on it unchanged
 // (see docs/DATABASE.md, "Comparing a database with the schema files"). A gap
 // is never compatible; Migrate fills it.
 //
-// What is never a difference: a table, column, index or constraint the runtime
+// What is never a difference: any other table, column, index or constraint the runtime
 // does not declare; the order of the columns, since a column a later release
 // added comes last; the nullability of a primary-key column, which SQLite
 // records either way; and the case of a SQLite type's name, which SQLite
@@ -328,6 +329,11 @@ func compareSchema(d Dialect, want expectedSchema, found map[string]expectedTabl
 			}
 			inPK := slices.Contains(wt.PrimaryKey, wc.Name)
 			drift = append(drift, compareColumn(d, wt.Name, wc, fc, inPK, mixedIDs)...)
+		}
+		for _, c := range obsoleteColumns(wt, ft) {
+			drift = append(drift, SchemaDrift{
+				Table: wt.Name, Column: c.Name, Kind: SchemaDriftObsolete, Found: columnDefinition(d, c),
+			})
 		}
 		if !slices.Equal(wt.PrimaryKey, ft.PrimaryKey) {
 			drift = append(drift, SchemaDrift{
@@ -541,14 +547,23 @@ func keyList(columns []string) string {
 }
 
 // onlyGaps returns the missing tables and columns among drift.
-func onlyGaps(drift []SchemaDrift) []SchemaDrift {
-	var gaps []SchemaDrift
+func onlyGaps(drift []SchemaDrift) []SchemaDrift { return ofKinds(drift, SchemaDriftMissing) }
+
+// outdated returns the differences among drift that nothing starts on: the missing tables
+// and columns, and the obsolete columns.
+func outdated(drift []SchemaDrift) []SchemaDrift {
+	return ofKinds(drift, SchemaDriftMissing, SchemaDriftObsolete)
+}
+
+// ofKinds returns the differences among drift that are of one of kinds.
+func ofKinds(drift []SchemaDrift, kinds ...SchemaDriftKind) []SchemaDrift {
+	var out []SchemaDrift
 	for _, d := range drift {
-		if d.Kind == SchemaDriftMissing {
-			gaps = append(gaps, d)
+		if slices.Contains(kinds, d.Kind) {
+			out = append(out, d)
 		}
 	}
-	return gaps
+	return out
 }
 
 // refusals returns the differences among drift that adding tables and columns
@@ -673,14 +688,15 @@ func fillGaps(ctx context.Context, d Dialect, inTx func(context.Context, func(Ex
 	return nil
 }
 
-// fillSchemaGaps adds any table or column of the latest expected catalog that
-// ex's database lacks: Migrate's repair for a versioned database whose table or
-// column was dropped by hand, which ErrSchemaOutdated tells an operator to fix
-// with Migrate. On an up-to-date database it is one catalog read and nothing
+// repairSchema settles what ErrSchemaOutdated tells an operator to run Migrate for, on
+// a versioned database that every schema file has been applied to. It adds any table or
+// column of the latest expected catalog that ex's database lacks, as one dropped by hand,
+// and then converts and drops the columns that an older release has put back
+// (convertObsolete). On an up-to-date database it is one catalog read and nothing
 // else: no transaction, no DDL and no write. A gap it cannot fill fails it with
 // a *SchemaIncompatibleError before any statement. Type, default and
 // nullability differences are left alone; InspectSchemaWithOptions reports them.
-func fillSchemaGaps(ctx context.Context, ex Executor, inTx func(context.Context, func(Executor) error) error,
+func repairSchema(ctx context.Context, ex Executor, inTx func(context.Context, func(Executor) error) error,
 	lockTimeout time.Duration,
 ) error {
 	d := dialectOf(ex)
@@ -692,14 +708,18 @@ func fillSchemaGaps(ctx context.Context, ex Executor, inTx func(context.Context,
 	if err != nil {
 		return err
 	}
-	gaps := onlyGaps(compareSchema(d, want, found))
-	if len(gaps) == 0 {
-		return nil
-	}
+	drift := compareSchema(d, want, found)
+	gaps := onlyGaps(drift)
 	if refused := refusals(want, gaps); len(refused) > 0 {
 		return &SchemaIncompatibleError{Drift: refused}
 	}
-	return fillGaps(ctx, d, inTx, want, found, gaps, lockTimeout)
+	if err := fillGaps(ctx, d, inTx, want, found, gaps, lockTimeout); err != nil {
+		return err
+	}
+	if len(ofKinds(drift, SchemaDriftObsolete)) == 0 {
+		return nil
+	}
+	return convertObsolete(ctx, d, inTx, lockTimeout)
 }
 
 // schemaExecutor returns the executor schema inspection reads db through,

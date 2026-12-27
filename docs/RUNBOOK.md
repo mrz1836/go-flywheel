@@ -1723,6 +1723,52 @@ routes.
 
 <br>
 
+## Symptom: an older release has migrated the database since
+
+A runner, a scheduler or a node stops at its start, and so do `flywheel serve` and `flywheel doctor`, with
+`ErrSchemaOutdated` and this text:
+
+```
+flywheel: database schema is older than this binary: an older release has migrated the database since, and put back
+jobs.barrier_kind and jobs.barrier_spec: stop every process of that release, then run Migrate (`flywheel migrate`), …
+```
+
+v0.50.0 or an older release has run `Migrate`, `flywheel serve` or `flywheel doctor` on a database that this release had
+migrated. It took the two columns that [the upgrade converts and drops](UPGRADING.md#barriers-are-now-continuations) for
+missing, and added them. If it is still running, it ends jobs without enqueueing what follows them, and reports nothing.
+
+**1. Stop every process of the older release,** and find what started it: a rollback, a host or a scheduled job that was
+left out of the deploy, somebody's own copy of the CLI. What runs of this release may go on.
+
+**2. Convert what it wrote:** `flywheel migrate`, or `flywheel.Migrate`. It changes only what the older release left. Its
+waiting barriers become continuations, the two columns go, and any barrier whose children have all ended is enqueued at
+once. It prints `converted and dropped: jobs.barrier_kind, jobs.barrier_spec`. If your own migration tool owns the schema,
+stop this release too. Then have the tool run, in one transaction, every statement of `0004_continuations.sql` below the
+comment that begins `From here on the file converts`.
+
+**3. Start this release again.**
+
+**4. Look for jobs whose continuations never ran.** These have ended, or their children have, and no job follows them:
+
+```sql
+SELECT id, kind, state, finalized_at FROM jobs AS ended
+WHERE state IN ('succeeded', 'cancelled', 'discarded') AND deleted_at IS NULL
+  AND (on_end IS NOT NULL OR (on_children_end IS NOT NULL AND NOT EXISTS (
+    SELECT 1 FROM jobs AS child WHERE child.parent_job_id = ended.id AND child.deleted_at IS NULL
+      AND child.state NOT IN ('succeeded', 'cancelled', 'discarded'))))
+  AND NOT EXISTS (SELECT 1 FROM jobs AS follower WHERE follower.source_job_id = ended.id)
+ORDER BY finalized_at;
+```
+
+Only those from while the older release ran matter. Some of them rightly have no follower: a continuation asked for the
+other end, or it has been deleted since. `flywheel jobs inspect <id> --json` shows what each asked for, under `on_end` and
+`on_children_end`. Enqueue what should have run by hand.
+
+A program that calls `Migrate` at every start isn't refused: its start converts the columns, whether the older release still
+runs or not. That one then fails where it reads them, on the jobs of a batch, until it puts them back at a start of its own.
+
+<br>
+
 ## Symptom: `Migrate` refuses an incompatible schema
 
 A column of the runtime's tables differs in a way that changes how the runtime behaves, or is missing and

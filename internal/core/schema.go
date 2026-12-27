@@ -19,15 +19,20 @@ import (
 // schema files (Migrations) with the host's migration tool. The order is the
 // contract — a schema newer than the binary is always safe, because every column
 // the runtime adds is defaulted or nullable and an older binary simply never
-// writes it.
+// writes it. The releases before the continuations are the exception.
+//
+// A Runner, a Scheduler and SchemaDiff return it too when one of those has migrated the
+// database since, and put back the columns that 0004_continuations.sql converts and drops.
+// The wrapping error says so. Such a release ends jobs without enqueueing what follows
+// them, so stop every process of it first. Then run Migrate, which converts what it wrote.
 var ErrSchemaOutdated = errors.New("flywheel: database schema is older than this binary")
 
 // SchemaDriftKind classifies one SchemaDrift: what about a table or column
 // differs from what the runtime declares.
 type SchemaDriftKind string
 
-// The kinds of SchemaDrift. InspectSchema reports SchemaDriftMissing alone;
-// InspectSchemaWithOptions with Strict reports every kind.
+// The kinds of SchemaDrift. InspectSchema reports SchemaDriftMissing and
+// SchemaDriftObsolete; InspectSchemaWithOptions with Strict reports every kind.
 const (
 	// SchemaDriftMissing is a table or column the database lacks. Migrate adds
 	// it.
@@ -42,12 +47,16 @@ const (
 	// SchemaDriftPrimaryKey is a table whose primary key differs from the
 	// runtime's. Its Column is empty.
 	SchemaDriftPrimaryKey SchemaDriftKind = "primary_key"
+	// SchemaDriftObsolete is a column that a schema file converts and drops, and that is
+	// there again: an older release has migrated the database since. Nothing starts on
+	// it (ErrSchemaOutdated). Migrate converts what the column holds and drops it.
+	SchemaDriftObsolete SchemaDriftKind = "obsolete"
 )
 
 // SchemaDrift is one way a database's copy of the runtime's tables differs from
-// what the runtime declares: a missing table or column, or, from a strict
-// inspection, a column whose type, default or nullability differs, or a table
-// whose primary key does.
+// what the runtime declares: a missing table or column, a column that an older
+// release put back, or, from a strict inspection, a column whose type, default or
+// nullability differs, or a table whose primary key does.
 type SchemaDrift struct {
 	// Table is the runtime table the difference is in.
 	Table string `json:"table"`
@@ -60,7 +69,8 @@ type SchemaDrift struct {
 	// spells it: for a missing column its definition (int8 NOT NULL DEFAULT 0),
 	// for a type the type (jsonb, timestamptz), for nullability NOT NULL or NULL,
 	// for a default the default, and for a primary key its columns. It is empty
-	// for a missing table, and for a default when the runtime declares none.
+	// for a missing table, for an obsolete column, and for a default when the runtime
+	// declares none.
 	Expected string `json:"expected,omitempty"`
 	// Found is what the database has, in the same form, empty when it has
 	// nothing (no default, no primary key, or a missing table or column).
@@ -73,8 +83,8 @@ type SchemaDrift struct {
 }
 
 // String renders a missing table as "table (table)" and a missing column as
-// table.column, and any other difference as what was found and what was
-// expected, such as "jobs.metadata: type json, expected jsonb".
+// table.column, an obsolete column as that, and any other difference as what was
+// found and what was expected, such as "jobs.metadata: type json, expected jsonb".
 func (d SchemaDrift) String() string {
 	name := d.Table + "." + d.Column
 	switch {
@@ -83,6 +93,8 @@ func (d SchemaDrift) String() string {
 			return d.Table + " (table)"
 		}
 		return name
+	case d.Kind == SchemaDriftObsolete:
+		return name + ": obsolete, put back by an older release"
 	case d.Column == "":
 		name = d.Table
 	}
@@ -99,13 +111,15 @@ func orNone(s string) string {
 }
 
 // InspectSchema reports every table and column the runtime declares that db
-// lacks, each a SchemaDriftMissing, in table and then column order. It reads
+// lacks, each a SchemaDriftMissing, in table and then column order, and each column that
+// an older release has put back since this one dropped it, a SchemaDriftObsolete. It reads
 // the database catalog in one query and writes nothing: it is the column-level
 // counterpart of InspectIndexes, the parity check a host-owned install runs in
 // CI to assert its migrations keep up with the runtime.
 //
 // An empty slice means every runtime table is present with every column the
-// runtime reads or writes. It reports gaps only: a host's own extra columns on
+// runtime reads or writes, and that a Runner and a Scheduler start on it, as far as the
+// schema goes. It reports nothing else: a host's own extra columns on
 // the runtime's tables are never drift, since the runtime never reads them, and
 // a column whose type, default or nullability differs is reported only by
 // InspectSchemaWithOptions with Strict.
@@ -116,7 +130,7 @@ func InspectSchema(ctx context.Context, db Executor) ([]SchemaDrift, error) {
 }
 
 // InspectSchemaOpts configures InspectSchemaWithOptions. The zero value is
-// InspectSchema: missing tables and columns only.
+// InspectSchema: missing tables and columns, and obsolete columns.
 type InspectSchemaOpts struct {
 	// Strict also reports every column whose type, default or nullability
 	// differs from the runtime's, and every table whose primary key does, each
@@ -136,8 +150,9 @@ type InspectSchemaOpts struct {
 //
 // Missing tables and columns come first by table, then by column, in the order
 // the schema files create them; with opts.Strict, each column's other
-// differences follow it, and a table's primary key ends its entries. What is
-// never reported: a table, column, index or constraint the runtime does not
+// differences follow it, and a table's primary key ends its entries. A column that an older
+// release has put back follows the declared ones of its table. What is
+// never reported: any other table, column, index or constraint the runtime does not
 // declare; the order of the columns; whether a primary-key column is declared
 // NOT NULL, which SQLite records either way; and the case of a SQLite type's
 // name, which SQLite ignores.
@@ -160,18 +175,31 @@ func InspectSchemaWithOptions(ctx context.Context, db Executor, opts InspectSche
 	}
 	drift := compareSchema(d, want, found)
 	if !opts.Strict {
-		drift = onlyGaps(drift)
+		drift = outdated(drift)
 	}
 	return drift, nil
 }
 
-// schemaOutdatedError renders a non-empty drift list as ErrSchemaOutdated,
-// naming every gap and the fix, so the operator who reads it in a crash loop
-// needs nothing else to act.
-func schemaOutdatedError(drift []SchemaDrift) error {
-	names := make([]string, len(drift))
-	for i, d := range drift {
-		names[i] = d.String()
+// SchemaOutdatedError renders a non-empty list of missing tables and columns, and
+// obsolete columns, as ErrSchemaOutdated, naming every one and the fix, so the operator who
+// reads it in a crash loop needs nothing else to act. When a column is obsolete it says that
+// alone: a process of an older release has to be stopped before anything else is done, and
+// what is missing is added by the same Migrate.
+func SchemaOutdatedError(drift []SchemaDrift) error {
+	var names, back []string
+	for _, d := range drift {
+		if d.Kind == SchemaDriftObsolete {
+			back = append(back, d.Table+"."+d.Column)
+		}
+		names = append(names, d.String())
+	}
+	if len(back) > 0 {
+		return fmt.Errorf(
+			"%w: an older release has migrated the database since, and put back %s: stop every process of that "+
+				"release, then run Migrate (`flywheel migrate`), which converts what they hold and drops them; on a "+
+				"host-owned install, run the statements of 0004_continuations.sql that do so with your migration tool",
+			ErrSchemaOutdated, strings.Join(back, " and "),
+		)
 	}
 	return fmt.Errorf(
 		"%w: missing %s; migrate before deploying this binary: run Migrate (`flywheel migrate`) "+
@@ -190,6 +218,8 @@ func schemaOutdatedError(drift []SchemaDrift) error {
 //   - A definite gap — a missing table or column — returns ErrSchemaOutdated.
 //     Proceeding would fail every write the runtime makes; the lease sweep would
 //     then reclaim the same jobs forever. Failing fast is the only useful answer.
+//     So does a column of jobs that an older release has put back: that release may
+//     still run, and ends jobs without enqueueing what follows them.
 //   - A probe that could not run (the database is unreachable at startup) returns
 //     checked == false and no error. A Runner has always survived a database that
 //     is down when it starts — its poll backoff is built for exactly that — and a
@@ -209,8 +239,8 @@ func probeSchema(ctx context.Context, db Executor, tables ...string) (bool, erro
 	if err != nil {
 		return false, nil //nolint:nilerr // an unreachable database is not a schema verdict; see the doc comment
 	}
-	if gaps := onlyGaps(compareSchema(d, want.only(tables), found)); len(gaps) > 0 {
-		return true, schemaOutdatedError(gaps)
+	if drift := outdated(compareSchema(d, want.only(tables), found)); len(drift) > 0 {
+		return true, SchemaOutdatedError(drift)
 	}
 	return true, nil
 }

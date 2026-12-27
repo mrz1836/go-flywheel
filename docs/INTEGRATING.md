@@ -84,7 +84,8 @@ default. So:
 - **a release's binaries need the database migrated first.** A Runner, a Scheduler, and a Node each
   check the tables they use at startup and stop with `ErrSchemaOutdated`, naming every missing column and
   table and the fix — rather than claiming work whose audit row they cannot write, or ticking schedules on
-  a column that is not there — and a call that writes a table the database lacks fails naming it.
+  a column that is not there — and a call that writes a table the database lacks fails naming it. They stop with it too
+  when [an older release has migrated the database since](RUNBOOK.md#symptom-an-older-release-has-migrated-the-database-since).
 
 **So the order is always: migrate the database, then deploy the binaries.** [`UPGRADING.md`](UPGRADING.md) has
 what each release changes besides.
@@ -135,7 +136,8 @@ table](DATABASE.md#a-database-without-a-version-table) has the command). If your
 `Migrate` out and follow [the host-owned install](#host-owned-install-your-migration-tool).
 
 **What `Migrate` repairs, and what it doesn't.** On a versioned database it adds back any table or column
-that was dropped by hand. It stops with a `SchemaIncompatibleError` (`errors.Is(err,
+that was dropped by hand. It also converts and drops the two columns of `jobs` that v0.50.0 or an older release puts back
+when it migrates the database again. It stops with a `SchemaIncompatibleError` (`errors.Is(err,
 flywheel.ErrSchemaIncompatible)`), before it adds any, when a missing column can't be added in place: a
 `NOT NULL` column without a default, or part of a primary key. It leaves a column whose type, default or
 nullability was changed alone. `flywheel doctor` checks those: it fails with the same error when a
@@ -158,8 +160,10 @@ a Runner started without it rides out the outage on its poll backoff.
 
 `flywheel serve` and `flywheel doctor` (on SQLite, only when the schema is out of date) migrate too, with
 concurrent index builds, so either can be the first thing to touch a live database without blocking the
-queue's writers; both also repair an index an interrupted `migrate --concurrently` left invalid. Running `flywheel migrate --concurrently --lock-timeout
-5s` first is still the better order: it is the step you can watch and retry.
+queue's writers; both also repair an index an interrupted `migrate --concurrently` left invalid. They don't convert what
+an older release put back: they refuse the database, since that release may still be running. Running
+`flywheel migrate --concurrently --lock-timeout 5s` first is still the better order: it is the step you can watch and
+retry.
 
 ### Host-owned install (your migration tool)
 
@@ -229,7 +233,7 @@ every deploy, after the files.
 the storage drift are empty, and the strict report has no entry with `Compatible` false:
 
 ```go
-schemaGaps, _ := flywheel.InspectSchema(ctx, db)              // missing tables and columns
+schemaGaps, _ := flywheel.InspectSchema(ctx, db)              // missing tables and columns, and obsolete columns
 indexDrift, _ := flywheel.InspectIndexes(ctx, db)             // missing, drifted, or invalid indexes
 storageDrift, _ := flywheel.InspectStorageParameters(ctx, db) // the jobs table's storage parameters
 // Also each column whose type, default or nullability differs, and each table whose primary key does,

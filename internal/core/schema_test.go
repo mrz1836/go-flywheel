@@ -705,7 +705,7 @@ func fieldColumnName(name string) string {
 // wrapping, so a host can branch on it.
 func TestSchemaOutdatedErrorIsMatchable(t *testing.T) {
 	t.Parallel()
-	err := schemaOutdatedError([]SchemaDrift{{Table: "job_runs", Column: "kind"}, {Table: "job_stats_hourly"}})
+	err := SchemaOutdatedError([]SchemaDrift{{Table: "job_runs", Column: "kind"}, {Table: "job_stats_hourly"}})
 	require.ErrorIs(t, err, ErrSchemaOutdated)
 	wrapped := errors.Join(errors.New("context"), err)
 	require.ErrorIs(t, wrapped, ErrSchemaOutdated)

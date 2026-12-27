@@ -4,7 +4,9 @@ import (
 	"bytes"
 	"context"
 	"fmt"
+	"strings"
 	"testing"
+	"time"
 
 	flywheel "github.com/mrz1836/go-flywheel"
 	"github.com/stretchr/testify/assert"
@@ -42,6 +44,57 @@ func TestCLIRefusesAnUnversionedDatabase(t *testing.T) {
 		require.NoError(t, err)
 		assert.Zero(t, version, "nothing was recorded")
 	})
+}
+
+// TestCLIRefusesADatabaseThatAnOlderReleaseMigrated has an older release put back the
+// columns that this one dropped. Whatever migrates on its way, and the diff, refuse the
+// database and leave it alone, since that release may still run on it. `flywheel migrate`,
+// which someone runs once it is stopped, converts what is in them.
+func TestCLIRefusesADatabaseThatAnOlderReleaseMigrated(t *testing.T) {
+	t.Parallel()
+	cfg := writeCLIConfig(t, t.TempDir(), "")
+	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+	defer cancel()
+	_, err := runRoot(ctx, "--config", cfg, "migrate")
+	require.NoError(t, err)
+	out, err := runRoot(ctx, "--config", cfg, "enqueue", "report", `{}`)
+	require.NoError(t, err)
+	id := strings.TrimSpace(out)
+	withDB(t, cfg, func(db *database) {
+		mustExec(t, db.ex, `ALTER TABLE jobs ADD COLUMN barrier_kind TEXT`)
+		mustExec(t, db.ex, `ALTER TABLE jobs ADD COLUMN barrier_spec JSON`)
+		mustExec(t, db.ex, `UPDATE jobs SET barrier_kind = 'assemble', barrier_spec = '{"args":null,"queue":"","executor_class":"","priority":1}'
+			WHERE id = '`+id+`'`)
+	})
+
+	for _, command := range [][]string{{"serve"}, {"doctor"}, {"schema", "diff"}} {
+		startCtx, stop := context.WithTimeout(ctx, 5*time.Second)
+		_, err := runRoot(startCtx, append([]string{"--config", cfg}, command...)...)
+		stop()
+		require.ErrorIs(t, err, flywheel.ErrSchemaOutdated, "%v", command)
+		for _, part := range []string{
+			"an older release has migrated the database since", "and put back jobs.barrier_kind and jobs.barrier_spec",
+			"stop every process of that release", "`flywheel migrate`",
+		} {
+			assert.Contains(t, err.Error(), part, "%v", command)
+		}
+	}
+	withDB(t, cfg, func(db *database) {
+		var kind string
+		require.NoError(t, db.ex.QueryRow(ctx, `SELECT barrier_kind FROM jobs WHERE id = $1`, id).Scan(&kind))
+		assert.Equal(t, "assemble", kind, "none of them converted it")
+	})
+
+	out, err = runRoot(ctx, "--config", cfg, "migrate")
+	require.NoError(t, err)
+	assert.Contains(t, out, "converted and dropped: jobs.barrier_kind, jobs.barrier_spec\n")
+	assert.NotContains(t, out, "added:")
+	out, err = runRoot(ctx, "--config", cfg, "doctor")
+	require.NoError(t, err)
+	assert.Contains(t, out, "  schema:       up to date\n")
+	out, err = runRoot(ctx, "--config", cfg, "jobs", "inspect", id, "--json")
+	require.NoError(t, err)
+	assert.Contains(t, out, `"assemble"`, "it waits for the job's children to end, as a continuation")
 }
 
 // rebuildJobQueues replaces job_queues, empty, with one whose max_concurrency

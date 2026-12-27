@@ -136,7 +136,9 @@ func SchemaSQL(dialect string) (string, error) {
 //
 // A difference no added table or column settles, such as a json column where the
 // runtime declares jsonb, returns a *SchemaIncompatibleError naming every one, and no
-// statements: no statement would make such a database work. SchemaDiff reads the
+// statements: no statement would make such a database work. A column that a later file
+// dropped and an older release has put back since returns ErrSchemaOutdated, and no
+// statements either, with what to do about it. SchemaDiff reads the
 // catalog in one query and writes nothing.
 func SchemaDiff(ctx context.Context, db Executor) ([]string, error) {
 	if db == nil {
@@ -158,6 +160,9 @@ func SchemaDiff(ctx context.Context, db Executor) ([]string, error) {
 	latest, err := latestExpectedSchema(d)
 	if err != nil {
 		return nil, fmt.Errorf("flywheel: SchemaDiff: %w", err)
+	}
+	if back := ofKinds(compareSchema(d, latest, found), SchemaDriftObsolete); len(back) > 0 {
+		return nil, fmt.Errorf("flywheel: SchemaDiff: %w", SchemaOutdatedError(back))
 	}
 	drift := withoutDropped(compareSchema(d, want, found), want, latest, found)
 	if refused := refusals(want, drift); len(refused) > 0 {

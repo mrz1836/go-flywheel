@@ -407,6 +407,7 @@ const (
 	ReasonSucceeded          = core.ReasonSucceeded
 	SchemaDriftDefault       = core.SchemaDriftDefault
 	SchemaDriftMissing       = core.SchemaDriftMissing
+	SchemaDriftObsolete      = core.SchemaDriftObsolete
 	SchemaDriftNullability   = core.SchemaDriftNullability
 	SchemaDriftPrimaryKey    = core.SchemaDriftPrimaryKey
 	SchemaDriftType          = core.SchemaDriftType

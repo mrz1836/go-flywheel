@@ -270,7 +270,8 @@ Two upgrades are exceptions. Stop every process of the older release before them
 
 - **From v0.50.0 or older, on both databases.** Schema version 4 converts the columns `barrier_kind` and `barrier_spec`
   of `jobs` and drops them. An older release would still run on the result, and that is why it must not: it ends jobs
-  without enqueueing what follows them, and nobody would see an error. Its own `Migrate` puts the two columns back.
+  without enqueueing what follows them, and nobody would see an error. Its own `Migrate` puts the two columns back, and
+  nothing of a later release starts until `Migrate` has converted them again.
   There is no way back to it but a backup from before the upgrade
   ([From v0.50.0](UPGRADING.md#barriers-are-now-continuations)).
 - **On SQLite, across v0.48.0,** which began storing every time in UTC ([Time](DATABASE.md#time)).

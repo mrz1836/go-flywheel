@@ -1226,7 +1226,8 @@ file was edited after it was applied, and `Migrate` fails without changing the d
 and both checksums. A recorded version it doesn't carry is accepted: a later release migrated the
 database, its schema only adds to this release's, and an older binary that runs `Migrate` at start during
 a rolling deploy must keep starting. The releases up to v0.50.0 accept version 4 too, which is not safe for them:
-[stop them first](UPGRADING.md#barriers-are-now-continuations).
+[stop them first](UPGRADING.md#barriers-are-now-continuations). Their gap check, the second step below, then puts
+`barrier_kind` and `barrier_spec` back.
 
 **What stays declarative.** Indexes stay in `IndexSet` and storage parameters in `StorageParameterSet`,
 applied after the files. The index step compares each definition with the catalog, reports or
@@ -1277,15 +1278,24 @@ can fail on a table or a column that the other just added: run `Migrate` again, 
    tables (tables of your own don't count), gets every file. A versioned one gets the checksum check, then
    the files it hasn't recorded. One with the tables but no recorded version is refused with
    `ErrSchemaUnversioned`, before anything changes ([below](#a-database-without-a-version-table)).
-2. **The gap check.** One catalog query reads the tables' columns, and any table or column the last
-   expected catalog declares and the database lacks is added: a table with a `CREATE TABLE`, a column with
-   `ALTER TABLE … ADD COLUMN`, each with its type, `NOT NULL` and default, and each table's additions in one
-   transaction, under `SET LOCAL lock_timeout` when `MigrateOpts.LockTimeout` is set. This is the repair
+2. **The repairs.** One catalog query reads the tables' columns. Two things are put right from it, and an up-to-date
+   database needs neither:
+
+   *A gap.* Any table or column the last expected catalog declares and the database lacks is added: a table with a
+   `CREATE TABLE`, a column with `ALTER TABLE … ADD COLUMN`, each with its type, `NOT NULL` and default, and each table's
+   additions in one transaction, under `SET LOCAL lock_timeout` when `MigrateOpts.LockTimeout` is set. This is the repair
    for a table or column dropped by hand, which `ErrSchemaOutdated` tells an operator to run `Migrate` for.
    A missing column that can't be added in place (a `NOT NULL` column without a default, or a primary-key
    column) stops it with a `SchemaIncompatibleError` before it adds any. A type, default or nullability
    difference is left alone here; `InspectSchemaWithOptions` reports it. `TestCatalogDDLRebuildsTheBaseline`
    proves the generated statements build exactly what the first file builds.
+
+   *What an older release put back.* When `jobs` has `barrier_kind` again, the statements of `0004_continuations.sql`
+   that convert the two old columns and drop them run once more, in one transaction. They change what the older release
+   wrote and no other job. On PostgreSQL the transaction starts with an `ACCESS EXCLUSIVE` lock on `jobs`, under
+   `LockTimeout` when it is set. A runner may be ending the last child of such a barrier at that moment, and the one that
+   comes second then sees what the first did. A failure leaves the columns and the jobs as they were
+   (`TestMigrateRepairsAfterAnOlderRelease`).
 3. **The stored times, on SQLite.** Any time in another zone or format than the stored one is rewritten in UTC
    ([Time](#time)).
 4. **The storage parameters.**
@@ -1338,7 +1348,8 @@ startup checks compare the tables' columns and primary keys, read from the catal
 The comparison itself changes nothing. A catalog read that fails is an error, never a verdict that the tables
 are missing.
 
-**What counts as a difference.** Never: a table, column, index or constraint the runtime doesn't declare;
+**What counts as a difference.** Never: a table, column, index or constraint the runtime doesn't declare, except the
+two columns below that an older release can put back;
 the order of the columns, since a column a later release added comes last; whether a primary-key column is
 declared `NOT NULL`, which PostgreSQL implies and SQLite records either way; and, on SQLite, the case of a
 type's name (`json` for `JSON`), which SQLite ignores. Everything else is compared,
@@ -1356,6 +1367,7 @@ and each difference is compatible, when the runtime's SQL works on it unchanged,
 | `timestamp` without a time zone, or a precision below 6 | incompatible | the runtime binds some times in the process's zone, so processes in different zones would order jobs wrongly; a lower precision rounds the times the runtime wrote, so comparing them with the times it binds (a lease's expiry, a cursor's position) can come out differently |
 | `integer` or `smallint` where the runtime declares `bigint` | incompatible | the Unix-second columns overflow in 2038, and durations in milliseconds past 24.9 days |
 | `varchar(n)` on a column that is not an id, `uuid` on one that is not, or any other type | incompatible | a longer value fails its write, or a non-UUID one does |
+| `barrier_kind` and `barrier_spec` on `jobs`, beside a column that `0004_continuations.sql` adds | obsolete, and nothing starts | an older release has migrated the database since, and may still run on it: it ends jobs without enqueueing what follows them. `Migrate` converts and drops both |
 | a missing or different default (after the casts PostgreSQL adds, and reading SQLite's `false` as `0`) | incompatible | some inserts leave the column out and rely on the default: `job_periodics.recent_jobs`, `job_runs.enqueued_children` and `superseded`, and every column a previous release's binaries don't know |
 | a default on a nullable column the runtime declares without one | incompatible | the runtime's inserts leave such columns out and rely on `NULL`: a default on `deleted_at` would soft-delete every new job |
 | `NULL` where the runtime declares `NOT NULL`, or the reverse | incompatible | a read that expects a value fails on `NULL`, and an insert that leaves the column out fails on `NOT NULL` |
@@ -1376,12 +1388,13 @@ There is no option to accept an incompatible difference. Each one changes how th
 that fails, times that sort wrong, a number that overflows, an insert that fails. The fix is the host's own
 DDL, and [the runbook](RUNBOOK.md#symptom-migrate-refuses-an-incompatible-schema) gives it for each type.
 
-**Inspecting without migrating.** `InspectSchema` reports the missing tables and columns,
-from the same catalog query and the last expected catalog. `InspectSchemaWithOptions` with `Strict` also
-reports each type, default, nullability and primary-key difference, with `Compatible` set by the table
-above. Neither needs `job_schema_migrations`, so both serve a host-owned schema too. The startup check a
+**Inspecting without migrating.** `InspectSchema` reports the missing tables and columns, and the ones an older release
+has put back (`SchemaDriftObsolete`), from the same catalog query and the last expected catalog.
+`InspectSchemaWithOptions` with `Strict` also reports each type, default, nullability and primary-key difference, with
+`Compatible` set by the table above. Neither needs `job_schema_migrations`, so both serve a host-owned schema too. The startup check a
 Runner, a Scheduler and a Node run is the same comparison, over only the tables each one writes, and stops
-with `ErrSchemaOutdated` on a gap.
+with `ErrSchemaOutdated` on a gap or an obsolete column. `flywheel serve` and `flywheel doctor` look for an obsolete column
+before they migrate, and stop with the same error rather than convert it under a release that may still run.
 
 ## How the schema ships
 
@@ -1413,4 +1426,4 @@ bring a database's tables to the first schema file without running them. A host 
 before the files runs them, records the first file as applied in its tool and applies the files after it
 ([Moving an existing database onto the files](INTEGRATING.md#moving-an-existing-database-onto-the-files)).
 An incompatible difference ([above](#comparing-a-database-with-the-schema-files)) fails it with a
-`SchemaIncompatibleError`.
+`SchemaIncompatibleError`, and an obsolete column with `ErrSchemaOutdated`, which says what to do about it.

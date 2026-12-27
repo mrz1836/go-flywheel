@@ -104,7 +104,8 @@ outputs, err := flywheel.ChildOutputs(ctx, db, ended.JobID, flywheel.ListRunsPar
 
 1. **Stop every process of the old release:** runners, schedulers, and whatever enqueues. Most of what it does still works
    on the new schema, and that is the danger. It ends jobs without a look at what follows them, so those jobs never run,
-   and nothing reports it. Its `Migrate` also puts the two old columns back.
+   and nothing reports it. Its `Migrate` also puts the two old columns back, and so do its `flywheel serve` and its
+   `flywheel doctor`. Take it out of everything that could start it again, such as a deploy that rolls back by itself.
 2. **Back up the database.** There is no way back to the old release but this.
 3. **Migrate,** with `flywheel migrate`, `flywheel.Migrate`, or your own tool and `0004_continuations.sql`, then the
    indexes. PostgreSQL reads `jobs` through a few times in one transaction, so allow for that on a large table. Some
@@ -115,6 +116,13 @@ outputs, err := flywheel.ChildOutputs(ctx, db, ended.JobID, flywheel.ListRunsPar
    - on SQLite, a view, an index or a trigger that uses either column, and any view in the file that is broken already,
      whatever it reads.
 4. **Start the new release.**
+
+**If the old release comes back,** nothing of the new one starts once the old one has migrated the database. A runner, a
+scheduler, `flywheel serve` and `flywheel doctor` stop with `ErrSchemaOutdated`, and say that an older release has migrated
+it since. Stop that release, then run `Migrate` or `flywheel migrate`, which converts what it wrote and drops the two columns
+again. A program that calls `Migrate` at its own start converts it there and then, and isn't refused.
+[The runbook](RUNBOOK.md#symptom-an-older-release-has-migrated-the-database-since) has the steps, and how to find the
+jobs whose continuations never ran.
 
 **What was under way goes on.** A barrier that waits becomes an `OnChildrenEnd` with `EndAny`. A continuation the old
 release enqueued finds the job it follows in `job.Ended()`, whatever its state, so a worker written as above handles it

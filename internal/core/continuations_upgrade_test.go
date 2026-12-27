@@ -10,7 +10,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/mrz1836/go-foundation/ids"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -47,24 +46,6 @@ func loadBarrierFixture(t *testing.T, db Executor) {
 	for _, stmt := range splitStatements(string(raw)) {
 		mustExec(t, db, stmt)
 	}
-}
-
-// conversionStatements are the statements of the continuations' schema file that
-// convert a barrier's columns and drop them, which are to be safe to run again: all but
-// the three that add the new columns.
-func conversionStatements(t *testing.T, d Dialect) []string {
-	t.Helper()
-	files, err := schemaFiles(d)
-	require.NoError(t, err)
-	statements := splitStatements(files[beforeContinuations].sql)
-	last := 0
-	for i, stmt := range statements {
-		if strings.Contains(stmt, "ADD COLUMN") {
-			last = i
-		}
-	}
-	require.NotZero(t, last)
-	return statements[last+1:]
 }
 
 // upgradedJob is what the upgrade tests compare of a continuation once it has run, or
@@ -104,64 +85,14 @@ func upgradeBarriersSuite(t *testing.T, open dbOpener) {
 		assertFollowedOnce(t, db, seen)
 	})
 
-	t.Run("converting again changes nothing but what an old release wrote since", func(t *testing.T) {
+	t.Run("converting again changes no job", func(t *testing.T) {
 		t.Parallel()
 		db := open(t)
-		ctx := t.Context()
-		require.NoError(t, Migrate(ctx, db))
+		require.NoError(t, Migrate(t.Context(), db))
 		before := everyJob(t, db)
-
-		d := dialectOf(db)
-		old, err := expectedSchemaAt(d, beforeContinuations)
-		require.NoError(t, err)
-		jobs, _ := old.table("jobs")
-		putBack := func() {
-			for _, name := range []string{"barrier_kind", "barrier_spec"} {
-				c, ok := jobs.column(name)
-				require.True(t, ok)
-				mustExec(t, db, addColumnDDL(d, "jobs", c))
-			}
-		}
-		convert := func() {
-			require.NoError(t, inTx(ctx, db, func(tx Executor) error {
-				for _, stmt := range conversionStatements(t, d) {
-					if _, err := tx.Exec(ctx, stmt); err != nil {
-						return err
-					}
-				}
-				return nil
-			}))
-		}
-		putBack()
-		convert()
+		migrateWithOlderRelease(t, db)
+		require.NoError(t, Migrate(t.Context(), db))
 		assert.Equal(t, before, everyJob(t, db))
-
-		// The old release's Migrate puts the columns back, and its processes go on.
-		putBack()
-		at := time.Now().Add(-time.Minute)
-		waiting, queued := ids.NewID(), ids.NewID()
-		insertLegacyJob(t, db, jobRow{
-			ID: waiting, Kind: "report.since", State: string(StateSucceeded), CreatedAt: at, UpdatedAt: at, ScheduledAt: at, FinalizedAt: &at,
-		})
-		mustExec(t, db, `UPDATE jobs SET barrier_kind = 'assemble.since', barrier_spec = '{"args":null,"queue":"since","executor_class":"","priority":3}'
-			WHERE id = $1`, waiting)
-		key := "barrier:" + waiting
-		insertLegacyJob(t, db, jobRow{
-			ID: queued, Kind: "assemble.since", CreatedAt: at, UpdatedAt: at, ScheduledAt: at, ParentJobID: &waiting, UniqueKey: &key,
-		})
-		convert()
-		after := everyJob(t, db)
-		for id, row := range before {
-			assert.Equal(t, row, after[id])
-		}
-		conts := loadJobs(t, db, "source_job_id = $1 ORDER BY created_at", waiting)
-		require.Len(t, conts, 2, "the one it had queued, and the one the conversion enqueued")
-		for i, cont := range conts {
-			ended, ok := endedOf(cont.Metadata)
-			require.True(t, ok)
-			assert.Equal(t, waiting, ended.JobID)
-			assert.Equal(t, i, ended.ends)
-		}
 		assertNoSchemaOrIndexDrift(t, db)
 	})
 }

@@ -434,6 +434,35 @@ func TestNodeFailsFastOnAnOutdatedSchema(t *testing.T) {
 	assert.Contains(t, err.Error(), "job_runs.superseded")
 }
 
+// TestNodeRefusesADatabaseThatAnOlderReleaseMigrated proves a Node stops at Run on a
+// database whose dropped columns an older release has put back, with the registry on or
+// not, and before it writes the row that says it runs.
+func TestNodeRefusesADatabaseThatAnOlderReleaseMigrated(t *testing.T) {
+	t.Parallel()
+	for name, interval := range map[string]time.Duration{"registering": registryTestInterval, "unregistered": 0} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			db := ft.NewDB(t)
+			mustExec(t, db, `ALTER TABLE jobs ADD COLUMN barrier_kind TEXT`)
+			mustExec(t, db, `ALTER TABLE jobs ADD COLUMN barrier_spec JSON`)
+
+			n, err := NewNode(NodeConfig{
+				Runners: []core.RunnerConfig{sqliteRunner(t, db, core.NewRegistry())}, RegistryInterval: interval,
+			})
+			require.NoError(t, err)
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			err = n.Run(ctx)
+			require.ErrorIs(t, err, core.ErrSchemaOutdated)
+			assert.Contains(t, err.Error(), "an older release has migrated the database since")
+			assert.Contains(t, err.Error(), "stop every process of that release")
+			var rows int64
+			require.NoError(t, db.QueryRow(context.Background(), `SELECT count(*) FROM job_nodes`).Scan(&rows))
+			assert.Zero(t, rows, "nothing says it ran")
+		})
+	}
+}
+
 // mustSQLiteDriver returns a SQLite Driver over db, failing the test when its
 // connection is refused.
 func mustSQLiteDriver(t testing.TB, db core.Executor) core.Driver {

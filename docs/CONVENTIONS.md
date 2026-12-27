@@ -295,7 +295,9 @@ Indexes still go in `IndexSet`.
 `on_children_end`, and drops them. An older release can't run beside one that reads the new columns, whether the old ones
 stay or not: the jobs it ends enqueue nothing that follows them, and nobody sees an error. A change that needs the same
 owes the same: a conversion in the file that can run twice, a BREAKING release note that says to stop every process
-first, and the reason in [`COMPATIBILITY.md`](COMPATIBILITY.md#the-schema).
+first, and the reason in [`COMPATIBILITY.md`](COMPATIBILITY.md#the-schema). It also owes an answer to the older release
+that comes back, whose `Migrate` adds the dropped columns again: a startup check that refuses the database, and a `Migrate`
+that runs the conversion once more (`internal/core/schema_obsolete.go`).
 
 **The files are published to hosts' own tools, byte for byte** (`Migrations`, `flywheel schema export`), so
 write each one to run under any of them:

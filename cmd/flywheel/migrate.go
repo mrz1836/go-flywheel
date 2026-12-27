@@ -36,7 +36,9 @@ func newMigrateCmd(configPath *string) *cobra.Command {
 		Short: "Create or upgrade the flywheel schema",
 		Long: "Create or upgrade the flywheel schema.\n\n" +
 			"On SQLite it also rewrites in UTC any time an earlier release stored in another zone: stop that\n" +
-			"release's processes first, since they would misread the rewritten times.",
+			"release's processes first, since they would misread the rewritten times.\n\n" +
+			"When a release from before the continuations has migrated the database since, serve and doctor\n" +
+			"refuse it. Stop every process of that release: this command then converts what it wrote.",
 		Args: cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			cfg, db, err := loadAndOpen(cmd.Context(), *configPath)
@@ -46,7 +48,7 @@ func newMigrateCmd(configPath *string) *cobra.Command {
 			defer db.close()
 
 			ctx := cmd.Context()
-			gaps, err := flywheel.InspectSchema(ctx, db.ex)
+			drift, err := flywheel.InspectSchema(ctx, db.ex)
 			if err != nil {
 				return fmt.Errorf("migrate: inspect schema: %w", err)
 			}
@@ -56,7 +58,11 @@ func newMigrateCmd(configPath *string) *cobra.Command {
 				return fmt.Errorf("migrate: %w", err)
 			}
 			_, _ = fmt.Fprintf(cmd.OutOrStdout(), "schema up to date (%s)\n", dbLabel(cfg))
-			if added := describeAdded(gaps); added != "" {
+			back, missing := splitObsolete(drift)
+			if len(back) > 0 {
+				_, _ = fmt.Fprintf(cmd.OutOrStdout(), "converted and dropped: %s\n", strings.Join(back, ", "))
+			}
+			if added := describeAdded(missing); added != "" {
 				_, _ = fmt.Fprintf(cmd.OutOrStdout(), "added: %s\n", added)
 			}
 			return nil
@@ -92,8 +98,35 @@ func newMigrateCmd(configPath *string) *cobra.Command {
 // SIGTERM ends the wait instead, and the next start carries on. The one it does
 // not end is a unique index's concurrent build, which waits for the transactions
 // already open and is left to finish, with a log line that names the index.
+//
+// A database that an older release has migrated since this one did is refused with
+// ErrSchemaOutdated, and left alone. That release may still be running, and would go on
+// ending jobs without enqueueing what follows them. `flywheel migrate` converts what it
+// wrote, once someone has stopped it.
 func migrateOnStart(ctx context.Context, db flywheel.Executor) error {
+	drift, err := flywheel.InspectSchema(ctx, db)
+	if err != nil {
+		return err
+	}
+	if back, _ := splitObsolete(drift); len(back) > 0 {
+		return fmt.Errorf("%w: an older release has migrated the database since, and put back %s: stop every process of "+
+			"that release, then run `flywheel migrate`, which converts what they hold and drops them",
+			flywheel.ErrSchemaOutdated, strings.Join(back, " and "))
+	}
 	return flywheel.MigrateWithOptions(ctx, db, flywheel.MigrateOpts{Concurrently: true})
+}
+
+// splitObsolete separates a schema inspection into the names of the columns that an older
+// release has put back, and what is missing.
+func splitObsolete(drift []flywheel.SchemaDrift) (back []string, missing []flywheel.SchemaDrift) {
+	for _, d := range drift {
+		if d.Kind == flywheel.SchemaDriftObsolete {
+			back = append(back, d.Table+"."+d.Column)
+		} else {
+			missing = append(missing, d)
+		}
+	}
+	return back, missing
 }
 
 // describeAdded lists the tables and columns a migration brought, or the empty
