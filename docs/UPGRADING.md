@@ -31,6 +31,7 @@ once now, as PostgreSQL does. Find what you do in the table:
 | run `flywheel serve`, on SQLite or on PostgreSQL | [`serve` runs four jobs at once](#serve-runs-four-jobs-at-once), and [A schedule in the file waits for its last run](#a-schedule-in-the-file-waits-for-its-last-run) |
 | run jobs on SQLite from Go | [Jobs on SQLite](#jobs-on-sqlite) |
 | give the runtime an executor or a `Driver` of your own | [An executor or a driver of your own](#an-executor-or-a-driver-of-your-own) |
+| delete, purge or prune jobs, and had barriers | [A job that something still needs stays](#a-job-that-something-still-needs-stays) |
 | alert on log lines | [Two log lines](#two-log-lines) |
 | import `flywheeltest` | [The test helpers](#the-test-helpers) |
 
@@ -125,6 +126,22 @@ too. Three things to know:
 - **A continuation that was itself deleted stays a child.** The delete cleared the key it is recognized by. Restored and
   retried, it has no `job.Ended()`.
 - **Of a parent that is gone, only the id is left** in `job.Ended()`.
+
+### A job that something still needs stays
+
+`DeleteJob` and `PurgeJob` now refuse a finished job with `ErrStillNeeded` while a continuation needs it, and a bulk delete
+skips it as `still_needed`. They used to delete the parent of a waiting barrier, and children that the barrier's job was
+about to read. Retention kept that parent, and deleted the children.
+
+You need to do something in two cases:
+
+- **You purge the parent of a barrier to stop the job that follows.** Cancel the children that are left, then that job, and
+  purge then.
+- **Your code treats every error of a delete alike.** `ErrStillNeeded` is not a failure: the same call works once what
+  follows has finished. In the operator API it is a 409, `job_still_needed`.
+
+Retention passes such jobs over too, so a batch that is held up by a paused job now keeps all of its rows
+([What a continuation needs is kept](guides/what-runs-next.md#what-is-kept)).
 
 ### `serve` runs four jobs at once
 
@@ -673,7 +690,7 @@ which failed the pass.
 
 Retention used to delete a finished parent by its age even while its children ran, and the barrier's continuation was
 then never enqueued. It now keeps the parent until its last child finishes. A child left paused, or never run, keeps
-its parent too: finish or cancel the child, or remove the parent with `PurgeJob`.
+its parent too: finish or cancel the child.
 
 #### An empty bulk preview pins an apply that does nothing
 

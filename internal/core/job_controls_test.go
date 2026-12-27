@@ -226,7 +226,7 @@ func TestPurgeRemovesRunsAndFinishEntriesAndKeepsTheHistory(t *testing.T) {
 		assert.Equal(t, map[string]any{"from_state": "discarded", "kind": "report.build", "state": "discarded"}, details)
 	})
 
-	t.Run("what follows its children goes with the row", func(t *testing.T) {
+	t.Run("its children keep its id, and end alone", func(t *testing.T) {
 		t.Parallel()
 		db := newDB(t)
 		d := mustSQLiteDriver(t, db)
@@ -238,11 +238,15 @@ func TestPurgeRemovesRunsAndFinishEntriesAndKeepsTheHistory(t *testing.T) {
 		require.NoError(t, db.QueryRow(ctx, `SELECT `+allJobColumns+` FROM jobs
 			WHERE parent_job_id = $1 AND deleted_at IS NULL ORDER BY id LIMIT 1`, parent).Scan(jobRowDest(&child)...))
 
+		require.ErrorIs(t, PurgeJob(ctx, db, parent), ErrStillNeeded, "its child is live")
+		require.NoError(t, CancelJob(ctx, db, child.ID))
+		require.NoError(t, CancelJob(ctx, db, followersOf(t, db, parent)[0].ID))
 		require.NoError(t, PurgeJob(ctx, db, parent))
 		assert.Zero(t, runCount(t, db, parent), "the parent's run is deleted with it")
+		require.NoError(t, RetryJobWithOptions(ctx, db, child.ID, RetryOpts{Force: true}))
 		require.NoError(t, CancelJob(ctx, db, child.ID), "the child's cancel finds no parent")
 
-		assert.EqualValues(t, 0, countJobsOfKind(t, db, "rollup"), "no continuation is enqueued")
+		assert.EqualValues(t, 1, countJobsOfKind(t, db, "rollup"), "no other continuation is enqueued")
 		assert.Equal(t, string(StateCancelled), jobState(t, db, child.ID))
 		require.NotNil(t, jobRowByID(t, db, child.ID).ParentJobID, "the child keeps its parent id")
 	})

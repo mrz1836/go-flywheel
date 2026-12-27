@@ -258,7 +258,7 @@ func checkDeletedParentsGroup(t *testing.T, db Executor) {
 	ctx := ctlCtx()
 	parent, kids := seedAwaitedChildren(t, db, 2)
 
-	require.NoError(t, DeleteJob(ctx, db, parent))
+	softDeleteJob(t, db, parent) // by a host's own update: DeleteJob refuses it
 	require.NoError(t, CancelJob(ctx, db, kids[0]))
 	assert.Zero(t, countJobsOfKind(t, db, "ctl.after"), "a child is still pending")
 	require.NoError(t, CancelJob(ctx, db, kids[1]))
@@ -273,7 +273,7 @@ func checkDeletedChildAndGroup(t *testing.T, db Executor) {
 	ctx := ctlCtx()
 	_, kids := seedAwaitedChildren(t, db, 2)
 	require.NoError(t, CancelJob(ctx, db, kids[0]))
-	require.NoError(t, DeleteJob(ctx, db, kids[0]), "a finished child")
+	softDeleteJob(t, db, kids[0]) // by a host's own update: DeleteJob refuses it
 	assert.Zero(t, countJobsOfKind(t, db, "ctl.after"), "its sibling is still pending")
 	require.NoError(t, CancelJob(ctx, db, kids[1]))
 	assert.EqualValues(t, 1, countJobsOfKind(t, db, "ctl.after"), "the last child ends the group")

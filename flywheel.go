@@ -333,6 +333,7 @@ const (
 	BulkSkipNotTerminal      = core.BulkSkipNotTerminal
 	BulkSkipRunning          = core.BulkSkipRunning
 	BulkSkipState            = core.BulkSkipState
+	BulkSkipStillNeeded      = core.BulkSkipStillNeeded
 	BulkSkipTerminal         = core.BulkSkipTerminal
 	CatchUpLatest            = core.CatchUpLatest
 	CatchUpMissed            = core.CatchUpMissed
@@ -454,6 +455,7 @@ var (
 	ErrSchemaOutdated     = core.ErrSchemaOutdated
 	ErrSchemaUnversioned  = core.ErrSchemaUnversioned
 	ErrStatsNotRolledUp   = core.ErrStatsNotRolledUp
+	ErrStillNeeded        = core.ErrStillNeeded
 	ErrUnknownKind        = core.ErrUnknownKind
 	ErrUnknownRunner      = node.ErrUnknownRunner
 	ErrUnsupportedDialect = core.ErrUnsupportedDialect

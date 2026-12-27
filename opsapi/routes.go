@@ -786,7 +786,7 @@ func writeRoutes() []route {
 		{
 			method: http.MethodDelete, path: "/v1/jobs/{id}", action: ActionJobsDelete, op: "deleteJob", fn: "DeleteJob",
 			summary: "Delete one finished job, which a restore undoes", body: reasonRequest{}, status: http.StatusNoContent,
-			changes: true, notFound: []string{codeJobNotFound}, conflict: []string{codeJobRunning, codeJobNotTerminal},
+			changes: true, notFound: []string{codeJobNotFound}, conflict: []string{codeJobRunning, codeJobNotTerminal, codeJobStillNeeded},
 			write: writer(func(ctx context.Context, in *writeIn, _ *reasonRequest) (any, error) {
 				return nil, flywheel.DeleteJob(ctx, in.db, in.path("id"))
 			}),
@@ -807,7 +807,7 @@ func writeRoutes() []route {
 				"when the job was deleted before this purge, the unique keys that delete recorded. If a key holds data to erase, " +
 				"purge the job without deleting it first. An error group already rolled up keeps its sample message.",
 			body: reasonRequest{}, status: http.StatusNoContent,
-			changes: true, notFound: []string{codeJobNotFound}, conflict: []string{codeJobRunning, codeJobNotTerminal},
+			changes: true, notFound: []string{codeJobNotFound}, conflict: []string{codeJobRunning, codeJobNotTerminal, codeJobStillNeeded},
 			write: writer(func(ctx context.Context, in *writeIn, _ *reasonRequest) (any, error) {
 				return nil, flywheel.PurgeJob(ctx, in.db, in.path("id"))
 			}),

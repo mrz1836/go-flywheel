@@ -320,7 +320,7 @@ func forgetEndedGroups(ctx context.Context, ex Executor, ids []string) error {
 // soft-deleted child doesn't count.
 //
 // It looks for the first live child in jobs_parent_state, one short search for each
-// live state on PostgreSQL (liveChildPostgresSQL) and one in all on SQLite
+// live state on PostgreSQL (liveChildInStatesSQL) and one in all on SQLite
 // (liveChildSQL), so the children that have ended cost it nothing once PostgreSQL has
 // cleaned up after them. Until then the index has an entry for each live state an
 // ended child was in. The first probe that passes over an entry nobody can see any
@@ -447,11 +447,12 @@ const (
 	// liveChildSQL finds one live child of $1 on SQLite: %s is the live states
 	// (liveStatesSQL). Without the ORDER BY, SQLite scans the table once ANALYZE has
 	// told it that much of it is one parent's live children, though they may have ended
-	// since. In this order it reads jobs_parent_state, which has it.
+	// since. In this order it reads jobs_parent_state, which has it. That holds for a
+	// bound id alone: for another table's column SQLite sorts what it scanned.
 	liveChildSQL = `SELECT 1 FROM jobs WHERE parent_job_id = $1 AND state IN %s AND deleted_at IS NULL ` +
 		`ORDER BY parent_job_id DESC, state DESC LIMIT 1`
-	// liveChildInStateSQL finds one child of $1 in the state %[1]s on PostgreSQL. It is
-	// written for the planner, whose statistics may be older than the whole group.
+	// liveChildInStateSQL finds one child of %[2]s in the state %[1]s. It is
+	// written for PostgreSQL's planner, whose statistics may be older than the whole group.
 	// With the plain conditions it reads jobs_state when they say that few jobs are
 	// live, and passes every other live job, or scans the table when they say that much
 	// of it is this parent's live children, and passes every ended one.
@@ -463,9 +464,10 @@ const (
 	// The order is descending because of the entries that are not cleaned up yet
 	// (hasLiveChild). Equal entries are kept in the order of their rows, and children
 	// are claimed in the order they were inserted, so the live ones are among the last.
-	liveChildInStateSQL = `SELECT 1 FROM (SELECT 1 FROM jobs WHERE (parent_job_id, state) >= ($1, '%[1]s') ` +
-		`AND (parent_job_id, state) <= ($1, '%[1]s') AND parent_job_id IS NOT NULL AND deleted_at IS NULL ` +
-		`ORDER BY parent_job_id DESC, state DESC LIMIT 1) AS %[1]s`
+	liveChildInStateSQL = `SELECT 1 FROM (SELECT 1 FROM jobs AS child ` +
+		`WHERE (child.parent_job_id, child.state) >= (%[2]s, '%[1]s') AND (child.parent_job_id, child.state) <= (%[2]s, '%[1]s') ` +
+		`AND child.parent_job_id IS NOT NULL AND child.deleted_at IS NULL ` +
+		`ORDER BY child.parent_job_id DESC, child.state DESC LIMIT 1) AS %[1]s`
 	// lockLiveChildrenSQL locks the live children of $1 in id order, and counts them:
 	// %s is the live states. PostgreSQL checks the state again on a row it waited for,
 	// so a child that ended meanwhile is left out.
@@ -494,23 +496,23 @@ const (
 )
 
 // liveChildQuery is the probe for one live child of $1 on dialect d: liveChildSQL, or
-// on PostgreSQL liveChildPostgresSQL.
+// on PostgreSQL liveChildInStatesSQL.
 func liveChildQuery(d Dialect) string {
 	if d == DialectPostgres {
-		return liveChildPostgresSQL()
+		return liveChildInStatesSQL("$1")
 	}
 	return fmt.Sprintf(liveChildSQL, liveStatesSQL())
 }
 
-// liveChildPostgresSQL is the probe for one live child of $1 on PostgreSQL: a search
-// for each live state (liveChildInStateSQL), of which the first to find a child is the
-// last to run. available comes last, since a group near its end has none left but
-// the most entries that are not cleaned up yet.
-func liveChildPostgresSQL() string {
+// liveChildInStatesSQL is a probe for one live child of parent, a bound value or a column
+// of the statement around it: a search for each live state (liveChildInStateSQL), of which
+// the first to find a child is the last to run. available comes last, since a group near
+// its end has none left but the most entries that are not cleaned up yet.
+func liveChildInStatesSQL(parent string) string {
 	states := nonTerminalStateStrings()
 	probes := make([]string, 0, len(states))
 	for _, state := range slices.Backward(states) {
-		probes = append(probes, fmt.Sprintf(liveChildInStateSQL, state))
+		probes = append(probes, fmt.Sprintf(liveChildInStateSQL, state, parent))
 	}
 	return strings.Join(probes, " UNION ALL ") + " LIMIT 1"
 }

@@ -59,6 +59,9 @@ const (
 	// another live job holds its UniqueActiveKey, or an earlier job in the run
 	// took the same free key.
 	BulkSkipActiveKey BulkSkipReason = "active_key"
+	// BulkSkipStillNeeded is a finished job a delete left alone because a continuation
+	// still needs it: one DeleteJob refuses with ErrStillNeeded.
+	BulkSkipStillNeeded BulkSkipReason = "still_needed"
 	// BulkSkipFollowsCancel is a waiting continuation that a cancel left alone because it
 	// follows a cancel: the undo of a job that was cancelled, or what follows a group with
 	// a cancelled child. A selection that names it, by IDs or by Kinds, cancels it.
@@ -223,7 +226,9 @@ const defaultBulkBatchSize = 500
 // new state; one that left the selection, or was deleted, is changed by nothing
 // and counted in no bucket. A batch holds its rows' locks until it commits. A
 // delete sets deleted_at and clears both unique keys, as DeleteJob does, and
-// removes no row.
+// removes no row. It leaves the finished jobs that a continuation still needs,
+// which DeleteJob refuses with ErrStillNeeded, and counts them as
+// BulkSkipStillNeeded: a later run takes them once what needs them has finished.
 //
 // # A forced retry
 //
@@ -284,6 +289,8 @@ type bulkRun struct {
 	next int
 	// sources is the states the action changes a job from.
 	sources []string
+	// needed is, for a delete, the condition that a job is still needed (stillNeededSQL).
+	needed string
 	// now is the call's clock reading, which a retry's due times count from: the
 	// database's when it decides, read once for the whole run.
 	now time.Time
@@ -316,6 +323,9 @@ type bulkCandidate struct {
 	AttemptRuns bool
 	// FollowsCancel is read for a cancel alone: whether the job follows one.
 	FollowsCancel bool
+	// StillNeeded is read for a delete alone, of a finished job: whether a continuation
+	// still needs it.
+	StillNeeded bool
 }
 
 // bulkReadSelect is what a batch reads of each job, in the order
@@ -405,6 +415,11 @@ func (r *bulkRun) walk(ctx context.Context, db, ex Executor) (BulkResult, error)
 		return r.failed(err)
 	}
 	r.now = now
+	if r.spec.Action == BulkDelete {
+		if r.needed, err = stillNeededSQL(ctx, ex); err != nil {
+			return r.failed(err)
+		}
+	}
 	matched, err := r.countSelection(ctx, ex)
 	if err != nil {
 		return r.failed(fmt.Errorf("count the selection: %w", err))
@@ -449,6 +464,9 @@ func (r *bulkRun) walk(ctx context.Context, db, ex Executor) (BulkResult, error)
 			return r.failed(err)
 		}
 		if r.spec.DryRun {
+			if err := r.markNeeded(ctx, ex, b.rows); err != nil {
+				return r.failed(err)
+			}
 			r.preview(b.rows)
 		} else if len(b.rows) > 0 {
 			if err := r.apply(ctx, db, b.rows); err != nil {
@@ -717,6 +735,9 @@ func (r *bulkRun) applyBatch(ctx context.Context, ex Executor, ids []string) (bu
 	if err != nil {
 		return bulkApplied{}, err
 	}
+	if err := r.markNeeded(ctx, ex, locked); err != nil {
+		return bulkApplied{}, err
+	}
 	change, skips := r.classify(locked)
 	out := bulkApplied{rows: locked, skips: skips}
 	if len(change) == 0 {
@@ -745,6 +766,37 @@ func (r *bulkRun) applyBatch(ctx context.Context, ex Executor, ids []string) (bu
 		return bulkApplied{}, err
 	}
 	return out, nil
+}
+
+// markNeeded sets StillNeeded on the finished jobs among rows, for a delete, on ex. An
+// apply calls it once the rows are locked, in statements of its own: a job that ended while
+// the lock waited for it has what follows its end by then, which the statement that took
+// the lock does not see.
+func (r *bulkRun) markNeeded(ctx context.Context, ex Executor, rows []bulkCandidate) error {
+	if r.spec.Action != BulkDelete {
+		return nil
+	}
+	var finished []jobRow
+	for _, c := range rows {
+		if isTerminalStateString(c.State) {
+			finished = append(finished, jobRow{ID: c.ID, ParentJobID: c.ParentJobID})
+		}
+	}
+	if len(finished) == 0 {
+		return nil
+	}
+	read := lockNeeded
+	if r.spec.DryRun {
+		read = readNeeded
+	}
+	still, err := read(ctx, ex, r.needed, finished)
+	if err != nil {
+		return err
+	}
+	for i := range rows {
+		rows[i].StillNeeded = still[rows[i].ID]
+	}
+	return nil
 }
 
 // wakes reports whether a batch of the run wakes the queues of the jobs it
@@ -1059,10 +1111,11 @@ func (r *bulkRun) take(changed []bulkCandidate) {
 
 // skipReason is why the action leaves c as it is, or "" when it changes it,
 // by c's state: a source state changes, except a cancelled job under a forced
-// retry whose attempt still runs, which counts as running, and a job that follows a
-// cancel under a cancel (sparesFollowers); a running job is
-// never changed; a terminal job is terminal, a live one a delete needs finished
-// is not_terminal, and any other is already in the action's target state.
+// retry whose attempt still runs, which counts as running, a job that follows a
+// cancel under a cancel (sparesFollowers), and one that a continuation still needs under a
+// delete (markNeeded); a running job is never changed; a terminal job is terminal, a live
+// one a delete needs finished is not_terminal, and any other is already in the action's
+// target state.
 func (r *bulkRun) skipReason(c bulkCandidate) BulkSkipReason {
 	if slices.Contains(r.sources, c.State) {
 		if r.forced() && c.State == string(StateCancelled) && c.AttemptRuns {
@@ -1070,6 +1123,9 @@ func (r *bulkRun) skipReason(c bulkCandidate) BulkSkipReason {
 		}
 		if c.FollowsCancel {
 			return BulkSkipFollowsCancel
+		}
+		if c.StillNeeded {
+			return BulkSkipStillNeeded
 		}
 		return ""
 	}

@@ -153,7 +153,7 @@ cfg := flywheel.SchedulerConfig{
 `RetentionMaxBatches` bounds how much a single scheduled prune does, which makes its duty cycle
 predictable when the backlog is months deep. The sweep has no equivalent ceiling on purpose: an
 unpruned row is only storage, while an unreclaimed lease is stalled work.
-A pass deletes at most `RetentionMaxBatches` × `RetentionBatchSize` jobs; parents it keeps for their children don't count.
+A pass deletes at most `RetentionMaxBatches` × `RetentionBatchSize` jobs; the ones it keeps for a continuation don't count.
 
 A cancelled pass reports the rows it committed alongside the context error — the completed batches are
 not rolled back — so treat a non-nil error as "partial progress", not "nothing happened".
@@ -250,10 +250,16 @@ do their captured log lines, so a Scheduler with `RetentionMaxAge` set refuses t
 job frees its key, and an `Insert` with that key afterwards runs the work again. If a key must keep
 refusing duplicates for longer than the window, see [Replaying work](replay.md#retry-or-re-enqueue) for where to hold it.
 
-**Retention keeps a parent whose children something waits for.** A parent that returned an `OnChildrenEnd` has finished,
-but it stays past its age while a child is unfinished. `flywheel retention` leaves it out of DUE, though it can be the
-OLDEST. The first pass after the last child has ended removes it. See
-[Groups in detail](what-runs-next.md#groups-in-detail).
+**Retention keeps what a continuation still needs.** Two kinds of finished jobs stay past their age: the jobs of a group
+that has not ended and whose end something follows, and a job that something unfinished follows, with its children. So a
+batch whose continuation is paused stays whole, whatever its age. `flywheel retention` leaves these jobs out of DUE, though
+one can be the OLDEST. The first pass after the continuation has finished removes them. A pass still reads each of them, a
+page at a time, so finish or cancel a large batch that is held up.
+[What a continuation needs is kept](what-runs-next.md#what-is-kept) has the rule.
+
+**Keep the window longer than your longest parent runs.** A parent says what follows its children when it ends. A child that
+finished before that is kept by nothing, and when it is past its age it goes: the group is then judged by the children that
+are left, and the continuation doesn't find its output.
 
 **The control history has a window of its own.** Retention keeps a pruned job's `job_audit` entries, so
 the history of who changed what outlives the jobs. Set `AuditRetention` to bound it; zero, the default,

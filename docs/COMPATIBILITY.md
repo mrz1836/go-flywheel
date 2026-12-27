@@ -223,7 +223,8 @@ BREAKING release notes, and without an announcement release.
 
 - **Barriers became [continuations](guides/what-runs-next.md).** `Result.Barrier` and every name built on it went, and the
   compiler names each use. It can't name two changes inside the job a barrier enqueued: `job.ParentJobID` is nil there,
-  and nil `Args` pass the parent's. The upgrade guide leads with those two. No shim stood in, because the old form made
+  and nil `Args` pass the parent's. The upgrade guide leads with those two. A delete or a purge of a job that a continuation
+  still needs came to be refused, with an error of its own that says to do it later. No shim stood in, because the old form made
   the enqueued job a child of the group it followed, which the new one can't be. It is also the one
   [change to the schema](#the-schema) that an older release can't run beside, and it raised the oldest SQLite from 3.35.0
   to 3.35.5.

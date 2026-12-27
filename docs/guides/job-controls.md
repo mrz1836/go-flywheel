@@ -54,7 +54,8 @@ paused while deferred stays deferred. Pausing a paused job, or resuming one that
 **Deleting, and undoing it.** `DeleteJob` deletes a finished job — `succeeded`, `cancelled`, or `discarded` —
 by setting its `deleted_at`. The job leaves every read and count of jobs and every control, and `RestoreJob`
 brings it back as it was. `QueryJobs` and `CountJobs` with `JobQuery.Deleted` list and count the deleted jobs.
-A job that hasn't finished is refused with `ErrJobNotTerminal`: cancel it first.
+A job that hasn't finished is refused with `ErrJobNotTerminal`: cancel it first. One that something still
+[needs](#a-job-that-is-still-needed) is refused with `ErrStillNeeded`.
 
 > **A delete erases nothing.** The job's args, its runs with their outputs and errors, and their log lines
 > stay in the database until retention removes the job, by when it *finished*, or a purge does; with no
@@ -65,16 +66,28 @@ A job that hasn't finished is refused with `ErrJobNotTerminal`: cancel it first.
   them, so a later `Insert` with the same key does not collide with it and enqueues the work again.
 - **Its runs still count.** Stats, error groups, and the finish feed read runs, not jobs, so no past number
   changes; the counts and lists of jobs leave it out. `ListRuns` still reads its attempts by its id.
-- **Its children are not deleted,** and [what follows them](what-runs-next.md) is enqueued when they have all ended, as if
-  the job were there.
+- **Its children are not deleted,** and keep its id as their parent's.
 - **Restoring a job that isn't deleted** changes nothing and records nothing. One that retention or a purge
   removed is `ErrJobNotFound`.
 
 **Purging.** `PurgeJob` removes a finished job, deleted or not, from the database at once, with its runs,
-their finish-log entries, and their log lines, in the order retention deletes them. It cannot be undone, and
-the list of what was to follow its children goes with it. What stays: the history (with the reasons people typed, and the unique keys
-an earlier `DeleteJob` recorded, so purge directly when a key holds data to erase), the rolled-up stats, and
-the sample message of an error group already rolled up.
+their finish-log entries, and their log lines, in the order retention deletes them. It cannot be undone. What
+stays: the history (with the reasons people typed, and the unique keys an earlier `DeleteJob` recorded, so purge
+directly when a key holds data to erase), the rolled-up stats, and the sample message of an error group already
+rolled up.
+
+<a name="a-job-that-is-still-needed"></a>**A job that is still needed.** An undo reads the job it undoes, and a
+[continuation](what-runs-next.md) that follows a batch reads what the children made. So `DeleteJob` and `PurgeJob` refuse a
+finished job with `ErrStillNeeded` until what needs it has finished:
+
+| A finished job | Is refused until |
+|---|---|
+| that something follows: an undo, an alert | that has finished |
+| that is a parent, when something follows the end of its children | the children have ended, and what follows them has finished |
+| that is a child of such a parent, or of any job that something follows | the same |
+
+A cancelled job has finished too. So to remove a batch now, cancel its live children, then what follows them, and delete it
+then. [The runbook](../RUNBOOK.md#symptom-a-job-cant-be-deleted) shows how to find what holds a job.
 
 **None of them touches a running job.** A running job's row belongs to the attempt in flight until that
 attempt finalizes, so each control refuses it with `ErrJobRunning` and leaves the job and its lease as they
@@ -130,7 +143,8 @@ res, err := flywheel.BulkJobs(ctx, db, spec)
 **A dry run changes nothing and counts what an apply would.** It walks the selection in the apply's
 batches, read-only, and classifies every job. `Changed` is how many the action would change, and `Skipped`
 counts the rest by reason: `running` (no action touches a running job), `terminal` (a finished job, which
-only a forced retry or a delete acts on), `not_terminal` (a waiting job a delete leaves alone), `state`
+only a forced retry or a delete acts on), `not_terminal` (a waiting job a delete leaves alone), `still_needed` (a
+finished job a delete leaves alone because a continuation [still needs it](#a-job-that-is-still-needed)), `state`
 (already in the action's target state: a pause of a paused job, a resume of one that isn't paused),
 `active_key` (a finished job a forced retry leaves finished because another live job holds its
 `UniqueActiveKey`, or an earlier job in the run takes it), and `follows_cancel` (a waiting job a cancel leaves alone

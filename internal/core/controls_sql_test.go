@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -1213,6 +1214,10 @@ func controlStatementSuite(t *testing.T, open dbOpener) {
 	toResume := job(ctlJob{state: StatePaused})
 	toDelete := job(ctlJob{state: StateSucceeded})
 	toPurge := job(ctlJob{state: StateSucceeded})
+	needed := job(ctlJob{state: StateSucceeded})
+	mustExec(t, db, `UPDATE jobs SET source_job_id = $1 WHERE id = $2`, needed, job(ctlJob{}))
+	_, finishedChild := seedCtlChildren(t, db, 2, StateSucceeded)
+	bulkDeleted := []string{job(ctlJob{state: StateSucceeded}), job(ctlJob{state: StateDiscarded})}
 	toRetry := job(ctlJob{state: StateRetryable, attempt: 1})
 	fenced := job(ctlJob{state: StateCancelled, attempt: 1})
 	seedStartedRun(t, db, fenced, 1)
@@ -1244,6 +1249,12 @@ func controlStatementSuite(t *testing.T, open dbOpener) {
 	}})
 	tx := func(verbs ...string) []string { return append(append([]string{"BEGIN"}, verbs...), "COMMIT") }
 	bulkKind := JobQuery{Kinds: []string{"ctl.stmt.bulk"}}
+	// What a delete asks before it changes anything: whether a continuation still needs the
+	// job. PostgreSQL reads the types of the ids first, and for a child its parent.
+	types, gate := []string{}, []string{}
+	if dialectOf(db) == DialectPostgres {
+		types, gate = []string{"WITH"}, []string{"SELECT"}
+	}
 
 	for _, c := range []struct {
 		name string
@@ -1255,14 +1266,27 @@ func controlStatementSuite(t *testing.T, open dbOpener) {
 		{"SetJobPriority, unchanged", func() error { return SetJobPriority(ctx, db, prio, 9) }, tx("SELECT")},
 		{"PauseJob", func() error { return PauseJob(ctx, db, toPause) }, tx("SELECT", "UPDATE", "INSERT")},
 		{"ResumeJob", func() error { return ResumeJob(ctx, db, toResume) }, tx("SELECT", "UPDATE", "INSERT")},
-		{"DeleteJob", func() error { return DeleteJob(ctx, db, toDelete) }, tx("SELECT", "UPDATE", "INSERT")},
+		{
+			"DeleteJob", func() error { return DeleteJob(ctx, db, toDelete) },
+			tx(slices.Concat([]string{"SELECT"}, types, []string{"SELECT", "UPDATE", "INSERT"})...),
+		},
+		{
+			"DeleteJob, a child", func() error { return DeleteJob(ctx, db, finishedChild[0]) },
+			tx(slices.Concat([]string{"SELECT"}, types, gate, []string{"SELECT", "UPDATE", "INSERT"})...),
+		},
+		{"DeleteJob, still needed", func() error {
+			if err := DeleteJob(ctx, db, needed); !errors.Is(err, ErrStillNeeded) {
+				return fmt.Errorf("want ErrStillNeeded, got %w", err)
+			}
+			return nil
+		}, slices.Concat([]string{"BEGIN", "SELECT"}, types, []string{"SELECT", "ROLLBACK"})},
 		{"RestoreJob", func() error { return RestoreJob(ctx, db, toDelete) }, tx("SELECT", "UPDATE", "INSERT")},
 		{"RestoreJob, not deleted", func() error { return RestoreJob(ctx, db, toDelete) }, tx("SELECT")},
-		// The lock, the read of its runs' finish entries (none), its run logs,
-		// runs and row.
+		// The lock, what a delete asks, the read of its runs' finish entries (none), its
+		// run logs, runs and row.
 		{
 			"PurgeJob", func() error { return PurgeJob(ctx, db, toPurge) },
-			tx("SELECT", "SELECT", "DELETE", "DELETE", "DELETE", "INSERT"),
+			tx(slices.Concat([]string{"SELECT"}, types, []string{"SELECT", "SELECT", "DELETE", "DELETE", "DELETE", "INSERT"})...),
 		},
 		{"RetryJob", func() error { return RetryJob(ctx, db, toRetry) }, tx("SELECT", "UPDATE", "INSERT")},
 		{"RetryJob, refused", func() error {
@@ -1316,6 +1340,16 @@ func controlStatementSuite(t *testing.T, open dbOpener) {
 			return err
 		}, append(append([]string{"SELECT", "SELECT"}, tx("SELECT", "UPDATE", "INSERT")...),
 			append([]string{"SELECT"}, tx("SELECT", "UPDATE", "INSERT")...)...)},
+		// It reads whether the job is needed as an apply does, but not its parent, which
+		// that may lock.
+		{"BulkJobs, a dry run of a child's delete", func() error {
+			_, err := BulkJobs(ctx, db, BulkSpec{IDs: finishedChild[1:], Action: BulkDelete, DryRun: true})
+			return err
+		}, slices.Concat(types, []string{"SELECT", "SELECT", "SELECT", "SELECT"})},
+		{"BulkJobs, a delete", func() error {
+			_, err := BulkJobs(ctx, db, BulkSpec{IDs: bulkDeleted, Action: BulkDelete})
+			return err
+		}, slices.Concat(types, []string{"SELECT", "SELECT"}, tx("SELECT", "SELECT", "UPDATE", "INSERT"))},
 		// The count, the batch, then past MaxJobs the probe for one more.
 		{"BulkJobs, a cancel up to MaxJobs", func() error {
 			_, err := BulkJobs(ctx, db, BulkSpec{Query: bulkKind, Action: BulkCancel, MaxJobs: 5})

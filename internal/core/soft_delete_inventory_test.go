@@ -81,6 +81,14 @@ func softDeleteInventory() map[string]softDeleteHandling {
 		"finalize.go attemptJobStateSQL": {
 			unscoped: "a worker hears that its job was cancelled even when the job was deleted since",
 		},
+		"still_needed.go anyFollowerSQL": {filters: true},
+		"still_needed.go followerSQL":    {filters: true},
+		"still_needed.go openParentSQL": {
+			unscoped: "a soft-deleted parent's group is judged as any other",
+		},
+		"still_needed.go readNeeded": {
+			unscoped: "the ids are of jobs its caller has read: live ones, or with a purge also a deleted one",
+		},
 		"sweep.go crashStaleStubs": {
 			unscoped: "the job ids come from the reclaim, which already left soft-deleted jobs out",
 		},
@@ -163,7 +171,6 @@ func softDeleteInventory() map[string]softDeleteHandling {
 		"retention.go deleteJobRowsOn": {
 			unscoped: "a hard delete of jobs already chosen, soft-deleted ones included; never a soft delete",
 		},
-		"retention.go retentionGroupSQL": {filters: true}, // the children something still follows
 		"retention_status.go retentionDue": {
 			unscoped: "it counts what a retention pass would delete, which includes soft-deleted jobs",
 		},

@@ -560,6 +560,9 @@ func stillEndedSuite(t *testing.T, open dbOpener) {
 
 	softDeleteJob(t, db, charge)
 	assert.True(t, still(followers[2]), "a job that was deleted was not retried")
+	for _, row := range followers { // until they have finished, the charge can't be purged
+		require.NoError(t, CancelJob(ctx, db, row.ID))
+	}
 	require.NoError(t, PurgeJob(ctx, db, charge))
 	assert.True(t, still(followers[2]), "nor was one that is gone")
 

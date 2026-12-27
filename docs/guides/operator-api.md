@@ -45,7 +45,8 @@ mux.Handle("/ops/", api)
 the kinds and queues it filters by. `New` refuses a config without it, so the API is never served open.
 Parameters are the read functions' fields in snake_case
 (`/v1/jobs?kinds=email.send&states=discarded&created_from=…`), limits clamp at 200, and cursors pass
-through. Errors carry a stable `code` (`job_not_found`, `invalid_request`, …), and a 5xx never carries its
+through. Errors carry a stable `code` (`job_not_found`, `invalid_request`, `job_still_needed` for a delete of a
+[job that something still needs](job-controls.md#a-job-that-is-still-needed), …), and a 5xx never carries its
 cause, which `OnError` receives. Set `ReadDB` to serve every read from a replica. A read is cut off after `ReadTimeout`
 (10 seconds by default) and a write after `WriteTimeout` (30 seconds), each with a 504.
 

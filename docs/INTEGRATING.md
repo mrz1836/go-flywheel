@@ -1380,6 +1380,7 @@ input is at fault.
 | 404 | `not_configured` | `/v1/retention`, with no `Config.RetentionMaxAge` |
 | 404, 405 | `route_not_found`, `method_not_allowed` | no route serves the path, or the method; `Allow` lists the methods |
 | 409 | `job_running`, `job_terminal`, `job_not_terminal` | `ErrJobRunning`, `ErrJobTerminal`, `ErrJobNotTerminal`: the job is not in a state the control acts on |
+| 409 | `job_still_needed` | `ErrStillNeeded`: a delete or a purge of a job that a continuation still needs. The same request works once [what needs it](guides/job-controls.md#a-job-that-is-still-needed) has finished; a bulk delete skips the job as `still_needed` |
 | 409 | `already_enqueued` | `ErrAlreadyEnqueued`: a live job holds the unique key a forced retry or a trigger needs; the message names it |
 | 413, 415 | `body_too_large`, `unsupported_media_type` | a write's body is over 8 MiB, or is not sent as `application/json` |
 | 500 | `audit_hook_failed` | `Config.AuditHook` returned an error, so the write rolled back; `OnError` gets it |

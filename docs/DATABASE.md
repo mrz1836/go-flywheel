@@ -548,14 +548,28 @@ the call is handed your transaction:
 
 | Call | PostgreSQL | SQLite |
 |---|---|---|
-| A retention batch | before the first batch, the type of `parent_job_id` from `pg_attribute`; then `BEGIN`; a page of the batch size, `SELECT id, … FROM jobs WHERE state IN (…) AND finalized_at IS NOT NULL AND …`, after the previous page's last id, `ORDER BY id LIMIT` the batch size, `FOR UPDATE SKIP LOCKED`, so a job a retry holds is passed over, each row with whether its children are waited for, a probe of `jobs_parent_state` for a parent with an `on_children_end`; a page that holds a parent that waits is rolled back and read again by a `WITH` that locks only the jobs it takes, as every page after it is until one holds none; for the jobs it took, its runs' finish keys, every run read `FOR UPDATE`; `DELETE FROM job_run_finishes WHERE (finished_at, run_id) IN (($1, $2), …)`, 1,000 keys a statement; the `DELETE` of the batch's run-log lines, runs and jobs, each by `IN (…)`; `COMMIT`. With retention rules, the cutoff is a `CASE` over kind and state that compares `finalized_at` with the most specific rule's cutoff | the same, without the type's read; the page is cut in a derived table before its rows are tested, and nothing is locked or read again |
+| A retention batch | before the first batch, the types of `id`, `parent_job_id` and `source_job_id` from `pg_attribute`; then `BEGIN`; a page of the batch size, `SELECT id, … FROM jobs WHERE state IN (…) AND finalized_at IS NOT NULL AND …`, after the previous page's last id, `ORDER BY id LIMIT` the batch size, `FOR UPDATE SKIP LOCKED`, so a job a retry holds is passed over, each row with [whether it is still needed](#whether-a-job-is-still-needed); a page that holds a job that is kept is rolled back and read again by a `WITH` that locks only the jobs it takes, as every page after it is until one holds none; for the jobs it took, its runs' finish keys, every run read `FOR UPDATE`; `DELETE FROM job_run_finishes WHERE (finished_at, run_id) IN (($1, $2), …)`, 1,000 keys a statement; the `DELETE` of the batch's run-log lines, runs and jobs, each by `IN (…)`; `COMMIT`. With retention rules, the cutoff is a `CASE` over kind and state that compares `finalized_at` with the most specific rule's cutoff | the same, without the types' read; the page is cut in a derived table before its rows are tested, and nothing is locked or read again |
 | A control-history prune batch | `BEGIN`; up to a batch of ids created before the cutoff, oldest first by `(created_at, id)`; their `DELETE`; `COMMIT` | the same |
-| `RetentionStatus` | the rollup progress read; the type of `parent_job_id` from `pg_attribute`; for each row, the oldest finished job of each state it decides, `ORDER BY finalized_at LIMIT 1`, and its due jobs, less the parents kept for their children, counted in a subquery capped at the cap plus one; past the cap, the planner's estimate from `EXPLAIN (FORMAT JSON)` | the same, without the type's read or the estimate |
+| `RetentionStatus` | the rollup progress read; the types of the three ids, as for a retention batch; for each row, the oldest finished job of each state it decides, `ORDER BY finalized_at LIMIT 1`, and its due jobs, less those that are [still needed](#whether-a-job-is-still-needed), counted in a subquery capped at the cap plus one; past the cap, the planner's estimate from `EXPLAIN (FORMAT JSON)` | the same, without the types' read or the estimate |
 | A rolled hour | the window's `SELECT` over `job_run_finishes` and the hour's enqueue counts over the jobs primary key; `BEGIN`; `SELECT pg_advisory_xact_lock($1, $2)`, keyed on the hour; with the guard (`RebuildStats`, a backfill's re-roll), the stored total's `SELECT`; the hour's `DELETE` and, when the recompute has rows, one multi-row `INSERT … ON CONFLICT (key) DO UPDATE` in `job_stats_hourly`, then the same in `job_error_groups_hourly`, more than one only past the rows a statement can bind (2,259 and 6,553; on SQLite 1,129 and 3,276); the progress `UPDATE`; `COMMIT` | the same, without the lock: SQLite has one writer at a time |
 | A rollup pass | the progress `SELECT`; on a first pass, the progress row's `INSERT … ON CONFLICT DO NOTHING`; the retention boundary's `UPDATE` when it moved, and the progress `SELECT` after it; for each stretch, an ordered probe of `job_run_finishes` and one of the jobs primary key, then a rolled hour for an hour with activity or the progress `UPDATE` across a quiet stretch; the progress `SELECT`; one `DELETE` per rollup table below the retention | the same |
 | `BackfillRunFinishes` | a `LIMIT 1` probe for a run with no finish entry; when there is one, a walk of `job_runs` 1,000 ids at a time, each batch's unlogged runs, and their entries' `INSERT … ON CONFLICT DO NOTHING`; a guarded re-roll of each covered hour it added runs to | the same, after `NormalizeRunTimestamps` |
 | `NormalizeRunTimestamps`, also in `Migrate` and before a process's first claim, sweep or tick on a handle | nothing | the tables' columns; one `SELECT` that reads each table once, up to the first time not in the stored form; for each table with one, batches of up to 500 rows in primary-key order, each its `SELECT`, `BEGIN`, one `UPDATE` per row, `COMMIT` |
 | A queue sample | `QueueDepths`' reads; `BEGIN`; one `INSERT … ON CONFLICT DO NOTHING` of a row for every queue, more than one only past the rows a statement can bind (9,362 queues; on SQLite 4,680); the `DELETE` of the samples older than `QueueSampleRetention`; `COMMIT` | the same |
+
+<a name="whether-a-job-is-still-needed"></a>**Whether a job is still needed.** Retention, `RetentionStatus`, `DeleteJob`,
+`PurgeJob` and a bulk delete ask one condition of each finished job, made of short searches for a single row:
+
+- once a statement, whether any job follows another, in `jobs_source`, which is empty in a database that uses no
+  [continuation](guides/what-runs-next.md);
+- if so, what follows the job and hasn't finished, and for a child the same for its parent;
+- for a child, its parent's row; and
+- only where a list for the end of the children is found, on the job or on its parent, a live child of that job, in
+  `jobs_parent_state`.
+
+On PostgreSQL the ids are cast to the type of the column they are compared with, so `id`, `parent_job_id` and `source_job_id`
+may be of different types. `TestNeededJobsAreFoundByIndex` holds each search to its index on both databases, with
+statistics that are older than most of the table.
 
 On PostgreSQL, with no clock on the context, a retention pass (one for the pass and its rules), a
 control-history prune, `RetentionStatus`, a rollup pass, `RebuildStats` and a queue sample first read the
@@ -649,14 +663,14 @@ leaves that transaction usable on PostgreSQL; a batched control opens one per ba
 | Call | In each transaction | Statements |
 |---|---|---|
 | `RescheduleJob`, `SetJobPriority`, `PauseJob`, `ResumeJob` | the job's `SELECT … LIMIT 1` (`FOR NO KEY UPDATE` on PostgreSQL); its `UPDATE`, guarded on the state it read; the control history's `INSERT`. A change that is already made (the priority it has, a pause of a paused job) stops after the `SELECT` | 3, or 1 |
-| `DeleteJob` | the job's locked `SELECT`; the `UPDATE` that sets `deleted_at` and clears both unique keys; the `INSERT` | 3 |
+| `DeleteJob` | the job's locked `SELECT`; on PostgreSQL, the types of the three ids from `pg_attribute`, and for a child, its parent's row, with a lock when the parent hasn't finished and has no list ([below](#the-locks-on-a-job)); [whether it is still needed](#whether-a-job-is-still-needed), where a job that is stops; the `UPDATE` that sets `deleted_at` and clears both unique keys; the `INSERT` | 4; on PostgreSQL 5, a child's 6 or 7 |
 | `RestoreJob` | the job's locked `SELECT`, deleted or not: a job that is not deleted stops there; the `UPDATE` that clears `deleted_at`; the `INSERT` | 3, or 1 |
-| `PurgeJob` | the job's locked `SELECT` (`FOR UPDATE` on PostgreSQL), deleted or not; its runs' finish keys, every run locked (`FOR UPDATE` on PostgreSQL); the finish entries (when there are any), run-log lines, runs and the job's row, each a `DELETE`, the row's hard; the `INSERT` | 6 or more |
+| `PurgeJob` | the job's locked `SELECT` (`FOR UPDATE` on PostgreSQL), deleted or not; what a `DeleteJob` asks; its runs' finish keys, every run locked (`FOR UPDATE` on PostgreSQL); the finish entries (when there are any), run-log lines, runs and the job's row, each a `DELETE`, the row's hard; the `INSERT` | 7 or more; on PostgreSQL 1 to 3 more |
 | `RetryJob`, `RetryJobWithOptions` | the locked `SELECT`, whose state `IfState` is compared with: a mismatch stops there; with `Force` on a cancelled job, unless `AllowRunning`, a count of its attempt's runs still `started`; the guarded `UPDATE`; for a finished job that something follows, a look for a live child, and when there is none, the `UPDATE` that clears its `on_children_end`; the `INSERT`. An `UPDATE` a newer live job's `UniqueActiveKey` refuses rolls the savepoint back, then the job's key and its holder are read on the executor the retry was given | 3 or 4, 1 or 2 more with a list; refused by a key, 2 or 3, then 2 |
 | `CancelJob` | the locked `SELECT`; the guarded `UPDATE`; what follows the job, and for a child its group, as a finalize runs them ([What a runner runs](#what-a-runner-runs)), with one read more of the job's last run when an entry of its `OnEnd` matches; the `INSERT` | 3, or 4 and up |
 | `PauseByParent`, `ResumeByParent`, `CancelByParent` | before the first batch and outside any transaction, the running and the terminal children counted; then each batch: up to `BatchSize` source-state children's ids, `LIMIT` bound on PostgreSQL; their states, `ORDER BY id` (`FOR NO KEY UPDATE` on PostgreSQL); the `UPDATE` guarded on the source states, `RETURNING id`; for a cancel, what follows the jobs and their group; one `INSERT` of an entry per changed child. A batch that deadlocks or fails to serialize runs again, at most three times | 2, then 4 a batch, 5 a cancel's |
 | `ReplayByParent`, `Replay` | before the first batch, the running and the untargeted terminal jobs counted; with cancelled jobs targeted, those whose attempt still runs; with `Stagger`, the jobs it can change; then each batch: a read of the next batch past the cursor, cut to the batch in a derived table and read back with whether another live job holds each one's key; the replayable rows locked in id order; the `UPDATE` guarded on the states and the key, `RETURNING id`; for finished jobs that something follows, what a retry runs for them; the entries. A batch that loses a key race, deadlocks or fails to serialize runs again, at most three times | 2 to 4, then 4 a batch |
-| `BulkJobs` | the selection counted up to `MaxJobs + 1`; each batch read in id order past the cursor (a forced dry run's with its two flags over a derived table); in each apply batch's transaction, the batch re-read through the selection in id order, `FOR NO KEY UPDATE` on PostgreSQL; the `UPDATE` guarded through the selection again, `RETURNING id`; for a cancel, what follows the jobs and their groups, and for a retry, what a single one runs; the entries; for a cancel, each read also says whether a job follows a cancel, and is left alone, and the reads go on to count those that are left past `MaxJobs`; past `MaxJobs`, a probe for one more match; a dry run's sample. A dry run opens no transaction and takes no lock: it sends only `SELECT`s | 1, then 1 a batch read and 3 an apply batch |
+| `BulkJobs` | the selection counted up to `MaxJobs + 1`; each batch read in id order past the cursor (a forced dry run's with its two flags over a derived table); in each apply batch's transaction, the batch re-read through the selection in id order, `FOR NO KEY UPDATE` on PostgreSQL; the `UPDATE` guarded through the selection again, `RETURNING id`; for a cancel, what follows the jobs and their groups, and for a retry, what a single one runs; the entries; for a delete, what a `DeleteJob` asks, once a batch after its lock, with the types read once for the run; for a cancel, each read also says whether a job follows a cancel, and is left alone, and the reads go on to count those that are left past `MaxJobs`; past `MaxJobs`, a probe for one more match; a dry run's sample. A dry run opens no transaction and takes no lock: it sends only `SELECT`s | 1, then 1 a batch read and 3 an apply batch; a delete 1 more a batch, and on PostgreSQL 1 more a run, and 1 or more a batch that holds children |
 | `PauseQueue` | the queue's row `INSERT … ON CONFLICT (queue) DO NOTHING`; the pause's `UPDATE`, guarded on `paused_at IS NULL`; the `INSERT` | 3, or 2 |
 | `ResumeQueue` | the `UPDATE`, guarded on `paused_at IS NOT NULL`; the `INSERT` | 2, or 1 |
 | `SetQueueConcurrency` | with a cap, the row's `INSERT … ON CONFLICT (queue) DO NOTHING`; the cap's `SELECT … LIMIT 1` (`FOR UPDATE` on PostgreSQL); the `UPDATE`; the `INSERT` | 4, or 3 to clear |
@@ -666,7 +680,7 @@ leaves that transaction usable on PostgreSQL; a batched control opens one per ba
 
 <a name="the-locks-on-a-job"></a>**The locks on a job.** On PostgreSQL whoever changes a job's row takes `FOR NO KEY UPDATE` on
 it, or the same lock by its `UPDATE`: a claim, a renewal, a finalize, the sweep and every control. They wait for each
-other, or pass the job over. Four locks differ:
+other, or pass the job over. Five locks differ:
 
 - **A child that ends takes `FOR KEY SHARE` on a parent that has not finished.** The parent might be writing what is to
   follow its children. This lock keeps none of the changes above waiting, nor another child, so a parent whose children
@@ -680,6 +694,10 @@ other, or pass the job over. Four locks differ:
   the child. PostgreSQL rolls one of them back, and it runs again; nothing is lost.
 - **An attempt's run stub takes `FOR SHARE` on its job.** It waits for a sweep or a cancel that is taking the claim, and
   then finds it gone, so the worker doesn't start.
+- **A delete or a purge of a finished child takes `FOR KEY SHARE` on a parent that has not finished and has no list,** as a
+  child that ends does, and `FOR SHARE` in a transaction stricter than `READ COMMITTED`. A parent that is writing what
+  follows its children has counted them already, so the two wait for each other: the delete is refused, or the parent counts
+  the children that are left. Retention takes no such lock.
 - **`PurgeJob` and retention take `FOR UPDATE` on what they are about to delete,** and wait for the same children, or pass
   the job over.
 
@@ -835,7 +853,7 @@ What each path does with a deleted job:
 | Its parent's group | counts the children that are left: a group that ends again after the delete is judged without it |
 | `StillEnded` in what follows it | reads it all the same |
 | `PeriodicHistory` | the fire is listed with the job's state |
-| `RetentionStatus`, retention, `flywheel prune` | counted as due and removed like any finished job |
+| `RetentionStatus`, retention, `flywheel prune` | counted as due and removed like any finished job; one that something unfinished follows, and a parent whose group is open, stay all the same |
 | The control history | every entry is kept |
 
 **A purge under a running attempt.** A cancel does not wait for its attempt, so a cancelled job can be purged

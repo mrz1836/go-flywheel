@@ -98,7 +98,7 @@ func retentionGroupSuite(t *testing.T, open dbOpener) {
 		assert.ElementsMatch(t, kept, jobIDs(t, db, "batch"))
 	})
 
-	t.Run("the continuation is enqueued, then the parent goes", func(t *testing.T) {
+	t.Run("the continuation is enqueued and finishes, then the parent goes", func(t *testing.T) {
 		t.Parallel()
 		db := open(t)
 		f := seedWaitingFamily(t, db, StateAvailable)
@@ -106,12 +106,17 @@ func retentionGroupSuite(t *testing.T, open dbOpener) {
 		require.NoError(t, err)
 
 		require.NoError(t, CancelJob(ctx, db, f.child))
-		require.Len(t, jobIDs(t, db, "after.batch"), 1, "the last child's end is followed")
+		joins := jobIDs(t, db, "after.batch")
+		require.Len(t, joins, 1, "the last child's end is followed")
 		n, err := DeleteFinishedJobs(ctx, db, cutoff)
 		require.NoError(t, err)
-		assert.EqualValues(t, 1, n, "a group that has ended holds nothing")
+		assert.Zero(t, n, "what follows has not finished")
+		require.NoError(t, CancelJob(ctx, db, joins[0]))
+		n, err = DeleteFinishedJobs(ctx, db, cutoff)
+		require.NoError(t, err)
+		assert.EqualValues(t, 1, n, "a group that has ended, and what followed it, hold nothing")
 		assert.Empty(t, jobIDs(t, db, "batch"))
-		assert.Len(t, jobIDs(t, db, "after.batch"), 1)
+		assert.Equal(t, joins, jobIDs(t, db, "after.batch"))
 	})
 
 	t.Run("a run of kept parents is read a page at a time", func(t *testing.T) {
@@ -161,15 +166,6 @@ func retentionGroupSuite(t *testing.T, open dbOpener) {
 		assert.Equal(t, reads, begins, "and each in a transaction of its own")
 		assert.Len(t, jobIDs(t, db, "batch"), len(all)-size)
 	})
-
-	t.Run("a purge removes a waiting parent on purpose", func(t *testing.T) {
-		t.Parallel()
-		db := open(t)
-		f := seedWaitingFamily(t, db, StateAvailable)
-		require.NoError(t, PurgeJob(ctx, db, f.parent))
-		require.NoError(t, CancelJob(ctx, db, f.child))
-		assert.Empty(t, jobIDs(t, db, "after.batch"))
-	})
 }
 
 // retentionBatchRead is the statement a retention batch sends to find its jobs,
@@ -201,6 +197,6 @@ func TestRetentionFindsAWaitingChildByIndex(t *testing.T) {
 	seedWaitingFamily(t, db, StateAvailable)
 	read := retentionBatchRead(t, db)
 	plan := sqlitePlan(t, db, read.query, read.args...)
-	assert.Contains(t, plan, "SEARCH child USING INDEX jobs_parent_state (parent_job_id=?")
+	assert.Contains(t, plan, "SEARCH child USING INDEX jobs_parent_state ((parent_job_id,state)>(?,?)")
 	assert.Contains(t, plan, "USING COVERING INDEX jobs_finished", "the page itself is cut from the index alone")
 }

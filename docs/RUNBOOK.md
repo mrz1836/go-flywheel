@@ -588,6 +588,8 @@ nothing and records nothing.
   again, or delete it.
 - **`delete`, with or without `--purge`, refused with `flywheel: job has not reached a terminal state`
   (`ErrJobNotTerminal`).** Only a finished job is deleted or purged. Cancel it first.
+- **`delete`, with or without `--purge`, refused with `flywheel: job is still needed by what follows it`
+  (`ErrStillNeeded`).** See [a job can't be deleted](#symptom-a-job-cant-be-deleted).
 - **A resumed job isn't claimed yet.** `resume` keeps the job's `scheduled_at`, so a job paused while
   deferred runs at its time, not at once. Reschedule it to the current time to run it now.
 - **Deleted to erase personal data? A delete does not.** It hides the job; the args, run outputs, error
@@ -602,13 +604,46 @@ nothing and records nothing.
   finish, not from the delete. A bulk delete has no bulk undo.
 - **What comes back.** The job as it was, with its runs and history, but without its unique keys: the delete
   freed them, and another job may hold them now. An enqueue with the old key does not collide with the
-  restored job. The keys are in the delete's history entry. What was to follow the job's children was
-  enqueued when they had all finished, deleted or not.
+  restored job. The keys are in the delete's history entry.
 - **What still counts a deleted job.** Its runs stay in the stats, the error groups, and the finish feed, so
   no past number moves. Counts and lists of jobs, a parent's progress, and the recent failures leave it out.
 - **What a purge removes.** The job, its runs, their log lines, and their finish-log entries, in the order
   `flywheel prune` deletes them. Its history stays, with the purge in it. Its children keep their
-  `parent_job_id`, and the list of what was to follow them goes with it, so nothing does.
+  `parent_job_id`.
+
+<br>
+
+## Symptom: a job can't be deleted
+
+`flywheel jobs delete` is refused with `flywheel: job is still needed by what follows it` (`ErrStillNeeded`, or 409
+`job_still_needed` from the operator API), a bulk delete counts the job as `still_needed`, or retention keeps passing a job
+that is long past its age. The job has finished, but something that hasn't
+[needs it](guides/what-runs-next.md#what-is-kept): an undo of it, a job that follows its batch, or a live job in that batch.
+
+**1. Find what holds it.** `flywheel jobs inspect <job-id> --json` prints the job's `parent_job_id`. This lists what follows
+the job or its parent, and the jobs of its group, that haven't finished. For a job that is a parent itself, put its own id
+in place of the parent's too:
+
+```sql
+SELECT id, kind, queue, state, parent_job_id, source_job_id FROM jobs
+WHERE (source_job_id = '<job-id>' OR source_job_id = '<parent-id>' OR parent_job_id = '<parent-id>' OR id = '<parent-id>')
+  AND state IN ('available', 'running', 'retryable', 'scheduled', 'paused') AND deleted_at IS NULL;
+```
+
+A row with one of the two ids as its `source_job_id` follows the job or its batch. Any other is in the batch.
+
+**2. See why it waits.** Usually it runs by itself within moments, and the delete then works. If it doesn't, it is paused, its
+queue is paused, no runner knows its kind, or it waits for a retry. Remove that cause, and let it finish: an undo that is
+cancelled undoes nothing.
+
+**3. Or give it up.** When nobody needs the work that follows, cancel the live jobs of the group first, then what follows,
+and delete the job after that. The order matters: the end of the last child enqueues what follows.
+
+```bash
+flywheel jobs cancel <child-id> --reason "the batch was given up"
+flywheel jobs cancel <continuation-id> --reason "the batch was given up"
+flywheel jobs delete <job-id> --reason "the batch was given up"
+```
 
 <br>
 
@@ -1268,6 +1303,10 @@ prints, for each rule and the default, the cutoff a prune would use now, the old
 and how many jobs are due (`10000+` past ten thousand); `RetentionStatus` returns the same rows. Each job
 counts once, under the rule that decides it. It reads a range per terminal state, so run it when you need
 it rather than on a timer.
+
+**What a continuation needs stays,** whatever its age, and isn't counted as due
+([a job can't be deleted](#symptom-a-job-cant-be-deleted)). A window shorter than your longest parent runs still takes
+children that finished early, before their parent has said what follows them.
 
 **Captured log lines go with their runs.** A job's run-log lines (`RunnerConfig.CaptureLogs`) are deleted
 with its runs, before them, so a Scheduler with `RetentionMaxAge` set refuses to start without

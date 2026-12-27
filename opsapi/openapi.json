@@ -991,6 +991,7 @@
                                     "job_running",
                                     "job_terminal",
                                     "job_not_terminal",
+                                    "job_still_needed",
                                     "already_enqueued",
                                     "bulk_too_large",
                                     "bulk_unbounded",
@@ -2595,7 +2596,7 @@
                     },
                     "due": {
                         "$ref": "#/components/schemas/JobCount",
-                        "description": "Due counts the jobs the row decides that finalized before Cutoff, less the parents a pass keeps because something follows an unfinished child of theirs, exactly up to DefaultCountCap, with the planner's estimate past it on PostgreSQL, as CountJobs counts."
+                        "description": "Due counts the jobs the row decides that finalized before Cutoff, less those that a pass keeps because a continuation still needs them, exactly up to DefaultCountCap, with the planner's estimate past it on PostgreSQL, as CountJobs counts."
                     },
                     "kind": {
                         "description": "Kind and State are the rule's; both are empty on the default's row.",
@@ -2607,7 +2608,7 @@
                         "type": "integer"
                     },
                     "oldest": {
-                        "description": "Oldest is when the oldest finished job the row decides finalized, in UTC; nil when it decides none. A parent kept for its children counts here, so this can stay older than Cutoff after a pass.",
+                        "description": "Oldest is when the oldest finished job the row decides finalized, in UTC; nil when it decides none. A job that a continuation still needs counts here, so this can stay older than Cutoff after a pass.",
                         "format": "date-time",
                         "type": "string"
                     },
@@ -5479,7 +5480,7 @@
                                 }
                             }
                         },
-                        "description": "job_running: the job is running, and this control leaves a running job alone. job_not_terminal: the job has not finished, and only a finished job is deleted or purged."
+                        "description": "job_running: the job is running, and this control leaves a running job alone. job_not_terminal: the job has not finished, and only a finished job is deleted or purged. job_still_needed: a continuation still needs the job: a job of its group is still live, or what follows it or its parent has not finished; let them finish or cancel them, then try again."
                     },
                     "413": {
                         "$ref": "#/components/responses/BodyTooLarge"
@@ -6540,7 +6541,7 @@
                                 }
                             }
                         },
-                        "description": "job_running: the job is running, and this control leaves a running job alone. job_not_terminal: the job has not finished, and only a finished job is deleted or purged."
+                        "description": "job_running: the job is running, and this control leaves a running job alone. job_not_terminal: the job has not finished, and only a finished job is deleted or purged. job_still_needed: a continuation still needs the job: a job of its group is still live, or what follows it or its parent has not finished; let them finish or cancel them, then try again."
                     },
                     "413": {
                         "$ref": "#/components/responses/BodyTooLarge"

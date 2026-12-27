@@ -86,6 +86,7 @@ func errorMeanings() map[string]string {
 		codeJobRunning:       "the job is running, and this control leaves a running job alone",
 		codeJobTerminal:      "the job has already finished, and this control needs one that hasn't (a retry needs force)",
 		codeJobNotTerminal:   "the job has not finished, and only a finished job is deleted or purged",
+		codeJobStillNeeded:   "a continuation still needs the job: a job of its group is still live, or what follows it or its parent has not finished; let them finish or cancel them, then try again",
 		codeAlreadyEnqueued:  "another live job holds the unique key; the message names it when it is known",
 		codeBulkTooLarge:     "the selection matches more jobs than max_jobs; result says how many matched",
 		codeBulkUnbounded:    "the bulk action names neither a filter nor ids",
@@ -258,7 +259,7 @@ func TestOpenAPIMatchesRoutes(t *testing.T) {
 		"invalid_request", "stats_not_rolled_up", "unsupported_dialect", "unauthenticated", "forbidden",
 		"job_not_found", "periodic_not_found", "no_leader", "not_configured", "route_not_found",
 		"method_not_allowed", "internal", "timeout",
-		"not_enabled", "body_too_large", "unsupported_media_type", "job_running", "job_terminal", "job_not_terminal",
+		"not_enabled", "body_too_large", "unsupported_media_type", "job_running", "job_terminal", "job_not_terminal", "job_still_needed",
 		"already_enqueued", "bulk_too_large", "bulk_unbounded", "replay_unbounded", "node_not_found", "audit_hook_failed",
 	}, errorCodes())
 }

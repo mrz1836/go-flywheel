@@ -146,7 +146,7 @@ func TestRetentionFindsAWaitingChildByIndexPostgres(t *testing.T) {
 				plan = strings.Join(rows, "\n")
 				return err
 			}))
-			assert.Regexp(t, `(?s)SubPlan.*Index (Only )?Scan using jobs_parent_state on jobs child.*Index Cond: \(\(?parent_job_id = `, plan)
+			assert.Regexp(t, `(?s)SubPlan.*Index (Only )?Scan Backward using jobs_parent_state on jobs child.*Index Cond: \(\(ROW\(parent_job_id, state\) >= `, plan)
 			assert.NotContains(t, plan, "hashed")
 		})
 	}

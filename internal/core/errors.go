@@ -494,6 +494,15 @@ var ErrJobStateChanged = errors.New("flywheel: job state changed")
 // cancel it first, or wait for it to finish.
 var ErrJobNotTerminal = errors.New("flywheel: job has not reached a terminal state")
 
+// ErrStillNeeded is returned by DeleteJob and PurgeJob for a finished job that a
+// continuation still needs. Either the job is a parent or a child in a group that has not
+// ended and whose end something follows (Result.OnChildrenEnd), or a job that has not
+// finished follows it, or follows its parent. That job reads what it follows
+// (EndedJob.StillEnded), and what the children made (ChildOutputs). The runtime refuses the
+// removal and leaves the job as it was: let what is live in the group and what follows it
+// finish, or cancel it, and remove the job then.
+var ErrStillNeeded = errors.New("flywheel: job is still needed by what follows it")
+
 // ErrReplayUnbounded is returned by Replay when neither Kinds nor FailedSince is
 // set. An unscoped replay of every discarded job in the database is almost never
 // the intent, so the runtime refuses it rather than doing something enormous by

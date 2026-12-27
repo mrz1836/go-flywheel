@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strconv"
 	"time"
@@ -116,13 +117,20 @@ With --purge the job is erased at once, deleted before or not, with its runs and
 their captured log lines. It cannot be undone. Use it to erase data.
 
 Either way its history stays, with the delete recorded in it. A job that hasn't
-finished is refused: cancel it first.`,
+finished is refused: cancel it first. So is a job that a continuation still needs,
+until the jobs of its group and what follows them have finished.`,
 		Args: cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
+			remove, verb := flywheel.DeleteJob, "deleted"
 			if purge {
-				return mutateJob(cmd, *configPath, args[0], reason, flywheel.PurgeJob, "purged")
+				remove, verb = flywheel.PurgeJob, "purged"
 			}
-			return mutateJob(cmd, *configPath, args[0], reason, flywheel.DeleteJob, "deleted")
+			err := mutateJob(cmd, *configPath, args[0], reason, remove, verb)
+			if errors.Is(err, flywheel.ErrStillNeeded) {
+				return fmt.Errorf("%w: let the live jobs of its group finish, and then the jobs that follow it or its parent, "+
+					`or cancel them with "flywheel jobs cancel"`, err)
+			}
+			return err
 		},
 	}
 	cmd.Flags().BoolVar(&purge, "purge", false, "erase the job and its runs for good, instead of a delete that can be undone")

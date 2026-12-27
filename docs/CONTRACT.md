@@ -146,6 +146,13 @@ its row, so when several end at once exactly one of them is the last. A retry, a
 finished job that somebody retries by hand can end again, and what follows it is then enqueued again.
 [What runs next](guides/what-runs-next.md) has the rules.
 
+**What a continuation needs is kept until it has finished.** No finished job of a group can be deleted, purged or pruned
+while the group is open and something follows its end, and none that an unfinished job follows, nor that job's children. So
+the end of a group counts every child it had, and the job that follows finds each one. A removal that meets the last end of
+a group is refused, or comes first, and is then not counted. `DeleteJob` and `PurgeJob` return `ErrStillNeeded`, a bulk
+delete skips the job, and retention passes it over. What this does not cover: a child that finished before its parent
+declared what follows can be removed until it does, and a statement of your own that deletes from `jobs` asks nobody.
+
 **Each wall-clock time a cron names is one fire, even when the clocks change.** In the cron's zone, a time the
 clocks skip fires at the first moment after the gap, and a time they repeat fires the first time only. Skipped
 times that land on one moment are one fire. A cron that runs in every hour of the day follows real time instead:

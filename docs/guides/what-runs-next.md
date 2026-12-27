@@ -133,14 +133,15 @@ flowchart LR
    so.
 4. **A continuation isn't a child.** Its worker finds what it follows with `job.Ended()`, not `job.ParentJobID`.
    `Progress`, `ListChildren`, `CancelByParent` and the other calls that take a parent leave it out.
-5. **When children fail, replay the failed children, not the parent** ([`ReplayByParent`](replay.md)). A retried parent
+5. **What a continuation needs is kept.** Until it has finished, the jobs it follows can't be deleted, purged or pruned.
+6. **When children fail, replay the failed children, not the parent** ([`ReplayByParent`](replay.md)). A retried parent
    adds new children to the same group, and the old failure still counts, so a second run that goes well would still end
    as a failure.
-6. **A kind's own list needs to be known.** Whoever has the worker's registry adds it: a client at the insert, else a
+7. **A kind's own list needs to be known.** Whoever has the worker's registry adds it: a client at the insert, else a
    runner when it starts the job, else a sweep when it ends the job. Only a [job control](job-controls.md) never has the
    registry. So a job inserted without it and cancelled before any runner started it has only the list its insert gave
    it.
-7. **A group is the children that are left.** Once retention or a delete has removed a child, or the parent, a later
+8. **A group is the children that are left.** Once retention or a delete has removed a child, or the parent, a later
    replay is judged without it. Replay a group while it is whole.
 
 A continuation has no timeout. If you need a deadline for a batch, measure it with `BatchProgress.OldestPendingAge`, the
@@ -219,11 +220,21 @@ A result with `OnChildrenEnd` and no child with `Parent: true` is refused with `
 `DriverOpts.FollowUpLimit` bounds the children of one result. A group may be larger than that, and the end of a child
 does not cost more as its group grows.
 
-**Retention keeps the parent while its group is open.** The list is stored on the parent's row, and the parent has
-finished by the time its children run. [Retention](scheduler-and-retention.md#retention) keeps it, whatever its age, until
-its last child finishes; a child left paused keeps it for as long as it stays paused. A `PurgeJob` removes it at once, and
-nothing then follows the children. Children that finished are still pruned by their own age, and are then missing from
-what the continuation reads, so keep the window longer than your slowest batch.
+<a name="what-is-kept"></a>**What a continuation needs is kept.** The end of a group reads what follows it off the
+parent's row, and judges by the children that are there. A continuation then reads what they made. So a finished job can't
+be removed while
+
+- it is in a group that has not ended and whose end something follows, as the parent or as a child; or
+- a job that has not finished follows it, or follows its parent.
+
+`DeleteJob` and `PurgeJob` refuse such a job with `ErrStillNeeded`, a bulk delete skips it as `still_needed`, and
+[retention](scheduler-and-retention.md#retention) passes it over, whatever its age. A child or a continuation left paused
+keeps the others for as long as it stays paused. To remove them now, cancel what is live in the group, then what follows it,
+and delete then.
+
+**A parent keeps its children only once it has said what follows them,** which it does when it ends. Until then a child
+that has finished can go, and the group is judged by those that are left. So keep the retention window longer than your
+longest parent runs.
 
 **In a transaction of your own that ends in [`CompleteTx`](../CONTRACT.md#completing-a-job-inside-your-own-transaction),
 use `READ COMMITTED`.** In a stricter one, two children that end together conflict, and one of them has to run again.

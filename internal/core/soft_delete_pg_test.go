@@ -90,7 +90,7 @@ func TestRestoreRacingTheLastChildPostgres(t *testing.T) {
 				t.Parallel()
 				db := s.open(t)
 				parent, kids := seedAwaitedChildren(t, db, 1)
-				require.NoError(t, DeleteJob(ctlCtx(), db, parent))
+				softDeleteJob(t, db, parent) // by a host's own update: DeleteJob refuses it
 
 				tx, err := db.Begin(context.Background())
 				require.NoError(t, err)
@@ -228,7 +228,7 @@ func TestPurgeInsideAFinalizeSupersedesItPostgres(t *testing.T) {
 			attempt := db.session()
 			purged := false
 			hookStatements(t, attempt, stmtHook{before: func(_ context.Context, query string, _ []any) error {
-				if query != liveChildPostgresSQL() || purged {
+				if query != liveChildQuery(DialectPostgres) || purged {
 					return nil
 				}
 				purged = true

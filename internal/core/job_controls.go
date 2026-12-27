@@ -180,7 +180,8 @@ func ResumeJob(ctx context.Context, db Executor, id string) error {
 //
 // It deletes only a finished job, and never touches a running one: a running
 // job is refused with ErrJobRunning, and a job that is available, retryable,
-// scheduled, or paused with ErrJobNotTerminal, each left exactly as it was. It
+// scheduled, or paused with ErrJobNotTerminal, each left exactly as it was. So is
+// a finished job that a continuation still needs, with ErrStillNeeded. It
 // returns ErrJobNotFound when no live job has the id; a job already deleted is
 // left as it is.
 //
@@ -188,8 +189,7 @@ func ResumeJob(ctx context.Context, db Executor, id string) error {
 // state the job was in (from_state and state), its kind, and the keys it cleared
 // (unique_key and unique_active_key, each only when set), written as
 // RescheduleJob writes its own, under a row lock in a transaction of its own.
-// Its children are not deleted and keep their parent_job_id, and what follows their end
-// (Result.OnChildrenEnd) is enqueued as if the job were not deleted.
+// Its children are not deleted and keep their parent_job_id.
 func DeleteJob(ctx context.Context, db Executor, id string) error {
 	actor, err := resolveActor(ctx)
 	if err != nil {
@@ -197,6 +197,9 @@ func DeleteJob(ctx context.Context, db Executor, id string) error {
 	}
 	return controlJob(ctx, db, actor, "delete", AuditDeleted, id, TerminalStates(),
 		func(ex Executor, job jobRow, now dbClock) (map[string]any, bool, error) {
+			if err := refuseNeeded(ctx, ex, job); err != nil {
+				return nil, false, err
+			}
 			if _, err := updateLockedJob(ctx, ex, job, softDeleteUpdates(now), false); err != nil {
 				return nil, false, err
 			}
@@ -295,14 +298,15 @@ func RestoreJob(ctx context.Context, db Executor, id string) error {
 //
 // It never touches a job that has not finished: a running job is refused with
 // ErrJobRunning, and a job that is available, retryable, scheduled, or paused
-// with ErrJobNotTerminal, each left exactly as it was. It returns ErrJobNotFound
-// when no row has the id. A purge frees the job's unique keys.
+// with ErrJobNotTerminal, each left exactly as it was. A finished job that a
+// continuation still needs is refused with ErrStillNeeded: to remove it now,
+// cancel what is live in its group, and then what follows. It returns
+// ErrJobNotFound when no row has the id. A purge frees the job's unique keys.
 //
 // It reads the job under a row lock in a transaction of its own, as
 // RescheduleJob does, and writes one AuditPurged entry, with the state the job
 // was in (from_state and state) and its kind. The job's children keep their
-// parent_job_id, and what was to follow their end (Result.OnChildrenEnd) goes with the
-// job's row, so it is never enqueued.
+// parent_job_id.
 func PurgeJob(ctx context.Context, db Executor, id string) error {
 	actor, err := resolveActor(ctx)
 	if err != nil {
@@ -310,6 +314,9 @@ func PurgeJob(ctx context.Context, db Executor, id string) error {
 	}
 	return controlLockedJob(ctx, db, actor, "purge", AuditPurged, id, TerminalStates(), lockDoomedJob,
 		func(ex Executor, job jobRow, _ dbClock) (map[string]any, bool, error) {
+			if err := refuseNeeded(ctx, ex, job); err != nil {
+				return nil, false, err
+			}
 			deleted, err := deleteJobRowsOn(ctx, ex, []string{job.ID})
 			if err != nil {
 				return nil, false, err
@@ -382,7 +389,7 @@ func controlLockedJob(
 	case err == nil:
 		return nil
 	case errors.Is(err, ErrJobNotFound), errors.Is(err, ErrJobRunning), errors.Is(err, ErrJobTerminal),
-		errors.Is(err, ErrJobNotTerminal):
+		errors.Is(err, ErrJobNotTerminal), errors.Is(err, ErrStillNeeded):
 		return err
 	default:
 		return fmt.Errorf("flywheel: %s job %q: %w", op, id, err)
