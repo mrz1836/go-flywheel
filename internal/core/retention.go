@@ -381,7 +381,7 @@ var errLockedKept = errors.New("a locked job is still needed")
 // transaction rolls back with nothing done and the page is read again the other
 // way; keeping says the page before held one, so this one starts there.
 //
-// The transaction is one inTx begins on db, which on SQLite holds the write lock
+// The transaction is one inUncompiledTx begins on db, which on SQLite holds the write lock
 // from its BEGIN, or a savepoint when db is a transaction already. Its statements
 // run on the executor.
 //
@@ -437,10 +437,10 @@ func deleteFinishedBatch(
 		out.deleted, err = deleteJobRowsOn(ctx, ex, ids)
 		return err
 	}
-	err := inTx(ctx, db, run)
+	err := inUncompiledTx(ctx, db, run)
 	if errors.Is(err, errLockedKept) {
 		apart = true
-		err = inTx(ctx, db, run)
+		err = inUncompiledTx(ctx, db, run)
 	}
 	if err != nil {
 		return finishedBatch{}, fmt.Errorf("flywheel: delete finished jobs: %w", err)

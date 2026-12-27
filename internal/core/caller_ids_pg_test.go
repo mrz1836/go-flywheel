@@ -120,6 +120,29 @@ func callerIDSuite(t *testing.T, form func(id string) string) {
 		}
 	})
 
+	t.Run("QueryJobs by the job they follow", func(t *testing.T) {
+		t.Parallel()
+		db := newPostgresUUIDDB(t)
+		id := insertFollowed(t, db, "charge", on(EndFailure, "refund"))
+		require.NoError(t, CancelJob(t.Context(), db, id))
+		page, err := QueryJobs(t.Context(), db, JobQuery{SourceJobID: form(id)})
+		require.NoError(t, err)
+		require.Len(t, page.Items, 1)
+		assert.Equal(t, "refund", page.Items[0].Kind)
+		_, err = QueryJobs(t.Context(), db, JobQuery{SourceJobID: "charge-7"})
+		assert.True(t, hasSQLState(err, "22P02"), "%v", err)
+
+		text := postgresOpener(t)
+		id = insertFollowed(t, text, "charge", on(EndFailure, "refund"))
+		require.NoError(t, CancelJob(t.Context(), text, id))
+		page, err = QueryJobs(t.Context(), text, JobQuery{SourceJobID: form(id)})
+		require.NoError(t, err)
+		assert.Empty(t, page.Items, "in a text column only the stored form is the id")
+		tree, err := JobTree(t.Context(), db, form(loadJobs(t, db, "kind = 'charge'")[0].ID), JobTreeParams{})
+		require.NoError(t, err)
+		assert.Equal(t, 2, tree.Nodes)
+	})
+
 	t.Run("JobTree", func(t *testing.T) {
 		t.Parallel()
 		db := newPostgresUUIDDB(t)

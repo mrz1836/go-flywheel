@@ -59,7 +59,7 @@ If your database is behind the release you run, start with
 | Which jobs match a filter, a page at a time? | `QueryJobs` | the primary key (newest, oldest, a created window); `jobs_finished`, `jobs_ready`, `jobs_parent_state`; an [explorer index](#the-explorer-index-set-opt-in) for a kind, queue, state, or tag | 1–13 ms; 80 ms for the scheduled sort over a deep queue |
 | How many match, honestly? | `CountJobs` | the filter's index; exact to 10,000, then the cap and an estimate | 0.7–8 ms |
 | Which jobs' latest attempt failed this way? | `QueryJobs` with `ErrorClasses`, `Fingerprint`, or `ErrorContains` | each candidate's latest run, by `job_runs_job_attempt` | 3–26 ms |
-| A fan-out's children, or its whole tree? | `ListChildren`, `JobTree` | `jobs_parent_state` | 45 ms for a 2,000-node tree |
+| A fan-out's children, or its whole tree, with what follows each job? | `ListChildren`, `JobTree` | `jobs_parent_state`, `jobs_source` | 45 ms for a 2,000-node tree |
 | Has this job finished yet? | `WaitForJob` | `jobs` primary key | sub-ms per poll |
 
 The [measured latencies](#measured-cost) are at the end. Every read above is bounded by a window, a `LIMIT`, or
@@ -806,6 +806,7 @@ filtered job list. Every field narrows the match, and the values within a field 
 | `Tags` | a job carrying any of the tags |
 | `IDs` | these ids, at most 200 |
 | `ParentJobID` | the children of one job |
+| `SourceJobID` | the jobs that follow one job, or the end of its children: its [continuations](guides/what-runs-next.md), whatever became of them. The index `jobs_source` serves it |
 | `PriorityMin`, `PriorityMax`, `AttemptMin`, `AttemptMax` | an inclusive range; a nil end is open |
 | `CreatedFrom`, `CreatedTo` | `[from, to)` by insert time, applied to the UUIDv7 id at millisecond precision, so the primary key serves it and a job inserted under a simulated clock is found where its id puts it |
 | `ScheduledFrom`, `ScheduledTo`, `FinalizedFrom`, `FinalizedTo` | `[from, to)` on `scheduled_at` or `finalized_at` |
@@ -813,6 +814,10 @@ filtered job list. Every field narrows the match, and the values within a field 
 | `ErrorClasses` | a job whose latest attempt failed with any of these error classes |
 | `Fingerprint` | a job whose latest attempt stored this error fingerprint, 16 lowercase hex characters, as [error groups](#error-groups-what-is-failing) name them |
 | `ErrorContains` | a job whose latest attempt's error message contains this text, in any case, with `%`, `_`, and `\` matching only themselves; within a created window of at most `MaxContainmentWindow`, on PostgreSQL |
+
+The database compares the ids. Where `parent_job_id` and `source_job_id` are `uuid` columns, an id matches in any form
+that PostgreSQL reads, and one that is no uuid is its error (a 400 `invalid_request` in the operator API). Where they are
+text, an id matches only as the runtime writes it.
 
 Soft-deleted jobs never match, unless `Deleted` is set, which lists those alone, each with its `DeletedAt`.
 Each `JobListItem` is the job's `JobView`, its metadata as stored, and
@@ -915,17 +920,20 @@ metadata, and its latest run. `States` keeps any of its states; `Limit` is 50 at
 parent with none, or one that does not exist, reads an empty page. Each page is one range of
 `jobs_parent_state`.
 
-**`JobTree(ctx, db, rootJobID, JobTreeParams{MaxDepth, MaxNodes})`** — a job and its descendants, breadth
-first, each node's children newest first by id. It lists at most `MaxDepth` levels below the root
-(`DefaultTreeDepth`, 5, at zero; `MaxTreeDepth`, 10, at most) and `MaxNodes` nodes in all, the root
-included (`DefaultTreeNodes`, 500; `MaxTreeNodes`, 2,000). Each `JobTreeNode` is the job's `JobView`, its
-`Depth`, its `ChildCount` (every child, listed or not), and the `Children` it listed; `Nodes` counts the
-nodes listed, and `Truncated` says a bound left a child unlisted. The node budget takes each parent's
-children in level order, the newest first, so a cut tree shows the newest work. A job whose parent chain
-loops is listed once, and an unknown or soft-deleted root returns `ErrJobNotFound`. The walk reads one
-level at a time, the same statements on PostgreSQL and SQLite, so both return the same tree: a grouped
-count of the level's children, then the children that fit the budget, at most three statements a level
-and each served by `jobs_parent_state`. A fan-out of any width costs what the bounds allow.
+**`JobTree(ctx, db, rootJobID, JobTreeParams{MaxDepth, MaxNodes})`** — a job and what came of it, breadth
+first: under each job, the jobs that [follow it](guides/what-runs-next.md), with `Follows` set, and then its
+children, both newest first by id. It lists at most `MaxDepth` levels below the root (`DefaultTreeDepth`, 5,
+at zero; `MaxTreeDepth`, 10, at most) and `MaxNodes` nodes in all, the root included (`DefaultTreeNodes`, 500;
+`MaxTreeNodes`, 2,000). Each `JobTreeNode` is the job's `JobView`, its `Depth`, its `ChildCount` (every child,
+listed or not, and none of the jobs that follow it), and the `Children` the walk listed under it, those that
+follow it included; `Nodes` counts the nodes listed, and `Truncated` says a bound left a job unlisted. The
+node budget takes a level's jobs in order, and what follows a job before its children, the newest first, so a
+cut tree shows what follows a wide batch, and its newest work. A job that a chain comes back to is listed
+once, and an unknown or soft-deleted root returns `ErrJobNotFound`. The walk reads one level at a time, the
+same statements on PostgreSQL and SQLite, so both return the same tree: a grouped count of what is under the
+level's jobs, then the jobs that fit the budget, at most three statements a level, and one more where
+something follows, each served by `jobs_parent_state` or `jobs_source`. A fan-out of any width costs what the
+bounds allow.
 
 **`Progress(ctx, db, parentJobID)`** — a batch's children counted by state; `ProgressMany` counts several batches
 in one read ([What runs next](guides/what-runs-next.md)).
@@ -1136,7 +1144,7 @@ holds a row per process lifetime, pruned at `NodeRetention`, which is also how f
 | The latest finishes | `RecentRunFinishes`, its first page | 5–60 s | one backward range of the finish log, at most 1,000 entries, each joined to its run by key |
 | A filtered job list | `QueryJobs` | on demand, or 10–30 s | one page: a `LIMIT 51` read (one per state for the finished sort), each job joined to its run by key |
 | A lens's count | `CountJobs` | 30–60 s | at most 10,001 index entries, plus one `EXPLAIN` past the cap |
-| A job's children or tree | `ListChildren`, `JobTree` | on demand | one `jobs_parent_state` range a page; a tree, at most three bounded statements a level |
+| A job's children or tree | `ListChildren`, `JobTree` | on demand | one `jobs_parent_state` range a page; a tree, at most three bounded statements a level, and one more where something follows |
 | Today's stats | `Stats` (24 h) | 30–60 s | 24 × kinds rollup rows by primary key + the open hour raw |
 | Trends | `StatsSeries` (30 d) | 5–15 min | 720 rollup rows (one per hour) + the open hour raw |
 | Anomalies | `Anomalies` | hourly, after the rollup | ~190 × kinds rollup rows |
@@ -1453,12 +1461,13 @@ api, err := opsapi.New(opsapi.Config{
   fields are the control's options in snake_case: `force`, `reset_attempts`, `budget` and `delay` on a retry;
   `at` on a reschedule; `priority`; `batch_size` on the children controls; `states`, `kinds`, `failed_since`,
   `stagger` and the retry options on a replay; `max_concurrency` (`null` clears the cap); `max_concurrent`,
-  `rate` and `burst` (each `null`, or absent, clears its override). A bulk body is `query` (the filter fields of
-  `GET /v1/jobs`, by the same names) or `ids`, with `max_jobs`, `batch_size`, `after`, `max_id`,
-  `operation_id`, `reschedule_at`, `retry` and `stagger`. Durations are strings, `"90s"` or `"1h30m"`; times
-  are RFC 3339. A field the route does not read, a value of the wrong type, data after the object, and any
-  query parameter are each a 400 naming the field by its path (`query.kind`); a body over 8 MiB is a 413. The
-  document lists every body.
+  `rate` and `burst` (each `null`, or absent, clears its override). A bulk body is `query` (the filter fields
+  of `GET /v1/jobs`, by the same names) or `ids`, with `max_jobs`, `batch_size`, `after`, `max_id`,
+  `operation_id`, `reschedule_at`, `retry` and `stagger`, and for a cancel `include_followers`, which takes
+  [the undos of cancelled jobs](guides/job-controls.md#bulk-controls-by-filter) too. Durations are strings,
+  `"90s"` or `"1h30m"`; times are RFC 3339. A field the route does not read, a value of the wrong type, data
+  after the object, and any query parameter are each a 400 naming the field by its path (`query.kind`); a body
+  over 8 MiB is a 413. The document lists every body.
 - **The reason.** Every body takes `reason`, recorded in the history with your actor. A write that changes
   state needs one, the body's or the `Actor.Reason` your `Authorize` returned (a ticket id from a header, say),
   or it is a 400 naming `reason` and nothing runs; set `Config.ReasonOptional` to drop the rule. At most

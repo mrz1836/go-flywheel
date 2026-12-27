@@ -562,13 +562,7 @@ func advanceAttempt(
 	}
 	adv, err := advanceFinalized(ctx, ex, upd, raw, c, out)
 	if err != nil {
-		err = fmt.Errorf("jobs: advance job state: %w", err)
-		if _, declares := upd["on_children_end"]; declares && isDataException(err) {
-			// The list is the one value of the row jsonb can refuse: args with a number
-			// beyond its range, say.
-			return advancedJob{}, &refusedResultError{cause: err}
-		}
-		return advancedJob{}, err
+		return advancedJob{}, fmt.Errorf("jobs: advance job state: %w", err)
 	}
 	return adv, nil
 }
@@ -738,7 +732,8 @@ const attemptJobStateSQL = `SELECT state FROM jobs WHERE id = $1 LIMIT 1`
 //
 // A NUL or invalid UTF-8 in its args or metadata is replaced (storableJSON): the
 // row is written in the transaction that records finished work, which PostgreSQL
-// would otherwise refuse.
+// would otherwise refuse. A number it can't store has no such stand-in, and is refused here
+// (checkJSONNumbers), on both databases.
 //
 // It preserves the child's asymmetry with a top-level Insert: a child may carry a
 // UniqueKey and, when fu.Parent, a parent_job_id, but never a UniqueActiveKey.
@@ -752,6 +747,9 @@ func buildChildRow(
 	payload, err := json.Marshal(fu.Args)
 	if err != nil {
 		return jobRow{}, fmt.Errorf("jobs: marshal child args: %w", err)
+	}
+	if err := checkJSONNumbers(payload); err != nil {
+		return jobRow{}, fmt.Errorf("jobs: build follow-up %q: its args hold %w", fu.Kind, err)
 	}
 	routed := d.applyTo(InsertOpts{
 		Queue: fu.Queue, Priority: fu.Priority, ExecutorClass: fu.ExecutorClass, Tags: fu.Tags,
@@ -769,6 +767,12 @@ func buildChildRow(
 	}
 	if err != nil {
 		return jobRow{}, fmt.Errorf("jobs: build follow-up %q: %w", fu.Kind, err)
+	}
+	if len(fu.Metadata) > 0 { // the worker's own, whatever a hook adds
+		own, _ := json.Marshal(fu.Metadata) // stampRow has encoded it
+		if err := checkJSONNumbers(own); err != nil {
+			return jobRow{}, fmt.Errorf("jobs: build follow-up %q: its metadata holds %w", fu.Kind, err)
+		}
 	}
 	row := jobRow{
 		ID:            ids.NewID(),
@@ -905,9 +909,9 @@ func insertFollowUps(
 		landed, err := conflictInsertChunk(ctx, ex, rows[start:end])
 		if err != nil {
 			if isDataException(err) && insertHookFrom(ctx) == nil {
-				// The worker's args, or those of its OnEnd, hold what jsonb can't. With a
-				// hook in play it may be the hook's metadata, which a later attempt may
-				// return otherwise.
+				// The worker asked for a time PostgreSQL has none for, say. With a hook in
+				// play it may be the hook's metadata, which a later attempt may return
+				// otherwise.
 				err = &refusedResultError{cause: err}
 			}
 			return enqueued, nil, err

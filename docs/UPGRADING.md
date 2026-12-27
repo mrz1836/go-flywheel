@@ -88,7 +88,7 @@ outputs, err := flywheel.ChildOutputs(ctx, db, ended.JobID, flywheel.ListRunsPar
 | The columns `barrier_kind` and `barrier_spec`, and the unique key `barrier:<parent id>` | `on_children_end` and `source_job_id` |
 
 - **`Progress`, `ListChildren`, `ChildOutputs`, `CancelByParent` and the other calls that take a parent leave the
-  continuation out.** To cancel or retry it, use its own id.
+  continuation out.** To cancel or retry it, use its own id, or a bulk action on `JobQuery.SourceJobID`, the parent's.
 - **It is enqueued once for each time the children end,** not once for each parent. Replay a failed child, and the
   continuation runs again when that one has ended.
 - **It takes its request id and its trace from the job it follows,** also when a sweep or a control ends the last child.

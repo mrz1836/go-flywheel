@@ -960,6 +960,28 @@ func TestWriteErrorsMapToStableCodes(t *testing.T) {
 	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &skipped))
 	assert.Equal(t, map[flywheel.BulkSkipReason]int64{flywheel.BulkSkipStillNeeded: 1}, skipped.Skipped, "a bulk delete skips it")
 
+	rec = send(t, h, http.MethodPost, "/v1/bulk/cancel", `{"reason":"r","query":{"source_job_id":"`+followed+`"}}`)
+	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+	var undone flywheel.BulkResult
+	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &undone))
+	assert.EqualValues(t, 1, undone.Changed, "what follows a cancel is cancelled by what it follows")
+
+	refund := w.insert(flywheel.InsertOpts{OnEnd: []flywheel.Continuation{{On: flywheel.EndFailure, Kind: "refund", Queue: "refunds"}}})
+	require.NoError(t, flywheel.CancelJob(ctx, w.db, refund))
+	for body, changed := range map[string]int64{
+		`{"reason":"r","query":{"queues":["refunds"]}}`:                          0,
+		`{"reason":"r","query":{"queues":["refunds"]},"include_followers":true}`: 1,
+	} {
+		rec = send(t, h, http.MethodPost, "/v1/bulk/cancel/preview", strings.Replace(body, `"reason":"r",`, "", 1))
+		require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+		var preview flywheel.BulkResult
+		require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &preview))
+		assert.Equal(t, changed, preview.Changed, body)
+	}
+	rec = send(t, h, http.MethodPost, "/v1/bulk/pause", `{"reason":"r","query":{"queues":["refunds"]},"include_followers":true}`)
+	require.Equal(t, http.StatusBadRequest, rec.Code, rec.Body.String())
+	assert.Equal(t, "include_followers", decodeError(t, rec).Error.Field)
+
 	rec = send(t, h, http.MethodPost, "/v1/bulk/cancel", `{"reason":"r","query":{"queues":["`+q+`"]},"max_jobs":2}`)
 	require.Equal(t, http.StatusBadRequest, rec.Code, rec.Body.String())
 	var tooLarge struct {

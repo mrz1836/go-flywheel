@@ -208,14 +208,15 @@ func Register[A Args](reg *Registry, w Worker[A]) {
 	reg.entries[kind] = entry
 }
 
-// funcWorker is the Worker RegisterFunc registers: a kind and the function that
-// runs it. It implements no optional interface, so its kind takes every default.
+// funcWorker is the Worker RegisterFunc and RegisterKindFunc register: a kind and the
+// function that runs it. It implements no optional interface, so its kind takes every
+// default.
 type funcWorker[A Args] struct {
 	kind string
 	work func(ctx context.Context, job *Job[A]) (Result, error)
 }
 
-// Kind returns the kind read from the args type.
+// Kind returns the kind the function was registered for.
 func (w funcWorker[A]) Kind() string { return w.kind }
 
 // Work calls the function.
@@ -242,11 +243,32 @@ func (w funcWorker[A]) Work(ctx context.Context, job *Job[A]) (Result, error) {
 // nil, when A is an interface type, which no job's args decode into, and when A's
 // Kind is empty.
 func RegisterFunc[A kindNamer](reg *Registry, fn func(ctx context.Context, job *Job[A]) (Result, error)) {
-	kind := argsKind[A]()
+	RegisterKindFunc(reg, argsKind[A](), fn)
+}
+
+// RegisterKindFunc is RegisterFunc for a kind that is not its args' own, or whose args
+// name none. That is the kind of a job that follows others: an undo gets the args of the
+// job it undoes, and an alert that serves many kinds takes struct{}. A Kind method of the
+// args type is not read, so nothing holds the kind here against the one a job is enqueued
+// with.
+//
+// It panics as RegisterFunc does, and when kind is empty.
+func RegisterKindFunc[A Args](reg *Registry, kind string, fn func(ctx context.Context, job *Job[A]) (Result, error)) {
+	if kind == "" {
+		panic("jobs: a worker function registered for no kind")
+	}
 	if fn == nil {
 		panic(fmt.Sprintf("jobs: nil worker function for kind %q", kind))
 	}
+	if t := reflect.TypeFor[A](); t.Kind() == reflect.Interface {
+		panic(interfaceArgs(t))
+	}
 	Register(reg, funcWorker[A]{kind: kind, work: fn})
+}
+
+// interfaceArgs says that t, an interface, can't be a worker's args type.
+func interfaceArgs(t reflect.Type) string {
+	return fmt.Sprintf("jobs: args type %s is an interface: use the concrete type the job is enqueued with", t)
 }
 
 // argsKind returns the kind A names, calling its Kind on a value that is never a
@@ -257,7 +279,7 @@ func argsKind[A kindNamer]() string {
 	t := reflect.TypeFor[A]()
 	switch t.Kind() { //nolint:exhaustive // every other kind's zero value can be asked
 	case reflect.Interface:
-		panic(fmt.Sprintf("jobs: args type %s is an interface: use the concrete type the job is enqueued with", t))
+		panic(interfaceArgs(t))
 	case reflect.Pointer:
 		args, _ = reflect.New(t.Elem()).Interface().(A)
 	}

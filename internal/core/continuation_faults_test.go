@@ -194,42 +194,62 @@ func TestArgsTheDatabaseRefusesAreTheWorkersMistake(t *testing.T) {
 	refusedArgsSuite(t, sqliteOpener)
 }
 
-// refusedArgsSuite returns args that Go encodes and jsonb refuses, everywhere a result has
-// args. The attempt is recorded as a permanent failure, as for an output like that: the
-// finished work isn't run again to be refused again.
+// refusedArgsSuite returns a number that Go encodes and jsonb refuses, everywhere a result
+// has args or metadata, with an InsertHook in play and without. The attempt is recorded as a
+// permanent failure, as for an output like that: the finished work isn't run again to be
+// refused again. SQLite, which could store it as text, refuses it as well.
 func refusedArgsSuite(t *testing.T, open dbOpener) {
 	t.Helper()
 	args := map[string]any{"n": json.Number("1e200000")}
+	bad := []Continuation{{On: EndAny, Kind: "after", Args: json.RawMessage("1e200000")}}
 	for name, result := range map[string]Result{
-		"FollowUp.Args":  {FollowUps: []FollowUp{{Kind: "page", Args: args}}},
-		"FollowUp.OnEnd": {FollowUps: []FollowUp{{Kind: "page", OnEnd: []Continuation{{On: EndAny, Kind: "after", Args: args}}}}},
-		"OnChildrenEnd": {
-			FollowUps:     []FollowUp{{Kind: "page", Parent: true}},
-			OnChildrenEnd: []Continuation{{On: EndAny, Kind: "after", Args: args}},
-		},
+		"FollowUp.Args":     {FollowUps: []FollowUp{{Kind: "page", Args: args}}},
+		"FollowUp.Metadata": {FollowUps: []FollowUp{{Kind: "page", Metadata: args}}},
+		"FollowUp.OnEnd":    {FollowUps: []FollowUp{{Kind: "page", OnEnd: bad}}},
+		"OnChildrenEnd":     {FollowUps: []FollowUp{{Kind: "page", Parent: true}}, OnChildrenEnd: bad},
 	} {
-		t.Run(name, func(t *testing.T) {
-			t.Parallel()
-			db := open(t)
-			id := insertFollowed(t, db, "job")
-			calls := 0
-			pollOneOn(t, db, workerRegistry(listWorker{kind: "job", work: func(*Job[json.RawMessage]) (Result, error) {
-				calls++
-				return result, nil
-			}}), "followed")
-			assert.Equal(t, 1, calls)
-			if dialectOf(db) == DialectSQLite {
-				assert.Equal(t, string(StateSucceeded), jobState(t, db, id), "SQLite stores JSON as text")
-				return
-			}
-			assert.Equal(t, string(StateDiscarded), jobState(t, db, id))
-			runs := runsOf(t, db, id)
-			require.Len(t, runs, 1)
-			assert.Equal(t, string(OutcomeError), runs[0].Outcome)
-			assert.Contains(t, deref(runs[0].ErrorMessage), "22", "it names what PostgreSQL said")
-			assert.Zero(t, countJobsOfKind(t, db, "page"))
-		})
+		for hooked, client := range map[string]func(Executor) *Client{
+			"alone": NewClient,
+			"beside a hook": func(db Executor) *Client {
+				return NewClientWithOptions(db, ClientOpts{InsertHook: func(context.Context, InsertInfo) map[string]any {
+					return map[string]any{"tenant": "t1"}
+				}})
+			},
+		} {
+			t.Run(name+" "+hooked, func(t *testing.T) {
+				t.Parallel()
+				db := open(t)
+				id := insertFollowed(t, db, "job")
+				calls := 0
+				r := rwRunner(t, db, workerRegistry(listWorker{kind: "job", work: func(*Job[json.RawMessage]) (Result, error) {
+					calls++
+					return result, nil
+				}}), func(c *RunnerConfig) { c.Queues, c.Client = []string{"followed"}, client(db) })
+				_, ran, err := StepRunner(t.Context(), r)
+				require.NoError(t, err)
+				require.True(t, ran)
+				assert.Equal(t, 1, calls)
+				assert.Equal(t, string(StateDiscarded), jobState(t, db, id))
+				runs := runsOf(t, db, id)
+				require.Len(t, runs, 1)
+				assert.Equal(t, string(OutcomeError), runs[0].Outcome)
+				assert.Contains(t, deref(runs[0].ErrorMessage), "the number 1e200000, which PostgreSQL can't store")
+				assert.Zero(t, countJobsOfKind(t, db, "page"))
+			})
+		}
 	}
+
+	t.Run("in what an insert and a kind declare", func(t *testing.T) {
+		t.Parallel()
+		db := open(t)
+		_, err := Enqueue(t.Context(), NewClient(db), "job", nil, InsertOpts{OnEnd: bad})
+		assertInvalid(t, err, "on_end")
+		assert.Zero(t, countRows(t, db, "jobs"))
+		assert.PanicsWithValue(t, `jobs: the Defaults of kind "job": flywheel: on_end entry 0 has Args that can't be stored: `+
+			`they hold the number 1e200000, which PostgreSQL can't store`, func() {
+			workerRegistry(listWorker{kind: "job", defaults: InsertOpts{OnEnd: bad}})
+		}, "or no job of the kind would start, and no sweep would end one")
+	})
 }
 
 func TestAnUnknownKindsEndIsFollowedAsAnyOther(t *testing.T) {

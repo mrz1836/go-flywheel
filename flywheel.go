@@ -1127,3 +1127,19 @@ func RegisterFunc[A interface{ Kind() string }](
 ) {
 	core.RegisterFunc[A](reg, fn)
 }
+
+// RegisterKindFunc is RegisterFunc for a kind that is not its args' own, or whose args
+// name none. That is the kind of a job that follows others (Continuation): an undo gets
+// the args of the job it undoes, and an alert that serves many kinds takes struct{}:
+//
+//	flywheel.RegisterKindFunc(registry, "refund_invoice", func(ctx context.Context, job *flywheel.Job[ChargeInvoice]) (flywheel.Result, error) {
+//		return flywheel.Result{}, refund(ctx, job.Args.InvoiceID)
+//	})
+//
+// A Kind method of the args type is not read, so nothing holds the kind here against the
+// one a job is enqueued with. It panics as RegisterFunc does, and when kind is empty.
+func RegisterKindFunc[A Args](
+	reg *Registry, kind string, fn func(ctx context.Context, job *Job[A]) (Result, error),
+) {
+	core.RegisterKindFunc[A](reg, kind, fn)
+}

@@ -148,7 +148,8 @@ finished job a delete leaves alone because a continuation [still needs it](#a-jo
 (already in the action's target state: a pause of a paused job, a resume of one that isn't paused),
 `active_key` (a finished job a forced retry leaves finished because another live job holds its
 `UniqueActiveKey`, or an earlier job in the run takes it), and `follows_cancel` (a waiting job a cancel leaves alone
-because it follows a cancel, [below](#bulk-controls-by-filter)). The `Sample` holds up to 20 of the jobs it would
+because it follows a cancel, unless you name it by id or by the job it follows, or set `IncludeFollowers`,
+[below](#bulk-controls-by-filter)). The `Sample` holds up to 20 of the jobs it would
 change, newest first, as `JobView`s, never their args. Its `ResumeAfter` is the newest id it matched.
 
 **Pin the apply to the preview with `MaxJobs` and `MaxID`.** An apply first counts its selection up to
@@ -184,14 +185,15 @@ places a replay.
 
 **Resuming an interrupted run.** The context is checked between batches. An interrupted run returns what
 it did so far, `Done` false and `ResumeAfter` the last id it passed, with an error wrapping the context's;
-the batch in flight rolls back whole, and the committed ones stay. Pass `ResumeAfter` as `After`, with the
-rest of the spec as it was, to continue: no job is repeated or skipped.
+the batch in flight rolls back whole, and the committed ones stay. Pass `ResumeAfter` as `After` and the result's `MaxID` as
+`MaxID`, with the rest of the spec as it was, to continue: no job is repeated or skipped.
 
 <!-- snippet:bulk-resume -->
 ```go
 res, err := flywheel.BulkJobs(ctx, db, spec)
 if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
     spec.After = res.ResumeAfter // keep it: a later call with it carries on from here
+    spec.MaxID = res.MaxID       // the spec's own, or the one IncludeFollowers set
 }
 ```
 
@@ -205,8 +207,16 @@ that batch back. A bulk cancel enqueues what follows each job it ends, and each 
 **A bulk cancel leaves the undos of a cancel alone.** When you cancel a queue, the refunds of the charges it cancels often
 wait on that same queue. A waiting job that follows a cancelled job, or a group with a cancelled child, is left as it is
 and counted as `follows_cancel`, whoever made that cancel, so a run you resume doesn't undo the first part's undos either.
-Such a job counts neither in `Matched` nor toward `MaxJobs`. To cancel them as well, name them: by `IDs`, or by their
-`Kinds` in the query.
+The count is of those there are when the run begins, and none of them counts in `Matched` or toward `MaxJobs`. Naming
+their kind changes nothing: a cancel of charges and refunds still leaves the refund of each charge it cancels.
+
+There are three ways to cancel them as well:
+
+- by `IDs`;
+- by the job they follow, `SourceJobID` in the query; or
+- with `IncludeFollowers`, which takes every one that the rest of the spec selects. It is for a cancel that was a mistake,
+  when the undos should stop too. It never takes one that the run itself enqueues: without a `MaxID` of yours, the run goes
+  no further than the newest job it matched when it began, and returns that id as `MaxID`. A resumed run needs it.
 
 **A preview walks its whole selection.** A dry run reads every match up to `MaxJobs`, so its cost grows with the
 selection. A filter rare along the id order walks far without its explorer index: a dry run over 1% of a million

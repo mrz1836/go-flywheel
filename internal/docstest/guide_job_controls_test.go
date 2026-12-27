@@ -131,6 +131,7 @@ func controlsBulkResume(
 	res, err := flywheel.BulkJobs(ctx, db, spec)
 	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 		spec.After = res.ResumeAfter // keep it: a later call with it carries on from here
+		spec.MaxID = res.MaxID       // the spec's own, or the one IncludeFollowers set
 	}
 	// end snippet
 	return spec, res, err

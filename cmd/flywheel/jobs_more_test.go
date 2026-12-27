@@ -170,7 +170,8 @@ func insertTreeJob(t *testing.T, db *database, id, parent, kind, state string, a
 
 // TestCLIJobsTreePrintsTheTreeIndented proves `jobs tree` prints one line per
 // node, indented by depth, newest child first, each with its kind, state, and
-// child count; a final truncated line when --depth or --nodes cut the walk; the
+// child count; a job that follows another before its children, and marked so; a final
+// truncated line when --depth or --nodes cut the walk; the
 // JobTreeResult with --json; and a not-found error for an unknown root.
 func TestCLIJobsTreePrintsTheTreeIndented(t *testing.T) {
 	t.Parallel()
@@ -216,6 +217,18 @@ func TestCLIJobsTreePrintsTheTreeIndented(t *testing.T) {
 	assert.Equal(t, int64(2), res.Root.ChildCount)
 	require.Len(t, res.Root.Children, 2)
 	assert.Equal(t, "t-b", res.Root.Children[0].ID)
+
+	insertTreeJob(t, db, "t-join", "", "join", "available", at)
+	mustExec(t, db.ex, `UPDATE jobs SET source_job_id = 't-root' WHERE id = 't-join'`)
+	out, err = runRoot(ctx, "--config", cfg, "jobs", "tree", "t-root", "--depth", "1")
+	require.NoError(t, err)
+	assert.Equal(t, strings.Join([]string{
+		"t-root  batch  running  children: 2",
+		"  t-join  join  available  children: 0  follows t-root",
+		"  t-b  item  running  children: 2",
+		"  t-a  item  succeeded  children: 0",
+		"truncated: a bound left jobs unlisted; raise --depth or --nodes to see more",
+	}, "\n")+"\n", out)
 
 	_, err = runRoot(ctx, "--config", cfg, "jobs", "tree", "no-such-job")
 	require.ErrorIs(t, err, flywheel.ErrJobNotFound)

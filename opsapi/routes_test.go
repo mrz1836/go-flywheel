@@ -66,7 +66,9 @@ func seedReads(t *testing.T, db flywheel.Executor) seeded {
 	}
 	require.NoError(t, flywheel.PauseJob(ctx, db, s.children[0]))
 	for _, to := range []string{"c@example.com", "d@example.com", "e@example.com"} {
-		id, insertErr := flywheel.Insert(ctx, client, emailArgs{To: to}, flywheel.InsertOpts{Queue: "emails"})
+		id, insertErr := flywheel.Insert(ctx, client, emailArgs{To: to}, flywheel.InsertOpts{
+			Queue: "emails", OnEnd: []flywheel.Continuation{{On: flywheel.EndFailure, Kind: "email.undo", Queue: "undos"}},
+		})
 		require.NoError(t, insertErr)
 		require.NoError(t, flywheel.CancelJob(ctx, db, id))
 		s.cancelled = append(s.cancelled, id)
@@ -159,6 +161,19 @@ func parityCases(t *testing.T, db flywheel.Executor, s seeded) []parity {
 		{name: "jobs by priority and window", target: "/v1/jobs?priority_min=0&priority_max=5&created_from=" + escapeTime(from) + "&queues=emails", direct: func(ctx context.Context) (any, error) {
 			lo, hi := 0, 5
 			return flywheel.QueryJobs(ctx, db, flywheel.JobQuery{PriorityMin: &lo, PriorityMax: &hi, CreatedFrom: from, Queues: []string{"emails"}})
+		}},
+		{name: "jobs by the job they follow", target: "/v1/jobs?source_job_id=" + s.cancelled[0], direct: func(ctx context.Context) (any, error) {
+			page, err := flywheel.QueryJobs(ctx, db, flywheel.JobQuery{SourceJobID: s.cancelled[0]})
+			assert.Len(t, page.Items, 1)
+			return page, err
+		}},
+		{name: "count by the job they follow", target: "/v1/jobs/count?source_job_id=" + s.cancelled[1], direct: func(ctx context.Context) (any, error) {
+			return flywheel.CountJobs(ctx, db, flywheel.JobQuery{SourceJobID: s.cancelled[1]})
+		}},
+		{name: "tree of a followed job", target: "/v1/jobs/" + s.cancelled[0] + "/tree", direct: func(ctx context.Context) (any, error) {
+			tree, err := flywheel.JobTree(ctx, db, s.cancelled[0], flywheel.JobTreeParams{})
+			assert.True(t, len(tree.Root.Children) == 1 && tree.Root.Children[0].Follows)
+			return tree, err
 		}},
 		{name: "count", target: "/v1/jobs/count?queues=emails", direct: func(ctx context.Context) (any, error) {
 			return flywheel.CountJobs(ctx, db, flywheel.JobQuery{Queues: []string{"emails"}})

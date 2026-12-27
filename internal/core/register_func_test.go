@@ -159,3 +159,53 @@ func TestRegisterFuncRefusals(t *testing.T) {
 		})
 	}
 }
+
+// TestRegisterKindFuncServesArgsOfAnotherKind proves RegisterKindFunc registers a function
+// under the kind it is given, whatever its args type calls itself: the undo of a charge,
+// which gets the charge's args, and a worker whose args name no kind at all.
+func TestRegisterKindFuncServesArgsOfAnotherKind(t *testing.T) {
+	t.Parallel()
+	reg := NewRegistry()
+	RegisterFunc(reg, succeed[funcArgs])
+	RegisterKindFunc(reg, "func.undo", func(_ context.Context, job *Job[funcArgs]) (Result, error) {
+		return Result{Output: job.Kind + "/" + job.Args.Name}, nil
+	})
+	RegisterKindFunc(reg, "func.alert", func(_ context.Context, job *Job[struct{}]) (Result, error) {
+		return Result{Output: job.ID}, nil
+	})
+
+	res, err := dispatchFuncKind(t, reg, "func.undo", `{"name":"ada"}`)
+	require.NoError(t, err)
+	assert.Equal(t, "func.undo/ada", res.Output)
+	res, err = dispatchFuncKind(t, reg, "func.alert", `{}`)
+	require.NoError(t, err)
+	assert.Equal(t, "job-1", res.Output)
+	_, err = dispatchFuncKind(t, reg, "func.undo", `{"name":7}`)
+	require.ErrorIs(t, err, ErrDecodeArgs)
+	assert.Equal(t, KindInfo{
+		Kind: "func.undo", Queue: defaultQueue, Priority: defaultPriority, MaxAttempts: defaultMaxAttempts,
+	}, reg.Kinds()[2], "with the runtime's defaults")
+
+	for name, c := range map[string]struct {
+		register func()
+		message  string
+	}{
+		"a duplicate kind": {
+			func() { RegisterKindFunc(reg, "func.greet", succeed[funcArgs]) },
+			`jobs: duplicate worker registration for kind "func.greet"`,
+		},
+		"a nil function": {
+			func() { RegisterKindFunc[funcArgs](reg, "func.nil", nil) }, `jobs: nil worker function for kind "func.nil"`,
+		},
+		"no kind": {
+			func() { RegisterKindFunc(reg, "", succeed[funcArgs]) }, `jobs: a worker function registered for no kind`,
+		},
+		"an interface": {
+			func() { RegisterKindFunc(reg, "func.any", succeed[any]) },
+			`jobs: args type interface {} is an interface: use the concrete type the job is enqueued with`,
+		},
+	} {
+		t.Run(name, func(t *testing.T) { assert.PanicsWithValue(t, c.message, c.register) })
+	}
+	assert.Len(t, reg.Kinds(), 3, "nothing more is registered")
+}

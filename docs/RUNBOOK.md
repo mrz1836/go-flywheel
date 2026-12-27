@@ -620,17 +620,20 @@ nothing and records nothing.
 that is long past its age. The job has finished, but something that hasn't
 [needs it](guides/what-runs-next.md#what-is-kept): an undo of it, a job that follows its batch, or a live job in that batch.
 
-**1. Find what holds it.** `flywheel jobs inspect <job-id> --json` prints the job's `parent_job_id`. This lists what follows
-the job or its parent, and the jobs of its group, that haven't finished. For a job that is a parent itself, put its own id
-in place of the parent's too:
+**1. Find what holds it.** For a job of a batch, take the parent: `flywheel jobs inspect <job-id> --json` prints its
+`parent_job_id`. Then look at the whole family, down to what follows it:
 
-```sql
-SELECT id, kind, queue, state, parent_job_id, source_job_id FROM jobs
-WHERE (source_job_id = '<job-id>' OR source_job_id = '<parent-id>' OR parent_job_id = '<parent-id>' OR id = '<parent-id>')
-  AND state IN ('available', 'running', 'retryable', 'scheduled', 'paused') AND deleted_at IS NULL;
+```bash
+flywheel jobs tree <parent-id or job-id>
 ```
 
-A row with one of the two ids as its `source_job_id` follows the job or its batch. Any other is in the batch.
+Any line in a state other than `succeeded`, `cancelled` or `discarded` holds the others. A line that ends in `follows <id>`
+is a continuation, and the rest are children. The tree of a wide batch is cut short, so ask for what hasn't finished:
+
+```bash
+flywheel jobs ls --source <parent-id or job-id> --state available --state running --state retryable --state scheduled --state paused
+flywheel jobs ls --parent <parent-id> --state available --state running --state retryable --state scheduled --state paused
+```
 
 **2. See why it waits.** Usually it runs by itself within moments, and the delete then works. If it doesn't, it is paused, its
 queue is paused, no runner knows its kind, or it waits for a retry. Remove that cause, and let it finish: an undo that is
@@ -677,7 +680,8 @@ preview, err := flywheel.BulkJobs(ctx, db, spec)
 - **`Skipped`** names what the retry leaves alone: `running` jobs are still in flight, a cancelled one
   among them while its cancelled attempt still runs; `active_key` jobs share a `UniqueActiveKey` that
   another live job holds, and run once that job finishes. A bulk cancel also has `follows_cancel`, the undos of
-  what was cancelled, which it [leaves to run](guides/job-controls.md#bulk-controls-by-filter).
+  what was cancelled, which it [leaves to run](guides/job-controls.md#bulk-controls-by-filter). To stop those too, set
+  `IncludeFollowers` (`include_followers`).
 - **`MatchedCapped`** means more jobs matched than `MaxJobs` (10,000 by default). Narrow the filter, a
   tighter window or one kind, rather than raising `MaxJobs` toward its 100,000 ceiling: a smaller
   operation is easier to check and to undo.
@@ -758,8 +762,9 @@ flywheel: bulk retry cancelled after 3000 changed: context deadline exceeded
 Its committed batches stay, each with its entries; the batch in flight rolled back whole, entries and all.
 `Done` is false, and `ResumeAfter` is the last job id the run passed.
 
-- **Continue with the same spec and `After` set to `ResumeAfter`.** The run picks up past that id, and no
-  job is repeated or skipped. Keep `MaxID` as it was: the resumed run counts only the jobs past `After`.
+- **Continue with the same spec, `After` set to `ResumeAfter`, and `MaxID` to the result's `MaxID`.** The run picks up past
+  that id, and no job is repeated or skipped. The resumed run counts only the jobs past `After`. A cancel with
+  `IncludeFollowers` is refused without the `MaxID`, since it couldn't tell the undos that the first part enqueued.
 - **Keep `ResumeAfter` where the next attempt can read it.** The call returns it only when it returns, so
   the process running the operation records it with the operation id before it exits.
 - **Any failure returns the same partial result.** A database error or an audit hook's error ends the run
@@ -767,8 +772,9 @@ Its committed batches stay, each with its entries; the batch in flight rolled ba
 - **`Done` true** means the walk reached the end of the selection, and nothing is left to do.
 - **Over HTTP**, a run the server's write timeout cuts short answers `504 timeout` with its `result` beside
   the error, and a failure answers its own code the same way. Send the same body again with `"after"` set to
-  `result.resume_after`. The server never retries a bulk run itself, and a client that dropped its
-  connection does not stop one: the run went on, and its entries, under its operation id, say how far.
+  `result.resume_after`, and `"max_id"` to `result.max_id` when there is one. The server never retries a bulk
+  run itself, and a client that dropped its connection does not stop one: the run went on, and its entries,
+  under its operation id, say how far.
 
 <br>
 

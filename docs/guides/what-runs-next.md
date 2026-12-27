@@ -82,6 +82,10 @@ func (w Alert) Work(ctx context.Context, job *flywheel.Job[struct{}]) (flywheel.
 }
 ```
 
+Both of these workers serve a kind that isn't their args' own. If you'd rather write a function than a type, register it
+with [`RegisterKindFunc`](workers-and-concurrency.md#registering-a-worker). To test an undo from start to end, see
+[Testing](testing.md#what-follows-a-job-such-as-an-undo).
+
 `job.Ended()` returns an `EndedJob`: the job's id, kind, queue, state, attempt and last run, when it ended, the `Reason`
 (`succeeded`, `failed`, `cancelled` or `crashed`), and the error its last attempt recorded. A crash records none.
 
@@ -132,7 +136,8 @@ flowchart LR
 3. **A cancelled or crashed job's worker may still be running** when its continuation starts. `ended.AttemptMayRun` says
    so.
 4. **A continuation isn't a child.** Its worker finds what it follows with `job.Ended()`, not `job.ParentJobID`.
-   `Progress`, `ListChildren`, `CancelByParent` and the other calls that take a parent leave it out.
+   `Progress`, `ListChildren`, `CancelByParent` and the other calls that take a parent leave it out. To see what followed
+   a job, use `JobQuery.SourceJobID`, `JobTree`, or `flywheel jobs tree`.
 5. **What a continuation needs is kept.** Until it has finished, the jobs it follows can't be deleted, purged or pruned.
 6. **When children fail, replay the failed children, not the parent** ([`ReplayByParent`](replay.md)). A retried parent
    adds new children to the same group, and the old failure still counts, so a second run that goes well would still end
@@ -164,7 +169,8 @@ statement.
 - **A chain runs each kind once.** What follows a job has its own kind's list too, so that someone can be told when the
   refund itself fails. An entry of a kind's list is left out, with a warning in the log, when a job of its kind already
   led to this one, or two kinds that name each other would never end. Only the lists of kinds are cut short this way: what
-  an insert or a worker's result names always runs.
+  an insert or a worker's result names always runs. A job that a worker returns or inserts starts a chain of its own, so a
+  worker can still close a loop itself.
 - **A list that can't work stops the program when it starts.** `Register` panics for an entry without `On` or `Kind`, with
   args that can't be stored, or that names the kind itself.
 
@@ -187,9 +193,10 @@ The `Defaults` are read from the `Registry` of the client that inserts the job, 
 and stored with the list. What is still empty is filled when the job ends, from the `Registry` of the Runner, or of the
 Scheduler's `Client` ([Worker defaults](deploys-and-kinds.md#worker-defaults)). A job control has none.
 
-An entry without `On` or `Kind`, with args that can't be
-stored as JSON, with tags past the limits, or with a kind, queue or executor class longer than 512 bytes, is refused: by the insert, with a `*ValidationError` naming `on_end`, or
-with the worker's result, which discards the job.
+An entry without `On` or `Kind`, with args that can't be stored as JSON or that hold a number PostgreSQL can't store
+(over 131,072 digits before the point or 16,383 after it), with tags past the limits, or with a kind, queue or executor
+class longer than 512 bytes, is refused: by the insert, with a `*ValidationError` naming `on_end`, or with the worker's
+result, which discards the job.
 
 An [`InsertHook`](enqueueing.md#tags-metadata-and-who-enqueued-a-job) sees a continuation as
 `InsertSourceContinuation`, spawned by the job it follows. A hook that fails or panics can't stop a job from ending, nor

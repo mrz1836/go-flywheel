@@ -143,24 +143,53 @@ func lockNeeded(ctx context.Context, ex Executor, needed string, jobs []jobRow) 
 	return readNeeded(ctx, ex, needed, jobs)
 }
 
-// readNeeded reads which of jobs, finished jobs, are still needed, by id, in one statement:
-// needed is the condition stillNeededSQL wrote.
+// neededChunk is the most jobs one statement of readNeeded asks about. About a few thousand,
+// PostgreSQL may take the statement to be worth compiling, and that costs more than asking.
+const neededChunk = 500
+
+// readNeeded reads which of jobs, finished jobs, are still needed, by id, each in one
+// statement: needed is the condition stillNeededSQL wrote.
 func readNeeded(ctx context.Context, ex Executor, needed string, jobs []jobRow) (map[string]bool, error) {
-	var (
-		a     sqlArgs
-		id    string
-		still bool
-		ids   = make([]string, len(jobs))
-		out   = make(map[string]bool, len(jobs))
-	)
-	for i, j := range jobs {
-		ids[i] = j.ID
-	}
-	query := `SELECT id, ` + needed + ` FROM jobs WHERE id IN ` + a.bindList(ids)
-	if err := scanEach(ctx, ex, []any{&id, &still}, func() { out[id] = still }, query, a.vals...); err != nil {
-		return nil, fmt.Errorf("read whether a job is still needed: %w", err)
+	out := make(map[string]bool, len(jobs))
+	for chunk := range slices.Chunk(jobs, neededChunk) {
+		var (
+			a     sqlArgs
+			id    string
+			still bool
+			ids   = make([]string, len(chunk))
+		)
+		for i, j := range chunk {
+			ids[i] = j.ID
+		}
+		query := `SELECT id, ` + needed + ` FROM jobs WHERE id IN ` + a.bindList(ids)
+		if err := scanEach(ctx, ex, []any{&id, &still}, func() { out[id] = still }, query, a.vals...); err != nil {
+			return nil, fmt.Errorf("read whether a job is still needed: %w", err)
+		}
 	}
 	return out, nil
+}
+
+// inUncompiledTx is inTx with PostgreSQL's JIT turned off, for the statements that ask of
+// whole pages whether each job is still needed. Their plans have so many small searches that
+// PostgreSQL, with statistics that are a little old, compiles every one of them anew, which
+// can take several times as long as running it. The setting ends with the transaction, and a
+// caller's own keeps what it has.
+func inUncompiledTx(ctx context.Context, db Executor, fn func(ex Executor) error) error {
+	return inTx(ctx, db, func(ex Executor) error {
+		if beginsPostgresTx(db) {
+			if _, err := ex.Exec(ctx, `SET LOCAL jit = off`); err != nil {
+				return fmt.Errorf("turn jit off: %w", err)
+			}
+		}
+		return fn(ex)
+	})
+}
+
+// beginsPostgresTx reports whether inTx on db begins a transaction of its own, on
+// PostgreSQL, rather than a savepoint in a caller's.
+func beginsPostgresTx(db Executor) bool {
+	_, begins := db.(Beginner)
+	return begins && dialectOf(db) == DialectPostgres
 }
 
 // refuseNeeded returns ErrStillNeeded when job, a finished job that the control on ex has

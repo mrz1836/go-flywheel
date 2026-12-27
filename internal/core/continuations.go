@@ -205,6 +205,18 @@ func endedOf(metadata []byte) (EndedJob, bool) {
 // EndedJob.StillEnded asks.
 func (j *Job[A]) Ended() (EndedJob, bool) { return endedOf(j.Metadata) }
 
+// WithEnded returns a copy of job that follows ended, for a test that calls a worker itself:
+// its Ended returns ended, as it does for a job the runtime enqueued as a Continuation. The
+// rest of job is kept, its other metadata included.
+func WithEnded[A Args](job *Job[A], ended EndedJob) *Job[A] {
+	metadata := map[string]json.RawMessage{}
+	_ = json.Unmarshal(job.Metadata, &metadata) // empty, or no object, on a Job nobody enqueued
+	metadata[metadataKeyEnded], _ = encodeEnded(ended)
+	out := *job
+	out.Metadata, _ = json.Marshal(metadata) // JSON already, each value of it
+	return &out
+}
+
 // The reads of StillEnded: the followed job, soft-deleted or not, and for a group
 // also whether a child of it is live again.
 const (
@@ -391,6 +403,9 @@ func storeContinuations(field string, list []Continuation, regs ...*Registry) ([
 			args, err := json.Marshal(c.Args)
 			if err != nil {
 				return nil, newValidationError(field, fmt.Sprintf("entry %d has Args that can't be encoded: %v", i, err))
+			}
+			if err := checkJSONNumbers(args); err != nil {
+				return nil, newValidationError(field, fmt.Sprintf("entry %d has Args that can't be stored: they hold %v", i, err))
 			}
 			e.Args = storableJSON(args)
 		}
@@ -798,9 +813,10 @@ func withEnded(metadata jsonText, ended json.RawMessage) jsonText {
 // insert inserts rows on ex, a chunk at a time.
 //
 // The metadata an InsertHook adds is the one part of a row that a database can still
-// refuse: jsonb takes less than Go encodes, a number of 200,000 digits not. So a chunk that
-// a hook had a hand in is inserted in a savepoint, and one that is refused is inserted
-// again without what the hook added. Without a hook there is no savepoint. A chunk that
+// refuse: jsonb takes less than Go encodes, a number of 200,000 digits not. The args of a
+// continuation were checked where they were stored (checkJSONNumbers), or come from a job's
+// row. So a chunk that a hook had a hand in is inserted in a savepoint, and one that is
+// refused is inserted again without what the hook added. Without a hook there is no savepoint. A chunk that
 // lost to another transaction, or met a busy file, fails the call, which its caller sends
 // again whole.
 func (b *continuationBuilder) insert(ctx context.Context, ex Executor, rows []jobRow) error {

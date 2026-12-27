@@ -101,6 +101,7 @@ type bulkFilter struct {
 	Queues           []string              `json:"queues,omitempty"`
 	Tags             []string              `json:"tags,omitempty"`
 	ParentJobID      string                `json:"parent_job_id,omitempty"`
+	SourceJobID      string                `json:"source_job_id,omitempty"`
 	PriorityMin      *int                  `json:"priority_min,omitempty"`
 	PriorityMax      *int                  `json:"priority_max,omitempty"`
 	AttemptMin       *int                  `json:"attempt_min,omitempty"`
@@ -121,7 +122,7 @@ type bulkFilter struct {
 // query is f as flywheel.JobQuery.
 func (f *bulkFilter) query() flywheel.JobQuery {
 	return flywheel.JobQuery{
-		IDs: f.IDs, States: f.States, Kinds: f.Kinds, Queues: f.Queues, Tags: f.Tags, ParentJobID: f.ParentJobID,
+		IDs: f.IDs, States: f.States, Kinds: f.Kinds, Queues: f.Queues, Tags: f.Tags, ParentJobID: f.ParentJobID, SourceJobID: f.SourceJobID,
 		PriorityMin: f.PriorityMin, PriorityMax: f.PriorityMax, AttemptMin: f.AttemptMin, AttemptMax: f.AttemptMax,
 		CreatedFrom: f.CreatedFrom, CreatedTo: f.CreatedTo, ScheduledFrom: f.ScheduledFrom, ScheduledTo: f.ScheduledTo,
 		FinalizedFrom: f.FinalizedFrom, FinalizedTo: f.FinalizedTo,
@@ -147,8 +148,9 @@ type bulkRequest struct {
 	RescheduleAt time.Time  `json:"reschedule_at,omitzero"`
 	// Retry is a bulk retry's options, as a single retry reads them; a bulk
 	// retry never re-queues a running job. It is refused on every other action.
-	Retry   retryOptions `json:"retry,omitzero"`
-	Stagger duration     `json:"stagger,omitempty"`
+	Retry            retryOptions `json:"retry,omitzero"`
+	Stagger          duration     `json:"stagger,omitempty"`
+	IncludeFollowers bool         `json:"include_followers,omitempty"`
 }
 
 // spec is b as the flywheel.BulkSpec of action.
@@ -156,7 +158,7 @@ func (b *bulkRequest) spec(action flywheel.BulkAction, dryRun bool) flywheel.Bul
 	return flywheel.BulkSpec{
 		Query: b.Query.query(), IDs: b.IDs, Action: action, DryRun: dryRun, MaxJobs: b.MaxJobs, BatchSize: b.BatchSize,
 		After: b.After, MaxID: b.MaxID, OperationID: b.OperationID, RescheduleAt: b.RescheduleAt,
-		Retry: b.Retry.opts(), Stagger: b.Stagger.value(),
+		Retry: b.Retry.opts(), Stagger: b.Stagger.value(), IncludeFollowers: b.IncludeFollowers,
 	}
 }
 

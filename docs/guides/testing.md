@@ -369,6 +369,111 @@ the job now: it is finished or paused, it is due later, or it is on a queue the 
 - **A job that is to be retried is not due yet,** so a second `RunJob` fails. [`Drain` or `Advance`](#move-time) moves the
   clock and runs it.
 
+### What follows a job, such as an undo
+
+**`RequireJob` finds a job by what you know of it, such as the job it follows.** A
+[continuation](what-runs-next.md) usually has the arguments of the job it follows and a kind of its own, so
+`RequireEnqueued`, which takes the kind from the arguments, looks in the wrong place. This test goes from the failure to the
+undo. It also imports `slices`:
+
+<!-- snippet:test-an-undo -->
+```go
+// ReserveStock is a job that can be undone: release_stock gets the same arguments.
+type ReserveStock struct {
+    OrderID int `json:"order_id"`
+}
+
+func (ReserveStock) Kind() string { return "reserve_stock" }
+
+// Stock has the workers of both kinds. Refuse and Released stand in for the warehouse.
+type Stock struct {
+    DB       flywheel.Executor
+    Refuse   error
+    Released []int
+}
+
+func (s *Stock) Reserve(context.Context, *flywheel.Job[ReserveStock]) (flywheel.Result, error) {
+    return flywheel.Result{}, s.Refuse
+}
+
+func (s *Stock) Release(ctx context.Context, job *flywheel.Job[ReserveStock]) (flywheel.Result, error) {
+    if ended, ok := job.Ended(); ok {
+        if still, err := ended.StillEnded(ctx, s.DB); err != nil || !still {
+            return flywheel.Result{}, err // the reservation was retried since, so it stands
+        }
+    }
+    s.Released = append(s.Released, job.Args.OrderID)
+    return flywheel.Result{}, nil
+}
+
+// RunnerConfig is the config the program builds its runner from.
+func (s *Stock) RunnerConfig() flywheel.RunnerConfig {
+    registry := flywheel.NewRegistry()
+    flywheel.RegisterFunc(registry, s.Reserve)
+    flywheel.RegisterKindFunc(registry, "release_stock", s.Release)
+    return flywheel.RunnerConfig{DB: s.DB, Registry: registry, Queues: []string{"default"}}
+}
+
+func TestStockIsReleasedWhenTheReservationFails(t *testing.T) {
+    db := flywheeltest.NewDB(t)
+    stock := &Stock{DB: db, Refuse: flywheel.Permanent(errors.New("out of stock"))}
+    env := flywheeltest.New(t, flywheeltest.Config{Runner: stock.RunnerConfig()})
+
+    reserve := flywheeltest.Work(env, ReserveStock{OrderID: 42}, flywheel.InsertOpts{
+        OnEnd: []flywheel.Continuation{{On: flywheel.EndFailure, Kind: "release_stock"}},
+    })
+    reserve.Require(t, flywheel.StateDiscarded)
+
+    release := flywheeltest.RequireJob[ReserveStock](t, db, flywheel.JobQuery{
+        Kinds: []string{"release_stock"}, SourceJobID: reserve.Job.ID,
+    })
+    env.RunJob(release.ID).Require(t, flywheel.StateSucceeded)
+
+    if !slices.Equal(stock.Released, []int{42}) {
+        t.Errorf("stock was released for the orders %v, want 42 alone", stock.Released)
+    }
+}
+```
+
+- **`RequireJob` takes the filter of [`QueryJobs`](finding-jobs.md#listing-jobs),** a `JobQuery`, and fails the test unless
+  exactly one job matches. The type in brackets is that of the arguments. When there is none, the message says what became
+  of the job in `SourceJobID`, and what followed it instead.
+- **What follows a batch follows its parent.** Run the children too, with `RunJob` or `Drain`, and look for the parent's id in
+  `SourceJobID`.
+- **`RegisterKindFunc` registers a function under a name,** for a kind that isn't the one its arguments name.
+
+**Test that it leaves a job alone that was retried.** In the test above, retry the reservation before the undo runs:
+
+<!-- snippet:test-an-undo-too-late -->
+```go
+if err := flywheel.RetryJobWithOptions(env.Context(), db, reserve.Job.ID, flywheel.RetryOpts{Force: true}); err != nil {
+    t.Fatal(err)
+}
+env.RunJob(release.ID).Require(t, flywheel.StateSucceeded)
+if len(stock.Released) != 0 {
+    t.Errorf("stock was released for the orders %v, but the reservation is live again", stock.Released)
+}
+```
+
+**To call the worker yourself, give it a job that follows something.** `WithEnded` returns your job with an `EndedJob`, which
+its `Ended` then returns:
+
+<!-- snippet:test-an-undo-alone -->
+```go
+stock := &Stock{DB: flywheeltest.NewDB(t)}
+job := flywheeltest.WithEnded(&flywheel.Job[ReserveStock]{Args: ReserveStock{OrderID: 42}}, flywheel.EndedJob{
+    JobID: "reservation-1", Kind: "reserve_stock", Reason: flywheel.ReasonFailed,
+})
+if _, err := stock.Release(t.Context(), job); err != nil {
+    t.Fatal(err)
+}
+```
+
+`StillEnded` says yes here: no job has that id in this database, and a job that is gone wasn't retried. Set `Logger` on the
+job if the worker logs.
+
+**To prove that nothing followed,** count: `flywheel.CountJobs` with the same `JobQuery` returns an `N` of 0.
+
 <br>
 
 ## Move time

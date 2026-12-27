@@ -33,7 +33,9 @@ type softDeleteHandling struct {
 // leaves it out, so each one is listed here with the decision behind it.
 func softDeleteInventory() map[string]softDeleteHandling {
 	return map[string]softDeleteHandling{
+		"bulk.go bulkRun.countFollowers": {filters: true},
 		"bulk.go bulkRun.countSelection": {filters: true},
+		"bulk.go bulkRun.holdToNewest":   {filters: true},
 		"bulk.go bulkRun.lockCandidates": {filters: true},
 		"bulk.go bulkRun.probe":          {filters: true},
 		"bulk.go bulkRun.readBatch":      {filters: true},
@@ -204,9 +206,10 @@ func softDeleteInventory() map[string]softDeleteHandling {
 		"stats_rollup.go probeJobIDs": {
 			unscoped: "an ordered probe of inserted ids, soft-deleted jobs included, to match countEnqueued",
 		},
-		"tree.go countChildren":     {filters: true},
-		"tree.go newestChildrenSQL": {filters: true},
-		"tree.go readChildren":      {filters: true},
+		"tree.go treeCountsSQL #1":  {filters: true},
+		"tree.go treeCountsSQL #2":  {filters: true},
+		"tree.go treeLinkSQL":       {filters: true},
+		"tree.go treeLinkNewestSQL": {filters: true},
 	}
 }
 

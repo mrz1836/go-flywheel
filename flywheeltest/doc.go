@@ -20,6 +20,9 @@
 //     failure shows the jobs that are there, the closest first, and how each one
 //     differs.
 //   - [RequireNotEnqueued] fails the test if there is any job of a kind.
+//   - [RequireJob] fails the test unless exactly one job matches a flywheel.JobQuery, and
+//     returns it: for a job whose kind is not its args' own, such as an undo, by its kind
+//     and the job it follows.
 //   - [Enqueued] returns every job of a kind, oldest first, each an [EnqueuedJob]
 //     with its args decoded, to check some of the args, a count, or an order.
 //
@@ -35,6 +38,8 @@
 //   - Both return an [Attempt]: the job and the run as stored, and the result and
 //     the error the worker returned. [Attempt.Require] fails the test unless the job
 //     is in the state given, and says what the attempt did instead.
+//   - [WithEnded] makes a flywheel.Job that follows another, for a test that calls the
+//     worker of a continuation itself.
 //
 // # Does the retry, or the schedule, happen when it should?
 //

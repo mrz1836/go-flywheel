@@ -3,6 +3,7 @@ package docstest
 import (
 	"context"
 	"errors"
+	"slices"
 	"testing"
 	"time"
 
@@ -85,6 +86,65 @@ func TestApprovedInvoiceIsEmailed(t *testing.T) {
 
 	if emailed != 42 {
 		t.Errorf("invoice %d was emailed, want 42", emailed)
+	}
+}
+
+// end snippet
+
+// snippet:test-an-undo
+// ReserveStock is a job that can be undone: release_stock gets the same arguments.
+type ReserveStock struct {
+	OrderID int `json:"order_id"`
+}
+
+func (ReserveStock) Kind() string { return "reserve_stock" }
+
+// Stock has the workers of both kinds. Refuse and Released stand in for the warehouse.
+type Stock struct {
+	DB       flywheel.Executor
+	Refuse   error
+	Released []int
+}
+
+func (s *Stock) Reserve(context.Context, *flywheel.Job[ReserveStock]) (flywheel.Result, error) {
+	return flywheel.Result{}, s.Refuse
+}
+
+func (s *Stock) Release(ctx context.Context, job *flywheel.Job[ReserveStock]) (flywheel.Result, error) {
+	if ended, ok := job.Ended(); ok {
+		if still, err := ended.StillEnded(ctx, s.DB); err != nil || !still {
+			return flywheel.Result{}, err // the reservation was retried since, so it stands
+		}
+	}
+	s.Released = append(s.Released, job.Args.OrderID)
+	return flywheel.Result{}, nil
+}
+
+// RunnerConfig is the config the program builds its runner from.
+func (s *Stock) RunnerConfig() flywheel.RunnerConfig {
+	registry := flywheel.NewRegistry()
+	flywheel.RegisterFunc(registry, s.Reserve)
+	flywheel.RegisterKindFunc(registry, "release_stock", s.Release)
+	return flywheel.RunnerConfig{DB: s.DB, Registry: registry, Queues: []string{"default"}}
+}
+
+func TestStockIsReleasedWhenTheReservationFails(t *testing.T) {
+	db := flywheeltest.NewDB(t)
+	stock := &Stock{DB: db, Refuse: flywheel.Permanent(errors.New("out of stock"))}
+	env := flywheeltest.New(t, flywheeltest.Config{Runner: stock.RunnerConfig()})
+
+	reserve := flywheeltest.Work(env, ReserveStock{OrderID: 42}, flywheel.InsertOpts{
+		OnEnd: []flywheel.Continuation{{On: flywheel.EndFailure, Kind: "release_stock"}},
+	})
+	reserve.Require(t, flywheel.StateDiscarded)
+
+	release := flywheeltest.RequireJob[ReserveStock](t, db, flywheel.JobQuery{
+		Kinds: []string{"release_stock"}, SourceJobID: reserve.Job.ID,
+	})
+	env.RunJob(release.ID).Require(t, flywheel.StateSucceeded)
+
+	if !slices.Equal(stock.Released, []int{42}) {
+		t.Errorf("stock was released for the orders %v, want 42 alone", stock.Released)
 	}
 }
 
@@ -187,6 +247,44 @@ func TestGuideTestingReadsAnAttempt(t *testing.T) {
 		t.Errorf("the retry is %s away, want it within 5 seconds", wait)
 	}
 	// end snippet
+}
+
+// TestGuideTestingUndo runs the guide's snippet that retries a job before its undo runs.
+func TestGuideTestingUndo(t *testing.T) {
+	t.Parallel()
+	db := flywheeltest.NewDB(t)
+	stock := &Stock{DB: db, Refuse: flywheel.Permanent(errors.New("out of stock"))}
+	env := flywheeltest.New(t, flywheeltest.Config{Runner: stock.RunnerConfig()})
+	reserve := flywheeltest.Work(env, ReserveStock{OrderID: 42}, flywheel.InsertOpts{
+		OnEnd: []flywheel.Continuation{{On: flywheel.EndFailure, Kind: "release_stock"}},
+	})
+	release := flywheeltest.RequireJob[ReserveStock](t, db, flywheel.JobQuery{SourceJobID: reserve.Job.ID})
+	// snippet:test-an-undo-too-late
+	if err := flywheel.RetryJobWithOptions(env.Context(), db, reserve.Job.ID, flywheel.RetryOpts{Force: true}); err != nil {
+		t.Fatal(err)
+	}
+	env.RunJob(release.ID).Require(t, flywheel.StateSucceeded)
+	if len(stock.Released) != 0 {
+		t.Errorf("stock was released for the orders %v, but the reservation is live again", stock.Released)
+	}
+	// end snippet
+}
+
+// TestGuideTestingUndoAlone runs the guide's snippet that calls an undo's worker itself.
+func TestGuideTestingUndoAlone(t *testing.T) {
+	t.Parallel()
+	// snippet:test-an-undo-alone
+	stock := &Stock{DB: flywheeltest.NewDB(t)}
+	job := flywheeltest.WithEnded(&flywheel.Job[ReserveStock]{Args: ReserveStock{OrderID: 42}}, flywheel.EndedJob{
+		JobID: "reservation-1", Kind: "reserve_stock", Reason: flywheel.ReasonFailed,
+	})
+	if _, err := stock.Release(t.Context(), job); err != nil {
+		t.Fatal(err)
+	}
+	// end snippet
+	if !slices.Equal(stock.Released, []int{42}) {
+		t.Errorf("stock was released for the orders %v, want 42 alone", stock.Released)
+	}
 }
 
 // TestGuideTestingRunsAtATime runs the guide's snippet that sets an Env's clock.

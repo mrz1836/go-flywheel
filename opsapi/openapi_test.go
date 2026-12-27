@@ -99,7 +99,7 @@ func errorMeanings() map[string]string {
 // familyDescriptions describe each family of actions, the operations' tags.
 func familyDescriptions() map[string]string {
 	return map[string]string{
-		"jobs":         "Jobs: the filtered list, counts, one job, its children, its tree and its progress; and the controls on one job.",
+		"jobs":         "Jobs: the filtered list, counts, one job, its children, the tree of what came of it, and its progress; and the controls on one job.",
 		"deleted_jobs": "The deleted jobs, listed and counted, until they are restored or removed for good.",
 		"runs":         "Attempts and the activity views: a job's runs, what is running, what just finished or failed, the slowest runs, and the finish feed.",
 		"logs":         "The lines a run's worker logged.",
