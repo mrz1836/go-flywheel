@@ -184,7 +184,7 @@ RETURNING %[7]s`, at, queueIn, classFilter, a.bind(limit), a.nowPlus(c, lease), 
 
 	claimed := make([]RawJob, 0, limit)
 	var r claimedRow
-	dest := claimedDest(&r) // one list for every row (see queryAll)
+	dest := claimedDestPostgres(&r) // one list for every row (see queryAll)
 	for rows.Next() {
 		r = claimedRow{}
 		if err := rows.Scan(dest...); err != nil {

@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -18,9 +19,16 @@ import (
 // handles on one file, as two processes have it. The writers of one handle take turns,
 // so between the two only the file's own lock is left, which each transaction must take
 // as it begins: the DSN doesn't ask for that.
+//
+// The workers call the Driver themselves, without a Runner, which would send a write again
+// that met a busy file (busyRetry). SQLite has no queue for the lock, and on a slow machine
+// one handle can miss its turn for longer than the five seconds a host allows it. So the file
+// is given a minute here. That hides no transaction that takes the lock too late: it fails at
+// once, however long the timeout, since it has read what another has changed by then.
 func TestGroupEndsOnceUnderConcurrentChaos(t *testing.T) {
 	t.Parallel()
-	dsn := fileDSN(t, walSettings)
+	dsn := fileDSN(t, strings.Replace(walSettings, "busy_timeout(5000)", "busy_timeout(60000)", 1))
+	require.Contains(t, dsn, "60000")
 	db := openTestDB(t, "sqlite", dsn)
 	require.NoError(t, Migrate(t.Context(), db))
 	groupChaosSuite(t, 5, db, openTestDB(t, "sqlite", dsn))

@@ -1802,6 +1802,7 @@ func (r *Runner) giveKindList(ctx context.Context, raw *RawJob) error {
 		return where
 	})
 	raw.hasKindList = err == nil
+	raw.lists = listsSome
 	return err
 }
 

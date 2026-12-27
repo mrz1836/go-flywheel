@@ -657,15 +657,40 @@ func finalizedMove(raw RawJob, runID string, plan finalizePlan, hasNext bool, wo
 
 // advanceFinalized applies upd, a finalize's jobs column set, to raw's row under
 // the fence (finalizeFenceSQL), on ex, and reports what it did: a fence that matched no
-// row means that the attempt no longer held the claim. The statement also reads back
-// whether something follows the job.
+// row means that the attempt no longer held the claim.
+//
+// It also tells whether something follows the job, which the statement reads back
+// (advanceReadingBack). On SQLite that costs a finalize about a tenth of its time, and most
+// jobs have nothing that follows them. So where the claim found nothing (RawJob.lists), a
+// plain UPDATE goes first, on the condition that there is still nothing. That it matched says
+// both: the claim was held, and nothing follows. When it matches nothing, one of the two is
+// not so, and the statement that tells which is sent, as for any other job.
+//
+// What the claim found is a hint alone, since a job can be given a list while it runs: a
+// repair by Migrate converts what an older release wrote on it (convertObsolete).
+func advanceFinalized(
+	ctx context.Context, ex Executor, upd map[string]any, raw RawJob, c dbClock, out *FinalizeOutcome,
+) (advancedJob, error) {
+	if _, declares := upd["on_children_end"]; !c.postgres && raw.lists == listsNone && !declares {
+		var a sqlArgs
+		set := setList(&a, upd)
+		n, err := ex.Exec(ctx, fmt.Sprintf(finalizeFenceSQL+noNextSQL, set, a.bind(raw.ID), a.bind(raw.LeaseToken)), a.vals...)
+		if err != nil || n > 0 {
+			return advancedJob{held: n > 0}, err
+		}
+	}
+	return advanceReadingBack(ctx, ex, upd, raw, c, out)
+}
+
+// advanceReadingBack is advanceFinalized with a statement that reads back whether something
+// follows the job.
 //
 // On PostgreSQL it returns the finish and the due time it stored too.
 // When the database's clock decided (c.server), the stored due time replaces
 // the plan's as out's ScheduledAt for a retry or a snooze, and the stored
 // finish, in UTC, is returned for the caller's mark. Elsewhere out keeps the
 // plan's, which are the stored ones, and the finish is nil.
-func advanceFinalized(
+func advanceReadingBack(
 	ctx context.Context, ex Executor, upd map[string]any, raw RawJob, c dbClock, out *FinalizeOutcome,
 ) (advancedJob, error) {
 	var (
@@ -706,6 +731,9 @@ const runStartedSQL = `SELECT started_at FROM job_runs WHERE id = $1 LIMIT 1`
 // attempt's lease token, bound after the list's values.
 const finalizeFenceSQL = `UPDATE jobs SET %s WHERE id = %s AND state = 'running' AND lease_token = %s ` +
 	`AND deleted_at IS NULL`
+
+// noNextSQL narrows finalizeFenceSQL to a job that nothing follows (hasNextSQL).
+const noNextSQL = ` AND on_end IS NULL AND on_children_end IS NULL`
 
 // liveJobStateSQL reads one job's state by its id: the state a superseding
 // claim left. A job that no longer exists, or was soft-deleted, has none.

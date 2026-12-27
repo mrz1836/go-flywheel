@@ -155,9 +155,9 @@ const (
 	// defaultFollowUpChunk is the number of child rows per INSERT during finalize.
 	// Like defaultSweepBatchSize it is a bound, not a knob to switch off.
 	defaultFollowUpChunk = 500
-	// defaultFollowUpLimit is the maximum children one attempt may enqueue. A
-	// larger fan-out is a design error: spawn a fan-out coordinator job instead of
-	// returning N children from one attempt.
+	// defaultFollowUpLimit is the maximum children one attempt may enqueue. A worker with
+	// more returns some and inserts the rest itself, with InsertMany and InsertOpts.Parent
+	// set to its own job, or spawns jobs that each return a part.
 	defaultFollowUpLimit = 10000
 	// defaultReclaimGrace is how long a lease must be expired before the sweep
 	// reclaims it, when DriverOpts.ReclaimGrace is left zero. It is sized to ride
@@ -303,6 +303,7 @@ func rawFromRow(r claimedRow, attempt int, leaseToken string) (RawJob, error) {
 		ScheduledAt: r.ScheduledAt,
 		Metadata:    []byte(r.Metadata),
 		hasKindList: r.HasKindList,
+		lists:       claimedLists(r.Lists), //nolint:gosec // claimedListsSQL reads 1 or 2
 	}, nil
 }
 
@@ -312,21 +313,36 @@ type claimedRow struct {
 	jobRow
 
 	HasKindList bool
+	// Lists is what claimedListsSQL read, and zero, which is not known, on PostgreSQL: its claim
+	// doesn't ask, since its finalize reads the row back in any case.
+	Lists int64
 }
 
 // claimedColumns are what a claim reads back on dialect d, in the order
 // claimedDest scans them: exactly the ones rawFromRow reads. The PostgreSQL
 // claim names them in its RETURNING list, and the SQLite claim in its SELECT.
 func claimedColumns(d Dialect) string {
-	return `jobs.id, jobs.kind, jobs.queue, jobs.args, jobs.attempt, jobs.max_attempts,
+	columns := `jobs.id, jobs.kind, jobs.queue, jobs.args, jobs.attempt, jobs.max_attempts,
     jobs.timeout_ms, jobs.parent_job_id, jobs.tags, jobs.created_at, jobs.scheduled_at, jobs.metadata, ` + hasKindListSQL(d)
+	if d == DialectSQLite {
+		columns += `, ` + claimedListsSQL
+	}
+	return columns
 }
+
+// claimedListsSQL reads a job's claimedLists on SQLite, where a condition is 0 or 1.
+const claimedListsSQL = `1 + ` + hasNextSQL
 
 // claimedDest returns where a row selected as claimedColumns scans to: r's
 // fields, in the list's order. The JSON columns go through jsonText's
 // Scan, which copies the value whether the driver hands it over as bytes or as
 // text; ids scan into strings, so a uuid id reads as its text.
 func claimedDest(r *claimedRow) []any {
+	return append(claimedDestPostgres(r), &r.Lists)
+}
+
+// claimedDestPostgres is claimedDest for the columns that a claim reads on PostgreSQL.
+func claimedDestPostgres(r *claimedRow) []any {
 	return []any{
 		&r.ID, &r.Kind, &r.Queue, &r.Args, &r.Attempt, &r.MaxAttempts,
 		&r.TimeoutMs, &r.ParentJobID, &r.Tags, &r.CreatedAt, &r.ScheduledAt, &r.Metadata,

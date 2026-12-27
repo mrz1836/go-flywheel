@@ -245,7 +245,11 @@ func (r *Runner) claimByID(ctx context.Context, id string, queues []string) (Raw
 	if c.postgres {
 		where = "id = (SELECT id FROM jobs WHERE " + where + lockToUpdate + " SKIP LOCKED)"
 	}
-	rows, err := queryAll(ctx, ex, claimedDest, "UPDATE jobs SET state = 'running', attempt = attempt + 1, "+set+
+	dest := claimedDest
+	if dialectOf(ex) == DialectPostgres {
+		dest = claimedDestPostgres
+	}
+	rows, err := queryAll(ctx, ex, dest, "UPDATE jobs SET state = 'running', attempt = attempt + 1, "+set+
 		" WHERE "+where+" RETURNING "+claimedColumns(dialectOf(ex)), a.vals...)
 	if err != nil || len(rows) == 0 {
 		return RawJob{}, false, err

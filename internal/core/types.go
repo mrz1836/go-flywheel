@@ -321,7 +321,22 @@ type RawJob struct {
 	// declares (Defaults). A claim of a Driver that doesn't tell reads false, and costs
 	// the attempts of such a kind a statement each.
 	hasKindList bool
+	// lists is whether anything follows the job's end, as a claim read it (claimedLists).
+	lists claimedLists
 }
+
+// claimedLists is what a claim read of a job's lists of what follows it, on_end and
+// on_children_end. The zero value is not known: a Driver that builds its RawJobs itself
+// doesn't tell, and the finalize then reads it back.
+type claimedLists uint8
+
+const (
+	// listsNone is a job that had neither when it was claimed, and that its runner has given
+	// none since.
+	listsNone claimedLists = iota + 1
+	// listsSome is a job that has one.
+	listsSome
+)
 
 // Result is what a worker returns on success.
 type Result struct {
