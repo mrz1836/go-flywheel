@@ -31,8 +31,8 @@ type RetentionOpts struct {
 	BatchSize int
 	// MaxBatches, when positive, caps one pass at this many batches of jobs:
 	// MaxBatches times BatchSize deleted. Zero runs until the backlog is
-	// exhausted. A job that a continuation still needs is read and passed, and
-	// does not count.
+	// exhausted. A job that the pass keeps because it is still needed is read and
+	// passed, and does not count.
 	//
 	// It exists so a scheduled prune has a predictable duty cycle: a first pass
 	// against a long-lived database has months of history to remove, and a host
@@ -198,7 +198,7 @@ func (o RetentionOpts) batchSize() int {
 // Deleting a job frees its InsertOpts.UniqueKey: the key collides only with a
 // job whose row exists, so an insert with it afterwards runs the work again.
 //
-// It keeps a finished job that a continuation still needs (see
+// It keeps a finished job that is still needed, and the row of a batch that has items (see
 // DeleteFinishedJobsWithOptions).
 func DeleteFinishedJobs(ctx context.Context, db Executor, olderThan time.Time) (int64, error) {
 	return DeleteFinishedJobsWithOptions(ctx, db, olderThan, RetentionOpts{})
@@ -213,18 +213,23 @@ func DeleteFinishedJobs(ctx context.Context, db Executor, olderThan time.Time) (
 // terminal jobs are selected and purged too, so their audit rows do not
 // orphan.
 //
-// # What a continuation needs is kept
+// # What is still needed is kept
 //
 // A finished job stays, whatever its age and whichever rule decides it, for as long as
 // DeleteJob would refuse it with ErrStillNeeded:
 //
 //   - while it is in a group that has not ended and whose end something follows
-//     (Result.OnChildrenEnd), as the parent or as a child; and
-//   - while a job that has not finished follows it, or follows its parent.
+//     (Result.OnChildrenEnd), as the parent or as a child;
+//   - while a job that has not finished follows it, or follows its parent; and
+//   - while it is the row of a batch (InsertBatch) of which an item has not finished.
 //
-// Once what follows has finished, the next pass deletes the job if it is past its age. A
+// Once nothing needs it, the next pass deletes the job if it is past its age. A
 // job that nobody finishes, one left paused say, keeps what it needs for as long as it
 // stays so: cancel it. Soft-deleted jobs hold nothing, as they run no more.
+//
+// The row of a batch stays for as long as any item of it does, finished or not, which DeleteJob
+// doesn't ask for: the pass after the one that took the last item takes the row. So what follows
+// the batch also follows a replay of its items, and its UniqueKey is held, however old it is.
 //
 // A child that finishes while its parent still runs is not kept until the parent has
 // declared what follows. When it is past its age before that, it goes, and the end of the
@@ -306,7 +311,7 @@ func DeleteFinishedJobsWithOptions(
 		}
 		now = at.In(olderThan.Location())
 	}
-	needed, err := stillNeededSQL(ctx, db)
+	keep, err := keptByRetentionSQL(ctx, db)
 	if err != nil {
 		return 0, fmt.Errorf("flywheel: delete finished jobs: %w", err)
 	}
@@ -333,7 +338,7 @@ func DeleteFinishedJobsWithOptions(
 				"flywheel: delete finished jobs cancelled after %d deleted: %w", deleted, err,
 			)
 		}
-		b, err := deleteFinishedBatch(ctx, db, cutoff, needed, cursor, batchSize, room, keeping)
+		b, err := deleteFinishedBatch(ctx, db, cutoff, keep, cursor, batchSize, room, keeping)
 		if err != nil {
 			return deleted, err
 		}
@@ -364,12 +369,12 @@ type finishedBatch struct {
 
 // errLockedKept rolls back a retention transaction whose read locked a job it is
 // to keep, so the page is read again without locking it.
-var errLockedKept = errors.New("a locked job is still needed")
+var errLockedKept = errors.New("a locked job is to be kept")
 
 // deleteFinishedBatch reads one page of size finished jobs past cursor and
-// deletes the ones no continuation needs, at most room of them, inside a single
+// deletes the ones that retention doesn't keep, at most room of them, inside a single
 // transaction. cutoff writes the finalized_at predicate retentionCutoff built,
-// and needed is the condition stillNeededSQL did.
+// and keep is the condition keptByRetentionSQL did.
 //
 // One page a transaction is what bounds it however many jobs are kept: a group
 // of them is passed a page at a time, each its own short transaction.
@@ -400,7 +405,7 @@ var errLockedKept = errors.New("a locked job is still needed")
 // create it as text, so a sentinel comparison would work everywhere the library
 // tests itself and fail on a schema it never builds.
 func deleteFinishedBatch(
-	ctx context.Context, db Executor, cutoff func(a *sqlArgs) string, needed, cursor string, size, room int, keeping bool,
+	ctx context.Context, db Executor, cutoff func(a *sqlArgs) string, keep, cursor string, size, room int, keeping bool,
 ) (finishedBatch, error) {
 	var out finishedBatch
 	apart := keeping || dialectOf(db) != DialectPostgres
@@ -411,7 +416,7 @@ func deleteFinishedBatch(
 			// batch may take: a kept parent past that would hold up its last child.
 			limit = min(size, room)
 		}
-		page, err := readFinishedPage(ctx, ex, cutoff, needed, cursor, limit, apart)
+		page, err := readFinishedPage(ctx, ex, cutoff, keep, cursor, limit, apart)
 		if err != nil {
 			return fmt.Errorf("flywheel: find finished jobs: %w", err)
 		}
@@ -459,13 +464,13 @@ type finishedPageJob struct {
 // readFinishedPage reads the next size finished jobs past their age and cursor,
 // in id order, soft-deleted ones included, since retention reclaims storage.
 //
-// The page is cut by age alone, and only its own rows are asked whether they are still
-// needed, so a read costs the same however many jobs are kept. SQLite cuts it
+// The page is cut by age alone, and only its own rows are asked whether they are to be
+// kept, so a read costs the same however many jobs are kept. SQLite cuts it
 // from jobs_finished without reading a job, which asking there would undo.
 // PostgreSQL locks the rows it reads as it reads them, the ones that are kept
 // included, or with apart set only the rows the batch takes, in a second visit.
 func readFinishedPage(
-	ctx context.Context, ex Executor, cutoff func(a *sqlArgs) string, needed, cursor string, size int, apart bool,
+	ctx context.Context, ex Executor, cutoff func(a *sqlArgs) string, keep, cursor string, size int, apart bool,
 ) ([]finishedPageJob, error) {
 	var a sqlArgs
 	due := func() string {
@@ -485,15 +490,15 @@ func readFinishedPage(
 	case !apart:
 		// A row it returns and does not take is one that is kept: a row another
 		// transaction holds is not returned.
-		query = `SELECT id, NOT ` + needed + `, false` + cut()
+		query = `SELECT id, NOT ` + keep + `, false` + cut()
 		query += lockToDelete + ` SKIP LOCKED`
 	case dialectOf(ex) == DialectPostgres:
-		query = `WITH page AS MATERIALIZED (SELECT id, ` + needed + ` AS kept` + cut()
+		query = `WITH page AS MATERIALIZED (SELECT id, ` + keep + ` AS kept` + cut()
 		query += `), taken AS MATERIALIZED (SELECT jobs.id FROM page JOIN jobs ON jobs.id = page.id WHERE NOT page.kept AND ` +
 			due() + lockToDelete + ` OF jobs SKIP LOCKED) ` +
 			`SELECT page.id, taken.id IS NOT NULL, page.kept FROM page LEFT JOIN taken ON taken.id = page.id ORDER BY page.id`
 	default:
-		query = `SELECT id, NOT kept, kept FROM (SELECT page.id, ` + needed + ` AS kept FROM (SELECT id` + cut()
+		query = `SELECT id, NOT kept, kept FROM (SELECT page.id, ` + keep + ` AS kept FROM (SELECT id` + cut()
 		query += `) AS page JOIN jobs ON jobs.id = page.id) AS tested ORDER BY id`
 	}
 	return queryAll(ctx, ex, func(j *finishedPageJob) []any { return []any{&j.id, &j.take, &j.kept} }, query, a.vals...)

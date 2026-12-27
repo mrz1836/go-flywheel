@@ -9,8 +9,8 @@ import (
 
 // The spacing of a write's tries, doubling from the first to the second.
 const (
-	busyRetryBase = 50 * time.Millisecond
-	busyRetryMax  = time.Second
+	writeRetryBase = 50 * time.Millisecond
+	writeRetryMax  = time.Second
 )
 
 // What a retried write is logged with, once.
@@ -19,7 +19,7 @@ const (
 	conflictRetryLog = "jobs: write lost to another transaction; trying it again"
 )
 
-// busyRetry sends the writes that record one attempt again while the SQLite
+// writeRetry sends the writes that record one attempt again while the SQLite
 // database is busy: another program holds the file, or a transaction of this
 // process stays open. Given up, a finished job would run again for a wait of a few
 // seconds. The worker is never called again: its result is in hand.
@@ -38,12 +38,12 @@ const (
 // lost while it waited, the next try is superseded as any late finalize is.
 //
 // It counts real time, not the context's clock, which a test may hold still.
-type busyRetry struct {
+type writeRetry struct {
 	logger *slog.Logger
 	raw    RawJob
 	runID  string
-	// patience is the lease of a runner that tries busy writes again, and zero for
-	// one that tries each write once.
+	// patience is the lease of a runner that tries its writes again, and zero for
+	// one that tries each once.
 	patience time.Duration
 }
 
@@ -53,16 +53,16 @@ type busyRetry struct {
 // renews the lease yet, so a stub that lands late leaves its worker
 // little of it, and one that lands after the sweep took the job is refused by its
 // fence. Nothing has run, so nothing is lost by giving up: the sweep hands the job on.
-func (b busyRetry) stub(ctx context.Context, claimed time.Time, write func() error) error {
-	return b.retry(ctx, "run stub", claimed.Add(b.patience/heartbeatDivisor), write)
+func (w writeRetry) stub(ctx context.Context, claimed time.Time, write func() error) error {
+	return w.retry(ctx, "run stub", claimed.Add(w.patience/heartbeatDivisor), write)
 }
 
 // result sends a write that settles finished work, for one lease after its first
 // failure. The end of ctx doesn't stop it: the work is done, the heartbeat keeps
 // the claim when the file lets it, and a process that is stopping bounds the wait
 // by its own exit.
-func (b busyRetry) result(ctx context.Context, name string, write func() error) error {
-	return b.retry(context.WithoutCancel(ctx), name, time.Time{}, write)
+func (w writeRetry) result(ctx context.Context, name string, write func() error) error {
+	return w.retry(context.WithoutCancel(ctx), name, time.Time{}, write)
 }
 
 // retry calls write until it reports something else than a busy database or a
@@ -72,8 +72,8 @@ func (b busyRetry) result(ctx context.Context, name string, write func() error) 
 //
 // The wait after a conflict has a random part, so that transactions which met don't
 // meet again. The writers of a busy file take turns as it is.
-func (b busyRetry) retry(ctx context.Context, name string, giveUp time.Time, write func() error) error {
-	pause := busyRetryBase
+func (w writeRetry) retry(ctx context.Context, name string, giveUp time.Time, write func() error) error {
+	pause := writeRetryBase
 	for try := 1; ; try++ {
 		err := write()
 		message, wait := busyRetryLog, pause
@@ -82,19 +82,19 @@ func (b busyRetry) retry(ctx context.Context, name string, giveUp time.Time, wri
 		} else if sqliteCode(err) != sqliteBusy {
 			return err
 		}
-		if b.patience <= 0 || isRefusedResult(err) {
+		if w.patience <= 0 || isRefusedResult(err) {
 			return err
 		}
 		if giveUp.IsZero() {
-			giveUp = time.Now().Add(b.patience)
+			giveUp = time.Now().Add(w.patience)
 		}
 		if wait = min(wait, time.Until(giveUp)); wait <= 0 {
 			return err
 		}
 		if try == 1 {
-			b.logger.WarnContext(ctx, message,
-				slog.String("write", name), slog.String("job_id", b.raw.ID), slog.String("run_id", b.runID),
-				slog.String("kind", b.raw.Kind), slog.Int("attempt", b.raw.Attempt), slog.String("error", err.Error()))
+			w.logger.WarnContext(ctx, message,
+				slog.String("write", name), slog.String("job_id", w.raw.ID), slog.String("run_id", w.runID),
+				slog.String("kind", w.raw.Kind), slog.Int("attempt", w.raw.Attempt), slog.String("error", err.Error()))
 		}
 		timer := time.NewTimer(wait)
 		select {
@@ -103,6 +103,6 @@ func (b busyRetry) retry(ctx context.Context, name string, giveUp time.Time, wri
 			return fmt.Errorf("%w: %w", ctx.Err(), err)
 		case <-timer.C:
 		}
-		pause = min(2*pause, busyRetryMax)
+		pause = min(2*pause, writeRetryMax)
 	}
 }

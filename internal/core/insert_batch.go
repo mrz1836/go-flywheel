@@ -92,8 +92,8 @@ type BatchSpec struct {
 // # The batch's own row
 //
 // It is a succeeded job without a run. It lists and counts as one (QueryJobs, Overview), and
-// is deleted and pruned as one, its age counting from the insert, but not while an item of it
-// has not finished or a continuation still needs it (ErrStillNeeded). It is no work: a runner
+// is deleted as one, but not while an item of it has not finished or what follows it needs it
+// (ErrStillNeeded). Retention keeps it for longer, until no item is left. It is no work: a runner
 // never claims it, a retry of it returns ErrJobTerminal, with RetryOpts.Force too, and it is
 // in neither the finish feed nor Stats. WaitForJob on it returns at once: to wait for the
 // batch, poll Progress until Pending is zero, or let OnEnd enqueue what comes next.
@@ -166,14 +166,15 @@ func (c *Client) prepareBatch(ctx context.Context, spec BatchSpec) (*newBatch, e
 		id: ids.NewID(), queue: orString(spec.Queue, defaultQueue), key: spec.UniqueKey,
 		items: spec.Items, opts: make([]InsertOpts, len(spec.Items)), stamps: make([]stamp, len(spec.Items)),
 	}
-	next, err := storeContinuations("on_end", spec.OnEnd, kindRegistryFrom(ctx), c.registry)
+	next, err := storeContinuations("on_end", spec.OnEnd, c.registry)
 	if err != nil {
 		return nil, err
 	}
 	for i := range next {
 		if len(next[i].Args) == 0 {
 			return nil, newValidationError("on_end", fmt.Sprintf(
-				"entry %d has no Args, and a batch has none to pass on: for a worker that takes none, pass struct{}{}", i))
+				"entry %d has no Args, and a batch has none to pass on: for a worker that takes none, pass struct{}{}", i,
+			))
 		}
 	}
 	if len(next) > 0 {

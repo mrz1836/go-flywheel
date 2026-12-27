@@ -134,7 +134,7 @@ func classify(ctx context.Context, err error) apiError {
 	case errors.Is(err, flywheel.ErrJobNotTerminal):
 		return apiError{status: http.StatusConflict, code: codeJobNotTerminal, message: "the job has not finished"}
 	case errors.Is(err, flywheel.ErrStillNeeded):
-		return apiError{status: http.StatusConflict, code: codeJobStillNeeded, message: "the job is still needed by what follows it"}
+		return apiError{status: http.StatusConflict, code: codeJobStillNeeded, message: "the job is still needed by its group or by what follows it"}
 	case errors.As(err, &held) && held.ExistingID != "":
 		return apiError{status: http.StatusConflict, code: codeAlreadyEnqueued, message: "job " + held.ExistingID + " holds the unique key"}
 	case errors.Is(err, flywheel.ErrAlreadyEnqueued):

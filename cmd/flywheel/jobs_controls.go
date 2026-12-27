@@ -117,8 +117,8 @@ With --purge the job is erased at once, deleted before or not, with its runs and
 their captured log lines. It cannot be undone. Use it to erase data.
 
 Either way its history stays, with the delete recorded in it. A job that hasn't
-finished is refused: cancel it first. So is a job that a continuation still needs,
-until the jobs of its group and what follows them have finished.`,
+finished is refused: cancel it first. So is a job that its group or what follows it
+still needs, until the jobs of the group and what follows them have finished.`,
 		Args: cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			remove, verb := flywheel.DeleteJob, "deleted"

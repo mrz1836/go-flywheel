@@ -39,7 +39,7 @@ var facadeExempt = map[string]string{
 	"WithEnded":      "makes a job that follows another without enqueueing one, for flywheeltest, which has it for a host's tests",
 	"NextDue":        "reads when the next job or schedule is due, for the same packages",
 	"SchemaOutdatedError": "renders what keeps the runtime from starting on a schema, for go-flywheel's own packages " +
-		"outside the core, such as the node registry",
+		"outside the core, such as the node registry and the command",
 	"ListenerState": "reports a listening hub's state for a Node's readiness detail; a public accessor waits " +
 		"until the states have settled in use",
 }

@@ -21,7 +21,7 @@ import (
 // as it begins: the DSN doesn't ask for that.
 //
 // The workers call the Driver themselves, without a Runner, which would send a write again
-// that met a busy file (busyRetry). SQLite has no queue for the lock, and on a slow machine
+// that met a busy file (writeRetry). SQLite has no queue for the lock, and on a slow machine
 // one handle can miss its turn for longer than the five seconds a host allows it. So the file
 // is given a minute here. That hides no transaction that takes the lock too late: it fails at
 // once, however long the timeout, since it has read what another has changed by then.

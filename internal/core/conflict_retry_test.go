@@ -54,7 +54,7 @@ func TestConflictRetrySpacing(t *testing.T) {
 		lost := fmt.Errorf("jobs: finalize: %w", sqlStateError(state))
 		synctest.Test(t, func(t *testing.T) {
 			logs := &captureHandler{}
-			retry := busyRetry{logger: slog.New(logs), raw: RawJob{ID: "job"}, runID: "run", patience: 10 * time.Second}
+			retry := writeRetry{logger: slog.New(logs), raw: RawJob{ID: "job"}, runID: "run", patience: 10 * time.Second}
 			began := time.Now()
 			var at []time.Duration
 			failing := func(failures int, err error) func() error {

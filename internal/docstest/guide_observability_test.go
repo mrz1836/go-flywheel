@@ -158,7 +158,7 @@ func observabilityRecent(ctx context.Context, db flywheel.Executor) error {
 func observabilityTree(ctx context.Context, db flywheel.Executor, rootID string) (flywheel.JobTreeResult, error) {
 	// snippet:job-tree
 	tree, err := flywheel.JobTree(ctx, db, rootID, flywheel.JobTreeParams{})
-	// tree.Root.Children, tree.Root.ChildCount, tree.Nodes, tree.Truncated
+	// tree.Root.Continuations, tree.Root.Children, tree.Root.ChildCount, tree.Nodes, tree.Truncated
 	// end snippet
 	return tree, err
 }

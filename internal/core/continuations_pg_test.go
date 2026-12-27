@@ -70,7 +70,7 @@ func TestStillEndedPostgres(t *testing.T) {
 	onBothIDTypes(t, stillEndedSuite)
 }
 
-func TestBulkCancelLeavesWhatFollowsACancelPostgres(t *testing.T) {
+func TestBulkCancelLeavesContinuationsPostgres(t *testing.T) {
 	t.Parallel()
 	onBothIDTypes(t, bulkContinuationSuite)
 }

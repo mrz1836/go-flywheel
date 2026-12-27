@@ -179,7 +179,7 @@ func TestCLIJobsDeleteSaysWhyAJobIsStillNeeded(t *testing.T) {
 	for _, args := range [][]string{{"delete", "j-charge"}, {"delete", "j-charge", "--purge"}} {
 		err := run(append(args, "--reason", "a test job")...)
 		require.ErrorIs(t, err, flywheel.ErrStillNeeded)
-		assert.ErrorContains(t, err, "flywheel: job is still needed by what follows it")
+		assert.ErrorContains(t, err, "flywheel: job is still needed by its group or by what follows it")
 		assert.ErrorContains(t, err, `cancel them with "flywheel jobs cancel"`)
 	}
 	require.NoError(t, run("cancel", "j-refund", "--reason", "a test job"))

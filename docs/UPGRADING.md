@@ -170,6 +170,10 @@ _, err = flywheel.BulkJobs(ctx, db, flywheel.BulkSpec{
 
 The rest asks nothing of most programs:
 
+- **A bulk cancel by a query leaves a waiting continuation alone,** and counts it as `continuation`
+  ([why, and how to cancel one](guides/job-controls.md#a-bulk-cancel-and-the-undos)).
+- **`JobTree` lists a continuation in a node's `Continuations`,** `continuations` in JSON, where it was among the `Children`.
+  `ChildCount` leaves it out.
 - **A continuation is enqueued once for each time the children end,** not once for each parent. Replay a failed child, and
   it runs again when that one has ended.
 - **It takes its request id and its trace from the job it follows,** also when a sweep or a control ends the last child.
@@ -447,6 +451,12 @@ on a pool that can open a second connection: its case `begin takes the write loc
 - **`InsertRunStub` returns an error wrapping `ErrClaimLost` for any claim that is gone,** on both databases: the job was
   cancelled, reclaimed or claimed again, where it was only a purged one. The runner then doesn't start the worker. A
   `Driver` that writes the run itself should refuse the same.
+
+#### A `Driver` of your own enqueues what follows
+
+`Finalize` and `Sweep` of the built-in drivers enqueue [what follows the end of a job](guides/what-runs-next.md), in the
+transaction that ends it. A `Driver` that wraps one of them and calls it has that for nothing. One that writes the end of a job
+itself has to do the same: nothing else enqueues those jobs, and nothing reports that they never ran.
 
 ### Log lines
 

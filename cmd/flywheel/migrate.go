@@ -7,6 +7,7 @@ import (
 	"time"
 
 	flywheel "github.com/mrz1836/go-flywheel"
+	"github.com/mrz1836/go-flywheel/internal/core"
 	"github.com/spf13/cobra"
 )
 
@@ -109,9 +110,7 @@ func migrateOnStart(ctx context.Context, db flywheel.Executor) error {
 		return err
 	}
 	if back, _ := splitObsolete(drift); len(back) > 0 {
-		return fmt.Errorf("%w: an older release has migrated the database since, and put back %s: stop every process of "+
-			"that release, then run `flywheel migrate`, which converts what they hold and drops them",
-			flywheel.ErrSchemaOutdated, strings.Join(back, " and "))
+		return core.SchemaOutdatedError(drift)
 	}
 	return flywheel.MigrateWithOptions(ctx, db, flywheel.MigrateOpts{Concurrently: true})
 }

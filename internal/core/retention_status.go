@@ -22,11 +22,11 @@ type RetentionStatusRow struct {
 	// finalized before it.
 	Cutoff time.Time `json:"cutoff"`
 	// Oldest is when the oldest finished job the row decides finalized, in UTC;
-	// nil when it decides none. A job that a continuation still needs counts here, so
-	// this can stay older than Cutoff after a pass.
+	// nil when it decides none. A job that a pass keeps because it is still needed counts
+	// here, so this can stay older than Cutoff after a pass.
 	Oldest *time.Time `json:"oldest,omitempty"`
 	// Due counts the jobs the row decides that finalized before Cutoff, less those
-	// that a pass keeps because a continuation still needs them, exactly up to
+	// that a pass keeps (DeleteFinishedJobsWithOptions), exactly up to
 	// DefaultCountCap, with the planner's estimate past it on PostgreSQL, as CountJobs
 	// counts.
 	Due JobCount `json:"due"`
@@ -97,7 +97,7 @@ func readRetentionStatus(
 			func(*sqlArgs) string { return strconv.Itoa(len(rules)) })
 	}
 
-	needed, err := stillNeededSQL(ctx, ex)
+	keep, err := keptByRetentionSQL(ctx, ex)
 	if err != nil {
 		return nil, err
 	}
@@ -122,7 +122,7 @@ func readRetentionStatus(
 		// Written so that PostgreSQL expects most of the jobs to pass. Of a plain NOT it
 		// expects a handful, reports that as the estimate, and prepares to read the whole
 		// table for them.
-		due := func(a *sqlArgs) string { return decides(a) + " AND CASE WHEN " + needed + " THEN 1 ELSE 0 END <> 1" }
+		due := func(a *sqlArgs) string { return decides(a) + " AND CASE WHEN " + keep + " THEN 1 ELSE 0 END <> 1" }
 		if row.Due, err = retentionDue(ctx, ex, states, row.Cutoff, due); err != nil {
 			return nil, err
 		}

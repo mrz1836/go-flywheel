@@ -649,6 +649,9 @@ the call is handed your transaction:
 - only where a list for the end of the children is found, on the job or on its parent, or where the job is the row of a
   batch, a live child of that job, in `jobs_parent_state`.
 
+Retention and `RetentionStatus` ask one thing more, of the row of a batch alone: whether any item of it is there, finished or
+not, in `jobs_parent_state`.
+
 On PostgreSQL the ids are cast to the type of the column they are compared with, so `id`, `parent_job_id` and `source_job_id`
 may be of different types. `TestNeededJobsAreFoundByIndex` holds each search to its index on both databases, with
 statistics that are older than most of the table.
@@ -770,11 +773,9 @@ PostgreSQL, and guards the `UPDATE`, which returns the ids it changed, through t
 for one more match, and a dry run reads its sample. A forced dry run reads each batch with its two flags, over a derived
 table. Some actions add to that:
 
-- **A cancel** leaves the waiting jobs that follow a cancel out of every one of these, and counts them once, before the walk,
-  by state and kind, among the waiting jobs that follow another. Each batch then runs
+- **A cancel** by a query leaves the waiting continuations (`source_job_id` set) out of every one of these, and counts them
+  once, before the walk, by state and kind. One by ids, or by the job they follow, does neither. Each batch then runs
   [what the end of a job adds](#what-the-end-of-a-job-adds).
-- **A cancel with `IncludeFollowers`** leaves out what follows a job and was created since the run began. Without a `MaxID` it
-  first reads the newest id the selection has.
 - **A retry** runs for each finished job what a single one does.
 - **A delete** asks what a `DeleteJob` asks, after the batch's lock, once for every 500 jobs, and one or more for the parents
   of a batch that holds children. On PostgreSQL it reads the types of the id columns once for the run.

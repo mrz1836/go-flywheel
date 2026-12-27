@@ -161,9 +161,9 @@ end at once, exactly one of them is the last. Its limits:
 something is still to follow it or its group, or while what follows has not finished ([What is
 kept](guides/what-runs-next.md#what-is-kept)). So the end of a group counts every child it had, and the job that
 follows finds each one. A removal that meets the last end of a group is refused, or comes first, and is then not
-counted. The row of a batch is kept until its items have finished, so its `UniqueKey` holds for as long. Two things
-are not covered: a child that finished before its parent declared what follows can be removed until it does, and a
-statement of your own that deletes from `jobs` asks nobody.
+counted. The row of a batch can't be deleted until its items have finished, and retention keeps it until they are gone,
+so its `UniqueKey` holds for as long. Two things are not covered: a child that finished before its parent declared
+what follows can be removed until it does, and a statement of your own that deletes from `jobs` asks nobody.
 
 **Each wall-clock time a cron names is one fire, even when the clocks change.** In the cron's zone, a time the
 clocks skip fires at the first moment after the gap, and a time they repeat fires the first time only. Skipped

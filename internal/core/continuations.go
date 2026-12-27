@@ -71,16 +71,6 @@ const (
 	ReasonCrashed EndReason = "crashed"
 )
 
-// Valid reports whether r is a recognized EndReason.
-func (r EndReason) Valid() bool {
-	switch r {
-	case ReasonSucceeded, ReasonFailed, ReasonCancelled, ReasonCrashed:
-		return true
-	default:
-		return false
-	}
-}
-
 // Continuation is a job the runtime enqueues when something ends, in the transaction
 // that ends it: when one job ends (InsertOpts.OnEnd, FollowUp.OnEnd, and the OnEnd of
 // its worker's Defaults), or when a job's children have all ended
@@ -426,7 +416,8 @@ func storeContinuations(field string, list []Continuation, regs ...*Registry) ([
 	for i, c := range list {
 		if !c.On.Valid() {
 			return nil, newValidationError(field, fmt.Sprintf(
-				"entry %d has %q for On: say EndSuccess, EndFailure or EndAny", i, string(c.On)))
+				"entry %d has %q for On: say EndSuccess, EndFailure or EndAny", i, string(c.On),
+			))
 		}
 		e := storedContinuation{
 			On: c.On, Kind: c.Kind, Queue: c.Queue, ExecutorClass: string(c.ExecutorClass), Priority: c.Priority,

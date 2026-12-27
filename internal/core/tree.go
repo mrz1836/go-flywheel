@@ -117,19 +117,19 @@ type JobTreeParams struct {
 }
 
 // JobTreeNode is one job of a tree: its view, its depth, how many children it
-// has, and the jobs the walk listed under it.
+// has, and the jobs the walk listed under it: those that follow it, and its children.
 type JobTreeNode struct {
 	JobView
 	// Depth is 0 for the root, 1 for the jobs under it, and so on.
 	Depth int `json:"depth"`
-	// Follows is true for a job that follows the one it is listed under, as a
-	// Continuation, and false for a child of it, and for the root.
-	Follows bool `json:"follows,omitempty"`
 	// ChildCount is every child the job has, listed or not, soft-deleted ones
 	// aside. The jobs that follow it are not among them.
 	ChildCount int64 `json:"child_count"`
-	// Children are the jobs the walk listed under this one: those that follow it, whose
-	// Follows is true, and then its children, each newest first by id.
+	// Continuations are the jobs that follow this one (Continuation) and that the walk
+	// listed, newest first by id.
+	Continuations []JobTreeNode `json:"continuations,omitempty"`
+	// Children are the job's children that the walk listed, newest first by id: all
+	// ChildCount of them, unless a bound left some out or a chain comes back to one.
 	Children []JobTreeNode `json:"children,omitempty"`
 }
 
@@ -144,13 +144,11 @@ type JobTreeResult struct {
 }
 
 // JobTree walks what came of a job, breadth first, reading through db as given, with no
-// transaction of its own: its children, the jobs that follow it (Continuation), and the
-// same of each of those. Under a job it lists the jobs that follow it first, each
-// marked with Follows, and then its children, both newest first by id. It lists at most
-// p.MaxDepth levels below the root and p.MaxNodes nodes in all, sets Truncated when
-// either bound leaves a job unlisted, and reports every listed node's full child count.
-// Soft-deleted jobs are neither listed nor counted, and a job that a chain comes back
-// to is listed once. An unknown root returns ErrJobNotFound.
+// transaction of its own: the jobs that follow it (Continuations), its children, and the
+// same of each of those. It lists at most p.MaxDepth levels below the root and p.MaxNodes
+// nodes in all, sets Truncated when either bound leaves a job unlisted, and reports every
+// listed node's full child count. Soft-deleted jobs are neither listed nor counted, and a
+// job that a chain comes back to is listed once. An unknown root returns ErrJobNotFound.
 //
 // The walk reads one level at a time, the same statements on every dialect: a grouped
 // count of what is under the level's jobs, then the jobs that fit the node budget,
@@ -190,13 +188,12 @@ type treeWalk struct {
 	truncated bool
 }
 
-// treeWalkNode is one listed node: its view, whether it follows the node it is under,
-// its child count, and the indexes of the nodes listed under it.
+// treeWalkNode is one listed node: its view, its child count, and the indexes of the nodes
+// listed under it, the ones that follow it and its children.
 type treeWalkNode struct {
-	view    JobView
-	follows bool
-	count   int64
-	under   []int
+	view                JobView
+	count               int64
+	followers, children []int
 }
 
 // treeLink is one of the two links from a job to those under it, and what a level of the
@@ -272,9 +269,14 @@ func (w *treeWalk) descend(ctx context.Context, ex Executor, level []int, last b
 					continue
 				}
 				w.listed[view.ID] = true
-				w.nodes = append(w.nodes, treeWalkNode{view: view, follows: l.follows})
-				w.nodes[n].under = append(w.nodes[n].under, len(w.nodes)-1)
-				next = append(next, len(w.nodes)-1)
+				w.nodes = append(w.nodes, treeWalkNode{view: view})
+				listed, above := len(w.nodes)-1, &w.nodes[n]
+				if l.follows {
+					above.followers = append(above.followers, listed)
+				} else {
+					above.children = append(above.children, listed)
+				}
+				next = append(next, listed)
 			}
 		}
 	}
@@ -355,8 +357,11 @@ func readTreeLink(ctx context.Context, ex Executor, l *treeLink) (map[string][]J
 
 // build renders the listed node i, at depth, and the nodes listed under it.
 func (w *treeWalk) build(i, depth int) JobTreeNode {
-	n := JobTreeNode{JobView: w.nodes[i].view, Depth: depth, Follows: w.nodes[i].follows, ChildCount: w.nodes[i].count}
-	for _, k := range w.nodes[i].under {
+	n := JobTreeNode{JobView: w.nodes[i].view, Depth: depth, ChildCount: w.nodes[i].count}
+	for _, k := range w.nodes[i].followers {
+		n.Continuations = append(n.Continuations, w.build(k, depth+1))
+	}
+	for _, k := range w.nodes[i].children {
 		n.Children = append(n.Children, w.build(k, depth+1))
 	}
 	return n

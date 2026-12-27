@@ -229,6 +229,13 @@ func TestCLIJobsTreePrintsTheTreeIndented(t *testing.T) {
 		"  t-a  item  succeeded  children: 0",
 		"truncated: a bound left jobs unlisted; raise --depth or --nodes to see more",
 	}, "\n")+"\n", out)
+	out, err = runRoot(ctx, "--config", cfg, "jobs", "tree", "t-root", "--json")
+	require.NoError(t, err)
+	res = flywheel.JobTreeResult{}
+	require.NoError(t, json.Unmarshal([]byte(out), &res))
+	assert.Len(t, res.Root.Children, 2, "what follows a job is no child of it")
+	require.Len(t, res.Root.Continuations, 1)
+	assert.Equal(t, "t-join", res.Root.Continuations[0].ID)
 
 	_, err = runRoot(ctx, "--config", cfg, "jobs", "tree", "no-such-job")
 	require.ErrorIs(t, err, flywheel.ErrJobNotFound)

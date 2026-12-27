@@ -258,7 +258,9 @@ func sampleOption(t *testing.T, field reflect.StructField, db flywheel.Executor)
 	t.Helper()
 	text, at := "sample", time.Now().Add(time.Hour)
 	for _, sample := range []any{
-		text, &text, flywheel.ExecutorClass(text), 7, time.Minute, &at, []string{text}, map[string]any{text: 1},
+		text, &text, flywheel.ExecutorClass(text), 7, time.Minute, &at,
+		[]string{text},
+		map[string]any{text: 1},
 		[]flywheel.Continuation{{On: flywheel.EndAny, Kind: text}},
 	} {
 		if value := reflect.ValueOf(sample); value.Type() == field.Type {

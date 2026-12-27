@@ -71,7 +71,11 @@ func TestNeededJobsAreFoundByIndexPostgres(t *testing.T) {
 			for _, read := range reads {
 				lines, err := queryStrings(t.Context(), db, inlineSQL(`EXPLAIN (COSTS OFF) `+read.query, read.args))
 				require.NoError(t, err)
-				assertProbes(t, strings.Join(lines, "\n"))
+				plan := strings.Join(lines, "\n")
+				assertProbes(t, plan, map[string]string{"follower": "jobs_source", "child": "jobs_parent_state", "parent": "jobs_pkey"})
+				if strings.Contains(read.query, "AS item") {
+					assertProbes(t, plan, map[string]string{"item": "jobs_parent_state"})
+				}
 			}
 		})
 	}
@@ -128,11 +132,11 @@ func TestStatusEstimatesWhatIsDuePostgres(t *testing.T) {
 	assert.InDelta(t, due, status[0].Due.Estimate, due/20)
 }
 
-// assertProbes checks that plan reads the jobs that may need another only through the
-// index that finds them by that other's id.
-func assertProbes(t *testing.T, plan string) {
+// assertProbes checks that plan reads the jobs that may need another, by their alias in the
+// statement, only through the index that finds them by that other's id.
+func assertProbes(t *testing.T, plan string, indexes map[string]string) {
 	t.Helper()
-	for alias, index := range map[string]string{"follower": "jobs_source", "child": "jobs_parent_state", "parent": "jobs_pkey"} {
+	for alias, index := range indexes {
 		scans := regexp.MustCompile(`(?m)^.* on jobs `+alias+`(_\d+)?$(\n +Recheck Cond.*\n(.*\n){0,2} +->  Bitmap Index Scan .*)?`).
 			FindAllString(plan, -1)
 		assert.NotEmpty(t, scans, plan)

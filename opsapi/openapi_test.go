@@ -86,7 +86,7 @@ func errorMeanings() map[string]string {
 		codeJobRunning:       "the job is running, and this control leaves a running job alone",
 		codeJobTerminal:      "the job has already finished, and this control needs one that hasn't (a retry needs force)",
 		codeJobNotTerminal:   "the job has not finished, and only a finished job is deleted or purged",
-		codeJobStillNeeded:   "a continuation still needs the job: a job of its group is still live, or what follows it or its parent has not finished; let them finish or cancel them, then try again",
+		codeJobStillNeeded:   "its group or what follows it still needs the job: a job of its group or an item of its batch is still live, or what follows it or its parent has not finished; let them finish or cancel them, then try again",
 		codeAlreadyEnqueued:  "another live job holds the unique key; the message names it when it is known",
 		codeBulkTooLarge:     "the selection matches more jobs than max_jobs; result says how many matched",
 		codeBulkUnbounded:    "the bulk action names neither a filter nor ids",

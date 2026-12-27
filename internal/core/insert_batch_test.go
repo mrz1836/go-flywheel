@@ -768,6 +768,18 @@ func batchIsNoWorkSuite(t *testing.T, open dbOpener) {
 	assert.Equal(t, string(StateSucceeded), view.State)
 }
 
+// assertBatchRemovable is assertAllRemovable for a batch's own row and the finished jobs in
+// ids, every one there is: a retention pass takes those, and the next one the row.
+func assertBatchRemovable(t *testing.T, db Executor, pruned bool, batchID string, ids ...string) {
+	t.Helper()
+	if !pruned {
+		assertRemovable(t, db, append([]string{batchID}, ids...)...)
+		return
+	}
+	assertAllRemovable(t, db, true, ids...)
+	assertAllRemovable(t, db, true, batchID)
+}
+
 func TestBatchRowTakesTheControls(t *testing.T) {
 	t.Parallel()
 	batchControlsSuite(t, sqliteOpener)
@@ -824,8 +836,9 @@ func batchControlsSuite(t *testing.T, open dbOpener) {
 		require.NoError(t, err)
 		assert.Equal(t, BatchKind, tree.Root.Kind)
 		assert.EqualValues(t, 3, tree.Root.ChildCount)
-		require.Len(t, tree.Root.Children, 4)
-		assert.True(t, tree.Root.Children[0].Follows)
+		assert.Len(t, tree.Root.Children, 3)
+		require.Len(t, tree.Root.Continuations, 1)
+		assert.Equal(t, "alert", tree.Root.Continuations[0].Kind)
 	})
 
 	eitherWay(t, "once it has ended", func(t *testing.T, pruned bool) {
@@ -836,7 +849,7 @@ func batchControlsSuite(t *testing.T, open dbOpener) {
 		join := followersOf(t, db, res.BatchID)[0].ID
 		assertKept(t, db, res.BatchID, res.IDs[0])
 		require.NoError(t, CancelJob(ctx, db, join))
-		assertAllRemovable(t, db, pruned, res.BatchID, res.IDs[0], join)
+		assertBatchRemovable(t, db, pruned, res.BatchID, res.IDs[0], join)
 		mustInsertBatch(t, db, BatchSpec{Items: leaves(1), UniqueKey: "once"})
 	})
 
@@ -860,7 +873,56 @@ func batchControlsSuite(t *testing.T, open dbOpener) {
 		require.NoError(t, err)
 		assert.EqualValues(t, 1, cancelled.Changed)
 		assert.EqualValues(t, 2, countRows(t, db, "jobs"), "nothing followed")
-		assertAllRemovable(t, db, pruned, res.BatchID, res.IDs[1])
+		assertBatchRemovable(t, db, pruned, res.BatchID, res.IDs[1])
+	})
+
+	// The row is as old as the insert, and an item as its own end. Were the row to go first, a
+	// replay of the items that failed would be followed by nothing.
+	t.Run("in retention its own row outlives its items", func(t *testing.T) {
+		t.Parallel()
+		db := open(t)
+		ctx := t.Context()
+		res := mustInsertBatch(t, db, BatchSpec{Items: leaves(2), OnEnd: []Continuation{next(EndFailure, "alert")}, UniqueKey: "once"})
+		require.NoError(t, CancelJob(ctx, db, res.IDs[0]))
+		require.NoError(t, CancelJob(ctx, db, res.IDs[1]))
+		require.NoError(t, CancelJob(ctx, db, followersOf(t, db, res.BatchID)[0].ID))
+
+		// Only the row is past its age.
+		later, _ := finishedLongAgo()
+		rules := []RetentionRule{{Kind: BatchKind, MaxAge: time.Minute}}
+		due := func() (int64, int64) {
+			t.Helper()
+			status, err := RetentionStatus(later, db, 30*retentionDay, rules)
+			require.NoError(t, err)
+			n, err := DeleteFinishedJobsWithOptions(later, db, retentionNow, RetentionOpts{Rules: rules})
+			require.NoError(t, err)
+			return status[0].Due.N, n
+		}
+		announced, deleted := due()
+		assert.Zero(t, announced)
+		assert.Zero(t, deleted)
+		_, err := InsertBatch(ctx, NewClient(db), BatchSpec{Items: leaves(1), UniqueKey: "once"})
+		require.ErrorIs(t, err, ErrAlreadyEnqueued)
+		replayed, err := ReplayByParent(ctx, db, res.BatchID, ReplayOpts{States: []JobState{StateCancelled}})
+		require.NoError(t, err)
+		require.EqualValues(t, 2, replayed.Changed)
+		require.NoError(t, CancelJob(ctx, db, res.IDs[0]))
+		require.NoError(t, CancelJob(ctx, db, res.IDs[1]))
+		assert.Len(t, followersOf(t, db, res.BatchID), 2, "the batch has ended again, and that is followed again")
+		require.NoError(t, CancelJob(ctx, db, followersOf(t, db, res.BatchID)[1].ID))
+
+		// One item is enough, until it is gone or deleted. To delete the row takes no more than before.
+		require.NoError(t, PurgeJob(ctx, db, res.IDs[0]))
+		_, deleted = due()
+		assert.Zero(t, deleted)
+		require.NoError(t, DeleteJob(ctx, db, res.BatchID))
+		require.NoError(t, RestoreJob(ctx, db, res.BatchID))
+		require.NoError(t, DeleteJob(ctx, db, res.IDs[1]))
+		announced, deleted = due()
+		assert.EqualValues(t, 1, announced)
+		assert.EqualValues(t, 1, deleted)
+		_, err = findJobIncludingDeleted(ctx, db, res.BatchID)
+		require.Error(t, err)
 	})
 
 	// Any other finished parent that nothing follows can go before its children, as ever.

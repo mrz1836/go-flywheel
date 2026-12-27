@@ -172,7 +172,8 @@ func parityCases(t *testing.T, db flywheel.Executor, s seeded) []parity {
 		}},
 		{name: "tree of a followed job", target: "/v1/jobs/" + s.cancelled[0] + "/tree", direct: func(ctx context.Context) (any, error) {
 			tree, err := flywheel.JobTree(ctx, db, s.cancelled[0], flywheel.JobTreeParams{})
-			assert.True(t, len(tree.Root.Children) == 1 && tree.Root.Children[0].Follows)
+			assert.Len(t, tree.Root.Continuations, 1)
+			assert.Empty(t, tree.Root.Children)
 			return tree, err
 		}},
 		{name: "count", target: "/v1/jobs/count?queues=emails", direct: func(ctx context.Context) (any, error) {

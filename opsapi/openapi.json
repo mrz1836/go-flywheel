@@ -594,7 +594,7 @@
                         "type": "string"
                     },
                     "source_job_id": {
-                        "description": "SourceJobID matches the jobs that follow this job: the continuations its ends enqueued (InsertOpts.OnEnd, its kind's Defaults), and those that the ends of its children did (Result.OnChildrenEnd), whatever became of them. A bulk cancel by it also takes the ones that follow a cancel, as one by IDs does.\n\nIt is compared as ParentJobID is, by the database. Where the column is a uuid, an id may be written in any form that PostgreSQL reads, and one that is no uuid is the database's error. Where it is text, only the id as the runtime writes it matches.",
+                        "description": "SourceJobID matches the jobs that follow this job: the continuations its ends enqueued (InsertOpts.OnEnd, its kind's Defaults), and those that the ends of its children did (Result.OnChildrenEnd), whatever became of them. A bulk cancel takes one that waits by this field or by IDs, and by no other (BulkSkipContinuation).\n\nIt is compared as ParentJobID is, by the database. Where the column is a uuid, an id may be written in any form that PostgreSQL reads, and one that is no uuid is the database's error. Where it is text, only the id as the runtime writes it matches.",
                         "type": "string"
                     },
                     "states": {
@@ -642,10 +642,6 @@
                             "type": "string"
                         },
                         "type": "array"
-                    },
-                    "include_followers": {
-                        "description": "IncludeFollowers has a BulkCancel take the waiting jobs that follow a cancel too, which it otherwise leaves alone (BulkSkipFollowsCancel): for whoever cancelled by mistake, and wants to stop the undos as well. It takes the ones that are there when the run begins, never one that the run itself enqueues: it leaves out every continuation created since, and without a MaxID it is held to the newest job the selection has then, which BulkResult.MaxID reports. To resume such a run, pass that MaxID with After; without it, After is refused with a *ValidationError naming max_id.\n\nA resumed run has only the MaxID to know by what the first part enqueued, and so has a run in a transaction of the caller's, whose rows all have one time. An id holds the time of the process that inserted the job, so there it works as well as the clocks of the processes agree. Refused on every other action.",
-                        "type": "boolean"
                     },
                     "max_id": {
                         "description": "MaxID selects only jobs whose id sorts at or below it (UUIDv7 ids are insert order), so a job inserted after it is never matched; empty means no bound, and the nil UUID, which a dry run that matched nothing returns, selects no job.",
@@ -730,17 +726,13 @@
                         "type": "boolean"
                     },
                     "matched": {
-                        "description": "Matched is the number of jobs the spec matched past After, counted before the walk and at most MaxJobs. A cancel leaves out the jobs it skips as BulkSkipFollowsCancel, here and in what it counts toward MaxJobs.",
+                        "description": "Matched is the number of jobs the spec matched past After, counted before the walk and at most MaxJobs. A cancel by a query leaves out the waiting continuations it skips, here and in what it counts toward MaxJobs.",
                         "format": "int64",
                         "type": "integer"
                     },
                     "matched_capped": {
                         "description": "MatchedCapped reports that more than MaxJobs jobs matched.",
                         "type": "boolean"
-                    },
-                    "max_id": {
-                        "description": "MaxID is the id the run was held to: the spec's MaxID, or under IncludeFollowers without one, the newest the selection had when the run began. Empty when the run had no such bound.",
-                        "type": "string"
                     },
                     "resume_after": {
                         "description": "ResumeAfter is the last job id this run passed: pass it as After to continue an interrupted run. For a dry run it is the newest id it matched, the MaxJobs-th when capped, which pins a later apply's MaxID to what the preview saw. For one that ran to its end and matched nothing it is the spec's After, or without one the nil UUID, and an apply pinned to either changes nothing.",
@@ -1571,7 +1563,7 @@
                 "type": "object"
             },
             "JobTreeNode": {
-                "description": "One job of a tree: its view, its depth, how many children it has, and the jobs the walk listed under it.",
+                "description": "One job of a tree: its view, its depth, how many children it has, and the jobs the walk listed under it: those that follow it, and its children.",
                 "properties": {
                     "attempt": {
                         "type": "integer"
@@ -1582,7 +1574,14 @@
                         "type": "integer"
                     },
                     "children": {
-                        "description": "Children are the jobs the walk listed under this one: those that follow it, whose Follows is true, and then its children, each newest first by id.",
+                        "description": "Children are the job's children that the walk listed, newest first by id: all ChildCount of them, unless a bound left some out or a chain comes back to one.",
+                        "items": {
+                            "$ref": "#/components/schemas/JobTreeNode"
+                        },
+                        "type": "array"
+                    },
+                    "continuations": {
+                        "description": "Continuations are the jobs that follow this one (Continuation) and that the walk listed, newest first by id.",
                         "items": {
                             "$ref": "#/components/schemas/JobTreeNode"
                         },
@@ -1604,10 +1603,6 @@
                         "description": "FinalizedAt is when the job reached a terminal state; nil while it is still in flight.",
                         "format": "date-time",
                         "type": "string"
-                    },
-                    "follows": {
-                        "description": "Follows is true for a job that follows the one it is listed under, as a Continuation, and false for a child of it, and for the root.",
-                        "type": "boolean"
                     },
                     "id": {
                         "type": "string"
@@ -2612,7 +2607,7 @@
                     },
                     "due": {
                         "$ref": "#/components/schemas/JobCount",
-                        "description": "Due counts the jobs the row decides that finalized before Cutoff, less those that a pass keeps because a continuation still needs them, exactly up to DefaultCountCap, with the planner's estimate past it on PostgreSQL, as CountJobs counts."
+                        "description": "Due counts the jobs the row decides that finalized before Cutoff, less those that a pass keeps (DeleteFinishedJobsWithOptions), exactly up to DefaultCountCap, with the planner's estimate past it on PostgreSQL, as CountJobs counts."
                     },
                     "kind": {
                         "description": "Kind and State are the rule's; both are empty on the default's row.",
@@ -2624,7 +2619,7 @@
                         "type": "integer"
                     },
                     "oldest": {
-                        "description": "Oldest is when the oldest finished job the row decides finalized, in UTC; nil when it decides none. A job that a continuation still needs counts here, so this can stay older than Cutoff after a pass.",
+                        "description": "Oldest is when the oldest finished job the row decides finalized, in UTC; nil when it decides none. A job that a pass keeps because it is still needed counts here, so this can stay older than Cutoff after a pass.",
                         "format": "date-time",
                         "type": "string"
                     },
@@ -4328,7 +4323,7 @@
                         }
                     },
                     {
-                        "description": "SourceJobID matches the jobs that follow this job: the continuations its ends enqueued (InsertOpts.OnEnd, its kind's Defaults), and those that the ends of its children did (Result.OnChildrenEnd), whatever became of them. A bulk cancel by it also takes the ones that follow a cancel, as one by IDs does.\n\nIt is compared as ParentJobID is, by the database. Where the column is a uuid, an id may be written in any form that PostgreSQL reads, and one that is no uuid is the database's error. Where it is text, only the id as the runtime writes it matches.",
+                        "description": "SourceJobID matches the jobs that follow this job: the continuations its ends enqueued (InsertOpts.OnEnd, its kind's Defaults), and those that the ends of its children did (Result.OnChildrenEnd), whatever became of them. A bulk cancel takes one that waits by this field or by IDs, and by no other (BulkSkipContinuation).\n\nIt is compared as ParentJobID is, by the database. Where the column is a uuid, an id may be written in any form that PostgreSQL reads, and one that is no uuid is the database's error. Where it is text, only the id as the runtime writes it matches.",
                         "in": "query",
                         "name": "source_job_id",
                         "schema": {
@@ -4633,7 +4628,7 @@
                         }
                     },
                     {
-                        "description": "SourceJobID matches the jobs that follow this job: the continuations its ends enqueued (InsertOpts.OnEnd, its kind's Defaults), and those that the ends of its children did (Result.OnChildrenEnd), whatever became of them. A bulk cancel by it also takes the ones that follow a cancel, as one by IDs does.\n\nIt is compared as ParentJobID is, by the database. Where the column is a uuid, an id may be written in any form that PostgreSQL reads, and one that is no uuid is the database's error. Where it is text, only the id as the runtime writes it matches.",
+                        "description": "SourceJobID matches the jobs that follow this job: the continuations its ends enqueued (InsertOpts.OnEnd, its kind's Defaults), and those that the ends of its children did (Result.OnChildrenEnd), whatever became of them. A bulk cancel takes one that waits by this field or by IDs, and by no other (BulkSkipContinuation).\n\nIt is compared as ParentJobID is, by the database. Where the column is a uuid, an id may be written in any form that PostgreSQL reads, and one that is no uuid is the database's error. Where it is text, only the id as the runtime writes it matches.",
                         "in": "query",
                         "name": "source_job_id",
                         "schema": {
@@ -4917,7 +4912,7 @@
                         }
                     },
                     {
-                        "description": "SourceJobID matches the jobs that follow this job: the continuations its ends enqueued (InsertOpts.OnEnd, its kind's Defaults), and those that the ends of its children did (Result.OnChildrenEnd), whatever became of them. A bulk cancel by it also takes the ones that follow a cancel, as one by IDs does.\n\nIt is compared as ParentJobID is, by the database. Where the column is a uuid, an id may be written in any form that PostgreSQL reads, and one that is no uuid is the database's error. Where it is text, only the id as the runtime writes it matches.",
+                        "description": "SourceJobID matches the jobs that follow this job: the continuations its ends enqueued (InsertOpts.OnEnd, its kind's Defaults), and those that the ends of its children did (Result.OnChildrenEnd), whatever became of them. A bulk cancel takes one that waits by this field or by IDs, and by no other (BulkSkipContinuation).\n\nIt is compared as ParentJobID is, by the database. Where the column is a uuid, an id may be written in any form that PostgreSQL reads, and one that is no uuid is the database's error. Where it is text, only the id as the runtime writes it matches.",
                         "in": "query",
                         "name": "source_job_id",
                         "schema": {
@@ -5270,7 +5265,7 @@
                         }
                     },
                     {
-                        "description": "SourceJobID matches the jobs that follow this job: the continuations its ends enqueued (InsertOpts.OnEnd, its kind's Defaults), and those that the ends of its children did (Result.OnChildrenEnd), whatever became of them. A bulk cancel by it also takes the ones that follow a cancel, as one by IDs does.\n\nIt is compared as ParentJobID is, by the database. Where the column is a uuid, an id may be written in any form that PostgreSQL reads, and one that is no uuid is the database's error. Where it is text, only the id as the runtime writes it matches.",
+                        "description": "SourceJobID matches the jobs that follow this job: the continuations its ends enqueued (InsertOpts.OnEnd, its kind's Defaults), and those that the ends of its children did (Result.OnChildrenEnd), whatever became of them. A bulk cancel takes one that waits by this field or by IDs, and by no other (BulkSkipContinuation).\n\nIt is compared as ParentJobID is, by the database. Where the column is a uuid, an id may be written in any form that PostgreSQL reads, and one that is no uuid is the database's error. Where it is text, only the id as the runtime writes it matches.",
                         "in": "query",
                         "name": "source_job_id",
                         "schema": {
@@ -5528,7 +5523,7 @@
                                 }
                             }
                         },
-                        "description": "job_running: the job is running, and this control leaves a running job alone. job_not_terminal: the job has not finished, and only a finished job is deleted or purged. job_still_needed: a continuation still needs the job: a job of its group is still live, or what follows it or its parent has not finished; let them finish or cancel them, then try again."
+                        "description": "job_running: the job is running, and this control leaves a running job alone. job_not_terminal: the job has not finished, and only a finished job is deleted or purged. job_still_needed: its group or what follows it still needs the job: a job of its group or an item of its batch is still live, or what follows it or its parent has not finished; let them finish or cancel them, then try again."
                     },
                     "413": {
                         "$ref": "#/components/responses/BodyTooLarge"
@@ -6589,7 +6584,7 @@
                                 }
                             }
                         },
-                        "description": "job_running: the job is running, and this control leaves a running job alone. job_not_terminal: the job has not finished, and only a finished job is deleted or purged. job_still_needed: a continuation still needs the job: a job of its group is still live, or what follows it or its parent has not finished; let them finish or cancel them, then try again."
+                        "description": "job_running: the job is running, and this control leaves a running job alone. job_not_terminal: the job has not finished, and only a finished job is deleted or purged. job_still_needed: its group or what follows it still needs the job: a job of its group or an item of its batch is still live, or what follows it or its parent has not finished; let them finish or cancel them, then try again."
                     },
                     "413": {
                         "$ref": "#/components/responses/BodyTooLarge"
@@ -7196,7 +7191,7 @@
         },
         "/v1/jobs/{id}/tree": {
             "get": {
-                "description": "Walks what came of a job, breadth first, reading through db as given, with no transaction of its own: its children, the jobs that follow it (Continuation), and the same of each of those. Under a job it lists the jobs that follow it first, each marked with Follows, and then its children, both newest first by id. It lists at most p.MaxDepth levels below the root and p.MaxNodes nodes in all, sets Truncated when either bound leaves a job unlisted, and reports every listed node's full child count. Soft-deleted jobs are neither listed nor counted, and a job that a chain comes back to is listed once. An unknown root returns ErrJobNotFound.",
+                "description": "Walks what came of a job, breadth first, reading through db as given, with no transaction of its own: the jobs that follow it (Continuations), its children, and the same of each of those. It lists at most p.MaxDepth levels below the root and p.MaxNodes nodes in all, sets Truncated when either bound leaves a job unlisted, and reports every listed node's full child count. Soft-deleted jobs are neither listed nor counted, and a job that a chain comes back to is listed once. An unknown root returns ErrJobNotFound.",
                 "operationId": "jobTree",
                 "parameters": [
                     {

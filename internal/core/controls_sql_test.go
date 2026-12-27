@@ -1249,7 +1249,7 @@ func controlStatementSuite(t *testing.T, open dbOpener) {
 	}})
 	tx := func(verbs ...string) []string { return append(append([]string{"BEGIN"}, verbs...), "COMMIT") }
 	bulkKind := JobQuery{Kinds: []string{"ctl.stmt.bulk"}}
-	// What a delete asks before it changes anything: whether a continuation still needs the
+	// What a delete asks before it changes anything: whether its group, or what follows, needs the
 	// job. PostgreSQL reads the types of the ids first, and for a child its parent.
 	types, gate := []string{}, []string{}
 	if dialectOf(db) == DialectPostgres {
@@ -1350,19 +1350,19 @@ func controlStatementSuite(t *testing.T, open dbOpener) {
 			_, err := BulkJobs(ctx, db, BulkSpec{IDs: bulkDeleted, Action: BulkDelete})
 			return err
 		}, slices.Concat(types, []string{"SELECT", "SELECT"}, tx("SELECT", "SELECT", "UPDATE", "INSERT"))},
-		// The count, the count of what follows a cancel, the batch, then past MaxJobs the
-		// probe for one more.
+		// The count, the count of the continuations it leaves, the batch, then past MaxJobs
+		// the probe for one more.
 		{"BulkJobs, a cancel up to MaxJobs", func() error {
 			_, err := BulkJobs(ctx, db, BulkSpec{Query: bulkKind, Action: BulkCancel, MaxJobs: 5})
 			return err
 		}, append(append([]string{"SELECT", "SELECT", "SELECT"}, tx("SELECT", "UPDATE", "INSERT")...), "SELECT")},
-		// With them, the newest id in place of that count: nothing is left to cancel.
-		{"BulkJobs, a cancel with what follows", func() error {
+		// Its query names what follows a job, so it leaves nothing, and counts nothing it left.
+		{"BulkJobs, a cancel of what follows a job", func() error {
 			_, err := BulkJobs(ctx, db, BulkSpec{
-				Query: JobQuery{Queues: []string{"no-such-queue"}}, Action: BulkCancel, IncludeFollowers: true,
+				Query: JobQuery{SourceJobID: finishedChild[0]}, Action: BulkCancel,
 			})
 			return err
-		}, []string{"SELECT", "SELECT", "SELECT"}},
+		}, []string{"SELECT", "SELECT"}},
 		{"PauseQueue", func() error { return PauseQueue(ctx, db, "ctl-stmt-q") }, tx("INSERT", "UPDATE", "INSERT")},
 		{"PauseQueue, paused", func() error { return PauseQueue(ctx, db, "ctl-stmt-q") }, tx("INSERT", "UPDATE")},
 		{"ResumeQueue", func() error { return ResumeQueue(ctx, db, "ctl-stmt-q") }, tx("UPDATE", "INSERT")},

@@ -43,6 +43,10 @@ func refusedResultSuite(t *testing.T, open dbOpener) {
 		"a continuation with no children to follow": {
 			result: Result{OnChildrenEnd: []Continuation{{On: EndAny, Kind: "finalize"}}}, is: ErrNoChildren,
 		},
+		"a continuation beside follow-ups of which none is a child": {
+			result: Result{FollowUps: []FollowUp{{Kind: "sibling"}}, OnChildrenEnd: []Continuation{{On: EndAny, Kind: "finalize"}}},
+			is:     ErrNoChildren,
+		},
 		"a continuation with no kind": {
 			result: Result{FollowUps: []FollowUp{child}, OnChildrenEnd: []Continuation{{On: EndAny}}},
 			is:     ErrValidation, message: "on_children_end entry 0 names no Kind",
@@ -148,6 +152,20 @@ func refusedResultSuite(t *testing.T, open dbOpener) {
 			assert.Empty(t, e.obs.snapshotSupersedes())
 		})
 	}
+
+	// The runner then finalizes again, as a failure. The refused call itself changed nothing.
+	t.Run("a refused finalize rolls back whole", func(t *testing.T) {
+		t.Parallel()
+		db := open(t)
+		ctx, d := t.Context(), driverForTest(t, db)
+		id := insertFollowed(t, db, "split")
+		_, err := stubAndFinalize(ctx, d, claimOneFrom(t, d, ctx, "followed"),
+			Result{FollowUps: []FollowUp{child}, OnChildrenEnd: []Continuation{{On: EndAny}}}, nil)
+		require.ErrorIs(t, err, ErrValidation)
+		assert.EqualValues(t, 1, countRows(t, db, "jobs"), "no child was enqueued")
+		assert.Equal(t, string(StateRunning), jobState(t, db, id), "and the parent is where it was")
+		assert.EqualValues(t, 1, countRows(t, db, "job_runs WHERE outcome = 'started'"))
+	})
 
 	t.Run("an attempt that lost its claim applies nothing", func(t *testing.T) {
 		t.Parallel()

@@ -349,13 +349,13 @@ func runCompletedByAttempt(ctx context.Context, ex Executor, runID string) (bool
 // event and the run row agree. When it did not, the transaction rolled back:
 // the deferred wakes are dropped and the caller finalizes what the worker
 // returned. A read that meets a busy database is tried again as a finalize is
-// (busyRetry). One that fails is returned as a failed finalize is, with nothing
+// (writeRetry). One that fails is returned as a failed finalize is, with nothing
 // reported.
 func (r *Runner) confirmCompletedInTx(
-	ctx context.Context, raw RawJob, ev JobEvent, c *txCompletion, workErr error, at *attemptTimes, busy busyRetry,
+	ctx context.Context, raw RawJob, ev JobEvent, c *txCompletion, workErr error, at *attemptTimes, retry writeRetry,
 ) (confirmed bool, err error) {
 	var committed bool
-	err = busy.result(ctx, "completion check", func() (err error) {
+	err = retry.result(ctx, "completion check", func() (err error) {
 		committed, err = runCompletedByAttempt(context.WithoutCancel(ctx), r.cfg.DB, ev.RunID)
 		return err
 	})

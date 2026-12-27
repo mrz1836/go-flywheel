@@ -148,9 +148,8 @@ type bulkRequest struct {
 	RescheduleAt time.Time  `json:"reschedule_at,omitzero"`
 	// Retry is a bulk retry's options, as a single retry reads them; a bulk
 	// retry never re-queues a running job. It is refused on every other action.
-	Retry            retryOptions `json:"retry,omitzero"`
-	Stagger          duration     `json:"stagger,omitempty"`
-	IncludeFollowers bool         `json:"include_followers,omitempty"`
+	Retry   retryOptions `json:"retry,omitzero"`
+	Stagger duration     `json:"stagger,omitempty"`
 }
 
 // spec is b as the flywheel.BulkSpec of action.
@@ -158,7 +157,7 @@ func (b *bulkRequest) spec(action flywheel.BulkAction, dryRun bool) flywheel.Bul
 	return flywheel.BulkSpec{
 		Query: b.Query.query(), IDs: b.IDs, Action: action, DryRun: dryRun, MaxJobs: b.MaxJobs, BatchSize: b.BatchSize,
 		After: b.After, MaxID: b.MaxID, OperationID: b.OperationID, RescheduleAt: b.RescheduleAt,
-		Retry: b.Retry.opts(), Stagger: b.Stagger.value(), IncludeFollowers: b.IncludeFollowers,
+		Retry: b.Retry.opts(), Stagger: b.Stagger.value(),
 	}
 }
 

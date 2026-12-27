@@ -94,8 +94,8 @@ directly when a key holds data to erase), the rolled-up stats, and the sample me
 rolled up.
 
 <a name="a-job-that-is-still-needed"></a>**A job that is still needed.** An undo reads the job it undoes, and what follows a
-batch reads what its jobs made. So `DeleteJob` and `PurgeJob` refuse a finished job with `ErrStillNeeded` until whatever
-needs it has finished ([What is kept](what-runs-next.md#what-is-kept)). The runbook shows
+batch reads what its jobs made. A batch is there for as long as its items run. So `DeleteJob` and `PurgeJob` refuse a finished
+job with `ErrStillNeeded` until whatever needs it has finished ([What is kept](what-runs-next.md#what-is-kept)). The runbook shows
 [how to find what holds a job](../RUNBOOK.md#symptom-a-job-cant-be-deleted), and
 [how to remove a whole batch](../RUNBOOK.md#giving-up-on-a-batch): a delete of the batch's id leaves its items.
 
@@ -160,10 +160,10 @@ counts the rest by reason:
 | `running` | is running, which no action touches |
 | `terminal` | has finished, and only a forced retry or a delete acts on it; or it is the row of a [batch](what-runs-next.md#batches), which not even a forced retry runs |
 | `not_terminal` | is waiting, and a delete leaves it alone |
-| `still_needed` | has finished, and a delete leaves it alone because a continuation [still needs it](#a-job-that-is-still-needed) |
+| `still_needed` | has finished, and a delete leaves it alone because its group or what follows it [still needs it](#a-job-that-is-still-needed) |
 | `state` | is already in the action's target state: a pause of a paused job, a resume of one that isn't paused |
 | `active_key` | stays finished under a forced retry, because another live job holds its `UniqueActiveKey`, or an earlier job in the run takes it |
-| `follows_cancel` | is the undo of a cancelled job, which [a cancel leaves to run](#a-bulk-cancel-and-the-undos) |
+| `continuation` | waits and follows another job, an undo for instance, which [a cancel by a query leaves alone](#a-bulk-cancel-and-the-undos) |
 
 The `Sample` holds up to 20 of the jobs it would change, newest first, as `JobView`s, never their args. Its
 `ResumeAfter` is the newest id it matched.
@@ -201,15 +201,14 @@ places a replay.
 
 **Resuming an interrupted run.** The context is checked between batches. An interrupted run returns what
 it did so far, `Done` false and `ResumeAfter` the last id it passed, with an error wrapping the context's;
-the batch in flight rolls back whole, and the committed ones stay. To continue, pass `ResumeAfter` as `After` and the
-result's `MaxID` as `MaxID`, with the rest of the spec as it was: no job is repeated or skipped.
+the batch in flight rolls back whole, and the committed ones stay. To continue, pass `ResumeAfter` as `After`, with the rest
+of the spec as it was: no job is repeated or skipped.
 
 <!-- snippet:bulk-resume -->
 ```go
 res, err := flywheel.BulkJobs(ctx, db, spec)
 if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
     spec.After = res.ResumeAfter // keep it: a later call with it carries on from here
-    spec.MaxID = res.MaxID       // the spec's own, or the one IncludeFollowers set
 }
 ```
 
@@ -220,30 +219,46 @@ control records. A skipped job gets none, and a `WithAuditHook` hook runs once p
 that batch back. A bulk cancel enqueues what follows each job it ends, and each group it ends the last job of
 ([What runs next](what-runs-next.md)).
 
-<a name="a-bulk-cancel-and-the-undos"></a>**A bulk cancel leaves the undos of a cancel alone.** When you cancel a queue, the
-refunds of the charges it cancels often wait on that same queue. So a waiting job that follows a cancelled job, or a group
-with a cancelled child, is left as it is and counted as `follows_cancel`.
+<a name="a-bulk-cancel-and-the-undos"></a>**A bulk cancel by a query leaves every waiting continuation alone.** When you cancel a
+queue, the refunds of the charges it cancels often wait on that same queue. So a waiting job that follows another, its
+`SourceJobID` set, stays as it is and is counted as `continuation`.
 
-- **It doesn't matter who made that cancel,** so a run you resume leaves the undos of its first part alone too.
-- **Naming their kind changes nothing.** A cancel of charges and refunds still leaves the refund of each charge it cancels.
+- **What it follows makes no difference,** nor who enqueued it: the undo of a job that failed last week, the next step of one
+  that succeeded, the report on a group or a batch, or what this run enqueues itself.
+- **Neither does naming its queue or its kind.** A cancel of charges and refunds still leaves the refund of each charge it
+  cancels.
 - **They are counted once, as the run begins,** and none of them counts in `Matched` or toward `MaxJobs`.
 
-To cancel the undos as well, name them by `IDs`, or by the job they follow, `SourceJobID` in the query. Or set
-`IncludeFollowers`, which takes every one that the rest of the spec selects: it is for a cancel that was a mistake, when the
-undos should stop too.
+Two things name a continuation, and a cancel by one of them takes it: `IDs`, and the job it follows, `SourceJobID` in the query.
 
-**`IncludeFollowers` never takes an undo that the run itself enqueued.** It leaves out what was enqueued since the run began.
-Without a `MaxID` of yours it also goes no further than the newest job it matched then, and returns that id as
-`BulkResult.MaxID`. A resumed run needs that `MaxID`, and is refused without it: it has nothing else to know the first
-part's undos by. This works as well as the clocks of your processes agree, since an id holds the time of the process that
-inserted the job. When the newest match came from a process that runs a second ahead, the resumed run can take the undos of
-that last second.
+**To stop the undos that a mistaken cancel enqueued,** pause their queue, which every runner heeds within five seconds. Then
+list them, and cancel them by their ids:
+
+<!-- snippet:stop-the-undos -->
+```go
+if err := flywheel.PauseQueue(ctx, db, "refunds"); err != nil {
+    return err
+}
+undos := flywheel.JobQuery{
+    Kinds: []string{"refund"}, CreatedFrom: mistake, Limit: flywheel.MaxReadLimit,
+    States: []flywheel.JobState{flywheel.StateAvailable, flywheel.StateRetryable, flywheel.StateScheduled},
+}
+page, err := flywheel.QueryJobs(ctx, db, undos) // page.NextCursor, as undos.Cursor, reads the next
+if err != nil {
+    return err
+}
+stop := flywheel.BulkSpec{Action: flywheel.BulkCancel}
+for _, undo := range page.Items {
+    stop.IDs = append(stop.IDs, undo.ID) // undo.SourceJobID is the job it would undo
+}
+res, err := flywheel.BulkJobs(ctx, db, stop) // then ResumeQueue
+```
 
 **A preview walks its whole selection.** A dry run reads every match up to `MaxJobs`, so its cost grows with the selection.
 A filter rare along the id order walks far without its explorer index: a dry run over 1% of a million jobs takes 1.2 s
 without `jobs_explore_kind` and 0.25 s with it, and an apply of 100,000 takes 7–8 s either way
 ([measured](../BENCHMARKS.md#bulk-controls-by-filter-a-dry-run-and-an-apply-at-1000000-jobs)). The preview of a cancel also
-counts the undos it leaves alone, however many there are, and reads no finished job for that. `ErrorContains` is PostgreSQL
+counts the continuations it leaves alone, however many there are, and reads no finished job for that. `ErrorContains` is PostgreSQL
 only, as it is for `QueryJobs`.
 
 <br>

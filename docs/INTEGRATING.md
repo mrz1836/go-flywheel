@@ -937,14 +937,14 @@ parent with none, or one that does not exist, reads an empty page. Each page is 
 `jobs_parent_state`.
 
 **`JobTree(ctx, db, rootJobID, JobTreeParams{MaxDepth, MaxNodes})`** — a job and what came of it, breadth
-first: under each job, the jobs that [follow it](guides/what-runs-next.md), with `Follows` set, and then its
-children, both newest first by id.
+first: under each job, the jobs that [follow it](guides/what-runs-next.md) (`Continuations`) and its children
+(`Children`), both newest first by id.
 
 - **The bounds.** It lists at most `MaxDepth` levels below the root (`DefaultTreeDepth`, 5, at zero; `MaxTreeDepth`,
   10, at most) and `MaxNodes` nodes in all, the root included (`DefaultTreeNodes`, 500; `MaxTreeNodes`, 2,000).
-- **A node** is the job's `JobView`, its `Depth`, its `ChildCount` (every child, listed or not, and none of the jobs
-  that follow it), and the `Children` the walk listed under it, those that follow it included. `Nodes` counts the
-  nodes listed, and `Truncated` says a bound left a job unlisted.
+- **A node** is the job's `JobView`, its `Depth`, its `ChildCount` (every child, listed or not), and what the walk listed
+  under it: `Continuations`, the jobs that follow it, and `Children`. `Nodes` counts the nodes listed, and `Truncated`
+  says a bound left a job unlisted.
 - **What a cut tree shows.** The node budget takes a level's jobs in order, and what follows a job before its
   children, the newest first. So it shows what follows a wide batch, and its newest work.
 - **A job that a chain comes back to** is listed once, and an unknown or soft-deleted root returns `ErrJobNotFound`.
@@ -1408,7 +1408,7 @@ input is at fault.
 | 404 | `not_configured` | `/v1/retention`, with no `Config.RetentionMaxAge` |
 | 404, 405 | `route_not_found`, `method_not_allowed` | no route serves the path, or the method; `Allow` lists the methods |
 | 409 | `job_running`, `job_terminal`, `job_not_terminal` | `ErrJobRunning`, `ErrJobTerminal`, `ErrJobNotTerminal`: the job is not in a state the control acts on |
-| 409 | `job_still_needed` | `ErrStillNeeded`: a delete or a purge of a job that a continuation still needs. The same request works once [what needs it](guides/job-controls.md#a-job-that-is-still-needed) has finished; a bulk delete skips the job as `still_needed` |
+| 409 | `job_still_needed` | `ErrStillNeeded`: a delete or a purge of a job that its group or what follows it still needs. The same request works once [what needs it](guides/job-controls.md#a-job-that-is-still-needed) has finished; a bulk delete skips the job as `still_needed` |
 | 409 | `already_enqueued` | `ErrAlreadyEnqueued`: a live job holds the unique key a forced retry or a trigger needs; the message names it |
 | 413, 415 | `body_too_large`, `unsupported_media_type` | a write's body is over 8 MiB, or is not sent as `application/json` |
 | 500 | `audit_hook_failed` | `Config.AuditHook` returned an error, so the write rolled back; `OnError` gets it |
@@ -1483,9 +1483,9 @@ api, err := opsapi.New(opsapi.Config{
   `stagger` and the retry options on a replay; `max_concurrency` (`null` clears the cap); `max_concurrent`,
   `rate` and `burst` (each `null`, or absent, clears its override). A bulk body is `query` (the filter fields
   of `GET /v1/jobs`, by the same names) or `ids`, with `max_jobs`, `batch_size`, `after`, `max_id`,
-  `operation_id`, `reschedule_at`, `retry` and `stagger`, and for a cancel `include_followers`, which takes
-  [the undos of cancelled jobs](guides/job-controls.md#a-bulk-cancel-and-the-undos) too. Durations are strings,
-  `"90s"` or `"1h30m"`; times are RFC 3339. A field the route does not read, a value of the wrong type, data
+  `operation_id`, `reschedule_at`, `retry` and `stagger`. A cancel by `query` leaves
+  [every waiting continuation](guides/job-controls.md#a-bulk-cancel-and-the-undos) alone, unless the query is by
+  `source_job_id`. Durations are strings, `"90s"` or `"1h30m"`; times are RFC 3339. A field the route does not read, a value of the wrong type, data
   after the object, and any query parameter are each a 400 naming the field by its path (`query.kind`); a body
   over 8 MiB is a 413. The document lists every body.
 - **The reason.** Every body takes `reason`, recorded in the history with your actor. A write that changes
@@ -1543,9 +1543,8 @@ history ties every entry to the request; a key that differs from the body's `ope
 A bulk apply is synchronous and bounded: at most `max_jobs` jobs (10,000 when absent, at most 100,000), in
 transactions of `batch_size`. A run the write timeout or a failure stops keeps the batches it committed and
 answers with its `result` beside the error. Send the same body again with `after` set to
-`result.resume_after`, and `max_id` to `result.max_id` when there is one, and it continues without repeating
-or skipping a job. A cancel with `include_followers` is refused without the `max_id`. The handler never
-retries a bulk run itself.
+`result.resume_after`, and it continues without repeating or skipping a job. The handler never retries a bulk run
+itself.
 
 #### Cookies and CSRF
 

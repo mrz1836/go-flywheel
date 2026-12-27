@@ -360,18 +360,22 @@ func newJobsTreeCmd(configPath *string) *cobra.Command {
 	return cmd
 }
 
-// writeTreeNode writes n, which is listed under the job above, and the nodes listed under
-// it, one line each, indented two spaces a level: the job's id, kind, state, how many
-// children it has, and whether it follows the job above rather than being its child.
-func writeTreeNode(w io.Writer, s screen, n flywheel.JobTreeNode, above string) {
+// writeTreeNode writes n and the nodes listed under it, one line each, indented two spaces
+// a level: the job's id, kind, state, how many children it has, and the job it follows
+// (source), which is empty for the root and for a child. What follows a job comes before its
+// children.
+func writeTreeNode(w io.Writer, s screen, n flywheel.JobTreeNode, source string) {
 	follows := ""
-	if n.Follows {
-		follows = "  follows " + above
+	if source != "" {
+		follows = "  follows " + source
 	}
 	_, _ = fmt.Fprintf(w, "%s%s  %s  %s  children: %d%s\n", strings.Repeat("  ", n.Depth), n.ID, n.Kind,
 		s.paint(stateColor(flywheel.JobState(n.State)), n.State), n.ChildCount, follows)
-	for _, c := range n.Children {
+	for _, c := range n.Continuations {
 		writeTreeNode(w, s, c, n.ID)
+	}
+	for _, c := range n.Children {
+		writeTreeNode(w, s, c, "")
 	}
 }
 

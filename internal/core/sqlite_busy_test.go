@@ -847,7 +847,7 @@ func TestBusyRetrySpacing(t *testing.T) {
 	busy := fmt.Errorf("jobs: finalize: %w", sqliteErr(261)) // SQLITE_BUSY_RECOVERY
 	synctest.Test(t, func(t *testing.T) {
 		logs := &captureHandler{}
-		retry := busyRetry{logger: slog.New(logs), raw: RawJob{ID: "job"}, runID: "run", patience: 10 * time.Second}
+		retry := writeRetry{logger: slog.New(logs), raw: RawJob{ID: "job"}, runID: "run", patience: 10 * time.Second}
 		var at []time.Duration
 		failing := func(failures int, err error) func() error {
 			began := time.Now()
@@ -885,7 +885,7 @@ func TestBusyRetrySpacing(t *testing.T) {
 		once.patience = 0
 		warned := len(logs.recordsFor(busyRetryMessage))
 		for _, tc := range []struct {
-			retry busyRetry
+			retry writeRetry
 			err   error
 		}{
 			{once, busy},

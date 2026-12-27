@@ -149,14 +149,6 @@ func bulkRefusals() []bulkRefusal {
 		{name: "a_stagger_on_a_pause", spec: BulkSpec{Action: BulkPause, Query: byKind, Stagger: time.Minute}, field: "stagger"},
 		{name: "a_stagger_on_a_resume", spec: BulkSpec{Action: BulkResume, Query: byKind, Stagger: time.Minute}, field: "stagger"},
 		{
-			name: "followers_off_a_cancel", field: "include_followers",
-			spec: BulkSpec{Action: BulkPause, Query: byKind, IncludeFollowers: true},
-		},
-		{
-			name: "followers_resumed_without_the_newest_id", field: "max_id",
-			spec: BulkSpec{Action: BulkCancel, Query: byKind, IncludeFollowers: true, After: "one"},
-		},
-		{
 			name: "a_state_query_jobs_refuses", field: "states",
 			spec: BulkSpec{Action: BulkCancel, Query: JobQuery{States: []JobState{"lost"}}},
 		},

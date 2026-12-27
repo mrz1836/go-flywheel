@@ -33,16 +33,15 @@ type softDeleteHandling struct {
 // leaves it out, so each one is listed here with the decision behind it.
 func softDeleteInventory() map[string]softDeleteHandling {
 	return map[string]softDeleteHandling{
-		"bulk.go bulkRun.countFollowers": {filters: true},
-		"bulk.go bulkRun.countSelection": {filters: true},
-		"bulk.go bulkRun.holdToNewest":   {filters: true},
-		"bulk.go bulkRun.lockCandidates": {filters: true},
-		"bulk.go bulkRun.probe":          {filters: true},
-		"bulk.go bulkRun.readBatch":      {filters: true},
-		"bulk.go bulkRun.readSample":     {filters: true},
-		"bulk.go bulkRun.write":          {filters: true},
-		"client.go insertJobsSQL":        {unscoped: "an insert: there is no row yet to have been deleted"},
-		"insert_batch.go insertBatchSQL": {unscoped: "an insert: there is no row yet to have been deleted"},
+		"bulk.go bulkRun.countContinuations": {filters: true},
+		"bulk.go bulkRun.countSelection":     {filters: true},
+		"bulk.go bulkRun.lockCandidates":     {filters: true},
+		"bulk.go bulkRun.probe":              {filters: true},
+		"bulk.go bulkRun.readBatch":          {filters: true},
+		"bulk.go bulkRun.readSample":         {filters: true},
+		"bulk.go bulkRun.write":              {filters: true},
+		"client.go insertJobsSQL":            {unscoped: "an insert: there is no row yet to have been deleted"},
+		"insert_batch.go insertBatchSQL":     {unscoped: "an insert: there is no row yet to have been deleted"},
 		"client.go keyHoldersSQL": {
 			unscoped: "the unique indexes have no deleted_at condition, so a soft-deleted job still holds its key",
 		},
@@ -85,6 +84,7 @@ func softDeleteInventory() map[string]softDeleteHandling {
 			unscoped: "a worker hears that its job was cancelled even when the job was deleted since",
 		},
 		"still_needed.go anyFollowerSQL": {filters: true},
+		"still_needed.go batchItemSQL":   {filters: true},
 		"still_needed.go followerSQL":    {filters: true},
 		"still_needed.go openParentSQL": {
 			unscoped: "a soft-deleted parent's group is judged as any other",

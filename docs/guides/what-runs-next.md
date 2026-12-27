@@ -431,9 +431,8 @@ has to run again.
 - **`flywheel jobs ls --parent <id>` lists its items,** a page at a time. `flywheel jobs tree <id>` also shows what follows,
   but no more than 500 jobs, or 2,000 with `--nodes`.
 - **It can't be retried,** with `Force` either: `RetryJob` returns `ErrJobTerminal`, and a bulk retry or a `Replay` skips it.
-- **It stays while one of its items is unfinished,** or [a continuation needs it](#what-is-kept). After that its age counts
-  from the insert, so [retention](scheduler-and-retention.md#retention) can remove it before the items that took longer. A
-  replay of those is then followed by nothing.
+- **It can't be deleted while one of its items is unfinished,** or [a continuation needs it](#what-is-kept).
+  [Retention](scheduler-and-retention.md#retention) removes it after its items, so a replay of those is followed too.
 - **A continuation reads its `EndedAt` as the time of the insert,** and its `State` as `succeeded`, whatever became of the
   items.
 
@@ -462,6 +461,8 @@ then reads what they made. So a finished job can't be removed while
 [retention](scheduler-and-retention.md#retention) passes it over, whatever its age. A child or a continuation left paused
 keeps the others for as long as it stays paused. To remove them at once, cancel what is live in the group, then what
 follows it, and delete then ([the runbook](../RUNBOOK.md#giving-up-on-a-batch)).
+
+**Retention also keeps the row of a batch while any of its items is there,** finished or not. A deleted item keeps nothing.
 
 **A parent keeps its children only once it has said what follows them,** which it does when it ends. Until then a child
 that has finished can go, and the group is judged by those that are left. So keep the retention window longer than your

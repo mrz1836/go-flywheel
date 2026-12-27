@@ -21,7 +21,8 @@ import (
 //     could be inserted again beside its own items.
 //
 // Retention, RetentionStatus, DeleteJob, PurgeJob and the bulk delete all go by the one
-// condition stillNeededSQL writes, and leave such a job alone.
+// condition neededSQL writes, and leave such a job alone. The first two also keep the row of a
+// batch while any item of it is there (keptByRetentionSQL).
 //
 // Nothing locks what the condition finds. It is asked in one statement, of jobs that the
 // transaction holds by then, or that the statement itself takes. A group that ends meanwhile
@@ -36,9 +37,9 @@ const jobIDTypesSQL = `WITH RECURSIVE types AS (` +
 	`UNION ALL SELECT types.name, t.oid, t.typbasetype FROM types JOIN pg_type t ON t.oid = types.typbasetype) ` +
 	`SELECT name, oid = 'uuid'::regtype FROM types WHERE typbasetype = 0`
 
-// The searches of stillNeededSQL, each for one row. All are scalar subqueries rather than
-// an EXISTS, because PostgreSQL may run a correlated EXISTS under an OR as a hash of every
-// unfinished job in the table.
+// The searches of neededSQL and keptByRetentionSQL, each for one row. All are scalar
+// subqueries rather than an EXISTS, because PostgreSQL may run a correlated EXISTS under an OR
+// as a hash of every unfinished job in the table.
 const (
 	// anyFollowerSQL finds out whether any job follows another. It names no row of the
 	// statement around it, so it runs once however many jobs that asks about, and the
@@ -65,6 +66,11 @@ const (
 	// child of the same parent (liveChildInStatesSQL).
 	openParentSQL = `SELECT 1 FROM jobs AS parent WHERE parent.id = %[1]s AND parent.on_children_end IS NOT NULL ` +
 		`AND (parent.state IN %[2]s OR (%[3]s) IS NOT NULL)`
+	// batchItemSQL finds an item of the batch %[1]s, in any state. It is written as
+	// followerSQL is, and jobs_parent_state alone can serve it.
+	batchItemSQL = `SELECT 1 FROM jobs AS item WHERE (item.parent_job_id, item.state) >= (%[1]s, '') ` +
+		`AND (item.parent_job_id, item.state) <= (%[1]s, 'zz') AND item.parent_job_id IS NOT NULL ` +
+		`AND item.deleted_at IS NULL ORDER BY item.parent_job_id DESC, item.state DESC LIMIT 1`
 )
 
 // stillNeededSQL returns the condition that a finished job, a row of jobs, is still needed
@@ -78,27 +84,58 @@ const (
 // A soft-deleted child is not part of its group, and is needed only by what follows it
 // itself. A soft-deleted parent is still judged, and is needed as any other is.
 //
-// On PostgreSQL it first reads the types of the three id columns, for the whole call. A host
-// may declare one uuid and another text, which have no = between them, and the job's own id
-// is cast to the type of the column it is compared with, so that the column's index serves.
+// On PostgreSQL it first reads the types of the three id columns, for the whole call
+// (jobIDCast).
 func stillNeededSQL(ctx context.Context, db Executor) (string, error) {
-	as := func(id, _ string) string { return id }
-	if dialectOf(db) == DialectPostgres {
-		var (
-			column string
-			isUUID bool
-			uuids  = map[string]bool{}
-		)
-		if err := scanEach(ctx, db, []any{&column, &isUUID}, func() { uuids[column] = isUUID }, jobIDTypesSQL); err != nil {
-			return "", fmt.Errorf("read the types of the job ids: %w", err)
-		}
-		as = func(id, column string) string {
-			if uuids[column] {
-				return id + "::uuid"
-			}
-			return id + "::text"
-		}
+	cast, err := jobIDCast(ctx, db)
+	if err != nil {
+		return "", err
 	}
+	return neededSQL(cast), nil
+}
+
+// keptByRetentionSQL returns the condition that retention keeps a finished job, whatever its
+// age: one that is still needed (stillNeededSQL), or the row of a batch any item of which is
+// there, finished or not.
+//
+// The row's age counts from the insert and an item's from its own end, so by age alone the row
+// could go first. A replay of its failed items would then be followed by nothing, and its
+// UniqueKey would be free. A soft-deleted item keeps nothing, like every soft-deleted child.
+func keptByRetentionSQL(ctx context.Context, db Executor) (string, error) {
+	cast, err := jobIDCast(ctx, db)
+	if err != nil {
+		return "", err
+	}
+	return `(` + neededSQL(cast) + ` OR (jobs.kind = '` + BatchKind + `' AND (` +
+		fmt.Sprintf(batchItemSQL, cast("jobs.id", "parent_job_id")) + `) IS NOT NULL))`, nil
+}
+
+// jobIDCast returns how a condition writes a job's id, to compare it with one of the id columns
+// by its name. A host may declare one of them uuid and another text, which have no = between
+// them on PostgreSQL. So there the id is cast to the type of the column, whose index then
+// serves, and the types are read first. SQLite compares them as they are.
+func jobIDCast(ctx context.Context, db Executor) (func(id, column string) string, error) {
+	if dialectOf(db) != DialectPostgres {
+		return func(id, _ string) string { return id }, nil
+	}
+	var (
+		column string
+		isUUID bool
+		uuids  = map[string]bool{}
+	)
+	if err := scanEach(ctx, db, []any{&column, &isUUID}, func() { uuids[column] = isUUID }, jobIDTypesSQL); err != nil {
+		return nil, fmt.Errorf("read the types of the job ids: %w", err)
+	}
+	return func(id, column string) string {
+		if uuids[column] {
+			return id + "::uuid"
+		}
+		return id + "::text"
+	}, nil
+}
+
+// neededSQL writes the condition of stillNeededSQL, with as to cast an id (jobIDCast).
+func neededSQL(as func(id, column string) string) string {
 	const (
 		id      = "jobs.id"
 		parent  = "jobs.parent_job_id"
@@ -111,7 +148,7 @@ func stillNeededSQL(ctx context.Context, db Executor) (string, error) {
 	return `((` + finds(anyFollowerSQL) + ` AND (` + followed(id) + ` OR (` + isChild + ` AND ` + followed(parent) + `)))` +
 		` OR ((jobs.on_children_end IS NOT NULL OR jobs.kind = '` + BatchKind + `') AND ` + finds(liveChildInStatesSQL(as(id, "parent_job_id"))) + `)` +
 		` OR (` + isChild + ` AND ` +
-		finds(fmt.Sprintf(openParentSQL, as(parent, "id"), liveStatesSQL(), liveChildInStatesSQL(parent))) + `))`, nil
+		finds(fmt.Sprintf(openParentSQL, as(parent, "id"), liveStatesSQL(), liveChildInStatesSQL(parent))) + `))`
 }
 
 // lockNeeded is readNeeded for jobs that the transaction ex runs on holds locked and is about
@@ -170,29 +207,6 @@ func readNeeded(ctx context.Context, ex Executor, needed string, jobs []jobRow) 
 		}
 	}
 	return out, nil
-}
-
-// inUncompiledTx is inTx with PostgreSQL's JIT turned off, for the statements that ask of
-// whole pages whether each job is still needed. Their plans have so many small searches that
-// PostgreSQL, with statistics that are a little old, compiles every one of them anew, which
-// can take several times as long as running it. The setting ends with the transaction, and a
-// caller's own keeps what it has.
-func inUncompiledTx(ctx context.Context, db Executor, fn func(ex Executor) error) error {
-	return inTx(ctx, db, func(ex Executor) error {
-		if beginsPostgresTx(db) {
-			if _, err := ex.Exec(ctx, `SET LOCAL jit = off`); err != nil {
-				return fmt.Errorf("turn jit off: %w", err)
-			}
-		}
-		return fn(ex)
-	})
-}
-
-// beginsPostgresTx reports whether inTx on db begins a transaction of its own, on
-// PostgreSQL, rather than a savepoint in a caller's.
-func beginsPostgresTx(db Executor) bool {
-	_, begins := db.(Beginner)
-	return begins && dialectOf(db) == DialectPostgres
 }
 
 // refuseNeeded returns ErrStillNeeded when job, a finished job that the control on ex has

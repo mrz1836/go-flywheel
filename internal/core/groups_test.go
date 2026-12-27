@@ -212,43 +212,6 @@ func TestContinuationInheritsTheParentsRouting(t *testing.T) {
 	assert.Equal(t, 5, cont.Priority, "and its priority")
 }
 
-func TestChildrenEndWithoutChildrenIsRefused(t *testing.T) {
-	t.Parallel()
-	db := newDB(t)
-	d := mustSQLiteDriver(t, db)
-	ctx := context.Background()
-
-	seedClaimable(t, db, 1)
-	parent := claimOne(t, d, ctx)
-	runID := ids.NewID()
-	require.NoError(t, d.InsertRunStub(ctx, runID, parent, time.Now(), "local", "exec"))
-	// FollowUps present, but none is a Parent child: there is no group to follow.
-	_, err := d.Finalize(ctx, parent, runID, Result{
-		FollowUps:     []FollowUp{{Kind: "sibling"}},
-		OnChildrenEnd: []Continuation{{On: EndAny, Kind: "finalize"}},
-	}, nil, time.Now())
-	require.ErrorIs(t, err, ErrNoChildren)
-}
-
-func TestContinuationWithoutAKindIsRefused(t *testing.T) {
-	t.Parallel()
-	db := newDB(t)
-	d := mustSQLiteDriver(t, db)
-	ctx := context.Background()
-
-	seedClaimable(t, db, 1)
-	parent := claimOne(t, d, ctx)
-	runID := ids.NewID()
-	require.NoError(t, d.InsertRunStub(ctx, runID, parent, time.Now(), "local", "exec"))
-	_, err := d.Finalize(ctx, parent, runID, Result{
-		FollowUps:     childFollowUps("child", 1),
-		OnChildrenEnd: []Continuation{{On: EndAny, Kind: ""}},
-	}, nil, time.Now())
-	require.ErrorIs(t, err, ErrValidation)
-	assert.EqualValues(t, 0, countJobsOfKind(t, db, "child"), "the whole finalize rolled back: no children enqueued")
-	assert.Equal(t, string(StateRunning), jobState(t, db, parent.ID), "and the parent is not advanced")
-}
-
 // TestGroupEndsOnceInAnyOrder drives a whole group serially through
 // a mix of terminal outcomes, fifty times, asserting the continuation lands exactly
 // once each time. The concurrent form is

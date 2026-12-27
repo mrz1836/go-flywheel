@@ -390,9 +390,12 @@ func removalReads(t *testing.T, db *testDB, when, analyze string) []boundStateme
 }
 
 // assertReads checks that reads has a statement with each of the marks: a delete's, the
-// status's, and a retention page's.
+// status's, and a retention page's. Only the last two look for the items of a batch.
 func assertReads(t *testing.T, reads []boundStatement, marks ...string) {
 	t.Helper()
+	for _, read := range reads {
+		assert.NotEqual(t, strings.Contains(read.query, "FROM jobs WHERE id IN ("), strings.Contains(read.query, "AS item"), read.query)
+	}
 	for _, mark := range marks {
 		assert.True(t, slices.ContainsFunc(reads, func(s boundStatement) bool { return strings.Contains(s.query, mark) }), mark)
 	}
@@ -417,7 +420,13 @@ func TestNeededJobsAreFoundByIndex(t *testing.T) {
 					"SEARCH follower USING INDEX jobs_source ((source_job_id,state)>(?,?) AND (source_job_id,state)<(?,?))"), plan)
 				assert.Equal(t, 2*times*len(nonTerminalStateStrings()), strings.Count(plan,
 					"SEARCH child USING INDEX jobs_parent_state ((parent_job_id,state)>(?,?) AND (parent_job_id,state)<(?,?))"), plan)
-				assert.NotRegexp(t, regexp.MustCompile(`SCAN (child|follower|parent)`), plan)
+				items := 0
+				if strings.Contains(read.query, "AS item") {
+					items = times
+				}
+				assert.Equal(t, items, strings.Count(plan,
+					"SEARCH item USING INDEX jobs_parent_state ((parent_job_id,state)>(?,?) AND (parent_job_id,state)<(?,?))"), plan)
+				assert.NotRegexp(t, regexp.MustCompile(`SCAN (child|follower|parent|item)`), plan)
 			}
 		})
 	}

@@ -58,12 +58,11 @@ func (e *groupEnv) runParent(t *testing.T, result Result, workErr error) {
 	finalizeJob(t, e.d, t.Context(), raw, result, workErr)
 }
 
-// runChild claims a child and finalizes it with workErr, and returns its id.
-func (e *groupEnv) runChild(t *testing.T, workErr error) string {
+// runChild claims a child and finalizes it with workErr.
+func (e *groupEnv) runChild(t *testing.T, workErr error) {
 	t.Helper()
 	raw := claimOneFrom(t, e.d, t.Context(), "children")
 	finalizeJob(t, e.d, t.Context(), raw, Result{}, workErr)
-	return raw.ID
 }
 
 // addChild inserts a child of the parent on queue "children", as a host may at any time.

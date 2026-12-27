@@ -243,13 +243,13 @@ older, err := flywheel.RecentRunFinishes(ctx, db, flywheel.RecentRunFinishesPara
 **Children and trees.** `ListChildren` pages a job's children newest first, each with its metadata and
 latest run, behind a `jc1.` cursor. `JobTree` walks what came of a job breadth first, within
 `MaxDepth` levels (5 by default, 10 at most) and `MaxNodes` nodes (500 by default, 2,000 at most). Under each
-job it lists the ones that [follow it](what-runs-next.md), marked with `Follows`, and then its children. It
-reports each node's full child count, without the jobs that follow, and whether a bound cut the walk:
+job it lists the ones that [follow it](what-runs-next.md), and its children beside them. It reports each node's
+full child count, and whether a bound cut the walk:
 
 <!-- snippet:job-tree -->
 ```go
 tree, err := flywheel.JobTree(ctx, db, rootID, flywheel.JobTreeParams{})
-// tree.Root.Children, tree.Root.ChildCount, tree.Nodes, tree.Truncated
+// tree.Root.Continuations, tree.Root.Children, tree.Root.ChildCount, tree.Nodes, tree.Truncated
 ```
 
 The walk reads one level at a time with bounded statements, the same on PostgreSQL and SQLite, so a

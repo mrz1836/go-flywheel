@@ -248,11 +248,15 @@ do their captured log lines, so a Scheduler with `RetentionMaxAge` set refuses t
 job frees its key, and an `Insert` with that key afterwards runs the work again. If a key must keep
 refusing duplicates for longer than the window, see [Replaying work](replay.md#retry-or-re-enqueue) for where to hold it.
 
-**Retention keeps what a continuation still needs,** whatever its age: a job whose undo hasn't run, for instance, or the
+**Retention keeps what is still needed,** whatever its age: a job whose undo hasn't run, for instance, or the
 finished items of a batch that is still at work ([What is kept](what-runs-next.md#what-is-kept)). So a batch whose
 continuation is paused stays whole. The first pass after the continuation has finished removes such jobs. Until then
 `flywheel retention` leaves them out of DUE, though one can be the OLDEST. A pass still reads each of them, a page at a time,
 so finish or cancel a large batch that is held up.
+
+**The row of a batch goes last,** in the pass after the one that removed its last item. Until then it holds the batch's
+`UniqueKey`, and what follows the batch also follows a replay of its items. A rule for the kind `flywheel:batch` can keep the
+row for longer than that, and never makes it go sooner.
 
 **Keep the window longer than your longest parent runs.** A parent says what follows its children when it ends, and a child
 that finished before that is kept by nothing. When it is past its age it goes, and what follows the group doesn't find its

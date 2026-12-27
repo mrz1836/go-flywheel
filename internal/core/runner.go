@@ -1608,22 +1608,22 @@ func (r *Runner) claimAndDispatch(ctx context.Context, queues []string, reserved
 // unknown-kind deferral or discard, a recovered panic, a timeout, and a
 // superseded finalize all return the permit.
 //
-// Its writes, and the read that confirms a completion, are tried again while the
-// SQLite database is busy, and those after the worker's return also when they lost to
-// another transaction, for as long as patience says (busyRetry). The permit and the
-// slot are held meanwhile, and the heartbeat goes on.
+// Its writes, the stub's among them, and the read that confirms a completion are tried
+// again while the SQLite database is busy, and when PostgreSQL failed them for the sake of
+// another transaction, for as long as patience says (writeRetry). The permit and the
+// slot are held meanwhile. The heartbeat, which starts once the stub is written, goes on.
 func (r *Runner) dispatch(ctx context.Context, raw RawJob, releasePermit func(), patience time.Duration) error {
 	defer releasePermit()
 
 	runID := ids.NewID()
-	busy := busyRetry{logger: r.cfg.Logger, raw: raw, runID: runID, patience: patience}
+	retry := writeRetry{logger: r.cfg.Logger, raw: raw, runID: runID, patience: patience}
 	// The stub's call is marked, so on PostgreSQL a built-in driver stamps the
 	// database's now() in place of startedAt, and hands back what it stored: the
 	// attempt's wait is then measured on one clock. startedAt stays the
 	// process's monotonic reading, which times the attempt.
 	var stub *runtimeCall
 	var startedAt time.Time
-	if err := busy.stub(ctx, time.Now(), func() error {
+	if err := retry.stub(ctx, time.Now(), func() error {
 		if err := r.giveKindList(ctx, &raw); err != nil {
 			return err
 		}
@@ -1656,7 +1656,7 @@ func (r *Runner) dispatch(ctx context.Context, raw RawJob, releasePermit func(),
 
 	entry, known := r.cfg.Registry.lookup(raw.Kind)
 	if !known {
-		return r.finalizeUnknownKind(ctx, raw, runID, jobEv, at, busy)
+		return r.finalizeUnknownKind(ctx, raw, runID, jobEv, at, retry)
 	}
 
 	// The attempt's fields, under the keys the slog observer's own lines use, so
@@ -1748,7 +1748,7 @@ func (r *Runner) dispatch(ctx context.Context, raw RawJob, releasePermit func(),
 	// completion with its own writes. When its run says so, there is nothing
 	// left to finalize: what the worker returned after it is not recorded.
 	if hooks.completion.done() {
-		confirmed, err := r.confirmCompletedInTx(ctx, raw, jobEv, hooks.completion, workErr, &at, busy)
+		confirmed, err := r.confirmCompletedInTx(ctx, raw, jobEv, hooks.completion, workErr, &at, retry)
 		if err != nil || confirmed {
 			return err
 		}
@@ -1762,7 +1762,7 @@ func (r *Runner) dispatch(ctx context.Context, raw RawJob, releasePermit func(),
 	// Finalize runs on the parent ctx, not the (possibly expired) workCtx, so a
 	// timed-out attempt still records its outcome.
 	finalizeCtx := r.stepContext(ctx)
-	out, err := r.finalize(finalizeCtx, raw, runID, result, finalErr, &at, busy)
+	out, err := r.finalize(finalizeCtx, raw, runID, result, finalErr, &at, retry)
 	// The finalize rolled back, so the attempt still holds its claim, and another
 	// one records the refusal under the same fence. Left leased, the job would be
 	// swept as crashed and its finished work run again, to be refused again. Any
@@ -1771,7 +1771,7 @@ func (r *Runner) dispatch(ctx context.Context, raw RawJob, releasePermit func(),
 	// Each round is a write of its own to a busy database, tried again as the first.
 	for round := 0; round < 2 && isRefusedResult(err); round++ {
 		result, finalErr = refusedAttempt(result, finalErr, err)
-		out, err = r.finalize(finalizeCtx, raw, runID, result, finalErr, &at, busy)
+		out, err = r.finalize(finalizeCtx, raw, runID, result, finalErr, &at, retry)
 	}
 	if err != nil {
 		// Nothing was persisted, so there is nothing to report. Emitting an event
@@ -1866,11 +1866,11 @@ type attemptTimes struct {
 // at.finished. It fills in at's finishedOn and finalizeDuration, which includes the
 // time it spent on tries that failed.
 func (r *Runner) finalize(
-	ctx context.Context, raw RawJob, runID string, result Result, finalErr error, at *attemptTimes, busy busyRetry,
+	ctx context.Context, raw RawJob, runID string, result Result, finalErr error, at *attemptTimes, retry writeRetry,
 ) (FinalizeOutcome, error) {
 	var call *runtimeCall
 	var out FinalizeOutcome
-	err := busy.result(ctx, "finalize", func() (err error) {
+	err := retry.result(ctx, "finalize", func() (err error) {
 		call = &runtimeCall{started: at.started}
 		out, err = r.cfg.Driver.Finalize(withRuntimeCall(ctx, call), raw, runID, result, finalErr, at.finished)
 		return err
@@ -1908,7 +1908,7 @@ func (r *Runner) finalize(
 // clock the rows hold, so a runner whose own clock is off neither defers nor
 // discards early.
 func (r *Runner) finalizeUnknownKind(
-	ctx context.Context, raw RawJob, runID string, ev JobEvent, at attemptTimes, busy busyRetry,
+	ctx context.Context, raw RawJob, runID string, ev JobEvent, at attemptTimes, retry writeRetry,
 ) error {
 	at.finished = processNow(ctx)
 	grace := r.unknownKindGrace()
@@ -1925,7 +1925,7 @@ func (r *Runner) finalizeUnknownKind(
 		finalErr = ErrUnknownKind
 	}
 	// A discard ends the job, and may end the group it is in.
-	out, err := r.finalize(r.stepContext(ctx), raw, runID, result, finalErr, &at, busy)
+	out, err := r.finalize(r.stepContext(ctx), raw, runID, result, finalErr, &at, retry)
 	if err != nil {
 		return err
 	}

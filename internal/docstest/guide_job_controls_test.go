@@ -71,6 +71,34 @@ func TestGuideJobControlsBulk(t *testing.T) {
 	assert.Equal(t, int64(3), res.Changed)
 }
 
+// TestGuideJobControlsStopUndos cancels a queue by mistake, and stops the refunds it enqueued:
+// a cancel by their kind leaves them alone, and one by their ids takes them.
+func TestGuideJobControlsStopUndos(t *testing.T) {
+	t.Parallel()
+	db := flywheeltest.NewDB(t)
+	ctx := t.Context()
+	mistake := time.Now().Add(-time.Minute)
+	for range 2 {
+		_, err := flywheel.Enqueue(ctx, flywheel.NewClient(db), "charge", []byte(`{}`), flywheel.InsertOpts{
+			Queue: "charges", OnEnd: []flywheel.Continuation{{On: flywheel.EndFailure, Kind: "refund", Queue: "refunds"}},
+		})
+		require.NoError(t, err)
+	}
+	cancelBy := func(q flywheel.JobQuery) flywheel.BulkResult {
+		res, err := flywheel.BulkJobs(ctx, db, flywheel.BulkSpec{Action: flywheel.BulkCancel, Query: q})
+		require.NoError(t, err)
+		return res
+	}
+	assert.EqualValues(t, 2, cancelBy(flywheel.JobQuery{Queues: []string{"charges"}}).Changed)
+	assert.Equal(t, map[flywheel.BulkSkipReason]int64{flywheel.BulkSkipContinuation: 2},
+		cancelBy(flywheel.JobQuery{Kinds: []string{"refund"}}).Skipped)
+
+	var stopped flywheel.BulkResult
+	require.NoError(t, controlsStopUndos(ctx, db, mistake, &stopped))
+	assert.EqualValues(t, 2, stopped.Changed)
+	assert.Empty(t, stopped.Skipped)
+}
+
 // controlsReschedule moves one waiting job.
 func controlsReschedule(
 	ctx context.Context, db flywheel.Executor, jobID, userID string, windowCloses time.Time,
@@ -131,10 +159,34 @@ func controlsBulkResume(
 	res, err := flywheel.BulkJobs(ctx, db, spec)
 	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 		spec.After = res.ResumeAfter // keep it: a later call with it carries on from here
-		spec.MaxID = res.MaxID       // the spec's own, or the one IncludeFollowers set
 	}
 	// end snippet
 	return spec, res, err
+}
+
+// controlsStopUndos cancels the refunds that were enqueued since the mistake, and stores the
+// result.
+func controlsStopUndos(ctx context.Context, db flywheel.Executor, mistake time.Time, stopped *flywheel.BulkResult) error {
+	// snippet:stop-the-undos
+	if err := flywheel.PauseQueue(ctx, db, "refunds"); err != nil {
+		return err
+	}
+	undos := flywheel.JobQuery{
+		Kinds: []string{"refund"}, CreatedFrom: mistake, Limit: flywheel.MaxReadLimit,
+		States: []flywheel.JobState{flywheel.StateAvailable, flywheel.StateRetryable, flywheel.StateScheduled},
+	}
+	page, err := flywheel.QueryJobs(ctx, db, undos) // page.NextCursor, as undos.Cursor, reads the next
+	if err != nil {
+		return err
+	}
+	stop := flywheel.BulkSpec{Action: flywheel.BulkCancel}
+	for _, undo := range page.Items {
+		stop.IDs = append(stop.IDs, undo.ID) // undo.SourceJobID is the job it would undo
+	}
+	res, err := flywheel.BulkJobs(ctx, db, stop) // then ResumeQueue
+	// end snippet
+	*stopped = res
+	return err
 }
 
 // controlsCancel cancels one job as a user.

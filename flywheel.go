@@ -342,7 +342,7 @@ const (
 	BulkResume               = core.BulkResume
 	BulkRetry                = core.BulkRetry
 	BulkSkipActiveKey        = core.BulkSkipActiveKey
-	BulkSkipFollowsCancel    = core.BulkSkipFollowsCancel
+	BulkSkipContinuation     = core.BulkSkipContinuation
 	BulkSkipNotTerminal      = core.BulkSkipNotTerminal
 	BulkSkipRunning          = core.BulkSkipRunning
 	BulkSkipState            = core.BulkSkipState
@@ -361,6 +361,9 @@ const (
 	ElectionOff              = core.ElectionOff
 	ElectionOn               = core.ElectionOn
 	ElectionSole             = core.ElectionSole
+	EndAny                   = core.EndAny
+	EndFailure               = core.EndFailure
+	EndSuccess               = core.EndSuccess
 	ErrorFingerprintVersion  = core.ErrorFingerprintVersion
 	ErrorPermanent           = core.ErrorPermanent
 	ErrorTimeout             = core.ErrorTimeout
@@ -368,9 +371,6 @@ const (
 	ErrorValidation          = core.ErrorValidation
 	IndexCorrectness         = core.IndexCorrectness
 	IndexPerformance         = core.IndexPerformance
-	EndAny                   = core.EndAny
-	EndFailure               = core.EndFailure
-	EndSuccess               = core.EndSuccess
 	InsertSourceClient       = core.InsertSourceClient
 	InsertSourceContinuation = core.InsertSourceContinuation
 	InsertSourceFollowUp     = core.InsertSourceFollowUp
@@ -611,7 +611,13 @@ func Indexes(dialect string) ([]string, error) {
 }
 
 // InsertBatch inserts jobs and what follows them all, or nothing: in one transaction, or
-// on the caller's when BatchSpec.Exec is one.
+// on the caller's when BatchSpec.Exec is one. When another job holds the batch's UniqueKey or a
+// key of any item, it inserts nothing and returns an *AlreadyEnqueuedError.
+//
+// BatchResult.BatchID is the id of a job, of the kind BatchKind, whose children the items are.
+// It works wherever a parent's id does: Progress, ListChildren, ChildOutputs, CancelByParent
+// and the others. WaitForJob on it returns at once, since that job has finished from the
+// start: poll Progress to wait for the items.
 func InsertBatch(ctx context.Context, c *Client, spec BatchSpec) (BatchResult, error) {
 	return core.InsertBatch(ctx, c, spec)
 }

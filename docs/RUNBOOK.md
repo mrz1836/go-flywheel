@@ -575,8 +575,8 @@ priority it already has — changes nothing and records nothing.
   again, or delete it.
 - **`delete`, with or without `--purge`, refused with `flywheel: job has not reached a terminal state`
   (`ErrJobNotTerminal`).** Only a finished job is deleted or purged. Cancel it first.
-- **`delete`, with or without `--purge`, refused with `flywheel: job is still needed by what follows it`
-  (`ErrStillNeeded`).** See [a job can't be deleted](#symptom-a-job-cant-be-deleted).
+- **`delete`, with or without `--purge`, refused with `flywheel: job is still needed by its group or by what
+  follows it` (`ErrStillNeeded`).** See [a job can't be deleted](#symptom-a-job-cant-be-deleted).
 - **A resumed job isn't claimed yet.** `resume` keeps the job's `scheduled_at`, so a job paused while
   deferred runs at its time, not at once. Reschedule it to the current time to run it now.
 - **Deleted to erase personal data? A delete does not.** It hides the job; the args, run outputs, error
@@ -648,10 +648,12 @@ concerns.
 
 ## Symptom: a job can't be deleted
 
-`flywheel jobs delete` is refused with `flywheel: job is still needed by what follows it` (`ErrStillNeeded`, or 409
-`job_still_needed` from the operator API), a bulk delete counts the job as `still_needed`, or retention keeps passing a job
-that is long past its age. The job has finished, but something that hasn't
+`flywheel jobs delete` is refused with `flywheel: job is still needed by its group or by what follows it`
+(`ErrStillNeeded`, or 409 `job_still_needed` from the operator API), a bulk delete counts the job as `still_needed`, or
+retention keeps passing a job that is long past its age. The job has finished, but something that hasn't
 [needs it](guides/what-runs-next.md#what-is-kept): an undo of it, a job that follows its batch, or a live job in that batch.
+Retention also passes the row of a batch, of the kind `flywheel:batch`, while any of its items is there. That one needs no
+repair: the row goes after them.
 
 **1. Find what holds it.** For a job of a batch, take the parent: `flywheel jobs inspect <job-id> --json` prints its
 `parent_job_id`. Then look at the whole family, down to what follows it:
@@ -785,9 +787,9 @@ preview, err := flywheel.BulkJobs(ctx, db, spec)
   `available`; `ByState`, `ByKind`, and the `Sample` show what they are. Check them before going on.
 - **`Skipped`** names what the retry leaves alone: `running` jobs are still in flight, a cancelled one
   among them while its cancelled attempt still runs; `active_key` jobs share a `UniqueActiveKey` that
-  another live job holds, and run once that job finishes. A bulk cancel also has `follows_cancel`, the undos of
-  what was cancelled, which it [leaves to run](guides/job-controls.md#a-bulk-cancel-and-the-undos). To stop those too, set
-  `IncludeFollowers` (`include_followers`).
+  another live job holds, and run once that job finishes. A bulk cancel by a filter also has `continuation`, the waiting
+  jobs that follow another, undos among them, which it [leaves to run](guides/job-controls.md#a-bulk-cancel-and-the-undos).
+  To stop those too, pause their queue, list them by their kind, and cancel them by `IDs`.
 - **`MatchedCapped`** means more jobs matched than `MaxJobs` (10,000 by default). Narrow the filter, a
   tighter window or one kind, rather than raising `MaxJobs` toward its 100,000 ceiling: a smaller
   operation is easier to check and to undo.
@@ -868,10 +870,8 @@ flywheel: bulk retry cancelled after 3000 changed: context deadline exceeded
 Its committed batches stay, each with its entries; the batch in flight rolled back whole, entries and all.
 `Done` is false, and `ResumeAfter` is the last job id the run passed.
 
-- **Continue with the same spec, `After` set to `ResumeAfter`, and `MaxID` to the result's `MaxID`.** The run picks up past
-  that id, and no job is repeated or skipped. The resumed run counts only the jobs past `After`.
-- **A cancel with `IncludeFollowers` is refused without the `MaxID`,** since it couldn't tell
-  [the undos that the first part enqueued](guides/job-controls.md#a-bulk-cancel-and-the-undos).
+- **Continue with the same spec and `After` set to `ResumeAfter`.** The run picks up past that id, and no job is repeated or
+  skipped. The resumed run counts only the jobs past `After`.
 - **Keep `ResumeAfter` where the next attempt can read it.** The call returns it only when it returns, so
   the process running the operation records it with the operation id before it exits.
 - **Any failure returns the same partial result.** A database error or an audit hook's error ends the run
@@ -879,9 +879,8 @@ Its committed batches stay, each with its entries; the batch in flight rolled ba
 - **`Done` true** means the walk reached the end of the selection, and nothing is left to do.
 - **Over HTTP**, a run the server's write timeout cuts short answers `504 timeout` with its `result` beside
   the error, and a failure answers its own code the same way. Send the same body again with `"after"` set to
-  `result.resume_after`, and `"max_id"` to `result.max_id` when there is one. The server never retries a bulk
-  run itself, and a client that dropped its connection does not stop one: the run went on, and its entries,
-  under its operation id, say how far.
+  `result.resume_after`. The server never retries a bulk run itself, and a client that dropped its connection
+  does not stop one: the run went on, and its entries, under its operation id, say how far.
 
 <br>
 
@@ -1418,9 +1417,10 @@ and how many jobs are due (`10000+` past ten thousand); `RetentionStatus` return
 counts once, under the rule that decides it. It reads a range per terminal state, so run it when you need
 it rather than on a timer.
 
-**What a continuation needs stays,** whatever its age, and isn't counted as due
-([a job can't be deleted](#symptom-a-job-cant-be-deleted)). Keep the window longer than your longest parent runs, or it
-takes children that finished before their parent has said what follows them.
+**What is still needed stays,** whatever its age, and isn't counted as due
+([a job can't be deleted](#symptom-a-job-cant-be-deleted)). Neither is the row of a batch while any of its items is there: it
+goes in the pass after them. Keep the window longer than your longest parent runs, or it takes children that finished before
+their parent has said what follows them.
 
 **Captured log lines go with their runs.** A job's run-log lines (`RunnerConfig.CaptureLogs`) are deleted
 with its runs, before them, so a Scheduler with `RetentionMaxAge` set refuses to start without

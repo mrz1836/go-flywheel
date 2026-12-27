@@ -181,8 +181,8 @@ func ResumeJob(ctx context.Context, db Executor, id string) error {
 // It deletes only a finished job, and never touches a running one: a running
 // job is refused with ErrJobRunning, and a job that is available, retryable,
 // scheduled, or paused with ErrJobNotTerminal, each left exactly as it was. So is
-// a finished job that a continuation still needs, with ErrStillNeeded. It
-// returns ErrJobNotFound when no live job has the id; a job already deleted is
+// a finished job that its group or what follows it still needs, with ErrStillNeeded.
+// It returns ErrJobNotFound when no live job has the id; a job already deleted is
 // left as it is.
 //
 // The job's history stays, and the delete adds one AuditDeleted entry, with the
@@ -298,9 +298,9 @@ func RestoreJob(ctx context.Context, db Executor, id string) error {
 //
 // It never touches a job that has not finished: a running job is refused with
 // ErrJobRunning, and a job that is available, retryable, scheduled, or paused
-// with ErrJobNotTerminal, each left exactly as it was. A finished job that a
-// continuation still needs is refused with ErrStillNeeded: to remove it now,
-// cancel what is live in its group, and then what follows. It returns
+// with ErrJobNotTerminal, each left exactly as it was. A finished job that its
+// group or what follows it still needs is refused with ErrStillNeeded: to remove it
+// now, cancel what is live in its group, and then what follows. It returns
 // ErrJobNotFound when no row has the id. A purge frees the job's unique keys.
 //
 // It reads the job under a row lock in a transaction of its own, as

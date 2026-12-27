@@ -50,14 +50,21 @@ type Driver interface {
 	// waited for. A direct call uses the time it passes.
 	//
 	// The Runner calls InsertRunStub and Finalize again after an error whose Code()
-	// method says SQLITE_BUSY, so a Driver may return one only when it wrote nothing.
-	// So it calls Finalize after one whose SQLState() method says 40P01 or 40001:
-	// PostgreSQL failed the transaction for the sake of another.
+	// method says SQLITE_BUSY, and after one whose SQLState() method says 40P01 or 40001:
+	// PostgreSQL failed the transaction for the sake of another. So a Driver may return
+	// such an error only when it wrote nothing.
 	InsertRunStub(ctx context.Context, runID string, raw RawJob, startedAt time.Time, class ExecutorClass, execID string) error
 
 	// Finalize runs, in one transaction, the run-row outcome update, the
 	// jobs.state advance, and any follow-up inserts. A follow-up colliding with
 	// an existing unique_key is skipped, not fatal.
+	//
+	// When that ends the job, the built-in drivers also enqueue what follows it, in the
+	// same transaction: the continuations its insert named (InsertOpts.OnEnd) and those its
+	// kind declares, and, when the job was the last of a group to end, the ones its parent's
+	// Result.OnChildrenEnd or its batch named. Nothing above the Driver does any of that. So
+	// a Driver of the host's own does it all itself, or wraps a built-in one and calls that
+	// one's Finalize. Otherwise those jobs never run, and nothing reports it.
 	//
 	// It reports what it actually persisted, which is not always what the
 	// attempt's result implied: an attempt whose claim was superseded has its
@@ -86,6 +93,10 @@ type Driver interface {
 	// MaxCrashes-th crash: that job is discarded and finalized at now, as a failed
 	// last attempt is, so a job whose process dies on every attempt ends instead
 	// of looping. Each crashed stub records the state the reclaim applied.
+	//
+	// A job it discards has ended, so the built-in drivers enqueue what follows the job, and
+	// its group, in the batch's transaction. That too is up to a Driver of the host's own,
+	// as in Finalize.
 	//
 	// The stub it crashes is the reclaimed attempt's, and no other. An older
 	// attempt that a retry with RetryOpts.AllowRunning left running keeps its stub
