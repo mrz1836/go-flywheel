@@ -33,9 +33,9 @@ func TestACancelWaitingOnARunningAttemptIsVisiblePostgres(t *testing.T) {
 	cancelWaitingSuite(t, postgresOpener)
 }
 
-// TestACooperativeCancelFiresItsParentsBarrierOncePostgres runs the barrier case
-// on PostgreSQL, where the barrier check locks the parent row.
-func TestACooperativeCancelFiresItsParentsBarrierOncePostgres(t *testing.T) {
+// TestACooperativeCancelEndsTheGroupOncePostgres runs the group's case
+// on PostgreSQL, where the end of a child locks the parent row.
+func TestACooperativeCancelEndsTheGroupOncePostgres(t *testing.T) {
 	t.Parallel()
-	cooperativeCancelBarrierSuite(t, NewPostgresIsolatedDB(t))
+	cooperativeCancelGroupSuite(t, NewPostgresIsolatedDB(t))
 }

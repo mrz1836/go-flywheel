@@ -275,8 +275,9 @@ func fullJobRow() jobRow {
 		ParentJobID:     ptr("parent-1"),
 		ExecutorClass:   "gpu",
 		FinalizedAt:     &finalized,
-		BarrierKind:     ptr("barrier.kind"),
-		BarrierSpec:     jsonText(`{"kind":"barrier.kind"}`),
+		OnEnd:           jsonText(`{"own":[{"on":"any","kind":"after.kind"}]}`),
+		OnChildrenEnd:   jsonText(`{"next":[{"on":"any","kind":"after.kind"}]}`),
+		SourceJobID:     ptr("source-1"),
 		Tags:            jsonText(`["a","b"]`),
 	}
 }
@@ -340,7 +341,7 @@ func TestJobViewReadsNeverLoadArgs(t *testing.T) {
 	require.Len(t, reads, 5, "FindJob, ListJobs, and one ListFinished page per terminal state")
 	for _, stmt := range reads {
 		assert.NotContains(t, stmt, "*", stmt)
-		for _, col := range []string{"args", "metadata", "barrier_spec"} {
+		for _, col := range []string{"args", "metadata", "on_end", "on_children_end"} {
 			assert.NotContains(t, stmt, col, stmt)
 		}
 	}

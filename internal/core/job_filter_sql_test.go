@@ -52,6 +52,10 @@ func filterCases() []filterCase {
 			pg: []string{"jobs.parent_job_id = $1"}, pgArgs: []any{"p1"},
 		},
 		{
+			name: "source", q: JobQuery{SourceJobID: "s1"},
+			pg: []string{"jobs.source_job_id = $1"}, pgArgs: []any{"s1"},
+		},
+		{
 			name: "priority", q: JobQuery{PriorityMin: new(1), PriorityMax: new(9)},
 			pg: []string{"jobs.priority >= $1", "jobs.priority <= $2"}, pgArgs: []any{1, 9},
 		},
@@ -139,7 +143,7 @@ func filterCases() []filterCase {
 			name: "every_field_in_order",
 			q: JobQuery{
 				IDs: []string{"j1"}, States: []JobState{StateSucceeded, StateDiscarded}, Kinds: []string{"mail"},
-				Queues: []string{"q1", "q2"}, Tags: []string{"t"}, ParentJobID: "p1",
+				Queues: []string{"q1", "q2"}, Tags: []string{"t"}, ParentJobID: "p1", SourceJobID: "s1",
 				PriorityMin: new(1), PriorityMax: new(2), AttemptMin: new(3), AttemptMax: new(4),
 				CreatedFrom: from, CreatedTo: to, ScheduledFrom: from, ScheduledTo: to, FinalizedFrom: from, FinalizedTo: to,
 				ArgsContains: json.RawMessage(`{"a":1}`), MetadataContains: json.RawMessage(`{"b":2}`),
@@ -148,16 +152,17 @@ func filterCases() []filterCase {
 			pg: []string{
 				"jobs.state IN ('succeeded', 'discarded')",
 				"jobs.id IN ($1)", "jobs.kind IN ($2)", "jobs.queue IN ($3,$4)", "jobs.parent_job_id = $5",
-				"jobs.priority >= $6", "jobs.priority <= $7", "jobs.attempt >= $8", "jobs.attempt <= $9",
-				"jobs.id >= $10", "jobs.id < $11", "jobs.scheduled_at >= $12", "jobs.scheduled_at < $13",
-				"jobs.finalized_at >= $14", "jobs.finalized_at < $15",
-				"jobs.tags <> '[]'::jsonb", "(jobs.tags @> CAST($16 AS jsonb))",
-				"jobs.args @> CAST($17 AS jsonb)", "jobs.metadata @> CAST($18 AS jsonb)",
+				"jobs.source_job_id = $6",
+				"jobs.priority >= $7", "jobs.priority <= $8", "jobs.attempt >= $9", "jobs.attempt <= $10",
+				"jobs.id >= $11", "jobs.id < $12", "jobs.scheduled_at >= $13", "jobs.scheduled_at < $14",
+				"jobs.finalized_at >= $15", "jobs.finalized_at < $16",
+				"jobs.tags <> '[]'::jsonb", "(jobs.tags @> CAST($17 AS jsonb))",
+				"jobs.args @> CAST($18 AS jsonb)", "jobs.metadata @> CAST($19 AS jsonb)",
 				"EXISTS (SELECT 1 FROM job_runs lr WHERE lr.job_id = jobs.id AND lr.attempt = jobs.attempt " +
-					"AND lr.error_class IN ($19) AND lr.error_fingerprint = $20 AND lr.error_message ILIKE $21 ESCAPE '\\')",
+					"AND lr.error_class IN ($20) AND lr.error_fingerprint = $21 AND lr.error_message ILIKE $22 ESCAPE '\\')",
 			},
 			pgArgs: []any{
-				"j1", "mail", "q1", "q2", "p1", 1, 2, 3, 4, idFloor(from), idFloor(to), from, to, from, to,
+				"j1", "mail", "q1", "q2", "p1", "s1", 1, 2, 3, 4, idFloor(from), idFloor(to), from, to, from, to,
 				`["t"]`, `{"a":1}`, `{"b":2}`, "transient", "0123456789abcdef", "%boom%",
 			},
 		},
@@ -191,7 +196,7 @@ func withSQLiteTags(c filterCase, tag, n string) filterCase {
 func TestJobFilterCondsWriteEachField(t *testing.T) {
 	t.Parallel()
 	cases := filterCases()
-	cases[len(cases)-1] = withSQLiteTags(cases[len(cases)-1], "t", "$16")
+	cases[len(cases)-1] = withSQLiteTags(cases[len(cases)-1], "t", "$17")
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
 			var pg sqlArgs

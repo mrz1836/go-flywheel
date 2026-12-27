@@ -63,9 +63,9 @@ func parseFlags(args []string, stderr io.Writer) (options, error) {
 	fs.IntVar(&opts.cfg.Runners, "runners", 4, "number of independent runner loops")
 	fs.IntVar(&opts.cfg.Workers, "workers", 8, "per-runner concurrency")
 	fs.StringVar(&mix, "mix", string(loadtest.WorkloadDrainOnly),
-		"workload shape: enqueue, drain, steady, fan-out, barrier, mixed-speed, fairness, soak")
+		"workload shape: enqueue, drain, steady, fan-out, group, mixed-speed, fairness, soak")
 	fs.IntVar(&opts.cfg.Children, "children", 0,
-		"children per parent in the fan-out, barrier, and fairness mixes (0 selects the mix default)")
+		"children per parent in the fan-out, group, and fairness mixes (0 selects the mix default)")
 	fs.IntVar(&opts.cfg.Parents, "parents", 0,
 		"parents in the fairness mix, each with -children ready children (0 selects 2)")
 	fs.StringVar(&fairness, "fairness", string(loadtest.FairnessFIFO),
@@ -184,7 +184,7 @@ func parseFlags(args []string, stderr io.Writer) (options, error) {
 	// the flag the operator typed.
 	if !opts.cfg.Mix.Valid() {
 		return options{}, fmt.Errorf(
-			"scenario: -mix %q is not one of enqueue, drain, steady, fan-out, barrier, mixed-speed, fairness, soak",
+			"scenario: -mix %q is not one of enqueue, drain, steady, fan-out, group, mixed-speed, fairness, soak",
 			mix,
 		)
 	}

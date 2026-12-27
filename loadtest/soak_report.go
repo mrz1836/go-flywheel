@@ -146,7 +146,7 @@ type SoakWorkload struct {
 	BySource map[string]int64 `json:"by_source,omitempty"`
 	// ByBehavior splits Enqueued by what the worker does with the job.
 	ByBehavior map[string]int64 `json:"by_behavior,omitempty"`
-	// Discovered is the jobs the runtime created — children, barrier
+	// Discovered is the jobs the runtime created — children,
 	// continuations, periodic fires — found through their attempts.
 	Discovered int64 `json:"discovered"`
 	// Attempts is the rows in the attempt ledger at the end of the run.
@@ -717,7 +717,7 @@ func WriteSoakSummary(w io.Writer, r Report) error {
 
 	wl := s.Workload
 	p("\n## Workload\n\n")
-	p("- **Enqueued:** %d jobs (%s), and %d more the runtime created (children, barrier continuations, "+
+	p("- **Enqueued:** %d jobs (%s), and %d more the runtime created (children, continuations, "+
 		"periodic fires).\n", wl.Enqueued, formatCounts(wl.BySource), wl.Discovered)
 	p("- **Behaviors:** %s.\n", formatCounts(wl.ByBehavior))
 	p("- **Seen terminal:** %d succeeded, %d discarded, %d cancelled; %d attempts in the ledger.\n",

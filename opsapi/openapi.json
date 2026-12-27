@@ -304,33 +304,6 @@
                 ],
                 "type": "object"
             },
-            "BarrierView": {
-                "description": "A declared barrier's continuation, as stored when the barrier was declared: the job it enqueues once every child of the generation is terminal (see Barrier).",
-                "properties": {
-                    "args": {
-                        "description": "Args is the continuation's args as stored. A barrier's args are routing data its worker wrote, so they are not bounded by GetJobOpts.MaxArgsBytes."
-                    },
-                    "executor_class": {
-                        "type": "string"
-                    },
-                    "kind": {
-                        "type": "string"
-                    },
-                    "priority": {
-                        "type": "integer"
-                    },
-                    "queue": {
-                        "type": "string"
-                    }
-                },
-                "required": [
-                    "kind",
-                    "queue",
-                    "executor_class",
-                    "priority"
-                ],
-                "type": "object"
-            },
             "Baseline": {
                 "description": "One kind's recent normal: its success-duration percentiles and discard rate over a trailing window of rolled-up hours. It is what ListRunning flags a slow run against and what Anomalies compares a recent hour to.",
                 "properties": {
@@ -620,6 +593,10 @@
                         "format": "date-time",
                         "type": "string"
                     },
+                    "source_job_id": {
+                        "description": "SourceJobID matches the jobs that follow this job: the continuations its ends enqueued (InsertOpts.OnEnd, its kind's Defaults), and those that the ends of its children did (Result.OnChildrenEnd), whatever became of them. A bulk cancel takes one that waits by this field or by IDs, and by no other (BulkSkipContinuation).\n\nIt is compared as ParentJobID is, by the database. Where the column is a uuid, an id may be written in any form that PostgreSQL reads, and one that is no uuid is the database's error. Where it is text, only the id as the runtime writes it matches.",
+                        "type": "string"
+                    },
                     "states": {
                         "description": "States matches a job in any of these states.",
                         "items": {
@@ -749,7 +726,7 @@
                         "type": "boolean"
                     },
                     "matched": {
-                        "description": "Matched is the number of jobs the spec matched past After, counted before the walk and at most MaxJobs.",
+                        "description": "Matched is the number of jobs the spec matched past After, counted before the walk and at most MaxJobs. A cancel by a query leaves out the waiting continuations it skips, here and in what it counts toward MaxJobs.",
                         "format": "int64",
                         "type": "integer"
                     },
@@ -810,6 +787,56 @@
                 },
                 "type": "object"
             },
+            "ContinuationView": {
+                "description": "One Continuation as a job's row stores it, with what its kind's Defaults filled in then. A field that is absent is decided when the job ends: by the kind's Defaults, then by the job it follows, or for the last three by the runtime's defaults.",
+                "properties": {
+                    "args": {
+                        "description": "Args is the args as stored, which GetJobOpts.MaxArgsBytes does not bound. Absent means that the args of the job it follows are passed on."
+                    },
+                    "executor_class": {
+                        "type": "string"
+                    },
+                    "from_kind": {
+                        "description": "FromKind is true for an entry of JobDetail.OnEnd that the job's kind declares (Defaults), rather than whoever inserted the job.",
+                        "type": "boolean"
+                    },
+                    "kind": {
+                        "type": "string"
+                    },
+                    "max_attempts": {
+                        "type": "integer"
+                    },
+                    "on": {
+                        "enum": [
+                            "success",
+                            "failure",
+                            "any",
+                            ""
+                        ],
+                        "type": "string"
+                    },
+                    "priority": {
+                        "type": "integer"
+                    },
+                    "queue": {
+                        "type": "string"
+                    },
+                    "tags": {
+                        "items": {
+                            "type": "string"
+                        },
+                        "type": "array"
+                    },
+                    "timeout_ms": {
+                        "type": "integer"
+                    }
+                },
+                "required": [
+                    "on",
+                    "kind"
+                ],
+                "type": "object"
+            },
             "DurationSummary": {
                 "description": "Describes a distribution of durations: how many were counted, their mean, three percentiles, and the maximum. Percentiles are estimated from the stored histograms — within a few percent, and never above Max, which is exact. A zero Count means nothing was counted and every other field is zero.",
                 "properties": {
@@ -853,6 +880,94 @@
                 ],
                 "type": "object"
             },
+            "EndedJob": {
+                "description": "What a continuation follows, as it was when it ended (Job.Ended). For the end of a group it is the parent, and Children counts its children. For a batch it is the batch's own row, of the kind flywheel:batch.",
+                "properties": {
+                    "attempt": {
+                        "type": "integer"
+                    },
+                    "attempt_may_run": {
+                        "description": "AttemptMayRun is true when the job was ended from outside while an attempt held it, by a cancel or by the lease sweep: neither waits for the worker to return. For a group it is true when any of its jobs was.",
+                        "type": "boolean"
+                    },
+                    "children": {
+                        "additionalProperties": {
+                            "type": "integer"
+                        },
+                        "description": "Children counts the children by state, when their end is what is followed; nil otherwise.",
+                        "type": "object"
+                    },
+                    "ended_at": {
+                        "description": "EndedAt is the job's finalized_at. A batch's is the time it was inserted.",
+                        "format": "date-time",
+                        "type": "string"
+                    },
+                    "error": {
+                        "description": "Error is the first 512 bytes of the attempt's error.",
+                        "type": "string"
+                    },
+                    "error_class": {
+                        "enum": [
+                            "transient",
+                            "permanent",
+                            "validation",
+                            "timeout"
+                        ],
+                        "type": "string"
+                    },
+                    "job_id": {
+                        "type": "string"
+                    },
+                    "kind": {
+                        "type": "string"
+                    },
+                    "queue": {
+                        "type": "string"
+                    },
+                    "reason": {
+                        "enum": [
+                            "succeeded",
+                            "failed",
+                            "cancelled",
+                            "crashed",
+                            ""
+                        ],
+                        "type": "string"
+                    },
+                    "run_id": {
+                        "description": "RunID, ErrorClass and Error are what the job's last attempt recorded. They are empty when it never started, has not returned, or did not fail. A crash records no error.",
+                        "type": "string"
+                    },
+                    "skipped": {
+                        "description": "Skipped is how many of the parent's follow-ups were never in the group, because a job outside it held their UniqueKey.",
+                        "type": "integer"
+                    },
+                    "state": {
+                        "enum": [
+                            "available",
+                            "running",
+                            "retryable",
+                            "scheduled",
+                            "paused",
+                            "succeeded",
+                            "cancelled",
+                            "discarded",
+                            ""
+                        ],
+                        "type": "string"
+                    }
+                },
+                "required": [
+                    "job_id",
+                    "kind",
+                    "queue",
+                    "state",
+                    "reason",
+                    "attempt",
+                    "attempt_may_run"
+                ],
+                "type": "object"
+            },
             "Error": {
                 "description": "The body of every error response.",
                 "properties": {
@@ -880,6 +995,7 @@
                                     "job_running",
                                     "job_terminal",
                                     "job_not_terminal",
+                                    "job_still_needed",
                                     "already_enqueued",
                                     "bulk_too_large",
                                     "bulk_unbounded",
@@ -1087,13 +1203,13 @@
                     "attempt": {
                         "type": "integer"
                     },
-                    "barrier": {
-                        "$ref": "#/components/schemas/BarrierView",
-                        "description": "Barrier is the continuation this job declared over its children, while it has not fired; nil otherwise."
-                    },
                     "cancel_pending": {
                         "description": "CancelPending reports a job cancelled while its attempt still runs: the job is cancelled and the run of its current attempt still reads started. It turns false when that attempt's late finalize records it. An attempt whose process died after the cancel never finalizes, so it stays true.",
                         "type": "boolean"
+                    },
+                    "ended": {
+                        "$ref": "#/components/schemas/EndedJob",
+                        "description": "SourceJobID is the job this one was enqueued to follow, and Ended how that job ended, as it was then; both are empty for a job that follows none. For the end of a group, it is the parent."
                     },
                     "enqueued_at": {
                         "format": "date-time",
@@ -1127,7 +1243,21 @@
                         "type": "integer"
                     },
                     "metadata": {
-                        "description": "Metadata is the job's metadata object as stored: the request id it was enqueued under, the producer's keys, an insert hook's (see InsertOpts), and the trace context a follow-up inherited (see FollowUp.Metadata). It is {} when the stored value is empty or NULL."
+                        "description": "Metadata is the job's metadata object as stored: the request id it was enqueued under, the producer's keys, an insert hook's (see InsertOpts), the trace context a follow-up inherited (see FollowUp.Metadata), and what Ended decodes, under flywheel_ended. It is {} when the stored value is empty or NULL."
+                    },
+                    "on_children_end": {
+                        "description": "OnEnd is what follows the job's end, by its insert (InsertOpts.OnEnd) and by its kind (Defaults, ContinuationView.FromKind), and OnChildrenEnd what follows the end of its children (Result.OnChildrenEnd). They are still here after what they name was enqueued, since a job that is retried can end again.",
+                        "items": {
+                            "$ref": "#/components/schemas/ContinuationView"
+                        },
+                        "type": "array"
+                    },
+                    "on_end": {
+                        "description": "OnEnd is what follows the job's end, by its insert (InsertOpts.OnEnd) and by its kind (Defaults, ContinuationView.FromKind), and OnChildrenEnd what follows the end of its children (Result.OnChildrenEnd). They are still here after what they name was enqueued, since a job that is retried can end again.",
+                        "items": {
+                            "$ref": "#/components/schemas/ContinuationView"
+                        },
+                        "type": "array"
                     },
                     "parent_job_id": {
                         "type": "string"
@@ -1141,6 +1271,10 @@
                     "scheduled_at": {
                         "description": "ScheduledAt is when the job is (or was last) claimable. A retry or a snooze moves it forward, so it is not the enqueue time.",
                         "format": "date-time",
+                        "type": "string"
+                    },
+                    "source_job_id": {
+                        "description": "SourceJobID is the job this one was enqueued to follow, and Ended how that job ended, as it was then; both are empty for a job that follows none. For the end of a group, it is the parent.",
                         "type": "string"
                     },
                     "state": {
@@ -1429,25 +1563,32 @@
                 "type": "object"
             },
             "JobTreeNode": {
-                "description": "One job of a tree: its view, its depth, how many children it has, and the children the walk listed.",
+                "description": "One job of a tree: its view, its depth, how many children it has, and the jobs the walk listed under it: those that follow it, and its children.",
                 "properties": {
                     "attempt": {
                         "type": "integer"
                     },
                     "child_count": {
-                        "description": "ChildCount is every child the job has, listed or not, soft-deleted ones aside.",
+                        "description": "ChildCount is every child the job has, listed or not, soft-deleted ones aside. The jobs that follow it are not among them.",
                         "format": "int64",
                         "type": "integer"
                     },
                     "children": {
-                        "description": "Children are the children the walk listed, newest first by id.",
+                        "description": "Children are the job's children that the walk listed, newest first by id: all ChildCount of them, unless a bound left some out or a chain comes back to one.",
+                        "items": {
+                            "$ref": "#/components/schemas/JobTreeNode"
+                        },
+                        "type": "array"
+                    },
+                    "continuations": {
+                        "description": "Continuations are the jobs that follow this one (Continuation) and that the walk listed, newest first by id.",
                         "items": {
                             "$ref": "#/components/schemas/JobTreeNode"
                         },
                         "type": "array"
                     },
                     "depth": {
-                        "description": "Depth is 0 for the root, 1 for its children, and so on.",
+                        "description": "Depth is 0 for the root, 1 for the jobs under it, and so on.",
                         "type": "integer"
                     },
                     "enqueued_at": {
@@ -1534,7 +1675,7 @@
                         "$ref": "#/components/schemas/JobTreeNode"
                     },
                     "truncated": {
-                        "description": "Truncated reports that a depth or node bound left a child unlisted.",
+                        "description": "Truncated reports that a depth or node bound left a job unlisted.",
                         "type": "boolean"
                     }
                 },
@@ -1652,6 +1793,13 @@
                         "description": "its Defaults' max attempts, else 25",
                         "type": "integer"
                     },
+                    "on_end": {
+                        "description": "OnEnd is what follows the end of every job of the kind, by its Defaults. A field an entry leaves out is decided when a job is inserted or ends (Continuation).",
+                        "items": {
+                            "$ref": "#/components/schemas/ContinuationView"
+                        },
+                        "type": "array"
+                    },
                     "priority": {
                         "description": "its Defaults' priority, else 100",
                         "type": "integer"
@@ -1713,7 +1861,7 @@
                         "description": "Duration is successful attempts' run time only, so a burst of fast failures cannot read as a speed-up."
                     },
                     "enqueued": {
-                        "description": "Enqueued counts the jobs inserted in the window, the arrivals to set against the attempts that finished. A job counts by the insert time its UUIDv7 id carries, not created_at, soft-deleted jobs included; a job a host inserted with an id of its own counts where its id's leading 48 bits put it. Hours the rollup closed before it counted inserts read zero until RebuildStats re-rolls them.",
+                        "description": "Enqueued counts the jobs inserted in the window, the arrivals to set against the attempts that finished. A job counts by the insert time its UUIDv7 id carries, not created_at, soft-deleted jobs included; a job a host inserted with an id of its own counts where its id's leading 48 bits put it. The row that stands for a batch, of the kind flywheel:batch, is no arrival, and is left out. Hours the rollup closed before it counted inserts read zero until RebuildStats re-rolls them.",
                         "format": "int64",
                         "type": "integer"
                     },
@@ -2388,7 +2536,7 @@
                         "type": "string"
                     },
                     "force": {
-                        "description": "Force also retries a job that has already reached a terminal state — including a succeeded one. Without it a terminal job is refused with ErrJobTerminal, so an operator \"retry now\" can never silently re-run finished work. Re-running a completed job is a legitimate action; it just has to be deliberate.\n\nForce never retries a running job, nor a cancelled one whose attempt is still running: a cancel fences a running attempt without awaiting it, so the attempt's run stays started until its worker returns, and re-queueing the job would start a second attempt beside the first. Both are refused with ErrJobRunning unless AllowRunning is set too.",
+                        "description": "Force also retries a job that has already reached a terminal state — including a succeeded one. Without it a terminal job is refused with ErrJobTerminal, so an operator \"retry now\" can never silently re-run finished work. Re-running a completed job is a legitimate action; it just has to be deliberate. The row that stands for a batch, of the kind flywheel:batch, is refused with it too: it has no work of its own. Replay the batch's items instead (ReplayByParent).\n\nForce never retries a running job, nor a cancelled one whose attempt is still running: a cancel fences a running attempt without awaiting it, so the attempt's run stays started until its worker returns, and re-queueing the job would start a second attempt beside the first. Both are refused with ErrJobRunning unless AllowRunning is set too.",
                         "type": "boolean"
                     },
                     "kinds": {
@@ -2411,7 +2559,7 @@
                         "type": "string"
                     },
                     "states": {
-                        "description": "States filters which jobs are replayed. Empty replays discarded jobs only — the overwhelmingly common intent, and the safe default: a bulk replay must never re-run work that succeeded by accident. Naming StateSucceeded here additionally requires RetryOpts.Force, or the call returns ErrJobTerminal. Naming StateRunning is refused, before any write, with a *ValidationError on \"states\". Naming StateCancelled replays the cancelled jobs whose attempt has returned and leaves a cancelled job whose attempt is still running as it is, counted in ScopeResult.SkippedRunning.\n\nThe states named here should be terminal ones — a replay reasons about finished work. The accounting in ScopeResult is stated over the terminal jobs a replay targets and the running ones it never interrupts.",
+                        "description": "States filters which jobs are replayed. Empty replays discarded jobs only — the overwhelmingly common intent, and the safe default: a bulk replay must never re-run work that succeeded by accident. Naming StateSucceeded here additionally requires RetryOpts.Force, or the call returns ErrJobTerminal. It never replays the row that stands for a batch, of the kind flywheel:batch, which counts in ScopeResult.SkippedTerminal: replay the batch's items (ReplayByParent). Naming StateRunning is refused, before any write, with a *ValidationError on \"states\". Naming StateCancelled replays the cancelled jobs whose attempt has returned and leaves a cancelled job whose attempt is still running as it is, counted in ScopeResult.SkippedRunning.\n\nThe states named here should be terminal ones — a replay reasons about finished work. The accounting in ScopeResult is stated over the terminal jobs a replay targets and the running ones it never interrupts.",
                         "items": {
                             "enum": [
                                 "available",
@@ -2459,7 +2607,7 @@
                     },
                     "due": {
                         "$ref": "#/components/schemas/JobCount",
-                        "description": "Due counts the jobs the row decides that finalized before Cutoff, less the parents a pass keeps because their barrier waits on an unfinished child, exactly up to DefaultCountCap, with the planner's estimate past it on PostgreSQL, as CountJobs counts."
+                        "description": "Due counts the jobs the row decides that finalized before Cutoff, less those that a pass keeps (DeleteFinishedJobsWithOptions), exactly up to DefaultCountCap, with the planner's estimate past it on PostgreSQL, as CountJobs counts."
                     },
                     "kind": {
                         "description": "Kind and State are the rule's; both are empty on the default's row.",
@@ -2471,7 +2619,7 @@
                         "type": "integer"
                     },
                     "oldest": {
-                        "description": "Oldest is when the oldest finished job the row decides finalized, in UTC; nil when it decides none. A parent kept for its barrier counts here, so this can stay older than Cutoff after a pass.",
+                        "description": "Oldest is when the oldest finished job the row decides finalized, in UTC; nil when it decides none. A job that a pass keeps because it is still needed counts here, so this can stay older than Cutoff after a pass.",
                         "format": "date-time",
                         "type": "string"
                     },
@@ -2510,7 +2658,7 @@
                         "type": "string"
                     },
                     "force": {
-                        "description": "Force also retries a job that has already reached a terminal state — including a succeeded one. Without it a terminal job is refused with ErrJobTerminal, so an operator \"retry now\" can never silently re-run finished work. Re-running a completed job is a legitimate action; it just has to be deliberate.\n\nForce never retries a running job, nor a cancelled one whose attempt is still running: a cancel fences a running attempt without awaiting it, so the attempt's run stays started until its worker returns, and re-queueing the job would start a second attempt beside the first. Both are refused with ErrJobRunning unless AllowRunning is set too.",
+                        "description": "Force also retries a job that has already reached a terminal state — including a succeeded one. Without it a terminal job is refused with ErrJobTerminal, so an operator \"retry now\" can never silently re-run finished work. Re-running a completed job is a legitimate action; it just has to be deliberate. The row that stands for a batch, of the kind flywheel:batch, is refused with it too: it has no work of its own. Replay the batch's items instead (ReplayByParent).\n\nForce never retries a running job, nor a cancelled one whose attempt is still running: a cancel fences a running attempt without awaiting it, so the attempt's run stays started until its worker returns, and re-queueing the job would start a second attempt beside the first. Both are refused with ErrJobRunning unless AllowRunning is set too.",
                         "type": "boolean"
                     },
                     "reset_attempts": {
@@ -2533,7 +2681,7 @@
                         "type": "string"
                     },
                     "force": {
-                        "description": "Force also retries a job that has already reached a terminal state — including a succeeded one. Without it a terminal job is refused with ErrJobTerminal, so an operator \"retry now\" can never silently re-run finished work. Re-running a completed job is a legitimate action; it just has to be deliberate.\n\nForce never retries a running job, nor a cancelled one whose attempt is still running: a cancel fences a running attempt without awaiting it, so the attempt's run stays started until its worker returns, and re-queueing the job would start a second attempt beside the first. Both are refused with ErrJobRunning unless AllowRunning is set too.",
+                        "description": "Force also retries a job that has already reached a terminal state — including a succeeded one. Without it a terminal job is refused with ErrJobTerminal, so an operator \"retry now\" can never silently re-run finished work. Re-running a completed job is a legitimate action; it just has to be deliberate. The row that stands for a batch, of the kind flywheel:batch, is refused with it too: it has no work of its own. Replay the batch's items instead (ReplayByParent).\n\nForce never retries a running job, nor a cancelled one whose attempt is still running: a cancel fences a running attempt without awaiting it, so the attempt's run stays started until its worker returns, and re-queueing the job would start a second attempt beside the first. Both are refused with ErrJobRunning unless AllowRunning is set too.",
                         "type": "boolean"
                     },
                     "reason": {
@@ -4175,6 +4323,14 @@
                         }
                     },
                     {
+                        "description": "SourceJobID matches the jobs that follow this job: the continuations its ends enqueued (InsertOpts.OnEnd, its kind's Defaults), and those that the ends of its children did (Result.OnChildrenEnd), whatever became of them. A bulk cancel takes one that waits by this field or by IDs, and by no other (BulkSkipContinuation).\n\nIt is compared as ParentJobID is, by the database. Where the column is a uuid, an id may be written in any form that PostgreSQL reads, and one that is no uuid is the database's error. Where it is text, only the id as the runtime writes it matches.",
+                        "in": "query",
+                        "name": "source_job_id",
+                        "schema": {
+                            "type": "string"
+                        }
+                    },
+                    {
                         "description": "PriorityMin and PriorityMax bound the job's priority, inclusively; nil leaves that end open.",
                         "in": "query",
                         "name": "priority_min",
@@ -4472,6 +4628,14 @@
                         }
                     },
                     {
+                        "description": "SourceJobID matches the jobs that follow this job: the continuations its ends enqueued (InsertOpts.OnEnd, its kind's Defaults), and those that the ends of its children did (Result.OnChildrenEnd), whatever became of them. A bulk cancel takes one that waits by this field or by IDs, and by no other (BulkSkipContinuation).\n\nIt is compared as ParentJobID is, by the database. Where the column is a uuid, an id may be written in any form that PostgreSQL reads, and one that is no uuid is the database's error. Where it is text, only the id as the runtime writes it matches.",
+                        "in": "query",
+                        "name": "source_job_id",
+                        "schema": {
+                            "type": "string"
+                        }
+                    },
+                    {
                         "description": "PriorityMin and PriorityMax bound the job's priority, inclusively; nil leaves that end open.",
                         "in": "query",
                         "name": "priority_min",
@@ -4743,6 +4907,14 @@
                         "description": "ParentJobID matches the children of this job.",
                         "in": "query",
                         "name": "parent_job_id",
+                        "schema": {
+                            "type": "string"
+                        }
+                    },
+                    {
+                        "description": "SourceJobID matches the jobs that follow this job: the continuations its ends enqueued (InsertOpts.OnEnd, its kind's Defaults), and those that the ends of its children did (Result.OnChildrenEnd), whatever became of them. A bulk cancel takes one that waits by this field or by IDs, and by no other (BulkSkipContinuation).\n\nIt is compared as ParentJobID is, by the database. Where the column is a uuid, an id may be written in any form that PostgreSQL reads, and one that is no uuid is the database's error. Where it is text, only the id as the runtime writes it matches.",
+                        "in": "query",
+                        "name": "source_job_id",
                         "schema": {
                             "type": "string"
                         }
@@ -5093,6 +5265,14 @@
                         }
                     },
                     {
+                        "description": "SourceJobID matches the jobs that follow this job: the continuations its ends enqueued (InsertOpts.OnEnd, its kind's Defaults), and those that the ends of its children did (Result.OnChildrenEnd), whatever became of them. A bulk cancel takes one that waits by this field or by IDs, and by no other (BulkSkipContinuation).\n\nIt is compared as ParentJobID is, by the database. Where the column is a uuid, an id may be written in any form that PostgreSQL reads, and one that is no uuid is the database's error. Where it is text, only the id as the runtime writes it matches.",
+                        "in": "query",
+                        "name": "source_job_id",
+                        "schema": {
+                            "type": "string"
+                        }
+                    },
+                    {
                         "description": "PriorityMin and PriorityMax bound the job's priority, inclusively; nil leaves that end open.",
                         "in": "query",
                         "name": "priority_min",
@@ -5343,7 +5523,7 @@
                                 }
                             }
                         },
-                        "description": "job_running: the job is running, and this control leaves a running job alone. job_not_terminal: the job has not finished, and only a finished job is deleted or purged."
+                        "description": "job_running: the job is running, and this control leaves a running job alone. job_not_terminal: the job has not finished, and only a finished job is deleted or purged. job_still_needed: its group or what follows it still needs the job: a job of its group or an item of its batch is still live, or what follows it or its parent has not finished; let them finish or cancel them, then try again."
                     },
                     "413": {
                         "$ref": "#/components/responses/BodyTooLarge"
@@ -6404,7 +6584,7 @@
                                 }
                             }
                         },
-                        "description": "job_running: the job is running, and this control leaves a running job alone. job_not_terminal: the job has not finished, and only a finished job is deleted or purged."
+                        "description": "job_running: the job is running, and this control leaves a running job alone. job_not_terminal: the job has not finished, and only a finished job is deleted or purged. job_still_needed: its group or what follows it still needs the job: a job of its group or an item of its batch is still live, or what follows it or its parent has not finished; let them finish or cancel them, then try again."
                     },
                     "413": {
                         "$ref": "#/components/responses/BodyTooLarge"
@@ -7011,7 +7191,7 @@
         },
         "/v1/jobs/{id}/tree": {
             "get": {
-                "description": "Walks a job's descendants breadth first, each node's children newest first by id, reading through db as given, with no transaction of its own. It lists at most p.MaxDepth levels below the root and p.MaxNodes nodes in all, sets Truncated when either bound leaves a child unlisted, and reports every listed node's full child count. Soft-deleted jobs are neither listed nor counted, and a job whose parent chain loops back on itself is listed once. An unknown root returns ErrJobNotFound.",
+                "description": "Walks what came of a job, breadth first, reading through db as given, with no transaction of its own: the jobs that follow it (Continuations), its children, and the same of each of those. It lists at most p.MaxDepth levels below the root and p.MaxNodes nodes in all, sets Truncated when either bound leaves a job unlisted, and reports every listed node's full child count. Soft-deleted jobs are neither listed nor counted, and a job that a chain comes back to is listed once. An unknown root returns ErrJobNotFound.",
                 "operationId": "jobTree",
                 "parameters": [
                     {
@@ -7049,7 +7229,7 @@
                                 }
                             }
                         },
-                        "description": "Walk a job's descendants, within bounds."
+                        "description": "Walk what follows a job and its children, down the tree, within bounds."
                     },
                     "400": {
                         "content": {
@@ -7084,7 +7264,7 @@
                         "$ref": "#/components/responses/Timeout"
                     }
                 },
-                "summary": "Walk a job's descendants, within bounds",
+                "summary": "Walk what follows a job and its children, down the tree, within bounds",
                 "tags": [
                     "jobs"
                 ],
@@ -9744,7 +9924,7 @@
     ],
     "tags": [
         {
-            "description": "Jobs: the filtered list, counts, one job, its children, its tree and its progress; and the controls on one job.",
+            "description": "Jobs: the filtered list, counts, one job, its children, the tree of what came of it, and its progress; and the controls on one job.",
             "name": "jobs"
         },
         {

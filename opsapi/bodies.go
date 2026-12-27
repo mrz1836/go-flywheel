@@ -101,6 +101,7 @@ type bulkFilter struct {
 	Queues           []string              `json:"queues,omitempty"`
 	Tags             []string              `json:"tags,omitempty"`
 	ParentJobID      string                `json:"parent_job_id,omitempty"`
+	SourceJobID      string                `json:"source_job_id,omitempty"`
 	PriorityMin      *int                  `json:"priority_min,omitempty"`
 	PriorityMax      *int                  `json:"priority_max,omitempty"`
 	AttemptMin       *int                  `json:"attempt_min,omitempty"`
@@ -121,7 +122,7 @@ type bulkFilter struct {
 // query is f as flywheel.JobQuery.
 func (f *bulkFilter) query() flywheel.JobQuery {
 	return flywheel.JobQuery{
-		IDs: f.IDs, States: f.States, Kinds: f.Kinds, Queues: f.Queues, Tags: f.Tags, ParentJobID: f.ParentJobID,
+		IDs: f.IDs, States: f.States, Kinds: f.Kinds, Queues: f.Queues, Tags: f.Tags, ParentJobID: f.ParentJobID, SourceJobID: f.SourceJobID,
 		PriorityMin: f.PriorityMin, PriorityMax: f.PriorityMax, AttemptMin: f.AttemptMin, AttemptMax: f.AttemptMax,
 		CreatedFrom: f.CreatedFrom, CreatedTo: f.CreatedTo, ScheduledFrom: f.ScheduledFrom, ScheduledTo: f.ScheduledTo,
 		FinalizedFrom: f.FinalizedFrom, FinalizedTo: f.FinalizedTo,

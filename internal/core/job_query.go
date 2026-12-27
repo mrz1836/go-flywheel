@@ -53,6 +53,15 @@ type JobQuery struct {
 	Tags []string
 	// ParentJobID matches the children of this job.
 	ParentJobID string
+	// SourceJobID matches the jobs that follow this job: the continuations its ends
+	// enqueued (InsertOpts.OnEnd, its kind's Defaults), and those that the ends of its
+	// children did (Result.OnChildrenEnd), whatever became of them. A bulk cancel takes
+	// one that waits by this field or by IDs, and by no other (BulkSkipContinuation).
+	//
+	// It is compared as ParentJobID is, by the database. Where the column is a uuid, an id
+	// may be written in any form that PostgreSQL reads, and one that is no uuid is the
+	// database's error. Where it is text, only the id as the runtime writes it matches.
+	SourceJobID string
 	// PriorityMin and PriorityMax bound the job's priority, inclusively; nil
 	// leaves that end open.
 	PriorityMin *int

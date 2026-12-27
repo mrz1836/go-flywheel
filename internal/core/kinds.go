@@ -56,6 +56,9 @@ type KindInfo struct {
 	ValidatesArgs    bool            `json:"validates_args"`    // implements ArgsValidator
 	CustomBackoff    bool            `json:"custom_backoff"`    // implements Retryable
 	ClassifiesErrors bool            `json:"classifies_errors"` // implements Classifier
+	// OnEnd is what follows the end of every job of the kind, by its Defaults. A field an
+	// entry leaves out is decided when a job is inserted or ends (Continuation).
+	OnEnd []ContinuationView `json:"on_end,omitempty"`
 }
 
 // Kinds returns a KindInfo for every registered kind, sorted by kind. Each is
@@ -68,6 +71,9 @@ func (reg *Registry) Kinds() []KindInfo {
 		info := e.info
 		info.ArgsSchema = bytes.Clone(info.ArgsSchema)
 		info.ExampleArgs = bytes.Clone(info.ExampleArgs)
+		if e.defaults != nil {
+			info.OnEnd = continuationViews(e.defaults.onEnd)
+		}
 		out = append(out, info)
 	}
 	reg.mu.RUnlock()
@@ -89,18 +95,19 @@ func (reg *Registry) Validate(kind string, args []byte) error {
 	return entry.validate(args)
 }
 
-// Enqueue is a validated Enqueue: it checks kind and args with Validate, fills
-// each field opts leaves zero from the kind's Defaults (see Defaults), and then
-// enqueues through c exactly as Enqueue does, so c's own ClientOpts apply and a
-// unique-key collision is an *AlreadyEnqueuedError. A kind the registry does
-// not register, or args Validate refuses, is refused at once and writes no row,
-// rather than waiting out a Runner's RunnerConfig.UnknownKindGrace or failing
-// its first attempt. Enqueue itself stays the unvalidated seed seam.
+// Enqueue is a validated Enqueue: it checks kind and args with Validate, fills each
+// field opts leaves zero from the kind's Defaults (see Defaults), adds what follows
+// every job of the kind, fills what each entry of either list leaves empty from the
+// Defaults of the kind it names, and then enqueues through c exactly as Enqueue does,
+// so c's own ClientOpts apply and a unique-key collision is an *AlreadyEnqueuedError. A
+// kind the registry does not register, or args Validate refuses, is refused at once and
+// writes no row, rather than waiting out a Runner's RunnerConfig.UnknownKindGrace or
+// failing its first attempt. Enqueue itself stays the unvalidated seed seam.
 func (reg *Registry) Enqueue(ctx context.Context, c *Client, kind string, args []byte, opts InsertOpts) (string, error) {
 	if err := reg.Validate(kind, args); err != nil {
 		return "", err
 	}
-	return Enqueue(ctx, c, kind, args, reg.defaultsFor(kind).applyTo(opts))
+	return Enqueue(withKindRegistry(ctx, reg), c, kind, args, reg.defaultsFor(kind).applyTo(opts))
 }
 
 // decodeJobArgs decodes raw into A as a worker receives it: an empty payload is the

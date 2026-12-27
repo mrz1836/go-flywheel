@@ -53,7 +53,7 @@ func TestHostOwnedUpgradeFromThePreviousReleasePostgres(t *testing.T) {
 }
 
 // TestMigrateUpgradesThePolicyColumnsPostgres is the library-owned upgrade from
-// the previous release's schema version, run with the live-database options.
+// the schema version before the policies, run with the live-database options.
 func TestMigrateUpgradesThePolicyColumnsPostgres(t *testing.T) {
 	t.Parallel()
 	policyUpgradeSuite(t, newBarePostgres(t), func(db Executor) error {

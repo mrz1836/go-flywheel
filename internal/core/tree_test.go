@@ -16,10 +16,11 @@ import (
 var treeDay0 = time.Date(2026, 9, 2, 0, 0, 0, 0, time.UTC)
 
 // treeSeed is one job of a tree fixture: its name, its parent's name (none when
-// empty), and its state (available when unset).
+// empty), the name of the job it follows (none when empty), and its state (available when
+// unset).
 type treeSeed struct {
-	name, parent string
-	state        JobState
+	name, parent, follows string
+	state                 JobState
 }
 
 // seedTree writes each seed as a job whose id and created time are its position
@@ -46,6 +47,10 @@ func seedTree(t *testing.T, db Executor, seeds []treeSeed) map[string]string {
 				parent = s.parent
 			}
 			row.ParentJobID = &parent
+		}
+		if s.follows != "" {
+			source := ids[s.follows]
+			row.SourceJobID = &source
 		}
 		seedJob(t, db, row)
 	}
@@ -162,11 +167,12 @@ func TestListChildrenPagesNewestFirst(t *testing.T) {
 	}
 }
 
-// treeWant is a tree written by hand: a node's seed name, its child count, and
-// the children the walk lists, in order.
+// treeWant is a tree written by hand: a node's seed name, its child count, and the nodes the
+// walk lists under it, in order: next, the ones that follow it, and kids, its children.
 type treeWant struct {
 	name  string
 	count int64
+	next  []treeWant
 	kids  []treeWant
 }
 
@@ -182,13 +188,16 @@ func treeShape(t *testing.T, ids map[string]string, n JobTreeNode, depth int) tr
 	require.True(t, ok, "a node the fixture did not seed: %s", n.ID)
 	assert.Equal(t, depth, n.Depth, "the depth of %s", name)
 	out := treeWant{name: name, count: n.ChildCount}
+	for _, c := range n.Continuations {
+		out.next = append(out.next, treeShape(t, ids, c, depth+1))
+	}
 	for _, c := range n.Children {
 		out.kids = append(out.kids, treeShape(t, ids, c, depth+1))
 	}
 	return out
 }
 
-// leaf is a listed node with no listed children.
+// leaf is a listed node with nothing listed under it.
 func leaf(name string, count int64) treeWant { return treeWant{name: name, count: count} }
 
 // seedWide writes n children of parentID in one batch, each a millisecond after
@@ -315,6 +324,91 @@ func TestJobTreeStopsAtItsDepthAndNodeBounds(t *testing.T) {
 		treeDay0, time.Now(), ids["w"])
 	_, err = JobTree(ctx, db, ids["w"], JobTreeParams{})
 	require.ErrorIs(t, err, ErrJobNotFound, "a soft-deleted root is not found")
+}
+
+// TestJobTreeListsWhatFollows proves the walk goes down both links: a node lists the jobs
+// that follow it apart from its children. A job that follows is no child in
+// any count, takes its place in the node budget before the children do, and is walked on
+// from like any other. A bound that leaves one out says so, and a chain that comes back to
+// a job that is listed ends there.
+func TestJobTreeListsWhatFollows(t *testing.T) {
+	t.Parallel()
+	treeFollowsSuite(t, sqliteOpener)
+}
+
+func treeFollowsSuite(t *testing.T, open dbOpener) {
+	t.Helper()
+	db := open(t)
+	ctx := context.Background()
+	ids := seedTree(t, db, []treeSeed{
+		{name: "batch"},
+		{name: "receipt", follows: "batch"},
+		{name: "page1", parent: "batch"},
+		{name: "page2", parent: "batch"},
+		{name: "undo2", follows: "page2"},
+		{name: "undone", follows: "page1"},
+		{name: "assemble", follows: "batch"},
+		{name: "part", parent: "assemble"},
+		{name: "alert", follows: "assemble"},
+		{name: "other"},
+		{name: "x"},
+		{name: "y", follows: "x"},
+		{name: "z", parent: "y"},
+	})
+	softDeleteJob(t, db, ids["undone"])
+	// Rows of a host's own can go round: x is the child of what follows it, in two steps.
+	mustExec(t, db, `UPDATE jobs SET parent_job_id = $1, source_job_id = $2 WHERE id = $3`, ids["z"], ids["z"], ids["x"])
+	walk := func(root string, p JobTreeParams) JobTreeResult {
+		t.Helper()
+		res, err := JobTree(ctx, db, ids[root], p)
+		require.NoError(t, err)
+		return res
+	}
+	assemble := treeWant{name: "assemble", count: 1, next: []treeWant{leaf("alert", 0)}, kids: []treeWant{leaf("part", 0)}}
+
+	full := walk("batch", JobTreeParams{})
+	assert.Equal(t, treeWant{
+		name: "batch", count: 2,
+		next: []treeWant{assemble, leaf("receipt", 0)},
+		kids: []treeWant{{name: "page2", next: []treeWant{leaf("undo2", 0)}}, leaf("page1", 0)},
+	}, treeShape(t, ids, full.Root, 0))
+	assert.Len(t, full.Root.Children, int(full.Root.ChildCount), "the children are the ones it counts")
+	assert.Equal(t, 8, full.Nodes)
+	assert.False(t, full.Truncated, "a deleted one is not left out by a bound")
+	assert.Equal(t, assemble, treeShape(t, ids, walk("assemble", JobTreeParams{}).Root, 0))
+
+	shallow := walk("batch", JobTreeParams{MaxDepth: 1})
+	assert.Equal(t, treeWant{
+		name: "batch", count: 2,
+		next: []treeWant{leaf("assemble", 1), leaf("receipt", 0)},
+		kids: []treeWant{leaf("page2", 0), leaf("page1", 0)},
+	}, treeShape(t, ids, shallow.Root, 0))
+	assert.True(t, shallow.Truncated)
+	assert.True(t, walk("page2", JobTreeParams{MaxNodes: 1}).Truncated, "for a job that follows alone too")
+	assert.False(t, walk("undo2", JobTreeParams{MaxNodes: 1}).Truncated)
+	assert.False(t, walk("page1", JobTreeParams{MaxNodes: 1}).Truncated, "not for one that was deleted")
+
+	for nodes, want := range map[int]treeWant{
+		2: {next: []treeWant{leaf("assemble", 1)}},
+		3: {next: []treeWant{leaf("assemble", 1), leaf("receipt", 0)}},
+		4: {next: []treeWant{leaf("assemble", 1), leaf("receipt", 0)}, kids: []treeWant{leaf("page2", 0)}},
+		6: {
+			next: []treeWant{{name: "assemble", count: 1, next: []treeWant{leaf("alert", 0)}}, leaf("receipt", 0)},
+			kids: []treeWant{leaf("page2", 0), leaf("page1", 0)},
+		},
+	} {
+		want.name, want.count = "batch", 2
+		cut := walk("batch", JobTreeParams{MaxNodes: nodes})
+		assert.Equal(t, want, treeShape(t, ids, cut.Root, 0), "%d nodes", nodes)
+		assert.Equal(t, nodes, cut.Nodes)
+		assert.True(t, cut.Truncated, "%d nodes", nodes)
+	}
+
+	loop := walk("x", JobTreeParams{MaxDepth: MaxTreeDepth})
+	assert.Equal(t, treeWant{name: "x", next: []treeWant{{name: "y", count: 1, kids: []treeWant{leaf("z", 1)}}}},
+		treeShape(t, ids, loop.Root, 0))
+	assert.Equal(t, 3, loop.Nodes)
+	assert.False(t, loop.Truncated)
 }
 
 // treeDialectSeeds is the dialect fixture: a root whose children have children

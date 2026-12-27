@@ -157,3 +157,32 @@ func TestCLISingleJobControls(t *testing.T) {
 	assert.Equal(t, 100, running.Priority)
 	assert.Empty(t, historyJSON(t, cfg, "j-running").Entries)
 }
+
+// TestCLIJobsDeleteSaysWhyAJobIsStillNeeded proves a delete and a purge of a job whose undo
+// has not run are refused with what to do about it, and work once that is done.
+func TestCLIJobsDeleteSaysWhyAJobIsStillNeeded(t *testing.T) {
+	t.Parallel()
+	cfg := migratedCLIConfig(t)
+	seedCLIJob(t, cfg, "j-charge", "cancelled")
+	seedCLIJob(t, cfg, "j-refund", "available")
+	loaded, err := LoadConfig(cfg)
+	require.NoError(t, err)
+	db, err := openDB(t.Context(), loaded)
+	require.NoError(t, err)
+	mustExec(t, db.ex, `UPDATE jobs SET source_job_id = 'j-charge' WHERE id = 'j-refund'`)
+	db.close()
+	run := func(args ...string) error {
+		t.Helper()
+		_, err := runRoot(context.Background(), append([]string{"--config", cfg, "jobs"}, args...)...)
+		return err
+	}
+	for _, args := range [][]string{{"delete", "j-charge"}, {"delete", "j-charge", "--purge"}} {
+		err := run(append(args, "--reason", "a test job")...)
+		require.ErrorIs(t, err, flywheel.ErrStillNeeded)
+		assert.ErrorContains(t, err, "flywheel: job is still needed by its group or by what follows it")
+		assert.ErrorContains(t, err, `cancel them with "flywheel jobs cancel"`)
+	}
+	require.NoError(t, run("cancel", "j-refund", "--reason", "a test job"))
+	require.NoError(t, run("delete", "j-charge", "--reason", "a test job"))
+	require.NoError(t, run("delete", "j-charge", "--purge", "--reason", "a test job"))
+}

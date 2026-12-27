@@ -18,7 +18,7 @@ type outcomeArgs struct{ V string }
 
 func (outcomeArgs) Kind() string { return "test.outcome" }
 
-// outcomeChildArgs is the child kind of the barrier tests.
+// outcomeChildArgs is the child kind of the group tests.
 type outcomeChildArgs struct{ V string }
 
 func (outcomeChildArgs) Kind() string { return "child" }
@@ -43,7 +43,7 @@ type classifyingOutcomeWorker struct {
 
 func (w *classifyingOutcomeWorker) Classify(error) ErrorClass { return w.class }
 
-// outcomeChildWorker returns whatever its fn says, as the barrier's child kind.
+// outcomeChildWorker returns whatever its fn says, as the group's child kind.
 type outcomeChildWorker struct{ fn func() (Result, error) }
 
 func (*outcomeChildWorker) Kind() string { return "child" }
@@ -149,7 +149,7 @@ func cancelSuite(t *testing.T, open dbOpener) {
 	db := open(t)
 	ctx := context.Background()
 	d := driverForTest(t, db)
-	parentID := declareBarrierParent(t, d, db, ctx, "child", "finalize", 1)
+	parentID := declareGroup(t, d, db, ctx, "child", "finalize", 1)
 
 	reg := NewRegistry()
 	Register[outcomeChildArgs](reg, &outcomeChildWorker{
@@ -167,12 +167,12 @@ func cancelSuite(t *testing.T, open dbOpener) {
 	assert.Equal(t, string(OutcomeCancelled), runs[0].Outcome)
 	require.NotNil(t, runs[0].ErrorMessage)
 	assert.Contains(t, *runs[0].ErrorMessage, errOutcomeBoom.Error())
-	assertBarrierContinuations(t, db, parentID, 1)
+	assertContinuations(t, db, parentID, 1)
 }
 
 // TestWorkerReturnsCancelEndsCancelled proves a returned Cancel ends the job as
-// cancelled with its message on the run, and that a barrier whose last child it
-// was fires its continuation.
+// cancelled with its message on the run, and that the group whose last child it
+// was ends with it.
 func TestWorkerReturnsCancelEndsCancelled(t *testing.T) {
 	t.Parallel()
 	cancelSuite(t, sqliteOpener)

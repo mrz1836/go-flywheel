@@ -123,6 +123,7 @@ func jobFilters() []param {
 		{name: "queues", kind: kindStrings},
 		{name: "tags", kind: kindStrings},
 		{name: "parent_job_id", kind: kindString},
+		{name: "source_job_id", kind: kindString},
 		{name: "priority_min", kind: kindIntPtr},
 		{name: "priority_max", kind: kindIntPtr},
 		{name: "attempt_min", kind: kindIntPtr},
@@ -150,6 +151,7 @@ func jobFilter(c *call) flywheel.JobQuery {
 		Queues:           c.texts("queues"),
 		Tags:             c.texts("tags"),
 		ParentJobID:      c.text("parent_job_id"),
+		SourceJobID:      c.text("source_job_id"),
 		PriorityMin:      c.integerPtr("priority_min"),
 		PriorityMax:      c.integerPtr("priority_max"),
 		AttemptMin:       c.integerPtr("attempt_min"),
@@ -290,7 +292,7 @@ func routes() []route {
 		},
 		{
 			path: "/v1/jobs/{id}/tree", action: ActionJobsRead, op: "jobTree", fn: "JobTree",
-			summary:  "Walk a job's descendants, within bounds",
+			summary:  "Walk what follows a job and its children, down the tree, within bounds",
 			in:       []any{flywheel.JobTreeParams{}},
 			params:   []param{{name: "max_depth", kind: kindInt}, {name: "max_nodes", kind: kindInt}},
 			result:   flywheel.JobTreeResult{},
@@ -786,7 +788,7 @@ func writeRoutes() []route {
 		{
 			method: http.MethodDelete, path: "/v1/jobs/{id}", action: ActionJobsDelete, op: "deleteJob", fn: "DeleteJob",
 			summary: "Delete one finished job, which a restore undoes", body: reasonRequest{}, status: http.StatusNoContent,
-			changes: true, notFound: []string{codeJobNotFound}, conflict: []string{codeJobRunning, codeJobNotTerminal},
+			changes: true, notFound: []string{codeJobNotFound}, conflict: []string{codeJobRunning, codeJobNotTerminal, codeJobStillNeeded},
 			write: writer(func(ctx context.Context, in *writeIn, _ *reasonRequest) (any, error) {
 				return nil, flywheel.DeleteJob(ctx, in.db, in.path("id"))
 			}),
@@ -807,7 +809,7 @@ func writeRoutes() []route {
 				"when the job was deleted before this purge, the unique keys that delete recorded. If a key holds data to erase, " +
 				"purge the job without deleting it first. An error group already rolled up keeps its sample message.",
 			body: reasonRequest{}, status: http.StatusNoContent,
-			changes: true, notFound: []string{codeJobNotFound}, conflict: []string{codeJobRunning, codeJobNotTerminal},
+			changes: true, notFound: []string{codeJobNotFound}, conflict: []string{codeJobRunning, codeJobNotTerminal, codeJobStillNeeded},
 			write: writer(func(ctx context.Context, in *writeIn, _ *reasonRequest) (any, error) {
 				return nil, flywheel.PurgeJob(ctx, in.db, in.path("id"))
 			}),

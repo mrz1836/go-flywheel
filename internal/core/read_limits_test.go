@@ -162,8 +162,8 @@ func TestListRunsWithoutALimitReadsAtMost200(t *testing.T) {
 }
 
 // TestChildOutputsWithoutALimitStillReadsEveryTerminalChild guards the one read
-// a zero limit leaves whole: a barrier continuation folds its whole generation,
-// which BarrierMaxChildren bounds, so ChildOutputs reads every terminal child.
+// a zero limit leaves whole: a continuation folds the whole group it follows, so
+// ChildOutputs reads every terminal child.
 func TestChildOutputsWithoutALimitStillReadsEveryTerminalChild(t *testing.T) {
 	t.Parallel()
 	db := newDB(t)

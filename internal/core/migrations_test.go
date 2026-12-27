@@ -246,7 +246,11 @@ func assertFreshInstallRecordsVersions(t *testing.T, db Executor, log *boundLog,
 	require.NoError(t, err)
 	want := []string{schemaVersionTableDDL(d)}
 	for _, f := range files {
-		want = append(want, splitStatements(f.sql)...)
+		for _, stmt := range splitStatements(f.sql) {
+			if tableDDLRe.MatchString(stmt) {
+				want = append(want, stmt)
+			}
+		}
 	}
 
 	before := time.Now()
@@ -316,8 +320,8 @@ func assertMigrateRefusesAnEditedAppliedFile(t *testing.T, db Executor, log *bou
 
 // assertMigrateAcceptsALaterVersion records a version this release does not
 // embed, as a later release that migrated db would, and checks Migrate still
-// succeeds without a write: under the additive rule a newer schema is a
-// superset of this release's, and an older binary starting during a rolling
+// succeeds without a write: under the additive rule a newer schema holds
+// all that this release's does, and an older binary starting during a rolling
 // deploy must not crash-loop on it.
 func assertMigrateAcceptsALaterVersion(t *testing.T, db Executor, log *boundLog) {
 	t.Helper()

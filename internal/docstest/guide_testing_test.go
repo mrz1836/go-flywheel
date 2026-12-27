@@ -3,6 +3,7 @@ package docstest
 import (
 	"context"
 	"errors"
+	"slices"
 	"testing"
 	"time"
 
@@ -85,6 +86,37 @@ func TestApprovedInvoiceIsEmailed(t *testing.T) {
 
 	if emailed != 42 {
 		t.Errorf("invoice %d was emailed, want 42", emailed)
+	}
+}
+
+// end snippet
+
+// snippet:test-an-undo
+func TestStockIsReleasedWhenTheReservationFails(t *testing.T) {
+	db := flywheeltest.NewDB(t)
+	var released []int
+	registry := flywheel.NewRegistry()
+	flywheel.Register(registry, ReserveStockWorker{Reserve: func(context.Context, int) error {
+		return flywheel.Permanent(errors.New("out of stock"))
+	}})
+	flywheel.Register(registry, ReleaseStockWorker{DB: db, Release: func(_ context.Context, orderID int) error {
+		released = append(released, orderID)
+		return nil
+	}})
+	env := flywheeltest.New(t, flywheeltest.Config{
+		Runner: flywheel.RunnerConfig{DB: db, Registry: registry, Queues: []string{"default"}},
+	})
+
+	reserve := flywheeltest.Work(env, ReserveStock{OrderID: 42}, flywheel.InsertOpts{})
+	reserve.Require(t, flywheel.StateDiscarded)
+
+	release := flywheeltest.RequireJob[ReserveStock](t, db, flywheel.JobQuery{
+		Kinds: []string{"release_stock"}, SourceJobID: reserve.Job.ID,
+	})
+	env.RunJob(release.ID).Require(t, flywheel.StateSucceeded)
+
+	if !slices.Equal(released, []int{42}) {
+		t.Errorf("stock was released for the orders %v, want 42 alone", released)
 	}
 }
 
@@ -187,6 +219,102 @@ func TestGuideTestingReadsAnAttempt(t *testing.T) {
 		t.Errorf("the retry is %s away, want it within 5 seconds", wait)
 	}
 	// end snippet
+}
+
+// testingStock returns an environment in which every reservation fails for good, and the
+// orders whose stock was released.
+func testingStock(t *testing.T, db flywheel.Executor) (*flywheeltest.Env, *[]int) {
+	t.Helper()
+	released := new([]int)
+	registry := flywheel.NewRegistry()
+	flywheel.Register(registry, ReserveStockWorker{Reserve: func(context.Context, int) error {
+		return flywheel.Permanent(errors.New("out of stock"))
+	}})
+	flywheel.Register(registry, ReleaseStockWorker{DB: db, Release: func(_ context.Context, orderID int) error {
+		*released = append(*released, orderID)
+		return nil
+	}})
+	return flywheeltest.New(t, flywheeltest.Config{
+		Runner: flywheel.RunnerConfig{DB: db, Registry: registry, Queues: []string{"default"}},
+	}), released
+}
+
+// TestGuideTestingUndo runs the guide's snippet that retries a job before its undo runs.
+func TestGuideTestingUndo(t *testing.T) {
+	t.Parallel()
+	db := flywheeltest.NewDB(t)
+	env, orders := testingStock(t, db)
+	reserve := flywheeltest.Work(env, ReserveStock{OrderID: 42}, flywheel.InsertOpts{})
+	release := flywheeltest.RequireJob[ReserveStock](t, db, flywheel.JobQuery{SourceJobID: reserve.Job.ID})
+	released := *orders
+	// snippet:test-an-undo-too-late
+	if err := flywheel.RetryJobWithOptions(env.Context(), db, reserve.Job.ID, flywheel.RetryOpts{Force: true}); err != nil {
+		t.Fatal(err)
+	}
+	env.RunJob(release.ID).Require(t, flywheel.StateSucceeded)
+	if len(released) != 0 {
+		t.Errorf("stock was released for the orders %v, but the reservation is live again", released)
+	}
+	// end snippet
+	if len(*orders) != 0 {
+		t.Errorf("stock was released for the orders %v, but the reservation is live again", *orders)
+	}
+}
+
+// snippet:test-an-undo-after-a-crash
+func TestStockIsReleasedAfterACrash(t *testing.T) {
+	var released []int
+	worker := ReleaseStockWorker{DB: flywheeltest.NewDB(t), Release: func(_ context.Context, orderID int) error {
+		released = append(released, orderID)
+		return nil
+	}}
+	job := &flywheel.Job[ReserveStock]{Args: ReserveStock{OrderID: 42}}
+	crashed := flywheel.EndedJob{
+		JobID: "reservation-1", Kind: "reserve_stock", Attempt: 1,
+		Reason: flywheel.ReasonCrashed, AttemptMayRun: true, EndedAt: time.Now(),
+	}
+
+	_, err := worker.Work(t.Context(), flywheeltest.WithEnded(job, crashed))
+	if _, waits := errors.AsType[*flywheel.SnoozeError](err); !waits || len(released) != 0 {
+		t.Fatalf("got the error %v and released %v, want a snooze first: the old worker may still run", err, released)
+	}
+
+	crashed.EndedAt = crashed.EndedAt.Add(-reserveTimeout) // its time is up
+	if _, err = worker.Work(t.Context(), flywheeltest.WithEnded(job, crashed)); err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Equal(released, []int{42}) {
+		t.Errorf("stock was released for the orders %v, want 42 alone", released)
+	}
+}
+
+// end snippet
+
+// TestGuideTestingUndoOfARealJob calls the undo's worker itself for a job that is there. With
+// the job's id alone the worker takes the reservation for retried, as the guide warns, and with
+// the Ended of the job that follows it, it does its work.
+func TestGuideTestingUndoOfARealJob(t *testing.T) {
+	t.Parallel()
+	db := flywheeltest.NewDB(t)
+	env, released := testingStock(t, db)
+	reserve := flywheeltest.Work(env, ReserveStock{OrderID: 42}, flywheel.InsertOpts{})
+	release := flywheeltest.RequireJob[ReserveStock](t, db, flywheel.JobQuery{SourceJobID: reserve.Job.ID})
+	worker := ReleaseStockWorker{DB: db, Release: func(_ context.Context, orderID int) error {
+		*released = append(*released, orderID)
+		return nil
+	}}
+	for _, tc := range []struct {
+		ended flywheel.EndedJob
+		want  int
+	}{{flywheel.EndedJob{JobID: reserve.Job.ID, Reason: flywheel.ReasonFailed}, 0}, {*release.Ended, 1}} {
+		job := flywheeltest.WithEnded(&flywheel.Job[ReserveStock]{Args: release.Args}, tc.ended)
+		if _, err := worker.Work(env.Context(), job); err != nil {
+			t.Fatal(err)
+		}
+		if len(*released) != tc.want {
+			t.Errorf("stock was released for the orders %v, want %d of them", *released, tc.want)
+		}
+	}
 }
 
 // TestGuideTestingRunsAtATime runs the guide's snippet that sets an Env's clock.

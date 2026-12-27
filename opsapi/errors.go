@@ -33,6 +33,7 @@ const (
 	codeJobRunning       = "job_running"
 	codeJobTerminal      = "job_terminal"
 	codeJobNotTerminal   = "job_not_terminal"
+	codeJobStillNeeded   = "job_still_needed"
 	codeAlreadyEnqueued  = "already_enqueued"
 	codeBulkTooLarge     = "bulk_too_large"
 	codeBulkUnbounded    = "bulk_unbounded"
@@ -48,7 +49,7 @@ func errorCodes() []string {
 		codeJobNotFound, codePeriodicNotFound, codeNoLeader, codeNotConfigured, codeRouteNotFound,
 		codeMethodNotAllowed, codeInternal, codeTimeout,
 		codeNotEnabled, codeBodyTooLarge, codeUnsupportedMedia, codeJobRunning, codeJobTerminal, codeJobNotTerminal,
-		codeAlreadyEnqueued, codeBulkTooLarge, codeBulkUnbounded, codeReplayUnbounded, codeNodeNotFound,
+		codeJobStillNeeded, codeAlreadyEnqueued, codeBulkTooLarge, codeBulkUnbounded, codeReplayUnbounded, codeNodeNotFound,
 		codeAuditHookFailed,
 	}
 }
@@ -132,6 +133,8 @@ func classify(ctx context.Context, err error) apiError {
 		return apiError{status: http.StatusConflict, code: codeJobTerminal, message: "the job has already finished"}
 	case errors.Is(err, flywheel.ErrJobNotTerminal):
 		return apiError{status: http.StatusConflict, code: codeJobNotTerminal, message: "the job has not finished"}
+	case errors.Is(err, flywheel.ErrStillNeeded):
+		return apiError{status: http.StatusConflict, code: codeJobStillNeeded, message: "the job is still needed by its group or by what follows it"}
 	case errors.As(err, &held) && held.ExistingID != "":
 		return apiError{status: http.StatusConflict, code: codeAlreadyEnqueued, message: "job " + held.ExistingID + " holds the unique key"}
 	case errors.Is(err, flywheel.ErrAlreadyEnqueued):

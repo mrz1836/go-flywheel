@@ -254,7 +254,7 @@ func backendPID(t *testing.T, tx Executor) int64 {
 // awaitBlockedBy waits until some backend is waiting on the transaction the
 // backend pid has open: a write blocked on a row or an index entry that
 // transaction wrote, which is how a replay's UPDATE waits on an uncommitted
-// holder. It is the barrier a lock-ordering test advances on.
+// holder. It is what a lock-ordering test waits for before it goes on.
 //
 // It matches the waiter's transactionid lock against the one pid holds rather
 // than asking pg_blocking_pids who pid blocks. A CREATE INDEX CONCURRENTLY in a

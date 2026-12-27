@@ -3,6 +3,7 @@ package core
 import (
 	"context"
 	"errors"
+	"fmt"
 	"strconv"
 )
 
@@ -199,4 +200,27 @@ func requireDriverBeginner(d Driver) error {
 	}
 	return newValidationError("Driver", "is built on an executor that cannot begin a transaction: "+
 		"build it on a pool, not a transaction")
+}
+
+// inUncompiledTx is inTx with PostgreSQL's JIT turned off, for the statements that ask of
+// whole pages whether each job is still needed. Their plans have so many small searches that
+// PostgreSQL, with statistics that are a little old, compiles every one of them anew, which
+// can take several times as long as running it. The setting ends with the transaction, and a
+// caller's own keeps what it has.
+func inUncompiledTx(ctx context.Context, db Executor, fn func(ex Executor) error) error {
+	return inTx(ctx, db, func(ex Executor) error {
+		if beginsPostgresTx(db) {
+			if _, err := ex.Exec(ctx, `SET LOCAL jit = off`); err != nil {
+				return fmt.Errorf("turn jit off: %w", err)
+			}
+		}
+		return fn(ex)
+	})
+}
+
+// beginsPostgresTx reports whether inTx on db begins a transaction of its own, on
+// PostgreSQL, rather than a savepoint in a caller's.
+func beginsPostgresTx(db Executor) bool {
+	_, begins := db.(Beginner)
+	return begins && dialectOf(db) == DialectPostgres
 }

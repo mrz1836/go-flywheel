@@ -125,13 +125,13 @@ func (w soakWorker) do(ctx context.Context, job *flywheel.Job[soakArgs]) (flywhe
 			return flywheel.Result{}, key, errSoakTransient
 		}
 		return flywheel.Result{}, key, nil
-	case behaviorFanOut, behaviorBarrier:
+	case behaviorFanOut, behaviorGroup:
 		return soakFollowUps(job), "", nil
 	}
 	return flywheel.Result{}, "", nil
 }
 
-// soakFollowUps returns a parent's three children, and a barrier parent's
+// soakFollowUps returns a parent's three children, and a group parent's
 // continuation.
 func soakFollowUps(job *flywheel.Job[soakArgs]) flywheel.Result {
 	children := make([]flywheel.FollowUp, soakChildren)
@@ -144,12 +144,13 @@ func soakFollowUps(job *flywheel.Job[soakArgs]) flywheel.Result {
 		}
 	}
 	res := flywheel.Result{FollowUps: children}
-	if job.Args.B == behaviorBarrier {
-		res.Barrier = &flywheel.Barrier{
+	if job.Args.B == behaviorGroup {
+		res.OnChildrenEnd = []flywheel.Continuation{{
+			On:    flywheel.EndAny,
 			Kind:  soakKind,
 			Args:  soakArgs{B: behaviorContinuation, W: fastWorkMillis, P: job.ID, I: continuationIndex},
 			Queue: job.Queue,
-		}
+		}}
 	}
 	return res
 }
@@ -183,7 +184,7 @@ var soakBehaviors = []struct {
 	{behaviorSnoozeOnce, 10},
 	{behaviorEffect, 10},
 	{behaviorFanOut, 8},
-	{behaviorBarrier, 7},
+	{behaviorGroup, 7},
 }
 
 // The enqueue paths the producers use.

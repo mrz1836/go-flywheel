@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"testing"
 	"time"
 
@@ -43,6 +44,46 @@ func TestUpgradingSnippetsRun(t *testing.T) {
 	result, err := upgradedFollowUp(map[string]int{"width": 320})
 	require.NoError(t, err)
 	require.Len(t, result.FollowUps, 1)
+}
+
+// TestUpgradingContinuationSnippetsRun runs a report that splits into two pages, and the
+// job after them, which reads what both returned.
+func TestUpgradingContinuationSnippetsRun(t *testing.T) {
+	t.Parallel()
+	db := flywheeltest.NewDB(t)
+	var got []flywheel.ChildOutput
+	reg := flywheel.NewRegistry()
+	flywheel.Register(reg, upgradeWorker{kind: "report", work: func(context.Context, *flywheel.Job[struct{}]) (flywheel.Result, error) {
+		return upgradedOnChildrenEnd([]flywheel.FollowUp{{Kind: "page", Parent: true}, {Kind: "page", Parent: true}})
+	}})
+	flywheel.Register(reg, upgradeWorker{kind: "page", work: func(context.Context, *flywheel.Job[struct{}]) (flywheel.Result, error) {
+		return flywheel.Result{Output: "text"}, nil
+	}})
+	flywheel.Register(reg, upgradeWorker{kind: "assemble_report", work: func(ctx context.Context, job *flywheel.Job[struct{}]) (_ flywheel.Result, err error) {
+		got, err = upgradedEnded(ctx, db, job)
+		return flywheel.Result{}, err
+	}})
+	env := flywheeltest.New(t, flywheeltest.Config{Runner: flywheel.RunnerConfig{DB: db, Registry: reg, Queues: []string{"default"}}})
+	_, err := flywheel.Enqueue(env.Context(), flywheel.NewClient(db), "report", []byte(`{}`), flywheel.InsertOpts{})
+	require.NoError(t, err)
+	for _, attempt := range env.RunDue() {
+		attempt.Require(t, flywheel.StateSucceeded)
+	}
+	assert.Len(t, got, 2)
+}
+
+// upgradeWorker is a worker of any kind that takes no args.
+type upgradeWorker struct {
+	kind string
+	work func(context.Context, *flywheel.Job[struct{}]) (flywheel.Result, error)
+}
+
+// Kind names its kind.
+func (w upgradeWorker) Kind() string { return w.kind }
+
+// Work calls its function.
+func (w upgradeWorker) Work(ctx context.Context, job *flywheel.Job[struct{}]) (flywheel.Result, error) {
+	return w.work(ctx, job)
 }
 
 // TestUpgradingSQLiteSnippetsRun runs the SQLite ones: a pool in memory, opened as the
@@ -143,6 +184,25 @@ func (p *myPool) Begin(ctx context.Context) (flywheel.TxExecutor, error) {
 
 // end snippet
 
+// upgradedOnChildrenEnd is what a worker that split its work up returns.
+func upgradedOnChildrenEnd(pages []flywheel.FollowUp) (flywheel.Result, error) {
+	// snippet:on-children-end
+	return flywheel.Result{
+		FollowUps:     pages,
+		OnChildrenEnd: []flywheel.Continuation{{On: flywheel.EndAny, Kind: "assemble_report", Args: struct{}{}}},
+	}, nil
+	// end snippet
+}
+
+// upgradedEnded reads what the children of the job a continuation follows returned.
+func upgradedEnded(ctx context.Context, db flywheel.Executor, job *flywheel.Job[struct{}]) ([]flywheel.ChildOutput, error) {
+	// snippet:ended
+	ended, _ := job.Ended()
+	outputs, err := flywheel.ChildOutputs(ctx, db, ended.JobID, flywheel.ListRunsParams{})
+	// end snippet
+	return outputs, err
+}
+
 func upgradedPurge(ctx context.Context, db flywheel.Executor, jobID string) error {
 	// snippet:purge-job
 	err := flywheel.PurgeJob(ctx, db, jobID)
@@ -194,4 +254,68 @@ func upgradedInsertChild(
 	id, err := flywheel.Enqueue(ctx, client, "thumbnail", payload, flywheel.InsertOpts{Exec: tx, Parent: &parentID})
 	// end snippet
 	return id, err
+}
+
+// TestUpgradingCancelsWhatFollows cancels a parent's children, and the job that this enqueues
+// after them: the parent alone reaches the first, and the bulk action the second.
+func TestUpgradingCancelsWhatFollows(t *testing.T) {
+	t.Parallel()
+	db := flywheeltest.NewDB(t)
+	ctx, client := t.Context(), flywheel.NewClient(db)
+	batch, err := flywheel.InsertBatch(ctx, client, flywheel.BatchSpec{
+		Items: []flywheel.BatchItem{{Kind: "page", Args: []byte(`{}`)}},
+		OnEnd: []flywheel.Continuation{{On: flywheel.EndAny, Kind: "assemble_report", Args: struct{}{}}},
+	})
+	require.NoError(t, err)
+	require.NoError(t, upgradedCancel(ctx, db, batch.BatchID))
+	page, err := flywheel.QueryJobs(ctx, db, flywheel.JobQuery{SourceJobID: batch.BatchID})
+	require.NoError(t, err)
+	require.Len(t, page.Items, 1)
+	assert.Equal(t, string(flywheel.StateCancelled), page.Items[0].State)
+}
+
+// upgradedCancel cancels a parent's waiting children, and what follows them.
+func upgradedCancel(ctx context.Context, db flywheel.Executor, parentID string) error {
+	// snippet:cancel-what-follows
+	res, err := flywheel.CancelByParent(ctx, db, parentID, flywheel.ScopeOpts{})
+	if err != nil {
+		return err
+	}
+	_, err = flywheel.BulkJobs(ctx, db, flywheel.BulkSpec{
+		Action: flywheel.BulkCancel, Query: flywheel.JobQuery{SourceJobID: parentID},
+	})
+	// end snippet
+	_ = res
+	return err
+}
+
+// TestUpgradingStillNeeded deletes a job whose undo has not run, and then has.
+func TestUpgradingStillNeeded(t *testing.T) {
+	t.Parallel()
+	db := flywheeltest.NewDB(t)
+	ctx, client := t.Context(), flywheel.NewClient(db)
+	id, err := flywheel.Enqueue(ctx, client, "charge", []byte(`{}`), flywheel.InsertOpts{
+		OnEnd: []flywheel.Continuation{{On: flywheel.EndFailure, Kind: "refund"}},
+	})
+	require.NoError(t, err)
+	require.NoError(t, flywheel.CancelJob(ctx, db, id))
+	require.ErrorIs(t, flywheel.DeleteJob(ctx, db, id), flywheel.ErrStillNeeded)
+	require.NoError(t, upgradedDelete(ctx, db, id))
+	_, err = flywheel.FindJob(ctx, db, id)
+	require.NoError(t, err, "it is still there")
+	require.NoError(t, upgradedCancel(ctx, db, id))
+	require.NoError(t, upgradedDelete(ctx, db, id))
+	_, err = flywheel.FindJob(ctx, db, id)
+	require.ErrorIs(t, err, flywheel.ErrJobNotFound)
+}
+
+// upgradedDelete deletes a job, or leaves it for later while something needs it.
+func upgradedDelete(ctx context.Context, db flywheel.Executor, id string) error {
+	// snippet:still-needed
+	err := flywheel.DeleteJob(ctx, db, id)
+	if errors.Is(err, flywheel.ErrStillNeeded) {
+		return nil // something that follows it has not finished: delete it later
+	}
+	return err
+	// end snippet
 }

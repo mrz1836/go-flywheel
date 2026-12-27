@@ -69,43 +69,46 @@ type legacyJobPeriodicRow struct {
 // legacyIndexNames are the indexes added since a release before the stats
 // tables: the analytics release's, the two on the audit history's table, the
 // two on the error-group and queue-sample tables, the one on the node
-// registry's, and the one on the run-log table. A legacy schema is the current
+// registry's, the one on the run-log table, and the one on the jobs that follow
+// another. A legacy schema is the current
 // IndexSet minus these — derived, never hand-written.
 //
 //nolint:gochecknoglobals // shared fixture
 var legacyIndexNames = []string{
 	"jobs_finished", "job_audit_target", "job_audit_created", "job_error_groups_fingerprint", "job_queue_samples_time",
-	"job_nodes_heartbeat", "job_run_logs_job",
+	"job_nodes_heartbeat", "job_run_logs_job", "jobs_source",
 }
 
 // previousReleaseTableNames, previousReleaseColumns, and
 // previousReleaseIndexNames are what this release adds: the previous release's
 // schema is every schema file but the last and IndexSet minus the indexes named
 // here — derived, never hand-written. This release adds, in its own schema
-// file, three job_periodics columns, a schedule's overlap and catch-up
-// policies, and no table or index.
+// file, three jobs columns, what follows a job and what it follows, in place of the
+// two a barrier had, one job_kinds column, and one index.
 //
 //nolint:gochecknoglobals // shared fixture
 var (
 	previousReleaseTableNames = []string{}
 	previousReleaseColumns    = []SchemaDrift{
-		{Table: "job_periodics", Column: "overlap_policy"},
-		{Table: "job_periodics", Column: "catch_up_policy"},
-		{Table: "job_periodics", Column: "max_catch_up"},
+		{Table: "jobs", Column: "on_end"},
+		{Table: "jobs", Column: "on_children_end"},
+		{Table: "jobs", Column: "source_job_id"},
+		{Table: "job_kinds", Column: "on_end"},
 	}
-	previousReleaseIndexNames = []string{}
+	previousReleaseIndexNames = []string{"jobs_source"}
 )
 
 // beforeRunLogsTableNames, beforeRunLogsIndexNames, and beforeRunLogsColumns are
 // what the release that added the run-log table added: the schema of the release
-// before it is the first schema file and IndexSet minus these. It added one
+// before it is the first schema file and IndexSet minus these, and minus the index a
+// later release added. It added one
 // table, job_run_logs, the lines a captured attempt logged, and its one index; it
 // added no column to a table the release before it had.
 //
 //nolint:gochecknoglobals // shared fixture
 var (
 	beforeRunLogsTableNames = []string{"job_run_logs"}
-	beforeRunLogsIndexNames = []string{"job_run_logs_job"}
+	beforeRunLogsIndexNames = []string{"job_run_logs_job", "jobs_source"}
 	beforeRunLogsColumns    = []SchemaDrift{}
 )
 
@@ -309,6 +312,20 @@ func writeLegacyPeriodic(t testing.TB, db Executor, slug, kind string, nextRunAt
 	require.NoError(t, err)
 }
 
+// insertLegacyJob writes a job the way a release before the continuation columns does:
+// it names none of them, so it fits its schema and this one's. Defaults are createJob's.
+func insertLegacyJob(t testing.TB, db Executor, row jobRow) {
+	t.Helper()
+	require.NoError(t, completeRow(&row))
+	mustExec(t, withSQLiteTimes(db), `INSERT INTO jobs (id, created_at, updated_at, metadata, kind, queue, args, priority,
+		state, attempt, max_attempts, timeout_ms, scheduled_at, unique_key, unique_active_key, parent_job_id,
+		executor_class, tags, finalized_at) VALUES (`+placeholderList(19)+`)`,
+		row.ID, row.CreatedAt, row.UpdatedAt, row.Metadata, row.Kind, orString(row.Queue, defaultQueue), row.Args,
+		orInt(row.Priority, defaultPriority), orString(row.State, string(StateAvailable)), row.Attempt,
+		orInt(row.MaxAttempts, defaultMaxAttempts), row.TimeoutMs, row.ScheduledAt, row.UniqueKey, row.UniqueActiveKey,
+		row.ParentJobID, row.ExecutorClass, row.Tags, row.FinalizedAt)
+}
+
 // writeLegacyHistory writes what an old binary leaves behind: a finished job
 // and its run, in the given zone, with no analytics columns. It returns the job
 // id.
@@ -316,11 +333,11 @@ func writeLegacyHistory(t *testing.T, db Executor, id, kind string, state JobSta
 	t.Helper()
 	ctx := context.Background()
 	finalized := at
-	require.NoError(t, createJob(ctx, db, &jobRow{
+	insertLegacyJob(t, db, jobRow{
 		ID: id, Kind: kind, Queue: "legacy-q", Args: jsonText("{}"), State: string(state),
 		Attempt: 1, MaxAttempts: 1, CreatedAt: at.Add(-time.Minute), UpdatedAt: at,
 		ScheduledAt: at.Add(-time.Minute), FinalizedAt: &finalized,
-	}))
+	})
 	outcome := OutcomeSuccess
 	if state == StateDiscarded {
 		outcome = OutcomeError
@@ -355,7 +372,7 @@ func schemaDriftNames(drift []SchemaDrift) []string {
 // the error groups' and queue samples', the node registry's and queue state's,
 // the schedule columns', the progress and limit columns' (job_queues is absent
 // whole, so its cap is not named apart), the run-log table, the leader table,
-// and the schedule policy columns.
+// the schedule policy columns, and the columns of what follows a job.
 //
 //nolint:gochecknoglobals // shared expectation fixture
 var olderSchemaGaps = []string{
@@ -368,7 +385,7 @@ var olderSchemaGaps = []string{
 	"job_runs.progress", "job_runs.progress_at", "limiter_buckets.max_concurrent_override",
 	"limiter_buckets.rate_override", "limiter_buckets.burst_override", "job_run_logs (table)",
 	"job_leaders (table)", "job_periodics.overlap_policy", "job_periodics.catch_up_policy",
-	"job_periodics.max_catch_up",
+	"job_periodics.max_catch_up", "jobs.on_end", "jobs.on_children_end", "jobs.source_job_id",
 }
 
 // TestInspectSchemaReportsWhatAnOlderSchemaLacks proves the parity check names
@@ -401,10 +418,10 @@ func TestRunnerFailsFastOnAnOutdatedSchema(t *testing.T) {
 	db := newBareSQLite(t)
 	installLegacySchema(t, db)
 	ctx := context.Background()
-	id, err := Enqueue(ctx, NewClient(db), "stats.write", []byte(`{}`), InsertOpts{})
-	require.NoError(t, err)
+	id, at := ids.NewID(), time.Now().Add(-time.Minute)
+	insertLegacyJob(t, db, jobRow{ID: id, Kind: "stats.write", CreatedAt: at, UpdatedAt: at, ScheduledAt: at})
 
-	err = rwRunner(t, db, NewRegistry()).RunUntilIdle(ctx)
+	err := rwRunner(t, db, NewRegistry()).RunUntilIdle(ctx)
 	require.ErrorIs(t, err, ErrSchemaOutdated)
 	assert.Contains(t, err.Error(), "job_runs.kind", "the error names what is missing")
 	assert.Contains(t, err.Error(), "flywheel migrate", "and how to fix it")
@@ -688,7 +705,7 @@ func fieldColumnName(name string) string {
 // wrapping, so a host can branch on it.
 func TestSchemaOutdatedErrorIsMatchable(t *testing.T) {
 	t.Parallel()
-	err := schemaOutdatedError([]SchemaDrift{{Table: "job_runs", Column: "kind"}, {Table: "job_stats_hourly"}})
+	err := SchemaOutdatedError([]SchemaDrift{{Table: "job_runs", Column: "kind"}, {Table: "job_stats_hourly"}})
 	require.ErrorIs(t, err, ErrSchemaOutdated)
 	wrapped := errors.Join(errors.New("context"), err)
 	require.ErrorIs(t, wrapped, ErrSchemaOutdated)

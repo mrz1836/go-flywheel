@@ -40,10 +40,10 @@ func NewInsertHook() flywheel.InsertHook {
 // context.
 //
 // It writes only on an insert through a Client (flywheel.InsertSourceClient). A
-// follow-up or barrier continuation inherits the finishing job's trace context
-// from the core, and a periodic fire starts a new trace, so for those it returns
-// nothing, even on a Runner's or Scheduler's Client whose long-lived context
-// happens to carry a span.
+// follow-up inherits the finishing job's trace context from the core, and a
+// continuation that of the job it follows; a periodic fire starts a new trace. So for
+// those it returns nothing, even on a Runner's or Scheduler's Client whose long-lived
+// context happens to carry a span.
 //
 // A tracestate longer than 512 bytes is left out, and the traceparent written
 // alone, so an oversized header from a client cannot fail an insert. The hook's

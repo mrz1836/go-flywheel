@@ -32,7 +32,8 @@ The first two sections each open with a complete test, which is enough to start 
 ## Check what was enqueued
 
 **`RequireEnqueued` fails the test unless exactly one job is the one you describe,** by its arguments and the insert
-options you care about. This file is complete but for its `package` line. Run it with `go test`:
+options you care about. This file is complete but for its `package` line. Run `go mod tidy` once, which adds what the
+helpers need to your module, and then `go test`:
 
 <!-- snippet:check-enqueued -->
 ```go
@@ -133,6 +134,7 @@ The table is empty when the code returned before it enqueued anything, when it e
 | `Tags` | it has every tag you name. It may have more |
 | `Metadata` | it has every key you name, with an equal value. It may have more |
 | `RequestID` | it was enqueued under this request id |
+| `OnEnd` | it has every [continuation](what-runs-next.md) you name, with the same `On`, `Kind` and `Args`. It may have more. `Args` left nil matches one that is passed the job's own, and the other fields count when you set them |
 | `Exec` | never: leave it nil. It says where to write a job. To say where to look, pass the transaction as `db` |
 
 - **Build the `Client` in the test as your program does.** What is compared is the stored job. The [worker's
@@ -327,7 +329,7 @@ if wait := got.Job.ScheduledAt.Sub(env.Now()); wait > 5*time.Second {
 A worker that returns `flywheel.Snooze(d)` returns an error too, so the snooze is in `Err`. `Result.Snooze` is only for a
 worker that sets it.
 
-A [follow-up](batches-and-barriers.md), a job that the worker returned to be enqueued with its result, is a job like any
+A [follow-up](what-runs-next.md), a job that the worker returned to be enqueued with its result, is a job like any
 other. Check it with [`RequireEnqueued`](#check-what-was-enqueued). It stays where it is until you run it too, or call
 [`Drain`](#move-time).
 
@@ -367,6 +369,103 @@ the job now: it is finished or paused, it is due later, or it is on a queue the 
   `Work` refuses `InsertOpts.Exec`.
 - **A job that is to be retried is not due yet,** so a second `RunJob` fails. [`Drain` or `Advance`](#move-time) moves the
   clock and runs it.
+
+### What follows a job, such as an undo
+
+**`RequireJob` finds a job by what you know of it, such as the job it follows.** A
+[continuation](what-runs-next.md) usually has the arguments of the job it follows and a kind of its own, so
+`RequireEnqueued`, which takes the kind from the arguments, looks in the wrong place. This test goes from the failure to the
+undo, with the two workers of [Undo a job that failed for good](what-runs-next.md#undo-a-job-that-failed-for-good). It also
+imports `slices` and `errors`:
+
+<!-- snippet:test-an-undo -->
+```go
+func TestStockIsReleasedWhenTheReservationFails(t *testing.T) {
+    db := flywheeltest.NewDB(t)
+    var released []int
+    registry := flywheel.NewRegistry()
+    flywheel.Register(registry, ReserveStockWorker{Reserve: func(context.Context, int) error {
+        return flywheel.Permanent(errors.New("out of stock"))
+    }})
+    flywheel.Register(registry, ReleaseStockWorker{DB: db, Release: func(_ context.Context, orderID int) error {
+        released = append(released, orderID)
+        return nil
+    }})
+    env := flywheeltest.New(t, flywheeltest.Config{
+        Runner: flywheel.RunnerConfig{DB: db, Registry: registry, Queues: []string{"default"}},
+    })
+
+    reserve := flywheeltest.Work(env, ReserveStock{OrderID: 42}, flywheel.InsertOpts{})
+    reserve.Require(t, flywheel.StateDiscarded)
+
+    release := flywheeltest.RequireJob[ReserveStock](t, db, flywheel.JobQuery{
+        Kinds: []string{"release_stock"}, SourceJobID: reserve.Job.ID,
+    })
+    env.RunJob(release.ID).Require(t, flywheel.StateSucceeded)
+
+    if !slices.Equal(released, []int{42}) {
+        t.Errorf("stock was released for the orders %v, want 42 alone", released)
+    }
+}
+```
+
+- **`RequireJob` takes the filter of [`QueryJobs`](finding-jobs.md#listing-jobs),** a `JobQuery`, and fails the test unless
+  exactly one job matches. The type in brackets is that of the arguments. When there is none, the message says what became
+  of the job in `SourceJobID`, and what followed it instead.
+- **What follows a batch follows its parent.** Run the children too, with `RunJob` or `Drain`, and look for the parent's id in
+  `SourceJobID`.
+
+**Test that it leaves a job alone that was retried.** In the test above, retry the reservation before the undo runs:
+
+<!-- snippet:test-an-undo-too-late -->
+```go
+if err := flywheel.RetryJobWithOptions(env.Context(), db, reserve.Job.ID, flywheel.RetryOpts{Force: true}); err != nil {
+    t.Fatal(err)
+}
+env.RunJob(release.ID).Require(t, flywheel.StateSucceeded)
+if len(released) != 0 {
+    t.Errorf("stock was released for the orders %v, but the reservation is live again", released)
+}
+```
+
+**Test it after a crash by calling the worker yourself.** `WithEnded` returns your job with an `EndedJob`, which its `Ended`
+then returns. So a test can say that the reservation's process died, and when:
+
+<!-- snippet:test-an-undo-after-a-crash -->
+```go
+func TestStockIsReleasedAfterACrash(t *testing.T) {
+    var released []int
+    worker := ReleaseStockWorker{DB: flywheeltest.NewDB(t), Release: func(_ context.Context, orderID int) error {
+        released = append(released, orderID)
+        return nil
+    }}
+    job := &flywheel.Job[ReserveStock]{Args: ReserveStock{OrderID: 42}}
+    crashed := flywheel.EndedJob{
+        JobID: "reservation-1", Kind: "reserve_stock", Attempt: 1,
+        Reason: flywheel.ReasonCrashed, AttemptMayRun: true, EndedAt: time.Now(),
+    }
+
+    _, err := worker.Work(t.Context(), flywheeltest.WithEnded(job, crashed))
+    if _, waits := errors.AsType[*flywheel.SnoozeError](err); !waits || len(released) != 0 {
+        t.Fatalf("got the error %v and released %v, want a snooze first: the old worker may still run", err, released)
+    }
+
+    crashed.EndedAt = crashed.EndedAt.Add(-reserveTimeout) // its time is up
+    if _, err = worker.Work(t.Context(), flywheeltest.WithEnded(job, crashed)); err != nil {
+        t.Fatal(err)
+    }
+    if !slices.Equal(released, []int{42}) {
+        t.Errorf("stock was released for the orders %v, want 42 alone", released)
+    }
+}
+```
+
+- **Use an id that no job has.** `StillEnded` then says yes, since a job that is gone wasn't retried. It would compare a real
+  job with the `Attempt` and `EndedAt` you give, and say no when they differ, and the worker would skip its undo without a
+  word. For a real job, find the one that follows it with `RequireJob`, and run that, or pass its `Ended` to `WithEnded`.
+- **Set `Logger` on the job** if the worker logs.
+
+**To prove that nothing followed,** count: `flywheel.CountJobs` with the same `JobQuery` returns an `N` of 0.
 
 <br>
 
@@ -408,7 +507,7 @@ func TestEmailInvoiceIsSentOnceTheServerIsBack(t *testing.T) {
 }
 ```
 
-A snooze, a job scheduled for next week, a follow-up and [a barrier](batches-and-barriers.md) are run the same way. A
+A snooze, a job scheduled for next week, a follow-up and [what runs after it](what-runs-next.md) are run the same way. A
 retry's delay is partly random, so check that the retry ran, not when.
 
 **Jobs run in the order a runner claims them:** by priority, then by the time they are due. Two that are alike in both, such

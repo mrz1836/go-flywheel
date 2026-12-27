@@ -7,7 +7,7 @@ import "context"
 //
 // It is a synchronous seam for the tests of a batch and of the pool, and the
 // dispatch loop deliberately does not call it: waiting for the whole batch is
-// precisely the barrier the pool exists to remove. A test that means "run one
+// precisely the wait the pool exists to remove. A test that means "run one
 // attempt" calls StepRunner.
 func (r *Runner) pollOnce(ctx context.Context) (int, error) {
 	reserved, err := r.pool.reserve(ctx, r.claimLimit())

@@ -3,7 +3,6 @@ package core
 import (
 	"bytes"
 	"context"
-	"encoding/json"
 	"io"
 	"log/slog"
 	"strconv"
@@ -19,7 +18,7 @@ import (
 
 // The tests in this file pin what the statements around a job's own claim and
 // finalize do with the rows: the lease sweep's reclaim, the stubs it crashes and
-// its crash budget, the follow-ups and barriers a finalize or a sweep writes,
+// its crash budget, the follow-ups and continuations a finalize or a sweep writes,
 // the single-row child insert, and the run-log flush. Each runs on SQLite here
 // and on PostgreSQL, with text and with uuid ids, in
 // sweep_children_sql_pg_test.go.
@@ -77,14 +76,14 @@ func seedEarlierStub(t *testing.T, d Driver, raw RawJob, attempt int, startedAt 
 	return runID
 }
 
-// declareBarrierOn enqueues a parent on queue, claims it, and finalizes it with
-// a barrier of kind "finalize" over n children of kind "child", the children and
-// the continuation all on queue, and returns the parent's id.
+// declareGroupOn enqueues a parent on queue, claims it, and finalizes it with
+// n children of kind "child" and a continuation of kind "finalize" after them, all on
+// queue, and returns the parent's id.
 //
 //nolint:revive // ctx-as-second-arg matches the testing.TB-first helper convention
-func declareBarrierOn(t *testing.T, ctx context.Context, d Driver, db Executor, queue string, n int) string {
+func declareGroupOn(t *testing.T, ctx context.Context, d Driver, db Executor, queue string, n int) string {
 	t.Helper()
-	parentID, err := Enqueue(ctx, NewClient(db), "barrier.parent", []byte(`{}`), InsertOpts{Queue: queue})
+	parentID, err := Enqueue(ctx, NewClient(db), "group.parent", []byte(`{}`), InsertOpts{Queue: queue})
 	require.NoError(t, err)
 	parent := claimOneFrom(t, d, ctx, queue)
 	require.Equal(t, parentID, parent.ID)
@@ -92,7 +91,7 @@ func declareBarrierOn(t *testing.T, ctx context.Context, d Driver, db Executor, 
 	for i := range children {
 		children[i] = FollowUp{Kind: "child", Queue: queue, Parent: true, Args: map[string]int{"i": i}}
 	}
-	finalizeJob(t, d, ctx, parent, Result{FollowUps: children, Barrier: &Barrier{Kind: "finalize", Queue: queue}}, nil)
+	finalizeJob(t, d, ctx, parent, Result{FollowUps: children, OnChildrenEnd: []Continuation{{On: EndAny, Kind: "finalize", Queue: queue}}}, nil)
 	return parentID
 }
 
@@ -106,21 +105,37 @@ func childIDs(t *testing.T, db Executor, parentID string) []string {
 	return ids
 }
 
-// assertBarrierFired checks that parentID's barrier fired once: one
-// continuation of kind "finalize", keyed to the parent and waiting to run, and
-// the barrier cleared.
-func assertBarrierFired(t *testing.T, db Executor, parentID string) jobRow {
+// assertGroupEnded checks that parentID's group ended once: one continuation of kind
+// "finalize", which follows the parent, is no child of it, and waits to run. It returns
+// the parent.
+func assertGroupEnded(t testing.TB, db Executor, parentID string) jobRow {
 	t.Helper()
-	conts := loadJobs(t, db, "kind = $1 AND parent_job_id = $2 AND deleted_at IS NULL", "finalize", parentID)
+	conts := loadJobs(t, db, "kind = $1 AND source_job_id = $2 AND deleted_at IS NULL", "finalize", parentID)
 	require.Len(t, conts, 1, "one continuation")
 	cont := conts[0]
-	require.NotNil(t, cont.UniqueKey)
-	assert.Equal(t, "barrier:"+parentID, *cont.UniqueKey)
+	assert.Nil(t, cont.ParentJobID, "a continuation is no child of what it follows")
+	assert.Nil(t, cont.UniqueKey)
 	assert.Equal(t, string(StateAvailable), cont.State)
+	ended, ok := endedOf(cont.Metadata)
+	require.True(t, ok, "it holds what it follows")
+	assert.Equal(t, parentID, ended.JobID)
+	assert.NotNil(t, ended.Children, "and the children, since it is their end")
 	parent := unscopedJob(t, db, parentID)
-	assert.Nil(t, parent.BarrierKind, "the barrier is cleared once it fires")
-	assert.Empty(t, parent.BarrierSpec)
+	list, err := childrenEndOf(parent.OnChildrenEnd)
+	require.NoError(t, err)
+	assert.Equal(t, 1, list.Ends, "the group ended once")
 	return parent
+}
+
+// assertGroupOpen checks that parentID has a list for the end of its children, that the
+// group has not ended since the list was declared, and that no continuation follows it.
+func assertGroupOpen(t testing.TB, db Executor, parentID string) {
+	t.Helper()
+	list, err := childrenEndOf(unscopedJob(t, db, parentID).OnChildrenEnd)
+	require.NoError(t, err)
+	assert.NotEmpty(t, list.Next, "the list is still there")
+	assert.Zero(t, list.Ends)
+	assert.Zero(t, countRows(t, db, "jobs WHERE source_job_id = $1", parentID), "nothing follows it yet")
 }
 
 // jobColumns reads every column of one jobs row by name, soft-deleted or not:
@@ -172,9 +187,9 @@ func storedRunLog(t *testing.T, db Executor, runID string) []jobRunLogRow {
 	return rows
 }
 
-// sweepChildrenSuite pins what the sweep, the follow-ups and barriers, the
+// sweepChildrenSuite pins what the sweep, the follow-ups and continuations, the
 // single-row child insert and the run-log flush do with the rows, on db's
-// dialect: the soft-delete filter, the barrier clear's updated_at and the child
+// dialect: the soft-delete filter, the parent's updated_at and the child
 // row's defaults included, since no caller asks for those by name.
 //
 //nolint:maintidx // one subtest per behavior, each short
@@ -287,19 +302,19 @@ func sweepChildrenSuite(t *testing.T, open dbOpener) {
 		assert.Equal(t, string(StateAvailable), *readRun(t, db, freshRun).JobState)
 	})
 
-	t.Run("a child the sweep discards fires its parent's barrier", func(t *testing.T) {
+	t.Run("a child the sweep discards ends its group", func(t *testing.T) {
 		t.Parallel()
 		db := open(t)
 		d := driverForTest(t, db)
 		ctx := context.Background()
-		parentID := declareBarrierOn(t, ctx, d, db, "sweep-barrier", 1)
+		parentID := declareGroupOn(t, ctx, d, db, "sweep-group", 1)
 		_, err := db.Exec(ctx, `UPDATE jobs SET max_attempts = $1, updated_at = $2 WHERE parent_job_id = $3 AND deleted_at IS NULL`,
 			1, time.Now(), parentID)
 		require.NoError(t, err)
-		child, childRun := crashAttempt(t, ctx, d, "sweep-barrier")
+		child, childRun := crashAttempt(t, ctx, d, "sweep-group")
 		sweepCtx, report := withSweepReport(ctx)
 
-		// No clock is attached, so on PostgreSQL the database stamps the clear:
+		// No clock is attached, so on PostgreSQL the database stamps the parent:
 		// its clock bounds the call, since this process's may be ahead of it.
 		before, err := clockOf(ctx, db).read(ctx, db)
 		require.NoError(t, err)
@@ -313,34 +328,34 @@ func sweepChildrenSuite(t *testing.T, open dbOpener) {
 		assert.Equal(t, child.ID, swept[0].JobID)
 		assert.Equal(t, childRun, swept[0].RunID)
 		assert.Equal(t, StateDiscarded, swept[0].State)
-		parent := assertBarrierFired(t, db, parentID)
-		assertStampWithin(t, parent.UpdatedAt, before, after, "the clear's updated_at")
+		parent := assertGroupEnded(t, db, parentID)
+		assertStampWithin(t, parent.UpdatedAt, before, after, "the parent's updated_at")
 	})
 
-	t.Run("the last child's finalize fires the barrier, stamped by the context's clock", func(t *testing.T) {
+	t.Run("the last child's finalize ends the group, stamped by the context's clock", func(t *testing.T) {
 		t.Parallel()
 		db := open(t)
 		d := driverForTest(t, db)
 		ctxNow := hotPathClock()
 		ctx := clock.WithClock(context.Background(), clock.NewFixedClock(ctxNow))
-		parentID := declareBarrierOn(t, ctx, d, db, "finalize-barrier", 2)
+		parentID := declareGroupOn(t, ctx, d, db, "finalize-group", 2)
 
-		finalizeJob(t, d, ctx, claimOneFrom(t, d, ctx, "finalize-barrier"), Result{}, nil)
-		assert.NotNil(t, jobRowByID(t, db, parentID).BarrierKind, "a pending sibling holds the barrier")
-		last := claimOneFrom(t, d, ctx, "finalize-barrier")
+		finalizeJob(t, d, ctx, claimOneFrom(t, d, ctx, "finalize-group"), Result{}, nil)
+		assertGroupOpen(t, db, parentID)
+		last := claimOneFrom(t, d, ctx, "finalize-group")
 		later := ctxNow.Add(time.Minute)
 		finalizeJob(t, d, clock.WithClock(ctx, clock.NewFixedClock(later)), last, Result{}, nil)
 
-		parent := assertBarrierFired(t, db, parentID)
-		assert.True(t, later.Equal(parent.UpdatedAt), "the clear's updated_at %v is the clock's now %v", parent.UpdatedAt, later)
+		parent := assertGroupEnded(t, db, parentID)
+		assert.True(t, later.Equal(parent.UpdatedAt), "the parent's updated_at %v is the clock's now %v", parent.UpdatedAt, later)
 	})
 
-	t.Run("a soft-deleted unfinished child does not hold the barrier open", func(t *testing.T) {
+	t.Run("a soft-deleted unfinished child does not hold the group open", func(t *testing.T) {
 		t.Parallel()
 		db := open(t)
 		d := driverForTest(t, db)
 		ctx := context.Background()
-		parentID := declareBarrierOn(t, ctx, d, db, "deleted-child", 2)
+		parentID := declareGroupOn(t, ctx, d, db, "deleted-child", 2)
 		children := childIDs(t, db, parentID)
 		require.Len(t, children, 2)
 		softDeleteJob(t, db, children[1])
@@ -349,75 +364,56 @@ func sweepChildrenSuite(t *testing.T, open dbOpener) {
 		require.Equal(t, children[0], raw.ID, "the deleted child is not claimed")
 		finalizeJob(t, d, ctx, raw, Result{}, nil)
 
-		assertBarrierFired(t, db, parentID)
+		assertGroupEnded(t, db, parentID)
 	})
 
-	t.Run("a soft-deleted parent's barrier never fires", func(t *testing.T) {
+	t.Run("a soft-deleted parent's group ends as any other", func(t *testing.T) {
 		t.Parallel()
 		db := open(t)
 		d := driverForTest(t, db)
 		ctx := context.Background()
-		parentID := declareBarrierOn(t, ctx, d, db, "deleted-parent", 1)
+		parentID := declareGroupOn(t, ctx, d, db, "deleted-parent", 1)
 		softDeleteJob(t, db, parentID)
 
 		out := finalizeJob(t, d, ctx, claimOneFrom(t, d, ctx, "deleted-parent"), Result{}, nil)
 		assert.Equal(t, StateSucceeded, out.State)
-
-		assert.EqualValues(t, 0, countJobsOfKind(t, db, "finalize"), "no continuation")
-		assert.NotNil(t, unscopedJob(t, db, parentID).BarrierKind, "the deleted parent's barrier is left as it was")
+		assertGroupEnded(t, db, parentID)
 	})
 
-	t.Run("a second firing whose continuation collides enqueues nothing more", func(t *testing.T) {
+	t.Run("a list no entry of which matches still counts the end", func(t *testing.T) {
 		t.Parallel()
 		db := open(t)
 		d := driverForTest(t, db)
 		ctx := context.Background()
-		parentID := declareBarrierOn(t, ctx, d, db, "fire-twice", 1)
-		armed := jobRowByID(t, db, parentID)
-		require.NotNil(t, armed.BarrierKind)
-		finalizeJob(t, d, ctx, claimOneFrom(t, d, ctx, "fire-twice"), Result{}, nil)
-		assertBarrierFired(t, db, parentID)
-
-		// Re-arm the barrier, as a firing that lost its clear would leave it, and
-		// finish the continuation, the parent's one pending child: its finalize
-		// fires again, and the continuation it builds collides on the parent's key.
-		_, err := db.Exec(ctx, `UPDATE jobs SET barrier_kind = $1, barrier_spec = $2, updated_at = $3
-			WHERE id = $4 AND deleted_at IS NULL`, *armed.BarrierKind, armed.BarrierSpec, time.Now(), parentID)
+		parentID := declareGroupOn(t, ctx, d, db, "no-match", 1)
+		mustExec(t, db, `UPDATE jobs SET on_children_end = '{"next":[{"on":"failure","kind":"finalize"}]}' WHERE id = $1`, parentID)
+		finalizeJob(t, d, ctx, claimOneFrom(t, d, ctx, "no-match"), Result{}, nil)
+		list, err := childrenEndOf(jobRowByID(t, db, parentID).OnChildrenEnd)
 		require.NoError(t, err)
-		cont := claimOneFrom(t, d, ctx, "fire-twice")
-		require.Equal(t, "finalize", cont.Kind)
-		out := finalizeJob(t, d, ctx, cont, Result{}, nil)
-		assert.Equal(t, StateSucceeded, out.State, "the collision does not fail the finalize")
-
-		assert.EqualValues(t, 1, countJobsOfKind(t, db, "finalize"), "the second firing enqueued nothing")
-		assert.Nil(t, jobRowByID(t, db, parentID).BarrierKind, "and cleared the barrier")
+		assert.Equal(t, 1, list.Ends)
+		assert.Zero(t, countJobsOfKind(t, db, "finalize"))
 	})
 
-	t.Run("a barrier declared under a registry takes the continuation kind's defaults", func(t *testing.T) {
+	t.Run("a list stored under a registry holds its kinds' defaults", func(t *testing.T) {
 		t.Parallel()
 		db := open(t)
 		d := driverForTest(t, db)
 		reg := NewRegistry()
 		Register(reg, rollupWorker{})
 		ctx := withKindRegistry(context.Background(), reg)
-		parentID, err := Enqueue(ctx, NewClient(db), "barrier.parent", []byte(`{}`), InsertOpts{Queue: "registry"})
+		parentID, err := Enqueue(ctx, NewClient(db), "group.parent", []byte(`{}`), InsertOpts{Queue: "registry"})
 		require.NoError(t, err)
 
 		finalizeJob(t, d, ctx, claimOneFrom(t, d, ctx, "registry"), Result{
-			FollowUps: barrierFollowUps("child", 1), Barrier: &Barrier{Kind: "report.rollup"},
+			FollowUps: childFollowUps("child", 1), OnChildrenEnd: []Continuation{{On: EndAny, Kind: "report.rollup"}},
 		}, nil)
 
-		parent := jobRowByID(t, db, parentID)
-		require.NotNil(t, parent.BarrierKind)
-		assert.Equal(t, "report.rollup", *parent.BarrierKind)
-		var spec barrierSpec
-		require.NoError(t, json.Unmarshal(parent.BarrierSpec, &spec))
-		assert.Equal(t, "reports", spec.Queue)
-		assert.Equal(t, 30, spec.Priority)
-		assert.Equal(t, "batch", spec.ExecutorClass)
-		assert.Equal(t, 3, spec.MaxAttempts)
-		assert.Equal(t, 20_000, spec.TimeoutMs)
-		assert.Equal(t, []string{"reports"}, spec.Tags)
+		list, err := childrenEndOf(jobRowByID(t, db, parentID).OnChildrenEnd)
+		require.NoError(t, err)
+		assert.Equal(t, []storedContinuation{{
+			On: EndAny, Kind: "report.rollup", Queue: "reports", Priority: 30, ExecutorClass: "batch", MaxAttempts: 3,
+			TimeoutMs: 20_000, Tags: []string{"reports"},
+		}}, list.Next)
 	})
 
 	t.Run("a follow-up that collides on its unique key is skipped and the finalize commits", func(t *testing.T) {
@@ -465,7 +461,7 @@ func sweepChildrenSuite(t *testing.T, open dbOpener) {
 		require.NoError(t, db.QueryRow(ctx, `SELECT `+allJobColumns+` FROM jobs WHERE unique_key = $1 AND deleted_at IS NULL
 			ORDER BY id LIMIT 1`, "seam-key").Scan(jobRowDest(&child)...))
 
-		reference, err := buildChildRow(ctx, processClock(ctx), fu, parentID, parentID, InsertSourceFollowUp, nil, traceContext{})
+		reference, err := buildChildRow(ctx, processClock(ctx), fu, parentID, nil, traceContext{})
 		require.NoError(t, err)
 		referenceKey := "seam-reference"
 		reference.UniqueKey = &referenceKey
@@ -531,7 +527,7 @@ func sweepChildrenSuite(t *testing.T, open dbOpener) {
 
 // sweepChildrenStatementSuite pins the statements each call around a job's own
 // claim and finalize sends, by their leading word, transactions included: the
-// sweep, a finalize's follow-ups and barrier checks, the single-row child
+// sweep, a finalize's follow-ups and the end of a group, the single-row child
 // insert, the database limiter, and the run-log flush.
 //
 //nolint:maintidx // one block per call, each short
@@ -603,8 +599,13 @@ func sweepChildrenStatementSuite(t *testing.T, open dbOpener) {
 		tx("SELECT", "SELECT", "UPDATE", "SELECT", "UPDATE", "INSERT"),
 	), log.take(), "a sweep with a crash budget: on SQLite, one read of the earlier crashes")
 
-	barrierFire := []string{"SELECT", "SELECT", "SELECT", "INSERT", "UPDATE"}
-	parentID := declareBarrierOn(t, ctx, d, db, "count-sweep", 1)
+	// groupEnd is what the last child of a group adds: the first look at the parent, the
+	// parent's update, the probe for a live child, the read of the parent with its list,
+	// the count of the children, the count of the group's ends, the parent's last run, and
+	// the insert. A child that didn't succeed adds a look for one whose attempt may run.
+	groupEnd := []string{"SELECT", "UPDATE", "SELECT", "SELECT", "SELECT", "UPDATE", "SELECT", "INSERT"}
+	failedGroupEnd := []string{"SELECT", "UPDATE", "SELECT", "SELECT", "SELECT", "UPDATE", "SELECT", "SELECT", "INSERT"}
+	parentID := declareGroupOn(t, ctx, d, db, "count-sweep", 1)
 	_, err = db.Exec(ctx, `UPDATE jobs SET max_attempts = $1, updated_at = $2 WHERE parent_job_id = $3 AND deleted_at IS NULL`,
 		1, time.Now(), parentID)
 	require.NoError(t, err)
@@ -613,21 +614,43 @@ func sweepChildrenStatementSuite(t *testing.T, open dbOpener) {
 	_, err = d.Sweep(ctx, time.Now().Add(2*crashLease))
 	require.NoError(t, err)
 	assert.Equal(t, both(
-		seq([]string{"BEGIN", "WITH", "WITH"}, barrierFire, []string{"COMMIT"}),
-		seq([]string{"BEGIN", "SELECT", "UPDATE", "SELECT", "UPDATE", "INSERT"}, barrierFire, []string{"COMMIT"}),
-	), log.take(), "a sweep whose discard fires a barrier: the gate, the locked read, the count, "+
-		"the continuation and the clear")
+		seq([]string{"BEGIN", "WITH", "WITH"}, failedGroupEnd, []string{"COMMIT"}),
+		seq([]string{"BEGIN", "SELECT", "UPDATE", "SELECT", "UPDATE", "INSERT"}, failedGroupEnd, []string{"COMMIT"}),
+	), log.take(), "a sweep whose discard ends a group")
 
-	// A finalize's follow-ups and barrier checks.
+	// A finalize's follow-ups and the end of a group.
 	_, err = Enqueue(ctx, NewClient(db), "count.parent", []byte(`{}`), InsertOpts{Queue: "count-declare"})
 	require.NoError(t, err)
 	children := []FollowUp{
-		{Kind: "child", Queue: "count-barrier", Parent: true},
-		{Kind: "child", Queue: "count-barrier", Parent: true},
+		{Kind: "child", Queue: "count-group", Parent: true},
+		{Kind: "child", Queue: "count-group", Parent: true},
 	}
-	finalize(claimOneFrom(t, d, ctx, "count-declare"), Result{FollowUps: children, Barrier: &Barrier{Kind: "finalize"}})
-	assert.Equal(t, tx(seq([]string{"SELECT", "SELECT", "UPDATE", "INSERT"}, runRow)...), log.take(),
-		"a finalize declaring a barrier: the stub's start, the parent's routing, the fence, the children")
+	after := []Continuation{{On: EndAny, Kind: "finalize"}}
+	// declaring is how a finalize that returns OnChildrenEnd begins: the stub's start, on
+	// PostgreSQL the look for live children to lock and the lock on its own row, the fence,
+	// and the follow-ups.
+	declaring := both([]string{"SELECT", "SELECT", "SELECT", "UPDATE", "INSERT"}, []string{"SELECT", "UPDATE", "INSERT"})
+	finalize(claimOneFrom(t, d, ctx, "count-declare"), Result{FollowUps: children, OnChildrenEnd: after})
+	assert.Equal(t, tx(seq(declaring, []string{"SELECT", "SELECT"}, runRow)...), log.take(),
+		"a finalize with OnChildrenEnd: its lists, and the probe for a live child")
+
+	_, err = Enqueue(ctx, NewClient(db), "count.holder", []byte(`{}`), InsertOpts{Queue: "elsewhere", UniqueKey: "count-taken"})
+	require.NoError(t, err)
+	taken := FollowUp{Kind: "child", Queue: "count-some", UniqueKey: "count-taken", Parent: true}
+	_, err = Enqueue(ctx, NewClient(db), "count.parent", []byte(`{}`), InsertOpts{Queue: "count-declare"})
+	require.NoError(t, err)
+	finalize(claimOneFrom(t, d, ctx, "count-declare"), Result{
+		FollowUps: []FollowUp{taken, {Kind: "child", Queue: "count-some", Parent: true}}, OnChildrenEnd: after,
+	})
+	assert.Equal(t, tx(seq(declaring, []string{"SELECT", "UPDATE"}, []string{"SELECT", "SELECT"}, runRow)...), log.take(),
+		"one of the children collides: who holds its key, and how many are outside the group")
+
+	_, err = Enqueue(ctx, NewClient(db), "count.parent", []byte(`{}`), InsertOpts{Queue: "count-declare"})
+	require.NoError(t, err)
+	finalize(claimOneFrom(t, d, ctx, "count-declare"), Result{FollowUps: []FollowUp{taken}, OnChildrenEnd: after})
+	assert.Equal(t, tx(seq(declaring, []string{"SELECT", "UPDATE"},
+		[]string{"SELECT", "SELECT", "SELECT", "UPDATE", "INSERT"}, runRow)...), log.take(),
+		"every child collides: the job's own end ends the group, whose row it has written and read")
 
 	_, err = Enqueue(ctx, NewClient(db), "count.parent", []byte(`{}`), InsertOpts{Queue: "count-follow"})
 	require.NoError(t, err)
@@ -640,15 +663,22 @@ func sweepChildrenStatementSuite(t *testing.T, open dbOpener) {
 
 	finalize(claimOneFrom(t, d, ctx, "count-gate"), Result{})
 	assert.Equal(t, tx(seq([]string{"SELECT", "UPDATE", "SELECT"}, runRow)...), log.take(),
-		"a child of a parent with no barrier: the gate alone")
+		"a child of a parent nothing follows: one look at the parent")
 
-	finalize(claimOneFrom(t, d, ctx, "count-barrier"), Result{})
-	assert.Equal(t, tx(seq([]string{"SELECT", "UPDATE", "SELECT", "SELECT", "SELECT"}, runRow)...), log.take(),
-		"the first child of a barrier: the gate, the locked read and the count")
+	running := insertJob(t, db, jobRow{Kind: "count.parent", State: string(StateRunning)})
+	_, err = Enqueue(ctx, NewClient(db), "child", []byte(`{}`), InsertOpts{Queue: "count-running", Parent: &running.ID})
+	require.NoError(t, err)
+	finalize(claimOneFrom(t, d, ctx, "count-running"), Result{})
+	assert.Equal(t, tx(seq([]string{"SELECT", "UPDATE", "SELECT"}, both([]string{"SELECT"}, nil), runRow)...), log.take(),
+		"a child of a running parent nothing follows: one look, and on PostgreSQL another with a key-share lock")
 
-	finalize(claimOneFrom(t, d, ctx, "count-barrier"), Result{})
-	assert.Equal(t, tx(seq([]string{"SELECT", "UPDATE"}, barrierFire, runRow)...), log.take(),
-		"the last child of a barrier: it fires")
+	finalize(claimOneFrom(t, d, ctx, "count-group"), Result{})
+	assert.Equal(t, tx(seq([]string{"SELECT", "UPDATE", "SELECT", "UPDATE", "SELECT"}, runRow)...), log.take(),
+		"the first child of a group: the look at the parent, its update and the probe for a live child")
+
+	finalize(claimOneFrom(t, d, ctx, "count-group"), Result{})
+	assert.Equal(t, tx(seq([]string{"SELECT", "UPDATE"}, groupEnd, runRow)...), log.take(),
+		"the last child of a group: it ends")
 
 	// The database limiter.
 	clockCtxAt := func(at time.Time) context.Context {

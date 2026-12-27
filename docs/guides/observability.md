@@ -37,13 +37,20 @@ The [`observers/`](../../observers) package has adapters for it:
   observer is passed to the scheduler.
   `observers.NewMulti(...)` fans events out to several observers at once.
 
-The runner logs what no event covers to `RunnerConfig.Logger`. On SQLite, one line to know is
-`jobs: database is busy; trying the write again` (warn, with `write`, `job_id`, `run_id`, `kind`, `attempt` and `error`):
-another program, or a transaction left open, holds the file, and a write that records an attempt waits for it: its start,
-before the worker runs, or its result. It is logged once for each write that waits. A finished job runs again only when
-the file stays busy for so long that its result is given up, after about a lease, or that its claim expires and the lease
-sweep takes it, or, with `github.com/mattn/go-sqlite3`, after a single try. [The runbook](../RUNBOOK.md#symptom-database-is-locked) has the other lines a held file causes, and what to
-look for.
+The runner logs what no event covers to `RunnerConfig.Logger`. Four lines to know, each at warn:
+
+| Line | What it says |
+|---|---|
+| `jobs: database is busy; trying the write again` | On SQLite, another program or a transaction left open holds the file, and a write that records an attempt waits for it: its start, before the worker runs, or its result |
+| `jobs: write lost to another transaction; trying it again` | On PostgreSQL, a deadlock or a serialization failure undid such a write |
+| `jobs: a continuation was enqueued without part of what was asked for` | An `InsertHook` or a kind's `Defaults` failed while a job ended. What [runs next](what-runs-next.md) was enqueued all the same. Fields `kind` and `reason` |
+| `jobs: a continuation was left out, since its kind is already in the chain that led to it` | The lists of some kinds [name each other in a circle](what-runs-next.md#a-kinds-own-list). Fields `kind`, `job_id` and `chain` |
+
+The first two have the fields `write`, `job_id`, `run_id`, `kind`, `attempt` and `error`, and are logged once for each write
+that waits. A finished job runs again only when its result is given up, after about a lease, or when its claim expires and
+the lease sweep takes it. With `github.com/mattn/go-sqlite3`, a busy write is tried once. The last two also come from the
+scheduler, when its sweep ends the job, and from `slog.Default()`, when a job control does.
+[The runbook](../RUNBOOK.md#symptom-database-is-locked) has the other lines a held file causes, and what to look for.
 
 Set `NodeConfig.Observer` once and a `Node` gives it to every runner, `AddRunner`'s included, and to its
 scheduler. A component that sets its own `Observer` keeps that one and reports to it alone.
@@ -148,7 +155,8 @@ for _, q := range res.Kinds {
 
 `Enqueued` reads the insert time a job's UUIDv7 id carries, not `created_at`, so a job a fixed clock
 stamped with another time counts where its id says, and a job inserted with an id of your own counts in
-the hour its leading 48 bits name. An hour the rollup closed before it counted inserts reads zero until
+the hour its leading 48 bits name. Of a [batch](what-runs-next.md#batches) only the items are counted, not the row that
+stands for it. An hour the rollup closed before it counted inserts reads zero until
 `RebuildStats` re-rolls it. `flywheel stats --by queue` prints the same table.
 
 **A queue's depth over time.** `QueueDepths` is this instant. Set `SchedulerConfig.QueueSampleInterval`
@@ -233,14 +241,15 @@ older, err := flywheel.RecentRunFinishes(ctx, db, flywheel.RecentRunFinishesPara
 ```
 
 **Children and trees.** `ListChildren` pages a job's children newest first, each with its metadata and
-latest run, behind a `jc1.` cursor. `JobTree` walks a job's descendants breadth first, within
-`MaxDepth` levels (5 by default, 10 at most) and `MaxNodes` nodes (500 by default, 2,000 at most), and
-reports each node's full child count and whether a bound cut the walk:
+latest run, behind a `jc1.` cursor. `JobTree` walks what came of a job breadth first, within
+`MaxDepth` levels (5 by default, 10 at most) and `MaxNodes` nodes (500 by default, 2,000 at most). Under each
+job it lists the ones that [follow it](what-runs-next.md), and its children beside them. It reports each node's
+full child count, and whether a bound cut the walk:
 
 <!-- snippet:job-tree -->
 ```go
 tree, err := flywheel.JobTree(ctx, db, rootID, flywheel.JobTreeParams{})
-// tree.Root.Children, tree.Root.ChildCount, tree.Nodes, tree.Truncated
+// tree.Root.Continuations, tree.Root.Children, tree.Root.ChildCount, tree.Nodes, tree.Truncated
 ```
 
 The walk reads one level at a time with bounded statements, the same on PostgreSQL and SQLite, so a

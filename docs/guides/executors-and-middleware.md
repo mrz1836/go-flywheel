@@ -59,8 +59,10 @@ runner := func(queue string) flywheel.RunnerConfig {
 }
 
 node, err := flywheel.NewNode(flywheel.NodeConfig{
-    Runners:   []flywheel.RunnerConfig{runner("default"), runner("periodic")},
-    Scheduler: &flywheel.SchedulerConfig{DB: db, Client: flywheel.NewClient(db), Driver: driver},
+    Runners: []flywheel.RunnerConfig{runner("default"), runner("periodic")},
+    Scheduler: &flywheel.SchedulerConfig{
+        DB: db, Client: flywheel.NewClientWithOptions(db, flywheel.ClientOpts{Registry: reg}), Driver: driver,
+    },
 })
 if err != nil {
     return err

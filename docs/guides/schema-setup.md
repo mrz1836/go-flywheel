@@ -118,7 +118,7 @@ each mode.
 
 Step 2 is required. The schema files give your tool the tables and
 columns; they do not create the indexes, because the install compares each one's definition with the
-catalog and can build it concurrently, which a migration file cannot. `IndexSet` declares eighteen
+catalog and can build it concurrently, which a migration file cannot. `IndexSet` declares nineteen
 indexes, and four of them are correctness-bearing: `jobs_unique_key`, `jobs_unique_active_key`, `job_runs_job_attempt`,
 and `idx_job_periodics_slug`. Without `jobs_unique_key` and `jobs_unique_active_key` the database accepts
 duplicate enqueues, and `ErrAlreadyEnqueued` is never returned. Use `flywheel.IndexSet(dialect)` when
@@ -157,12 +157,17 @@ what is expected.
 **To correct a drifted index,** set `IndexOpts{Reconcile: true}` or `MigrateOpts{Reconcile: true}`, which drops
 and recreates it. The rebuild takes an `ACCESS EXCLUSIVE` lock on the table, so it is off by default.
 
+**A runner that says an older release has migrated the database since** found two columns on `jobs` that the schema files
+convert and drop, `barrier_kind` and `barrier_spec`. The `Migrate` of an older release adds them back. Stop every process of
+that release. Then run `flywheel migrate`, or on a host-owned install the part of `0004_continuations.sql` that converts
+them ([The runbook](../RUNBOOK.md#symptom-an-older-release-has-migrated-the-database-since)).
+
 **To check for drift in CI,** call these. Each writes nothing, and returns an empty list for a database that
 matches:
 
 | Call | Reports |
 |---|---|
-| `InspectSchema(ctx, db)` | Missing tables and columns |
+| `InspectSchema(ctx, db)` | Missing tables and columns, and columns that an older release put back |
 | `InspectSchemaWithOptions(ctx, db, InspectSchemaOpts{Strict: true})` | Those, and each column whose type, default or nullability differs, and each table whose primary key does |
 | `InspectIndexes(ctx, db)` | Absent, drifted and invalid indexes |
 | `InspectStorageParameters(ctx, db)` | The `jobs` table's storage parameters, which every install sets again |

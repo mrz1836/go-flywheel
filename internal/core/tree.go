@@ -117,15 +117,19 @@ type JobTreeParams struct {
 }
 
 // JobTreeNode is one job of a tree: its view, its depth, how many children it
-// has, and the children the walk listed.
+// has, and the jobs the walk listed under it: those that follow it, and its children.
 type JobTreeNode struct {
 	JobView
-	// Depth is 0 for the root, 1 for its children, and so on.
+	// Depth is 0 for the root, 1 for the jobs under it, and so on.
 	Depth int `json:"depth"`
 	// ChildCount is every child the job has, listed or not, soft-deleted ones
-	// aside.
+	// aside. The jobs that follow it are not among them.
 	ChildCount int64 `json:"child_count"`
-	// Children are the children the walk listed, newest first by id.
+	// Continuations are the jobs that follow this one (Continuation) and that the walk
+	// listed, newest first by id.
+	Continuations []JobTreeNode `json:"continuations,omitempty"`
+	// Children are the job's children that the walk listed, newest first by id: all
+	// ChildCount of them, unless a bound left some out or a chain comes back to one.
 	Children []JobTreeNode `json:"children,omitempty"`
 }
 
@@ -135,23 +139,23 @@ type JobTreeResult struct {
 	Root JobTreeNode `json:"root"`
 	// Nodes counts every node listed, the root included.
 	Nodes int `json:"nodes"`
-	// Truncated reports that a depth or node bound left a child unlisted.
+	// Truncated reports that a depth or node bound left a job unlisted.
 	Truncated bool `json:"truncated"`
 }
 
-// JobTree walks a job's descendants breadth first, each node's children newest
-// first by id, reading through db as given, with no transaction of its own. It
-// lists at most p.MaxDepth levels below the root and p.MaxNodes nodes in all,
-// sets Truncated when either bound leaves a child unlisted, and reports every
-// listed node's full child count. Soft-deleted jobs are neither listed nor
-// counted, and a job whose parent chain loops back on itself is listed once. An
-// unknown root returns ErrJobNotFound.
+// JobTree walks what came of a job, breadth first, reading through db as given, with no
+// transaction of its own: the jobs that follow it (Continuations), its children, and the
+// same of each of those. It lists at most p.MaxDepth levels below the root and p.MaxNodes
+// nodes in all, sets Truncated when either bound leaves a job unlisted, and reports every
+// listed node's full child count. Soft-deleted jobs are neither listed nor counted, and a
+// job that a chain comes back to is listed once. An unknown root returns ErrJobNotFound.
 //
-// The walk reads one level at a time, the same statements on every dialect: a
-// grouped count of the level's children, then the children that fit the node
-// budget, which takes each parent's children in level order, the newest first.
-// That is at most three statements a level, each bounded by the budget and
-// served by jobs_parent_state, so a fan-out of any width costs what the bounds
+// The walk reads one level at a time, the same statements on every dialect: a grouped
+// count of what is under the level's jobs, then the jobs that fit the node budget,
+// which takes the level's jobs in order, and what follows a job before its children, so
+// that a wide fan-out doesn't hide what follows it. That is at most three statements a
+// level, and one more where something follows, each bounded by the budget and served by
+// jobs_parent_state or jobs_source, so a fan-out of any width costs what the bounds
 // allow and never more.
 func JobTree(ctx context.Context, db Executor, rootJobID string, p JobTreeParams) (JobTreeResult, error) {
 	ex := withSQLiteTimes(db)
@@ -176,7 +180,7 @@ func JobTree(ctx context.Context, db Executor, rootJobID string, p JobTreeParams
 }
 
 // treeWalk is a JobTree walk in progress: the nodes listed so far, in the order
-// listed, each naming its children by index; the ids listed, so a looping chain
+// listed, each naming the nodes under it by index; the ids listed, so a looping chain
 // is listed once; and whether a bound has cut the walk.
 type treeWalk struct {
 	nodes     []treeWalkNode
@@ -184,129 +188,169 @@ type treeWalk struct {
 	truncated bool
 }
 
-// treeWalkNode is one listed node: its view, its child count, and the indexes
-// of the children listed under it.
+// treeWalkNode is one listed node: its view, its child count, and the indexes of the nodes
+// listed under it, the ones that follow it and its children.
 type treeWalkNode struct {
-	view  JobView
-	count int64
-	kids  []int
+	view                JobView
+	count               int64
+	followers, children []int
 }
 
-// descend counts the children of level's nodes and, unless last, lists the
-// ones the node budget leaves room for, returning them as the next level.
+// treeLink is one of the two links from a job to those under it, and what a level of the
+// walk takes along it.
+type treeLink struct {
+	// column holds the id of the job above: parent_job_id, or source_job_id when follows.
+	column  string
+	follows bool
+	// counts is how many jobs each job of the level has under it, by its id, and take how
+	// many of them the node budget leaves room for.
+	counts, take map[string]int64
+	// whole are the jobs of the level under which every one is taken, and partial the one,
+	// if any, under which only the newest partialTake are.
+	whole       []string
+	partial     string
+	partialTake int64
+}
+
+// choose takes n of the jobs under the job id.
+func (l *treeLink) choose(id string, n int64) {
+	l.take[id] = n
+	if n == l.counts[id] {
+		l.whole = append(l.whole, id)
+	} else {
+		l.partial, l.partialTake = id, n
+	}
+}
+
+// descend counts the jobs under level's nodes and, unless last, lists the ones the node
+// budget leaves room for, returning them as the next level.
 func (w *treeWalk) descend(ctx context.Context, ex Executor, level []int, last bool, maxNodes int) ([]int, error) {
 	ids := make([]string, len(level))
 	for i, n := range level {
 		ids[i] = w.nodes[n].view.ID
 	}
-	counts, err := countChildren(ctx, ex, ids)
+	followers, children, err := countTreeLinks(ctx, ex, ids)
 	if err != nil {
 		return nil, err
 	}
+	links := []*treeLink{followers, children}
 	budget := int64(maxNodes - len(w.nodes))
-	take := make(map[string]int64, len(level))
-	var whole []string
-	partial, partialTake := "", int64(0)
 	for _, n := range level {
 		id := w.nodes[n].view.ID
-		c := counts[id]
-		w.nodes[n].count = c
-		if c == 0 {
-			continue
-		}
-		if last {
-			w.truncated = true
-			continue
-		}
-		t := min(c, budget)
-		if t < c {
-			w.truncated = true
-		}
-		if t == 0 {
-			continue
-		}
-		budget -= t
-		take[id] = t
-		if t == c {
-			whole = append(whole, id)
-		} else {
-			partial, partialTake = id, t
+		w.nodes[n].count = children.counts[id]
+		for _, l := range links {
+			under, room := l.counts[id], budget
+			if last {
+				room = 0
+			}
+			taken := min(under, room)
+			if taken < under {
+				w.truncated = true
+			}
+			if taken > 0 {
+				budget -= taken
+				l.choose(id, taken)
+			}
 		}
 	}
-	if len(take) == 0 {
-		return nil, nil
-	}
-	children, err := readChildren(ctx, ex, whole, partial, partialTake)
-	if err != nil {
-		return nil, err
+	found := make([]map[string][]JobView, len(links))
+	for i, l := range links {
+		if found[i], err = readTreeLink(ctx, ex, l); err != nil {
+			return nil, err
+		}
 	}
 	var next []int
 	for _, n := range level {
 		id := w.nodes[n].view.ID
-		kids := children[id]
-		kids = kids[:min(int64(len(kids)), take[id])]
-		for _, kid := range kids {
-			if w.listed[kid.ID] {
-				continue
+		for i, l := range links {
+			under := found[i][id]
+			for _, view := range under[:min(int64(len(under)), l.take[id])] {
+				if w.listed[view.ID] {
+					continue
+				}
+				w.listed[view.ID] = true
+				w.nodes = append(w.nodes, treeWalkNode{view: view})
+				listed, above := len(w.nodes)-1, &w.nodes[n]
+				if l.follows {
+					above.followers = append(above.followers, listed)
+				} else {
+					above.children = append(above.children, listed)
+				}
+				next = append(next, listed)
 			}
-			w.listed[kid.ID] = true
-			w.nodes = append(w.nodes, treeWalkNode{view: kid})
-			w.nodes[n].kids = append(w.nodes[n].kids, len(w.nodes)-1)
-			next = append(next, len(w.nodes)-1)
 		}
 	}
 	return next, nil
 }
 
-// countChildren counts the children of each of parents, soft-deleted ones
-// aside, in one grouped statement over jobs_parent_state.
-func countChildren(ctx context.Context, ex Executor, parents []string) (map[string]int64, error) {
+// treeCountsSQL counts the jobs that follow each of some jobs, by their ids (%[1]s), and
+// the children of each (%[2]s), soft-deleted ones aside: a range of jobs_source and one of
+// jobs_parent_state. The ids are read as text, since a host may give the two columns types
+// that no one column of a result can have.
+const treeCountsSQL = `SELECT CAST(source_job_id AS text), true, count(*) FROM jobs WHERE source_job_id IN %[1]s ` +
+	`AND deleted_at IS NULL GROUP BY source_job_id UNION ALL ` +
+	`SELECT CAST(parent_job_id AS text), false, count(*) FROM jobs WHERE parent_job_id IN %[2]s ` +
+	`AND deleted_at IS NULL GROUP BY parent_job_id`
+
+// countTreeLinks counts the jobs that follow each job in ids, and its children, in one
+// statement, and returns the two links with nothing taken yet.
+func countTreeLinks(ctx context.Context, ex Executor, ids []string) (followers, children *treeLink, err error) {
+	followers = &treeLink{column: "source_job_id", follows: true, counts: map[string]int64{}, take: map[string]int64{}}
+	children = &treeLink{column: "parent_job_id", counts: map[string]int64{}, take: map[string]int64{}}
 	var (
-		a      sqlArgs
-		parent string
-		n      int64
+		a       sqlArgs
+		id      string
+		follows bool
+		n       int64
 	)
-	out := make(map[string]int64, len(parents))
-	query := "SELECT parent_job_id, count(*) AS n FROM jobs WHERE parent_job_id IN " +
-		a.bindList(parents) + " AND deleted_at IS NULL GROUP BY parent_job_id"
-	if err := scanEach(ctx, ex, []any{&parent, &n}, func() { out[parent] = n }, query, a.vals...); err != nil {
-		return nil, fmt.Errorf("count children: %w", err)
+	query := fmt.Sprintf(treeCountsSQL, a.bindList(ids), a.bindList(ids))
+	if err := scanEach(ctx, ex, []any{&id, &follows, &n}, func() {
+		if follows {
+			followers.counts[id] = n
+		} else {
+			children.counts[id] = n
+		}
+	}, query, a.vals...); err != nil {
+		return nil, nil, fmt.Errorf("count the jobs of a level: %w", err)
 	}
-	return out, nil
+	return followers, children, nil
 }
 
-// newestChildrenSQL reads one parent's newest children, soft-deleted ones
-// aside, from jobs_parent_state; the caller appends the LIMIT.
-const newestChildrenSQL = "SELECT " + jobViewSelect +
-	" FROM jobs WHERE parent_job_id = $1 AND deleted_at IS NULL ORDER BY id DESC "
+// The reads of the jobs under some jobs, soft-deleted ones aside: %[1]s is the link's
+// column, which is read back beside the view. The first reads them all, of the jobs whose
+// ids are %[2]s, and the second the newest under one, to which the caller appends the LIMIT.
+const (
+	treeLinkSQL = "SELECT " + jobViewSelect + ", %[1]s FROM jobs WHERE %[1]s IN %[2]s AND deleted_at IS NULL " +
+		"ORDER BY %[1]s, id DESC"
+	treeLinkNewestSQL = "SELECT " + jobViewSelect + ", %[1]s FROM jobs WHERE %[1]s = $1 AND deleted_at IS NULL ORDER BY id DESC "
+)
 
-// readChildren reads the children of the parents taken whole in one statement,
-// and the newest n children of the one taken in part, if any, in another, each
-// parent's newest first.
-func readChildren(ctx context.Context, ex Executor, whole []string, partial string, n int64) (map[string][]JobView, error) {
-	out := make(map[string][]JobView, len(whole)+1)
-	add := func(rows []jobRow) {
-		for i := range rows {
-			v := jobViewFromRow(rows[i])
-			out[v.ParentJobID] = append(out[v.ParentJobID], v)
-		}
+// readTreeLink reads the jobs that l takes, each job's newest first, by the id of the job
+// they are under: those taken whole in one statement, and the ones taken in part in another.
+func readTreeLink(ctx context.Context, ex Executor, l *treeLink) (map[string][]JobView, error) {
+	var (
+		out   = make(map[string][]JobView, len(l.take))
+		row   jobRow
+		above string
+	)
+	read := func(query string, args []any) error {
+		return scanEach(ctx, ex, append(jobViewDest(&row), &above), func() {
+			out[above] = append(out[above], jobViewFromRow(row))
+		}, query, args...)
 	}
-	if len(whole) > 0 {
+	if len(l.whole) > 0 {
 		var a sqlArgs
-		rows, err := queryJobRows(ctx, ex, "SELECT "+jobViewSelect+" FROM jobs WHERE parent_job_id IN "+
-			a.bindList(whole)+" AND deleted_at IS NULL ORDER BY parent_job_id, id DESC", a.vals...)
-		if err != nil {
-			return nil, fmt.Errorf("read children: %w", err)
+		query := fmt.Sprintf(treeLinkSQL, l.column, a.bindList(l.whole))
+		if err := read(query, a.vals); err != nil {
+			return nil, fmt.Errorf("read the jobs of a level: %w", err)
 		}
-		add(rows)
 	}
-	if partial != "" {
-		a := sqlArgs{vals: []any{partial}}
-		rows, err := queryJobRows(ctx, ex, newestChildrenSQL+limitSQL(&a, dialectOf(ex), int(n)), a.vals...)
-		if err != nil {
-			return nil, fmt.Errorf("read children: %w", err)
+	if l.partial != "" {
+		a := sqlArgs{vals: []any{l.partial}}
+		query := fmt.Sprintf(treeLinkNewestSQL, l.column) + limitSQL(&a, dialectOf(ex), int(l.partialTake))
+		if err := read(query, a.vals); err != nil {
+			return nil, fmt.Errorf("read the jobs of a level: %w", err)
 		}
-		add(rows)
 	}
 	return out, nil
 }
@@ -314,7 +358,10 @@ func readChildren(ctx context.Context, ex Executor, whole []string, partial stri
 // build renders the listed node i, at depth, and the nodes listed under it.
 func (w *treeWalk) build(i, depth int) JobTreeNode {
 	n := JobTreeNode{JobView: w.nodes[i].view, Depth: depth, ChildCount: w.nodes[i].count}
-	for _, k := range w.nodes[i].kids {
+	for _, k := range w.nodes[i].followers {
+		n.Continuations = append(n.Continuations, w.build(k, depth+1))
+	}
+	for _, k := range w.nodes[i].children {
 		n.Children = append(n.Children, w.build(k, depth+1))
 	}
 	return n

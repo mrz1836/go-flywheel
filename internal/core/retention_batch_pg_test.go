@@ -5,6 +5,7 @@ package core
 import (
 	"context"
 	"errors"
+	"strings"
 	"testing"
 	"time"
 
@@ -288,4 +289,82 @@ func TestRetentionPassesOverALockedJobPostgres(t *testing.T) {
 	deleted, err = DeleteFinishedJobs(ctx, db, time.Now())
 	require.NoError(t, err)
 	assert.EqualValues(t, 1, deleted, "the next pass takes it")
+}
+
+// TestRetentionIsNotCompiledPostgres proves the reads that ask of each job whether it is
+// still needed run without PostgreSQL's JIT, which costs more than all of a page does, in
+// the transactions the runtime begins itself. A caller's transaction keeps its setting.
+func TestRetentionIsNotCompiledPostgres(t *testing.T) {
+	t.Parallel()
+	db := NewPostgresIsolatedDB(t)
+	seedPlainJobs(t, db, 20, "succeeded", "NULL")
+	mustExec(t, db, `UPDATE jobs SET finalized_at = scheduled_at`)
+	// jitAt is what jit is set to when each statement of a call on ex asks.
+	var asked []string
+	hookStatements(t, db, stmtHook{before: func(ctx context.Context, query string, _ []any) error {
+		if !strings.Contains(query, "AS follower") {
+			return nil
+		}
+		var jit string
+		if err := stmtConn(ctx).QueryRow(ctx, `SELECT current_setting('jit')`).Scan(&jit); err != nil {
+			return err
+		}
+		asked = append(asked, jit)
+		return nil
+	}})
+	calls := map[string]func(ex Executor) error{
+		"a pass": func(ex Executor) error {
+			ctx, cutoff := finishedLongAgo()
+			_, err := DeleteFinishedJobsWithOptions(ctx, ex, cutoff, RetentionOpts{BatchSize: 5, MaxBatches: 2})
+			return err
+		},
+		"the status": func(ex Executor) error {
+			_, err := RetentionStatus(t.Context(), ex, time.Minute, []RetentionRule{{Kind: "plain", MaxAge: time.Hour}})
+			return err
+		},
+	}
+	setting := func(ex Executor) string {
+		var jit string
+		require.NoError(t, ex.QueryRow(t.Context(), `SELECT current_setting('jit')`).Scan(&jit))
+		return jit
+	}
+	require.Equal(t, "on", setting(db))
+	for name, call := range calls {
+		asked = nil
+		require.NoError(t, call(db), name)
+		assert.Equal(t, []string{"off", "off"}, asked, name)
+		assert.Equal(t, "on", setting(db), "%s leaves the connection as it was", name)
+
+		tx := beginTx(t, db)
+		asked = nil
+		require.NoError(t, call(tx), name)
+		assert.Equal(t, []string{"on", "on"}, asked, name)
+		assert.Equal(t, "on", setting(tx), name)
+		require.NoError(t, tx.Rollback(t.Context()))
+	}
+}
+
+// TestNeededIsAskedAFewHundredAtATimePostgres proves a delete asks whether its jobs are
+// still needed in statements small enough that PostgreSQL compiles none, however many jobs
+// a batch holds.
+func TestNeededIsAskedAFewHundredAtATimePostgres(t *testing.T) {
+	t.Parallel()
+	db := NewPostgresIsolatedDB(t)
+	seedPlainJobs(t, db, 2*neededChunk+1, "succeeded", "NULL")
+	for _, dry := range []bool{true, false} {
+		log := logBinds(t, db)
+		res, err := BulkJobs(t.Context(), db, BulkSpec{
+			Action: BulkDelete, Query: JobQuery{Kinds: []string{"plain"}}, BatchSize: 5000, DryRun: dry,
+		})
+		require.NoError(t, err)
+		assert.EqualValues(t, 2*neededChunk+1, res.Changed)
+		asked := 0
+		for _, s := range log.take() {
+			if strings.Contains(s.query, "AS follower") {
+				asked++
+				assert.LessOrEqual(t, len(s.args), neededChunk)
+			}
+		}
+		assert.Equal(t, 3, asked, "dry run %v", dry)
+	}
 }

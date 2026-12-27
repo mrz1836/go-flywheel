@@ -396,7 +396,7 @@ func drainRunsRetriesWithoutSleeping(t *testing.T, db flywheel.Executor) {
 }
 
 // TestDrainRunsAllThatFollows proves Drain runs what a job leads to: its
-// follow-ups, those for later, the continuation of its barrier once the last child
+// follow-ups, those for later, the continuation that follows them once the last child
 // is done, and a snooze. A kind nobody registered is discarded in the end, so
 // Drain ends. Schedules, which never end, are not fired.
 func TestDrainRunsAllThatFollows(t *testing.T) {
@@ -417,7 +417,9 @@ func drainRunsAllThatFollows(t *testing.T, db flywheel.Executor) {
 		case job.Args.OrderID == 1:
 			return flywheel.Result{
 				FollowUps: []flywheel.FollowUp{child(2, flywheel.InsertOpts{}), child(3, in(2*time.Hour))},
-				Barrier:   &flywheel.Barrier{Kind: "send_receipt", Args: sendReceipt{OrderID: 4}},
+				OnChildrenEnd: []flywheel.Continuation{
+					{On: flywheel.EndSuccess, Kind: "send_receipt", Args: sendReceipt{OrderID: 4}},
+				},
 			}, nil
 		case job.Args.OrderID == 2 && job.Attempt == 1:
 			return flywheel.Result{Snooze: new(24 * time.Hour)}, nil

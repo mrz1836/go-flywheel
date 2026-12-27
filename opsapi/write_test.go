@@ -907,6 +907,8 @@ func TestWriteErrorsMapToStableCodes(t *testing.T) {
 	require.NoError(t, flywheel.CancelJob(ctx, w.db, cancelled))
 	running := w.running()
 	waiting := w.insert(flywheel.InsertOpts{})
+	followed := w.insert(flywheel.InsertOpts{OnEnd: []flywheel.Continuation{{On: flywheel.EndFailure, Kind: "refund"}}})
+	require.NoError(t, flywheel.CancelJob(ctx, w.db, followed))
 	freed := w.discarded(1, flywheel.InsertOpts{UniqueActiveKey: "invoice-42"})[0]
 	holder := w.insert(flywheel.InsertOpts{UniqueActiveKey: "invoice-42"})
 	q := w.queue("emails")
@@ -928,6 +930,8 @@ func TestWriteErrorsMapToStableCodes(t *testing.T) {
 		{"running", http.MethodPost, "/v1/jobs/" + running + "/pause", `{"reason":"r"}`, 409, "job_running", "", ""},
 		{"delete running", http.MethodDelete, "/v1/jobs/" + running, `{"reason":"r"}`, 409, "job_running", "", ""},
 		{"not terminal", http.MethodDelete, "/v1/jobs/" + waiting, `{"reason":"r"}`, 409, "job_not_terminal", "", ""},
+		{"delete needed", http.MethodDelete, "/v1/jobs/" + followed, `{"reason":"r"}`, 409, "job_still_needed", "", "by its group or by what follows it"},
+		{"purge needed", http.MethodPost, "/v1/jobs/" + followed + "/purge", `{"reason":"r"}`, 409, "job_still_needed", "", "what follows"},
 		{"key held", http.MethodPost, "/v1/jobs/" + freed + "/retry", `{"reason":"r","force":true}`, 409, "already_enqueued", "", holder},
 		{"trigger overlap", http.MethodPost, "/v1/periodics/nightly-digest/trigger", `{"reason":"r"}`, 409, "already_enqueued", "", ""},
 		{"job not found", http.MethodPost, "/v1/jobs/" + missing + "/cancel", `{"reason":"r"}`, 404, "job_not_found", "", ""},
@@ -950,7 +954,28 @@ func TestWriteErrorsMapToStableCodes(t *testing.T) {
 		assert.Contains(t, body.Error.Message, c.message, c.name)
 	}
 
-	rec := send(t, h, http.MethodPost, "/v1/bulk/cancel", `{"reason":"r","query":{"queues":["`+q+`"]},"max_jobs":2}`)
+	rec := send(t, h, http.MethodPost, "/v1/bulk/delete", `{"reason":"r","ids":["`+followed+`"]}`)
+	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+	var skipped flywheel.BulkResult
+	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &skipped))
+	assert.Equal(t, map[flywheel.BulkSkipReason]int64{flywheel.BulkSkipStillNeeded: 1}, skipped.Skipped, "a bulk delete skips it")
+
+	rec = send(t, h, http.MethodPost, "/v1/bulk/cancel", `{"reason":"r","query":{"source_job_id":"`+followed+`"}}`)
+	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+	var undone flywheel.BulkResult
+	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &undone))
+	assert.EqualValues(t, 1, undone.Changed, "a continuation is cancelled by what it follows")
+
+	refund := w.insert(flywheel.InsertOpts{OnEnd: []flywheel.Continuation{{On: flywheel.EndFailure, Kind: "refund", Queue: "refunds"}}})
+	require.NoError(t, flywheel.CancelJob(ctx, w.db, refund))
+	rec = send(t, h, http.MethodPost, "/v1/bulk/cancel/preview", `{"query":{"queues":["refunds"]}}`)
+	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+	var preview flywheel.BulkResult
+	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &preview))
+	assert.Zero(t, preview.Changed, "its queue names no continuation")
+	assert.Equal(t, map[flywheel.BulkSkipReason]int64{flywheel.BulkSkipContinuation: 1}, preview.Skipped)
+
+	rec = send(t, h, http.MethodPost, "/v1/bulk/cancel", `{"reason":"r","query":{"queues":["`+q+`"]},"max_jobs":2}`)
 	require.Equal(t, http.StatusBadRequest, rec.Code, rec.Body.String())
 	var tooLarge struct {
 		Result flywheel.BulkResult `json:"result"`

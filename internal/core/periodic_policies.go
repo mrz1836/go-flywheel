@@ -29,7 +29,7 @@ const (
 	//
 	// What the key does not reach: fires enqueued before the schedule switched
 	// to OverlapSkip carry no key, so the first fire after the switch does not
-	// wait for them; and the follow-ups and barrier continuations a fire's job
+	// wait for them; and the follow-ups and continuations a fire's job
 	// enqueues carry none either, so they never hold the schedule.
 	//
 	// With CatchUpMissed, a catch-up enqueues only the oldest bucket it would

@@ -33,7 +33,7 @@ type coopArgs struct{ V string }
 
 func (coopArgs) Kind() string { return "test.coop" }
 
-// coopChildArgs decodes the args declareBarrierParent gives each child.
+// coopChildArgs decodes the args declareGroup gives each child.
 type coopChildArgs struct {
 	I int `json:"i"`
 }
@@ -727,17 +727,17 @@ func TestACancelWaitingOnARunningAttemptIsVisible(t *testing.T) {
 	cancelWaitingSuite(t, sqliteOpener)
 }
 
-// --- the barrier ------------------------------------------------------------
+// --- the group ------------------------------------------------------------
 
-// cooperativeCancelBarrierSuite cancels a running child, the last of its
-// generation, under a cooperative Runner. The cancel fires the parent's barrier;
-// the worker stops and its attempt finalizes as cancelled, superseded, and fires
+// cooperativeCancelGroupSuite cancels a running child, the last of its
+// group, under a cooperative Runner. The cancel ends the group;
+// the worker stops and its attempt finalizes as cancelled, superseded, and enqueues
 // nothing more.
-func cooperativeCancelBarrierSuite(t *testing.T, db Executor) {
+func cooperativeCancelGroupSuite(t *testing.T, db Executor) {
 	t.Helper()
 	ctx := context.Background()
 	d := newGatedRenewDriver(driverForTest(t, db))
-	parentID := declareBarrierParent(t, d, db, ctx, "child", "finalize", 3)
+	parentID := declareGroup(t, d, db, ctx, "child", "finalize", 3)
 	finalizeJob(t, d, ctx, claimOne(t, d, ctx), Result{}, nil)
 	finalizeJob(t, d, ctx, claimOne(t, d, ctx), Result{}, nil)
 
@@ -751,14 +751,14 @@ func cooperativeCancelBarrierSuite(t *testing.T, db Executor) {
 	running := pendingChildIDs(t, db, parentID, StateRunning)
 	require.Len(t, running, 1, "the last child is running")
 	require.NoError(t, CancelJob(ctx, db, running[0]))
-	assertBarrierContinuations(t, db, parentID, 1)
+	assertContinuations(t, db, parentID, 1)
 
 	w.waitContextDone(t, "the cancelled child's worker is asked to stop")
 	require.ErrorIs(t, w.contextCause(), ErrJobCancelled)
 	w.letGo()
 	cd.wait(t)
 
-	assertBarrierContinuations(t, db, parentID, 1)
+	assertContinuations(t, db, parentID, 1)
 	run, ok, err := LatestRun(ctx, db, running[0])
 	require.NoError(t, err)
 	require.True(t, ok)
@@ -766,10 +766,10 @@ func cooperativeCancelBarrierSuite(t *testing.T, db Executor) {
 	assert.True(t, run.Superseded, "the late finalize was fenced, so it fired nothing")
 }
 
-// TestACooperativeCancelFiresItsParentsBarrierOnce proves the cooperative cancel
-// keeps the barrier's contract: the cancel fires it, and the stopped worker's
+// TestACooperativeCancelEndsTheGroupOnce proves the cooperative cancel
+// ends a group as any other does: the cancel ends it, and the stopped worker's
 // late finalize enqueues no second continuation.
-func TestACooperativeCancelFiresItsParentsBarrierOnce(t *testing.T) {
+func TestACooperativeCancelEndsTheGroupOnce(t *testing.T) {
 	t.Parallel()
-	cooperativeCancelBarrierSuite(t, newDB(t))
+	cooperativeCancelGroupSuite(t, newDB(t))
 }

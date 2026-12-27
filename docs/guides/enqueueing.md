@@ -15,6 +15,7 @@ outcome. The [enqueue cookbook](../COOKBOOK.md) has the recipes for deduplicatio
 - [Insert options](#insert-options)
 - [Tags, metadata, and who enqueued a job](#tags-metadata-and-who-enqueued-a-job)
 - [Bulk enqueue and the follow-up ceiling](#bulk-enqueue-and-the-follow-up-ceiling)
+- [Fairness across parents](#fairness-across-parents)
 - [Waiting on a job](#waiting-on-a-job)
 
 <br>
@@ -33,7 +34,8 @@ take an `InsertOpts`:
 | `Timeout` | how long one attempt may run ([order of precedence](workers-and-concurrency.md#what-an-error-does-to-a-job)) | the worker's `Timeouter`, then the runner's `DefaultTimeout` |
 | `ScheduleAt` | when the job becomes claimable | at once |
 | `UniqueKey`, `UniqueActiveKey` | deduplication ([cookbook](../COOKBOOK.md)) | none |
-| `Parent` | the job this one is a child of ([batches](batches-and-barriers.md)) | none |
+| `Parent` | the job this one is a child of ([progress and controls](what-runs-next.md#progress-and-controls)) | none |
+| `OnEnd` | the jobs to enqueue when this one succeeds, when it fails, or either way ([what runs next](what-runs-next.md)) | those its kind declares, which it also has beside yours |
 | `ExecutorClass` | which pool may claim it ([executors](executors-and-middleware.md#running-one-registry-across-two-executors)) | any pool |
 | `Exec` | your transaction or pool to write through ([database layers](../DATABASE.md#enqueueing-in-your-transaction)) | the Client's database |
 | `RequestID` | the request id stored on the job | the context's |
@@ -70,10 +72,10 @@ id, err := flywheel.Insert(ctx, client, Invoice{ID: invoiceID}, flywheel.InsertO
   `*ValidationError` naming `tags` or `metadata`. `InsertMany` checks every item before its first chunk
   and names the item; a follow-up's refusal discards the job that returned it, with the reason on
   its run. If only the insert hook's metadata is at fault, the finalize fails instead and the lease sweep
-  recovers the job.
+  recovers the job. A continuation is never refused for its hook: it is enqueued without what the hook added.
 
 **One hook stamps every insert.** Passing the same metadata at every call site misses the jobs no call
-site creates: follow-ups, periodic fires, barrier continuations. An `InsertHook` on the Client covers them:
+site creates: follow-ups, periodic fires, continuations. An `InsertHook` on the Client covers them:
 
 <!-- snippet:insert-hook -->
 ```go
@@ -92,11 +94,11 @@ periodic schedule.
 | Insert | `InsertSource` |
 |---|---|
 | `Insert`, `Enqueue`, `InsertMany`, `InsertManyTyped` through the Client | `client` |
+| `InsertBatch` | `client`, once for the batch itself, whose kind is `flywheel:batch`, and then for each item, whose parent is the batch |
 | A Scheduler's periodic fire, through `SchedulerConfig.Client`, and a `TriggerPeriodic` through its Client | `periodic` |
 | A worker's `Result.FollowUps`, with `RunnerConfig.Client` | `follow_up`, spawned by the finishing job |
-| A barrier continuation a finalize fires, with `RunnerConfig.Client` | `barrier`, spawned by the finishing child, or by the declaring job when no child was left to wait for |
-| A barrier continuation the lease sweep fires, with `SchedulerConfig.Client` | `barrier`, spawned by the last child it discarded |
-| A continuation a control fires (`CancelJob`, `CancelByParent`, `BulkJobs`, `RestoreJob`), even from inside a worker | no hook: a control holds no Client |
+| A [continuation](what-runs-next.md) of a job a finalize ends, with `RunnerConfig.Client`, or the lease sweep, with `SchedulerConfig.Client` | `continuation`, spawned by the job it follows, which for a group is the parent |
+| A continuation of a job a control ends (`CancelJob`, `CancelByParent`, `BulkJobs`), even from inside a worker | no hook: a control holds no Client |
 
 The Runner and the Scheduler carry the Client on the context they pass to `Driver.Finalize` and
 `Driver.Sweep`, never on a worker's, so a `Driver` that wraps a built-in one must pass that context
@@ -116,20 +118,24 @@ func (w InvoiceWorker) Work(ctx context.Context, job *flywheel.Job[Invoice]) (fl
 It is read-only: it shares the claimed bytes, and nothing a worker writes to it is stored. `MetadataValue`
 decodes on every call, so a worker that reads several keys unmarshals `job.Metadata` once instead.
 
-**Three keys are the runtime's.** `request_id` (`MetadataKeyRequestID`) is the request id, which no caller
-or hook can set. `traceparent` and `tracestate` (`MetadataKeyTraceParent`, `MetadataKeyTraceState`) are the
-W3C trace context: a host sets them, usually through a hook, and the runtime copies them forward. A
-worker's follow-ups and the barrier continuation its children fire inherit the finishing job's pair, as
-they inherit its request id, unless the follow-up's own metadata or the Runner's hook sets either key. A
-periodic fire and a continuation the lease sweep or a control fires inherit nothing, and a retry keeps the
-metadata its job was inserted with. An inherited value is at most 512 bytes; a longer one is not inherited.
-An inherited pair counts toward the 8 KiB limit but never fails a finalize: a follow-up it would push over the
-limit is inserted without it.
+**Four keys are the runtime's:**
+
+- **`request_id`** (`MetadataKeyRequestID`) is the request id, which no caller or hook can set.
+- **`traceparent` and `tracestate`** (`MetadataKeyTraceParent`, `MetadataKeyTraceState`) are the W3C trace context: a host
+  sets them, usually through a hook, and the runtime copies them forward.
+- **`flywheel_ended`** holds what a continuation follows, which its worker reads with `job.Ended()`. An insert drops the key
+  from your metadata and your hook's, so a follow-up that copies `job.Metadata` is not taken for a continuation.
+
+A worker's follow-ups inherit the request id and the trace context of the finishing job, and a continuation those of the
+job it follows, unless the follow-up's own metadata or the hook sets either trace key. A periodic fire inherits nothing,
+and a retry keeps the metadata its job was inserted with. An inherited value is at most 512 bytes; a longer one is not
+inherited. An inherited pair counts toward the 8 KiB limit but never fails a finalize: a job it would push over the limit
+is inserted without it.
 
 **Keep the hook small and quick.** It may run inside the transaction of a finalize or a sweep batch, so
 it must not block. It cannot refuse an insert, but its keys count toward the 8 KiB limit: a result that
-pushes the metadata past it, or that JSON cannot encode, fails the insert, and inside a finalize or a
-sweep batch it fails that transaction. `GetJob` reads a job back in full, its metadata included. The
+pushes the metadata past it, or that JSON cannot encode, fails the insert, and for a follow-up the finalize
+that inserts it. `GetJob` reads a job back in full, its metadata included. The
 [cookbook](../COOKBOOK.md#7-record-who-enqueued-a-job--an-insert-hook-tags-and-metadata) has the full
 recipe.
 
@@ -171,11 +177,12 @@ args value, as `Insert` does, and applies one `InsertOpts` to every row.
 
 **A batch can join your transaction.** Set `BatchOpts.Exec` to it and every chunk writes on it, so the rows
 land with your own writes or not at all. The batch opens no transaction of its own, and an item that sets
-`InsertOpts.Exec` is refused:
+`InsertOpts.Exec` is refused. [Enqueueing in your transaction](../DATABASE.md#enqueueing-in-your-transaction) shows both
+ways to have one:
 
 <!-- snippet:insert-many-tx -->
 ```go
-// tx is your transaction, wrapped: pgxexec.Wrap(tx) or flywheel.WrapSQL(tx).
+// tx is your transaction, from db.(flywheel.Beginner).Begin(ctx), or one of your own that is wrapped.
 res, err := flywheel.InsertMany(ctx, client, items, flywheel.BatchOpts{Exec: tx})
 ```
 
@@ -192,13 +199,59 @@ a request above the dialect maximum is clamped down, not rejected.
 | PostgreSQL | 65,535 | 2,730 | **1,000** |
 | SQLite | 32,766 | 1,365 | **500** |
 
+**When the jobs belong together, use [`InsertBatch`](what-runs-next.md#start-a-batch-from-anywhere).** It takes the same
+items, and gives you one id to follow, cancel and replay them by, and a job that runs once they have all ended.
+
+| | `InsertMany` | `InsertBatch` |
+|---|---|---|
+| A key that another job holds | skips that row | refuses the whole batch |
+| On a pool | one transaction per chunk | one transaction for everything |
+| In your transaction, when it fails | roll your transaction back | your transaction stays usable |
+| How many | any number | 1 to 10,000 |
+| The jobs | have nothing to do with each other | are the children of `res.BatchID` |
+| What follows them | nothing | `OnEnd`, when the last one has ended |
+
 **The follow-up fan-out is bounded the same way.** A worker's `Result.FollowUps` is enqueued inside the
 finalize transaction, which holds the job's row lock, so its size is capped. The children are inserted in
 chunks of `DriverOpts.FollowUpChunkSize` (500 by default), and at most `DriverOpts.FollowUpLimit` (10,000 by
 default) are allowed. A larger fan-out enqueues nothing and discards the job with `ErrFollowUpLimit`;
-`CompleteTx` returns that error to the worker instead. For more children than that, have the worker enqueue
-them with `InsertMany`, or spawn coordinator jobs that each return a part. A `FollowUpChunkSize` over what one insert
-can bind (3,640 children on PostgreSQL, 1,820 on SQLite) reads as that maximum.
+`CompleteTx` returns that error to the worker instead. A `FollowUpChunkSize` over what one insert can bind (3,276
+children on PostgreSQL, 1,638 on SQLite) reads as that maximum.
+
+**For more children than that,** have the worker return some and insert the rest itself, with `InsertMany` before it returns,
+each with `Parent: &job.ID` in its `Opts`. They are its children too, so what `OnChildrenEnd` names waits for them all.
+Give them unique keys, or a worker that is retried inserts them twice.
+
+<br>
+
+## Fairness across parents
+
+**The claim is `ORDER BY priority, scheduled_at`, so equal-priority work is strict FIFO.** A lower
+priority number is claimed first; ties break by schedule time. That order reads only the front of the queue,
+however deep the backlog is, but it means a large batch enqueued first is claimed in full before a small batch
+enqueued a minute later gets a single claim. When the two batches belong to different parents, tenants or
+customers, the first one starves the second.
+
+**To interleave batches, band their priorities at enqueue time.** Give each parent's *n*-th child the same
+priority, and the claim's `(priority, scheduled_at)` order takes one child from each parent in turn. The
+runtime does not rank parents in the claim itself, because that would read the whole ready set on every poll:
+with 166,667 ready rows in a table of a million, such a claim takes 216 ms where the shipped one takes 0.06 ms
+([measured](../BENCHMARKS.md#parent-fairness-the-claim-cost-that-chose-the-mechanism)).
+
+<!-- snippet:banding -->
+```go
+const priorityBase = 100 // the runtime's default priority; zero would mean "unset"
+for _, children := range [][]flywheel.BatchItem{parentA, parentB} {
+    for i := range children {
+        children[i].Opts.Priority = priorityBase + i
+    }
+}
+```
+
+**Bands use up priority numbers.** A large batch reaches far past its base: child 5,000 at base 100 has priority
+5,100 and is claimed after every job at a lower number, unbanded ones included. Cap the offset with a window
+(`priorityBase + i%window`) so that a batch stays within a range you reserve, and give work that must run first
+a priority below that range, and work that may wait one above it.
 
 <br>
 
@@ -252,4 +305,4 @@ including the rare collision whose holder finished before it could be named.
 
 ---
 
-**Next: [Workers and concurrency](workers-and-concurrency.md)** · [All documentation](../README.md) · Related: [Deploys and job kinds](deploys-and-kinds.md), [Batches and barriers](batches-and-barriers.md), [Finding jobs](finding-jobs.md)
+**Next: [Workers and concurrency](workers-and-concurrency.md)** · [All documentation](../README.md) · Related: [Deploys and job kinds](deploys-and-kinds.md), [What runs next](what-runs-next.md), [Finding jobs](finding-jobs.md)

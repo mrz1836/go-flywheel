@@ -306,3 +306,310 @@ func cookbookSQLTransaction(ctx context.Context, sqlDB *sql.DB, client *flywheel
 	return tx.Commit()
 	// end snippet
 }
+
+// ChargeInvoice is a charge, and what its refund gets too.
+type ChargeInvoice struct {
+	InvoiceID int64 `json:"invoice_id"`
+}
+
+// Kind names the charging kind.
+func (ChargeInvoice) Kind() string { return "charge_invoice" }
+
+// Bank is a payment provider that applies a charge and a refund once per key.
+type Bank interface {
+	// Payment finds the payment that was made under key.
+	Payment(ctx context.Context, key string) (id string, found bool, err error)
+	// Refund gives a payment back. key makes it happen once.
+	Refund(ctx context.Context, paymentID, key string) error
+}
+
+// errNoPayment is a bank's answer to the refund of a payment it doesn't know.
+var errNoPayment = errors.New("no such payment")
+
+// fakeBank is a Bank that stores the answer it gave under each key of a refund, an error
+// too, and gives it again. balance is what the invoices brought in.
+type fakeBank struct {
+	down     bool           // no charge reaches it
+	refuses  error          // its answer to every refund, when set
+	payments map[string]int // by the charge's key, which is the payment's id too
+	answers  map[string]error
+	balance  int
+}
+
+// Charge takes amount under key, once.
+func (b *fakeBank) Charge(key string, amount int) error {
+	if b.down {
+		return errors.New("the bank is down")
+	}
+	if _, seen := b.payments[key]; !seen {
+		b.payments[key] = amount
+		b.balance += amount
+	}
+	return nil
+}
+
+// Payment finds the payment made under key.
+func (b *fakeBank) Payment(_ context.Context, key string) (string, bool, error) {
+	_, found := b.payments[key]
+	return key, found, nil
+}
+
+// Refund gives a payment back, or the answer it gave under key before.
+func (b *fakeBank) Refund(_ context.Context, paymentID, key string) error {
+	if b.refuses != nil {
+		return b.refuses
+	}
+	if answer, seen := b.answers[key]; seen {
+		return answer
+	}
+	amount, found := b.payments[paymentID]
+	if !found {
+		b.answers[key] = errNoPayment
+		return errNoPayment
+	}
+	b.answers[key] = nil
+	b.balance -= amount
+	return nil
+}
+
+// chargeWorker takes 100 for an invoice, and while broken is set it then fails for good, as
+// one does that never saw the bank's answer.
+type chargeWorker struct {
+	bank   *fakeBank
+	broken *bool
+}
+
+// Kind names the charging kind.
+func (chargeWorker) Kind() string { return "charge_invoice" }
+
+// Defaults names the charge's refund, and how long an attempt may take.
+func (chargeWorker) Defaults() flywheel.InsertOpts {
+	return flywheel.InsertOpts{
+		Timeout: chargeTimeout,
+		OnEnd:   []flywheel.Continuation{{On: flywheel.EndFailure, Kind: "refund_invoice"}},
+	}
+}
+
+// Work charges the invoice.
+func (w chargeWorker) Work(_ context.Context, job *flywheel.Job[ChargeInvoice]) (flywheel.Result, error) {
+	if err := w.bank.Charge(job.EffectKey("charge"), 100); err != nil {
+		return flywheel.Result{}, flywheel.Permanent(err)
+	}
+	if *w.broken {
+		return flywheel.Result{}, flywheel.Permanent(errors.New("the answer was lost"))
+	}
+	return flywheel.Result{}, nil
+}
+
+// snippet:refund
+// chargeTimeout is the Timeout in the Defaults of the charge's worker.
+const chargeTimeout = time.Minute
+
+// RefundWorker gives back what a failed charge took. Its args are the charge's.
+type RefundWorker struct {
+	DB   flywheel.Executor
+	Bank Bank
+}
+
+func (RefundWorker) Kind() string { return "refund_invoice" }
+
+func (RefundWorker) Defaults() flywheel.InsertOpts {
+	return flywheel.InsertOpts{OnEnd: []flywheel.Continuation{
+		{On: flywheel.EndFailure, Kind: "alert", Args: struct{}{}}, // the money is still gone: tell somebody
+	}}
+}
+
+func (w RefundWorker) Work(ctx context.Context, job *flywheel.Job[ChargeInvoice]) (flywheel.Result, error) {
+	ended, ok := job.Ended()
+	if !ok { // somebody enqueued it by hand
+		return flywheel.Result{}, flywheel.Permanent(errors.New("this refund follows no charge"))
+	}
+	if ended.Attempt == 0 {
+		return flywheel.Result{}, nil // the charge was cancelled before it started: it took nothing
+	}
+	if still, err := ended.StillEnded(ctx, w.DB); err != nil || !still {
+		return flywheel.Result{}, err // the charge was retried since
+	}
+	if wait := chargeTimeout - time.Since(ended.EndedAt); ended.AttemptMayRun && wait > 0 {
+		return flywheel.Result{}, flywheel.Snooze(wait) // its worker may still be charging
+	}
+	// The charge sent job.EffectKey("charge"), so the bank finds the payment by that key.
+	payment, found, err := w.Bank.Payment(ctx, ended.JobID+":charge")
+	if err != nil || !found {
+		return flywheel.Result{}, err // it took nothing, so send no refund
+	}
+	return flywheel.Result{}, w.Bank.Refund(ctx, payment, ended.JobID+":refund")
+}
+
+// end snippet
+
+// refundEnv is an environment that runs the recipe's charge and refund against a fake bank.
+type refundEnv struct {
+	*flywheeltest.Env
+
+	t      *testing.T
+	db     flywheel.Executor
+	client *flywheel.Client
+	bank   *fakeBank
+	broken bool // a charge loses the bank's answer, and fails for good
+}
+
+// newRefundEnv returns one with a bank that nobody has paid yet.
+func newRefundEnv(t *testing.T) *refundEnv {
+	t.Helper()
+	e := &refundEnv{t: t, db: flywheeltest.NewDB(t), bank: &fakeBank{payments: map[string]int{}, answers: map[string]error{}}}
+	registry := flywheel.NewRegistry()
+	flywheel.Register(registry, chargeWorker{bank: e.bank, broken: &e.broken})
+	flywheel.Register(registry, RefundWorker{DB: e.db, Bank: e.bank})
+	e.Env = flywheeltest.New(t, flywheeltest.Config{
+		Runner: flywheel.RunnerConfig{DB: e.db, Registry: registry, Queues: []string{"default"}},
+	})
+	e.client = flywheel.NewClientWithOptions(e.db, flywheel.ClientOpts{Registry: registry})
+	return e
+}
+
+// charge enqueues a charge of 100 and returns its id.
+func (e *refundEnv) charge() string {
+	e.t.Helper()
+	id, err := flywheel.Insert(e.Context(), e.client, ChargeInvoice{InvoiceID: 7}, flywheel.InsertOpts{})
+	require.NoError(e.t, err)
+	return id
+}
+
+// replay runs a finished charge again, and then its refund when it failed.
+func (e *refundEnv) replay(id string) {
+	e.t.Helper()
+	require.NoError(e.t, flywheel.RetryJobWithOptions(e.Context(), e.db, id, flywheel.RetryOpts{Force: true}))
+	e.RunDue()
+}
+
+// followers returns the jobs that followed a job, the latest first.
+func (e *refundEnv) followers(id string) []flywheel.JobListItem {
+	e.t.Helper()
+	page, err := flywheel.QueryJobs(e.Context(), e.db, flywheel.JobQuery{SourceJobID: id})
+	require.NoError(e.t, err)
+	return page.Items
+}
+
+// TestCookbookRefund runs the recipe against a fake bank: a charge that fails, is replayed
+// and fails again is paid back once. One that is replayed and succeeds takes no money, which
+// is why a refunded charge is replaced by a new one, and one that never started is not refunded.
+func TestCookbookRefund(t *testing.T) {
+	t.Parallel()
+	e := newRefundEnv(t)
+	e.broken = true
+	first := e.charge()
+	e.RunJob(first).Require(t, flywheel.StateDiscarded)
+	require.Equal(t, 100, e.bank.balance)
+	e.RunDue()
+	require.Zero(t, e.bank.balance)
+	e.replay(first)
+	require.Len(t, e.followers(first), 2, "each failure has a refund of its own")
+	require.Zero(t, e.bank.balance, "and the bank pays one of them")
+
+	e.broken = false
+	e.replay(first)
+	job, err := flywheel.FindJob(e.Context(), e.db, first)
+	require.NoError(t, err)
+	require.Equal(t, string(flywheel.StateSucceeded), job.State)
+	require.Zero(t, e.bank.balance, "the charge succeeded, and took no money")
+	e.RunJob(e.charge()).Require(t, flywheel.StateSucceeded)
+	require.Equal(t, 100, e.bank.balance)
+
+	never := e.charge()
+	require.NoError(t, flywheel.CancelJob(e.Context(), e.db, never))
+	e.RunDue()
+	require.Len(t, e.followers(never), 1)
+	require.Len(t, e.bank.answers, 1, "only the first charge asked for its money back")
+}
+
+// TestCookbookRefundAfterAnOutage replays a charge that never reached the bank. It takes the
+// money and fails, and gets it back: the refund of the first failure asked for nothing, since
+// the bank would have stored its answer under the key that the second one needs.
+func TestCookbookRefundAfterAnOutage(t *testing.T) {
+	t.Parallel()
+	e := newRefundEnv(t)
+	ctx := e.Context()
+	require.ErrorIs(t, e.bank.Refund(ctx, "early", "early:refund"), errNoPayment)
+	require.NoError(t, e.bank.Charge("early", 100))
+	require.ErrorIs(t, e.bank.Refund(ctx, "early", "early:refund"), errNoPayment, "a bank that stores its answers")
+	e.bank.balance = 0
+
+	e.bank.down = true
+	id := e.charge()
+	e.RunDue()
+	require.Equal(t, string(flywheel.StateSucceeded), e.followers(id)[0].State)
+	e.bank.down, e.broken = false, true
+	require.NoError(t, flywheel.RetryJobWithOptions(ctx, e.db, id, flywheel.RetryOpts{Force: true}))
+	e.RunJob(id).Require(t, flywheel.StateDiscarded)
+	require.Equal(t, 100, e.bank.balance)
+	e.RunDue()
+	require.Zero(t, e.bank.balance)
+}
+
+// TestCookbookRefundAlertsAndWaits runs a refund that the bank refuses for good, which an
+// alert follows, and calls the worker for a charge that may still run, and by hand.
+func TestCookbookRefundAlertsAndWaits(t *testing.T) {
+	t.Parallel()
+	e := newRefundEnv(t)
+	ctx := e.Context()
+	e.broken, e.bank.refuses = true, flywheel.Permanent(errors.New("the account is closed"))
+	id := e.charge()
+	e.RunJob(id).Require(t, flywheel.StateDiscarded)
+	refund := e.followers(id)[0]
+	e.RunJob(refund.ID).Require(t, flywheel.StateDiscarded)
+	alerts := e.followers(refund.ID)
+	require.Len(t, alerts, 1)
+	require.Equal(t, "alert", alerts[0].Kind)
+
+	undo := RefundWorker{DB: e.db, Bank: e.bank}
+	byHand := &flywheel.Job[ChargeInvoice]{ID: "refund-1"}
+	_, err := undo.Work(ctx, byHand)
+	var permanent *flywheel.PermanentError
+	require.ErrorAs(t, err, &permanent)
+	_, err = undo.Work(ctx, flywheeltest.WithEnded(byHand, flywheel.EndedJob{
+		JobID: "charge-1", Attempt: 1, Reason: flywheel.ReasonCancelled, AttemptMayRun: true, EndedAt: time.Now(),
+	}))
+	var snooze *flywheel.SnoozeError
+	require.ErrorAs(t, err, &snooze)
+}
+
+// Gallery is what a customer uploads.
+type Gallery struct {
+	ID string `json:"id"`
+}
+
+// TestCookbookBatchSnippetRuns inserts a gallery twice: the second request finds the first
+// one's batch.
+func TestCookbookBatchSnippetRuns(t *testing.T) {
+	t.Parallel()
+	ctx, db := t.Context(), flywheeltest.NewDB(t)
+	images := []flywheel.BatchItem{{Kind: "resize", Args: []byte(`{}`)}, {Kind: "resize", Args: []byte(`{}`)}}
+	first, err := cookbookBatch(ctx, flywheel.NewClient(db), Gallery{ID: "summer"}, images)
+	require.NoError(t, err)
+	second, err := cookbookBatch(ctx, flywheel.NewClient(db), Gallery{ID: "summer"}, images)
+	require.NoError(t, err)
+	require.Equal(t, first, second)
+	progress, err := flywheel.Progress(ctx, db, first)
+	require.NoError(t, err)
+	require.Equal(t, 2, progress.Pending)
+}
+
+// cookbookBatch inserts the images of a gallery once, and what follows them all.
+func cookbookBatch(ctx context.Context, client *flywheel.Client, gallery Gallery, images []flywheel.BatchItem) (string, error) {
+	// snippet:insert-batch
+	key := "gallery:" + gallery.ID
+	batch, err := flywheel.InsertBatch(ctx, client, flywheel.BatchSpec{
+		Items: images, UniqueKey: key,
+		OnEnd: []flywheel.Continuation{
+			{On: flywheel.EndSuccess, Kind: "publish_gallery", Args: gallery},
+			{On: flywheel.EndFailure, Kind: "alert_gallery", Args: gallery},
+		},
+	})
+	var held *flywheel.AlreadyEnqueuedError
+	if errors.As(err, &held) && held.Key == key && held.ExistingID != "" {
+		return held.ExistingID, nil // the first request's batch: follow that one
+	}
+	return batch.BatchID, err // empty with an error, also when the first batch has just been removed
+	// end snippet
+}

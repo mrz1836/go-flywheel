@@ -47,6 +47,9 @@ func jobFilterConds(a *sqlArgs, q JobQuery, d Dialect) []string {
 	if q.ParentJobID != "" {
 		conds = append(conds, "jobs.parent_job_id = "+a.bind(q.ParentJobID))
 	}
+	if q.SourceJobID != "" {
+		conds = append(conds, "jobs.source_job_id = "+a.bind(q.SourceJobID))
+	}
 	if q.PriorityMin != nil {
 		conds = append(conds, "jobs.priority >= "+a.bind(*q.PriorityMin))
 	}

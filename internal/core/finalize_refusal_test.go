@@ -14,7 +14,7 @@ import (
 )
 
 // The tests in this file prove what a Runner does when the finalize refuses what
-// a worker returned: a fan-out over the limit, a barrier that could never fire,
+// a worker returned: a fan-out over the limit, a continuation that nothing could end,
 // an output or a follow-up that cannot be stored. The same result is refused on
 // every attempt, so the job is discarded with the reason rather than left leased
 // for the sweep to run again. The PostgreSQL mirror is finalize_refusal_pg_test.go.
@@ -40,19 +40,36 @@ func refusedResultSuite(t *testing.T, open dbOpener) {
 		"more follow-ups than the limit": {
 			result: Result{FollowUps: make([]FollowUp, defaultFollowUpLimit+1)}, is: ErrFollowUpLimit,
 		},
-		"a barrier over too many children": {
-			result: Result{FollowUps: barrierFollowUps("child", defaultBarrierMaxChildren+1), Barrier: &Barrier{Kind: "finalize"}},
-			is:     ErrBarrierTooWide,
+		"a continuation with no children to follow": {
+			result: Result{OnChildrenEnd: []Continuation{{On: EndAny, Kind: "finalize"}}}, is: ErrNoChildren,
 		},
-		"a barrier with no children": {
-			result: Result{Barrier: &Barrier{Kind: "finalize"}}, is: ErrBarrierNoChildren,
+		"a continuation beside follow-ups of which none is a child": {
+			result: Result{FollowUps: []FollowUp{{Kind: "sibling"}}, OnChildrenEnd: []Continuation{{On: EndAny, Kind: "finalize"}}},
+			is:     ErrNoChildren,
 		},
-		"a barrier with no kind": {
-			result: Result{FollowUps: []FollowUp{child}, Barrier: &Barrier{}}, is: ErrValidation, message: "barrier kind",
+		"a continuation with no kind": {
+			result: Result{FollowUps: []FollowUp{child}, OnChildrenEnd: []Continuation{{On: EndAny}}},
+			is:     ErrValidation, message: "on_children_end entry 0 names no Kind",
 		},
-		"barrier args JSON cannot encode": {
-			result:  Result{FollowUps: []FollowUp{child}, Barrier: &Barrier{Kind: "finalize", Args: unencodable}},
-			message: "marshal barrier args",
+		"a continuation with no condition": {
+			result: Result{FollowUps: []FollowUp{child}, OnChildrenEnd: []Continuation{{Kind: "finalize"}}},
+			is:     ErrValidation, message: "on_children_end entry 0",
+		},
+		"continuation args JSON cannot encode": {
+			result: Result{FollowUps: []FollowUp{child}, OnChildrenEnd: []Continuation{{On: EndAny, Kind: "finalize", Args: unencodable}}},
+			is:     ErrValidation, message: "Args that can't be encoded",
+		},
+		"continuation args that are bytes of no JSON": {
+			result: Result{FollowUps: []FollowUp{child}, OnChildrenEnd: []Continuation{{On: EndAny, Kind: "finalize", Args: []byte("page 7")}}},
+			is:     ErrValidation, message: "entry 0 has Args that can't be encoded: they are a []byte, which is taken as JSON, and isn't valid",
+		},
+		"follow-up args that are bytes of no JSON": {
+			result:  Result{FollowUps: []FollowUp{{Kind: "child", Args: []byte("page 7")}}},
+			message: "marshal child args: they are a []byte, which is taken as JSON, and isn't valid",
+		},
+		"a follow-up's continuation with no condition": {
+			result: Result{FollowUps: []FollowUp{{Kind: "child", OnEnd: []Continuation{{Kind: "receipt"}}}}},
+			is:     ErrValidation, message: "on_end entry 0",
 		},
 		"follow-up args JSON cannot encode": {
 			result: Result{FollowUps: []FollowUp{{Kind: "child", Args: unencodable}}}, message: "marshal child args",
@@ -79,13 +96,13 @@ func refusedResultSuite(t *testing.T, open dbOpener) {
 		"a follow-up queue that is not UTF-8": {
 			result: Result{FollowUps: []FollowUp{{Kind: "child", Queue: "q\xff"}}}, is: ErrValidation, message: "follow-up queue",
 		},
-		"a barrier kind with a NUL": {
-			result: Result{FollowUps: []FollowUp{child}, Barrier: &Barrier{Kind: "finalize\x00"}},
-			is:     ErrValidation, message: "barrier kind",
+		"a continuation kind with a NUL": {
+			result: Result{FollowUps: []FollowUp{child}, OnChildrenEnd: []Continuation{{On: EndAny, Kind: "finalize\x00"}}},
+			is:     ErrValidation, message: "has a kind that holds a NUL",
 		},
-		"a barrier queue with a NUL": {
-			result: Result{FollowUps: []FollowUp{child}, Barrier: &Barrier{Kind: "finalize", Queue: "q\x00"}},
-			is:     ErrValidation, message: "barrier queue",
+		"a continuation queue with a NUL": {
+			result: Result{FollowUps: []FollowUp{child}, OnChildrenEnd: []Continuation{{On: EndAny, Kind: "finalize", Queue: "q\x00"}}},
+			is:     ErrValidation, message: "has a queue that holds a NUL",
 		},
 	}
 	for name, tc := range tests {
@@ -136,10 +153,24 @@ func refusedResultSuite(t *testing.T, open dbOpener) {
 		})
 	}
 
+	// The runner then finalizes again, as a failure. The refused call itself changed nothing.
+	t.Run("a refused finalize rolls back whole", func(t *testing.T) {
+		t.Parallel()
+		db := open(t)
+		ctx, d := t.Context(), driverForTest(t, db)
+		id := insertFollowed(t, db, "split")
+		_, err := stubAndFinalize(ctx, d, claimOneFrom(t, d, ctx, "followed"),
+			Result{FollowUps: []FollowUp{child}, OnChildrenEnd: []Continuation{{On: EndAny}}}, nil)
+		require.ErrorIs(t, err, ErrValidation)
+		assert.EqualValues(t, 1, countRows(t, db, "jobs"), "no child was enqueued")
+		assert.Equal(t, string(StateRunning), jobState(t, db, id), "and the parent is where it was")
+		assert.EqualValues(t, 1, countRows(t, db, "job_runs WHERE outcome = 'started'"))
+	})
+
 	t.Run("an attempt that lost its claim applies nothing", func(t *testing.T) {
 		t.Parallel()
 		e := newLedgerEnv(t, open, func(ctx context.Context, e *ledgerEnv, job *Job[ledgerArgs]) (Result, error) {
-			return Result{Barrier: &Barrier{Kind: "finalize"}}, CancelJob(ctx, e.db, job.ID)
+			return Result{OnChildrenEnd: []Continuation{{On: EndAny, Kind: "finalize"}}}, CancelJob(ctx, e.db, job.ID)
 		}, InsertOpts{})
 
 		e.run(t)
@@ -177,7 +208,7 @@ func refusedResultSuite(t *testing.T, open dbOpener) {
 	t.Run("a refused CompleteTx is the worker's to handle", func(t *testing.T) {
 		t.Parallel()
 		e := newLedgerEnv(t, open, func(ctx context.Context, e *ledgerEnv, job *Job[ledgerArgs]) (Result, error) {
-			return Result{}, e.postAndComplete(ctx, job, Result{Barrier: &Barrier{Kind: "finalize"}})
+			return Result{}, e.postAndComplete(ctx, job, Result{OnChildrenEnd: []Continuation{{On: EndAny, Kind: "finalize"}}})
 		}, InsertOpts{})
 
 		e.run(t)
@@ -185,11 +216,11 @@ func refusedResultSuite(t *testing.T, open dbOpener) {
 		run := e.onlyRun(t)
 		assert.Equal(t, string(OutcomeError), run.Outcome)
 		require.NotNil(t, run.Error)
-		assert.Contains(t, *run.Error, ErrBarrierNoChildren.Error())
+		assert.Contains(t, *run.Error, ErrNoChildren.Error())
 		assert.Zero(t, queryInt(t, e.db, `SELECT count(*) FROM ledger`), "the worker's writes rolled back")
 		_, _, finishes, _ := e.obs.snapshot()
 		require.Len(t, finishes, 1)
-		require.ErrorIs(t, finishes[0].Err, ErrBarrierNoChildren)
+		require.ErrorIs(t, finishes[0].Err, ErrNoChildren)
 	})
 
 	t.Run("a result refused after a rolled-back CompleteTx", func(t *testing.T) {
@@ -200,7 +231,7 @@ func refusedResultSuite(t *testing.T, open dbOpener) {
 				return Result{}, err
 			}
 			err = CompleteTx(ctx, tx, job, Result{})
-			return Result{Barrier: &Barrier{Kind: "finalize"}}, errors.Join(err, tx.Rollback(ctx))
+			return Result{OnChildrenEnd: []Continuation{{On: EndAny, Kind: "finalize"}}}, errors.Join(err, tx.Rollback(ctx))
 		}, InsertOpts{})
 
 		e.run(t)
@@ -208,7 +239,7 @@ func refusedResultSuite(t *testing.T, open dbOpener) {
 		assert.Equal(t, string(StateDiscarded), jobState(t, e.db, e.jobID))
 		run := e.onlyRun(t)
 		require.NotNil(t, run.Error)
-		assert.Contains(t, *run.Error, ErrBarrierNoChildren.Error())
+		assert.Contains(t, *run.Error, ErrNoChildren.Error())
 	})
 
 	t.Run("metadata the insert hook makes too large", func(t *testing.T) {
@@ -228,11 +259,10 @@ func refusedResultSuite(t *testing.T, open dbOpener) {
 		assert.Empty(t, finishes)
 	})
 
-	t.Run("a refusal of the parent's continuation is not the child's", func(t *testing.T) {
+	t.Run("a hook that fails on the group's continuation doesn't fail the child", func(t *testing.T) {
 		t.Parallel()
-		// The insert hook makes the parent's continuation too large to store. That
-		// is not in what the child returned, and discarding the child would only
-		// reach the same refusal, so the child's finalize fails as it is.
+		// The insert hook makes the continuation too large to store. The child's end
+		// stands, and the continuation is enqueued without what the hook returned.
 		e := newLedgerEnv(t, open, func(context.Context, *ledgerEnv, *Job[ledgerArgs]) (Result, error) {
 			return Result{}, nil
 		}, InsertOpts{}, func(cfg *RunnerConfig) {
@@ -242,13 +272,15 @@ func refusedResultSuite(t *testing.T, open dbOpener) {
 		})
 		parentID, err := Enqueue(context.Background(), NewClient(e.db), "parent", []byte(`{}`), InsertOpts{Queue: "elsewhere"})
 		require.NoError(t, err)
-		mustExec(t, e.db, `UPDATE jobs SET state = 'succeeded', barrier_kind = 'finalize',
-			barrier_spec = '{"queue":"default","executor_class":"","priority":0}' WHERE id = $1`, parentID)
+		mustExec(t, e.db, `UPDATE jobs SET state = 'succeeded',
+			on_children_end = '{"next":[{"on":"any","kind":"finalize"}]}' WHERE id = $1`, parentID)
 		mustExec(t, e.db, `UPDATE jobs SET parent_job_id = $1 WHERE id = $2`, parentID, e.jobID)
 
 		_, _, err = StepRunner(context.Background(), e.runner)
-		require.ErrorIs(t, err, ErrValidation)
-		assert.Equal(t, string(StateRunning), jobState(t, e.db, e.jobID))
+		require.NoError(t, err)
+		assert.Equal(t, string(StateSucceeded), jobState(t, e.db, e.jobID))
+		assertGroupEnded(t, e.db, parentID)
+		assert.JSONEq(t, `{}`, hostMetadata(t, jobRowOfKind(t, e.db, "finalize")))
 	})
 }
 
@@ -257,7 +289,7 @@ func refusedResultSuite(t *testing.T, open dbOpener) {
 func TestRefusedResultEndsRunUntilIdle(t *testing.T) {
 	t.Parallel()
 	e := newLedgerEnv(t, sqliteOpener, func(context.Context, *ledgerEnv, *Job[ledgerArgs]) (Result, error) {
-		return Result{Barrier: &Barrier{Kind: "finalize"}}, nil
+		return Result{OnChildrenEnd: []Continuation{{On: EndAny, Kind: "finalize"}}}, nil
 	}, InsertOpts{})
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
@@ -333,10 +365,10 @@ func keptVerdictSuite(t *testing.T, open dbOpener, output any) {
 	}
 }
 
-// TestOnlyTheOutputsOwnDataErrorIsARefusal proves which database errors count as
-// a refused output: a data exception, SQLSTATE class 22, from the statement that
-// writes the output, and nothing else.
-func TestOnlyTheOutputsOwnDataErrorIsARefusal(t *testing.T) {
+// TestOnlyTheResultsOwnDataErrorIsARefusal proves which database errors count as
+// a refused result: a data exception, SQLSTATE class 22, from the statement that
+// writes the output or the follow-ups, and nothing else.
+func TestOnlyTheResultsOwnDataErrorIsARefusal(t *testing.T) {
 	t.Parallel()
 	const runRow, jobInsert = "UPDATE job_runs SET", "INSERT INTO jobs"
 	for name, tc := range map[string]struct {
@@ -348,7 +380,9 @@ func TestOnlyTheOutputsOwnDataErrorIsARefusal(t *testing.T) {
 		"the output's statement":            {output: "big", state: "22003", statement: runRow, want: StateDiscarded},
 		"another class":                     {output: "big", state: "40001", statement: runRow, want: StateRunning},
 		"the same statement, but no output": {state: "22003", statement: runRow, want: StateRunning},
-		"another statement":                 {output: "big", state: "22003", statement: jobInsert, want: StateRunning},
+		"the follow-ups' statement":         {state: "22003", statement: jobInsert, want: StateDiscarded},
+		"another class from it":             {state: "23514", statement: jobInsert, want: StateRunning},
+		"another statement":                 {output: "big", state: "22003", statement: finalizeSQL, want: StateRunning},
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()

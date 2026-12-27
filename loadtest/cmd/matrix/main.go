@@ -137,10 +137,10 @@ func (c cell) config(o gridOptions) loadtest.Config {
 		Timeout:        o.timeout,
 		SampleInterval: o.sample,
 	}
-	// The fan-out and barrier mixes seed parents that spawn children, so they need a
+	// The fan-out and group mixes seed parents that spawn children, so they need a
 	// child count; the depth becomes the parent count for them.
 	switch loadtest.Workload(c.mix) {
-	case loadtest.WorkloadFanOut, loadtest.WorkloadBarrier:
+	case loadtest.WorkloadFanOut, loadtest.WorkloadGroup:
 		cfg.Children = o.children
 	default:
 	}
@@ -180,7 +180,7 @@ func parseFlags(args []string, stderr *os.File) (gridOptions, error) {
 	fs.StringVar(&mixes, "mixes", "enqueue,drain,steady", "comma-separated workload mixes")
 	fs.StringVar(&indexes, "indexes", "full", "comma-separated index conditions (full, correctness-only)")
 	fs.IntVar(&o.runners, "runners", 4, "runner loops per cell")
-	fs.IntVar(&o.children, "children", 100, "children per parent for the fan-out and barrier mixes")
+	fs.IntVar(&o.children, "children", 100, "children per parent for the fan-out and group mixes")
 	fs.DurationVar(&o.work, "work", 0, "simulated per-job work time; zero isolates the database path")
 	fs.DurationVar(&o.timeout, "timeout", 30*time.Minute, "hard bound on each cell")
 	fs.DurationVar(&o.sample, "sample-interval", time.Second, "storage sampling cadence")
@@ -196,7 +196,7 @@ func parseFlags(args []string, stderr *os.File) (gridOptions, error) {
 
 	if full {
 		depths, workers = "100000,500000,1000000", "8,16,32,64"
-		mixes, indexes = "enqueue,drain,steady,barrier", "full,correctness-only"
+		mixes, indexes = "enqueue,drain,steady,group", "full,correctness-only"
 	}
 
 	var err error

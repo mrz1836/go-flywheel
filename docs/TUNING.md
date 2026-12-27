@@ -165,7 +165,7 @@ whether to wire a hub, whether to turn its notifications on, and whether to list
 - **Wire one hub through the process.** A `NewWakeups()` hub handed to the Clients that enqueue
   (`ClientOpts.Wakeups`) and to the Node (`NodeConfig.Wakeups`, which fills its runners and its Scheduler) lets
   an idle runner claim a job as soon as the commit that made it runnable returns, rather than at its next
-  `PollInterval`: an insert, a finalize's follow-ups and barrier continuation, the jobs a sweep returns to
+  `PollInterval`: an insert, a finalize's follow-ups and continuations, the jobs a sweep returns to
   available, a retry, a replay, a resume, a queue resume, and a periodic fire. A control takes the hub from its
   context (`WithWakeups`). It adds no statement, except that a control called with a hub reads back the queue
   of each job it changed (`RETURNING queue`), and it works the same on SQLite. A job due later wakes nothing:
@@ -295,7 +295,7 @@ is how many missed buckets one fire enqueues after downtime, and how late a `Cat
   52,230 jobs/s against single-row `Enqueue`'s 9,897 — a 5.3× speedup from cutting 100,000 statements to
   100.
 - **The default chunk of 1,000 is where the curve knees.** Doubling to 2,000 buys only 1.4 % (the round
-  trips are no longer the bottleneck), and 1,000 × 18 columns = 18,000 bind parameters sits well inside
+  trips are no longer the bottleneck), and 1,000 × 20 columns = 20,000 bind parameters sits well inside
   PostgreSQL's 65,535 ceiling — the chunk maxima are sized for 24 columns a row — so a future column
   addition cannot push a default-configured caller over it. Leave it at 1,000 unless you have measured a reason not to.
 
@@ -318,8 +318,26 @@ fails at depth: it binds one parameter per row, and PostgreSQL rejects a stateme
   batch.** A larger `BatchSize`, `SweepBatchSize` or `RetentionBatchSize` reads as 5,000, which keeps every
   statement under both databases' bind limits. A retention pass capped by `RetentionMaxBatches` therefore
   deletes at most 5,000 jobs for each batch it is allowed.
-- **`DriverOpts.FollowUpChunkSize` defaults to 500** and stops at what one insert can bind: 3,640 children
-  on PostgreSQL, 1,820 on SQLite. A larger value reads as that maximum.
+- **`DriverOpts.FollowUpChunkSize` defaults to 500** and stops at what one insert can bind: 3,276 children
+  on PostgreSQL, 1,638 on SQLite. A larger value reads as that maximum.
+- **`DriverOpts.FollowUpLimit` caps the follow-ups of one result,** 10,000 by default, because they are inserted in the
+  finalize's transaction. It doesn't cap a [group](guides/what-runs-next.md#groups), which may have any number of children.
+
+### Wide groups
+
+**The end of a child costs the same at any width.** When something follows the children, each end takes a turn on the
+parent's row and looks for one child that is still live. The children are counted once, by the last of them. No setting
+bounds the width, and none needs to.
+
+- **The turns bound a wide group's throughput.** Its children commit their ends one after another, so one group ends about
+  as many jobs a second as the database makes commits one by one: some 550 empty jobs
+  [measured](BENCHMARKS.md#what-follows-a-job), where jobs of no group ran at 3,300. More slots help only as long as the work
+  itself takes most of the time. When many children do very little, give each of them more to do. A child whose parent has
+  nothing to follow takes no turn.
+- **Close old transactions.** While one is open anywhere in a PostgreSQL database, the index entries of the children that
+  ended since can't be cleaned up, and every end reads past them.
+- **Keep the outputs small.** A continuation that calls `ChildOutputs` reads all of them into memory. For a very wide group,
+  have the children write what they made to a table of your own, and read that.
 
 <br>
 
@@ -339,7 +357,7 @@ not keep pace (two passes in two minutes).
 - **`fillfactor` does not enable HOT updates on this table** — the common belief that it does is false
   here. A HOT update needs no index-relevant column to change, but `state` sits in the *predicate* of
   three partial indexes (`jobs_ready`, `jobs_unique_active_key`, `jobs_running_leased`) and is a key of
-  three more (`jobs_state`, `jobs_finished`, `jobs_parent_state`), so every state transition is non-HOT
+  four more (`jobs_state`, `jobs_finished`, `jobs_parent_state`, `jobs_source`), so every state transition is non-HOT
   whatever the fillfactor is. What fillfactor buys is same-page placement for the new tuple version.
 - **The cost is real: WAL per job rose 54 %** (7.0 → 10.8 KB) under tuning, because vacuuming more often
   writes more WAL and a sub-100 fillfactor puts fewer tuples per page. A deployment paying for
@@ -485,4 +503,4 @@ claim with 166,667 ready rows in a table of a million (≈3,600× the shipped 0.
 each parent's *n*-th child into the same priority band lets the untouched `(priority, scheduled_at)`
 claim interleave parents at no extra cost: the longest single-parent run dropped from 10,000 to 13, and each
 parent held at least 43.8 % of every window instead of 0 %. See
-[Fairness across parents](guides/batches-and-barriers.md#fairness-across-parents) for the how-to.
+[Fairness across parents](guides/enqueueing.md#fairness-across-parents) for the how-to.

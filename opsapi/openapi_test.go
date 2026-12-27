@@ -45,7 +45,7 @@ const regenerate = "FLYWHEEL_UPDATE_GOLDEN=1 go test -run TestOpenAPIDocumentIsC
 // refuses any other. Their constants become the schema's enum.
 func closedEnums() []string {
 	return []string{
-		"ActorType", "AnomalySignal", "AuditAction", "AuditOrder", "AuditTarget", "ErrorClass",
+		"ActorType", "AnomalySignal", "AuditAction", "AuditOrder", "AuditTarget", "EndCondition", "EndReason", "ErrorClass",
 		"JobSort", "JobState", "RunOutcome", "SeriesInterval", "StatsGroupBy",
 	}
 }
@@ -86,6 +86,7 @@ func errorMeanings() map[string]string {
 		codeJobRunning:       "the job is running, and this control leaves a running job alone",
 		codeJobTerminal:      "the job has already finished, and this control needs one that hasn't (a retry needs force)",
 		codeJobNotTerminal:   "the job has not finished, and only a finished job is deleted or purged",
+		codeJobStillNeeded:   "its group or what follows it still needs the job: a job of its group or an item of its batch is still live, or what follows it or its parent has not finished; let them finish or cancel them, then try again",
 		codeAlreadyEnqueued:  "another live job holds the unique key; the message names it when it is known",
 		codeBulkTooLarge:     "the selection matches more jobs than max_jobs; result says how many matched",
 		codeBulkUnbounded:    "the bulk action names neither a filter nor ids",
@@ -98,7 +99,7 @@ func errorMeanings() map[string]string {
 // familyDescriptions describe each family of actions, the operations' tags.
 func familyDescriptions() map[string]string {
 	return map[string]string{
-		"jobs":         "Jobs: the filtered list, counts, one job, its children, its tree and its progress; and the controls on one job.",
+		"jobs":         "Jobs: the filtered list, counts, one job, its children, the tree of what came of it, and its progress; and the controls on one job.",
 		"deleted_jobs": "The deleted jobs, listed and counted, until they are restored or removed for good.",
 		"runs":         "Attempts and the activity views: a job's runs, what is running, what just finished or failed, the slowest runs, and the finish feed.",
 		"logs":         "The lines a run's worker logged.",
@@ -258,7 +259,7 @@ func TestOpenAPIMatchesRoutes(t *testing.T) {
 		"invalid_request", "stats_not_rolled_up", "unsupported_dialect", "unauthenticated", "forbidden",
 		"job_not_found", "periodic_not_found", "no_leader", "not_configured", "route_not_found",
 		"method_not_allowed", "internal", "timeout",
-		"not_enabled", "body_too_large", "unsupported_media_type", "job_running", "job_terminal", "job_not_terminal",
+		"not_enabled", "body_too_large", "unsupported_media_type", "job_running", "job_terminal", "job_not_terminal", "job_still_needed",
 		"already_enqueued", "bulk_too_large", "bulk_unbounded", "replay_unbounded", "node_not_found", "audit_hook_failed",
 	}, errorCodes())
 }
@@ -1045,7 +1046,8 @@ func (g *docGen) properties(t reflect.Type, props map[string]any, required *[]an
 		if name == "" {
 			name = f.Name
 		}
-		omit := slices.Contains(strings.Split(opts, ","), "omitempty")
+		options := strings.Split(opts, ",")
+		omit := slices.Contains(options, "omitempty") || slices.Contains(options, "omitzero")
 		kind := f.Type.Kind()
 		null := !omit && f.Type != rawType && (kind == reflect.Pointer || kind == reflect.Slice || kind == reflect.Map)
 		s := g.schema(f.Type, null)

@@ -5,6 +5,7 @@ import (
 	"database/sql/driver"
 	"encoding/json"
 	"fmt"
+	"math"
 	"slices"
 	"strconv"
 	"strings"
@@ -13,7 +14,7 @@ import (
 )
 
 // jsonText is a JSON column's value: the bytes stored, as every row struct
-// holds args, metadata, tags, outputs, barrier specs and log attributes.
+// holds args, metadata, tags, outputs, continuations and log attributes.
 //
 // It binds as text on both dialects (PostgreSQL parses jsonb from it) and as
 // NULL when empty. A NULL column scans to the JSON literal null, so a reader of
@@ -137,4 +138,60 @@ func unicodeEscape(b []byte) (r rune, ok bool) {
 	}
 	n, err := strconv.ParseUint(string(b[2:unicodeEscapeLen]), 16, 16)
 	return rune(n), err == nil
+}
+
+// The most digits of a number that jsonb stores, before the point and after it, wherever
+// an exponent moves the point to: PostgreSQL's numeric has no more.
+const (
+	maxNumericWhole    = 131_072
+	maxNumericFraction = 16_383
+)
+
+// checkJSONNumbers returns an error naming the first number in b, valid JSON, that jsonb
+// can't store. JSON itself, and Go's encoder, know no limit. It reads b once, and looks
+// closer only at a number with an exponent or with more digits than either limit allows.
+func checkJSONNumbers(b []byte) error {
+	for i := 0; i < len(b); i++ {
+		switch c := b[i]; {
+		case c == '"':
+			for i++; b[i] != '"'; i++ {
+				if b[i] == '\\' {
+					i++
+				}
+			}
+		case c == '-' || '0' <= c && c <= '9':
+			end := i + 1
+			for end < len(b) && bytes.IndexByte([]byte("0123456789.eE+-"), b[end]) >= 0 {
+				end++
+			}
+			if number := b[i:end]; !fitsNumeric(number) {
+				return fmt.Errorf("the number %s, which PostgreSQL can't store", truncate(string(number), 40))
+			}
+			i = end - 1
+		}
+	}
+	return nil
+}
+
+// fitsNumeric reports whether PostgreSQL's numeric holds number, as JSON writes one.
+func fitsNumeric(number []byte) bool {
+	mantissa, exponent := number, 0
+	if at := bytes.IndexAny(number, "eE"); at >= 0 {
+		var err error
+		mantissa = number[:at]
+		if exponent, err = strconv.Atoi(string(number[at+1:])); err != nil || exponent > math.MaxInt32/2 {
+			return false // more than PostgreSQL reads, of zero too
+		}
+	} else if len(number) <= maxNumericFraction {
+		return true
+	}
+	whole, fraction, _ := bytes.Cut(bytes.TrimPrefix(mantissa, []byte("-")), []byte("."))
+	if len(fraction)-exponent > maxNumericFraction {
+		return false
+	}
+	if first := bytes.TrimLeft(whole, "0"); len(first) > 0 {
+		return len(first)+exponent <= maxNumericWhole
+	}
+	significant := bytes.TrimLeft(fraction, "0")
+	return len(significant) == 0 || len(significant)-len(fraction)+exponent <= maxNumericWhole
 }

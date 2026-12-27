@@ -104,7 +104,7 @@ func (d *hookProbeDriver) Sweep(ctx context.Context, now time.Time) (int, error)
 }
 
 // TestStandaloneSweepCarriesItsClient proves SweepOpts.Client reaches the sweep,
-// so its insert hook stamps the barrier continuations a discard fires, and that
+// so its insert hook stamps the continuations of a discarded job, and that
 // without one the sweep has no hook to stamp them with.
 func TestStandaloneSweepCarriesItsClient(t *testing.T) {
 	t.Parallel()

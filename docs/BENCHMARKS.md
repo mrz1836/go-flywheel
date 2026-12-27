@@ -387,8 +387,8 @@ Four things fall out of it:
   `ScalarArrayOp` execution does not preserve the index ordering here. There is no one-line driver fix.
 - **`deleted_at IS NULL` in the predicate is not a plan change.** V1 matches V0's shape everywhere; it
   buys about 6% on A's bitmap path and nothing elsewhere.
-- **`INCLUDE (id)` cannot help.** V4 is within noise of V1 (144.3 vs 144.7 ms). The claim is
-  `FOR UPDATE`, so it must visit the heap tuple to lock it no matter what the index carries. This is
+- **`INCLUDE (id)` cannot help.** V4 is within noise of V1 (144.3 vs 144.7 ms). The claim locks
+  its rows, so it must visit the heap tuple to lock it no matter what the index carries. This is
   measured, not argued from the manual.
 - **No single index wins every shape**, and the two that win anything win opposite halves.
 
@@ -1435,7 +1435,7 @@ What it says:
   its 500 straight off `(kind, id)` in under a millisecond, and the dry run 251 ms. The 10% cohort is dense
   enough that the planner walks the primary key either way, about 5,000 rows a batch in 1.5–3 ms, and the
   index changes little: 0.96 s against 1.07 s.
-- **An apply is its writes.** Each 500-job batch re-reads its rows under `FOR UPDATE`, updates them, and
+- **An apply is its writes.** Each 500-job batch re-reads its rows under a lock, updates them, and
   writes 500 audit entries, in one transaction: 30–37 ms at the median for the dense cohort, whose rows
   share heap pages, and 61–69 ms for the sparse one, whose 500 rows sit on 500 pages. A 100,000-job apply
   takes 7–8 s with or without the index; the read is under a tenth of it. Repeated runs on this machine
@@ -1716,7 +1716,7 @@ depth.
 The ranking F1 pays on every claim is instead paid once per job by the producer, which writes each
 parent's *n*-th child into the same priority band; the shipped `(priority, scheduled_at)` claim then
 interleaves the parents for free at `0.06 ms`. [Fairness across
-parents](guides/batches-and-barriers.md#fairness-across-parents) is the how-to; these plans are why it is
+parents](guides/enqueueing.md#fairness-across-parents) is the how-to; these plans are why it is
 the mechanism. Nothing in the claim path changed for it, on either database.
 
 ### Banding interleaves where FIFO starves
@@ -2090,8 +2090,8 @@ replay 226.5, 223.5, 241.3 ms. After: cancel 620.9, 621.7, 558.5 ms; replay 699.
 cost per changed job is the difference over 10,000.
 
 The added time is in the database, not the client: a CPU profile of the benchmark puts the client's
-own work at under a quarter of the run's wall clock. Each changed job costs a row lock (`FOR UPDATE`
-writes the lock into the row), the id the update returns, and its entry: a row with its JSON details and
+own work at under a quarter of the run's wall clock. Each changed job costs a row lock (which PostgreSQL
+writes into the row), the id the update returns, and its entry: a row with its JSON details and
 three index entries (the primary key, `job_audit_target`, and `job_audit_created`). The cost is per
 changed job and does not grow with the size of `jobs`, since the lock read and the read-back go by
 primary key and the entries go to their own table.
@@ -2313,7 +2313,7 @@ with the load of each run, [`claim-finalize-sql-rounds.txt`](benchmarks/claim-fi
 ## The sweep, the limiter and a finalize's children as plain SQL
 
 The statements around each job's own claim and finalize moved the same way: the lease sweep's reclaim, the
-stubs it crashes and its crash budget; the follow-ups and barrier checks a finalize writes; `DBLimiter`'s
+stubs it crashes and its crash budget; the follow-ups a finalize writes and its look at the job's group; `DBLimiter`'s
 acquire, release and hold sweep; and the flush of captured log lines
 ([What a runner runs](DATABASE.md#what-a-runner-runs),
 [What the sweep and the limiter run](DATABASE.md#what-the-sweep-and-the-limiter-run)). The statements are the
@@ -2323,13 +2323,13 @@ PostgreSQL, a 100,000-job drain with log capture allocates 28 % less with the sa
 slower.**
 
 **Statements per call** are unchanged, with one exception. `TestSweepAndChildrenStatementCounts` pins them on
-both dialects, transactions included: a sweep batch, a finalize's follow-ups and each barrier check, an
+both dialects, transactions included: a sweep batch, a finalize's follow-ups and each look at a group, an
 acquire, a release, a hold sweep and a flush send what they sent before. `Driver.InsertChild`, since removed, on a pool
 sent the builder's default transaction around its one insert, `BEGIN`, `INSERT`, `COMMIT`, and now sends the
 `INSERT` alone.
 
 **Per call.** `BenchmarkSweepAndChildrenCalls` times a sweep that reclaims 100 expired leases and crashes their
-stubs, a finalize with 10 follow-ups, a child's finalize that fires its parent's barrier, a flush of 100 log
+stubs, a finalize with 10 follow-ups, a child's finalize that ends its parent's group, a flush of 100 log
 lines, and on SQLite a `DBLimiter` acquire with its release; `BenchmarkDBLimiterAcquirePostgres` times the
 limiter on PostgreSQL. Each call works on rows seeded before the timer, 200 calls per sample (the PostgreSQL
 limiter's 2,000), six samples per side, through `benchstat` (medians; `~` is no significant difference):
@@ -2338,7 +2338,7 @@ limiter's 2,000), six samples per side, through `benchstat` (medians; `~` is no 
 |---|---|---|---|
 | Sweep of 100 expired leases | 4.61 → 4.45 ms (−3 %) | 290.7 → 277.2 KiB | 5,176 → 4,114 |
 | Finalize with 10 follow-ups | 300.2 → 299.3 µs (~) | 40.0 → 40.0 KiB | 672 → 669 |
-| Finalize that fires a barrier | 272.7 → 242.4 µs (−11 %) | 39.4 → 17.6 KiB | 579 → 378–379 |
+| Finalize that ends a group | 272.7 → 242.4 µs (−11 %) | 39.4 → 17.6 KiB | 579 → 378–379 |
 | Flush of 100 log lines | 630.9 → 557.0 µs (−12 %) | 131.7 → 84.9 KiB | 1,782 → 822 |
 | `DBLimiter` acquire and release | 177.9 → 135.9 µs (−24 %) | 46.4 → 11.9 KiB | 531 → 233 |
 
@@ -2346,13 +2346,13 @@ limiter's 2,000), six samples per side, through `benchstat` (medians; `~` is no 
 |---|---|---|---|
 | Sweep of 100 expired leases | 11.58 → 10.35 ms (−11 %) | 249.4 → 195.2 KiB | 3,387 → 2,089 |
 | Finalize with 10 follow-ups | 856.4 → 841.2 µs (~) | 58.2 → 58.1 KiB | 599 → 597 |
-| Finalize that fires a barrier | 1.042 → 1.015 ms (−3 %) | 40.2 → 17.4 KiB | 543 → 331 |
+| Finalize that ends a group | 1.042 → 1.015 ms (−3 %) | 40.2 → 17.4 KiB | 543 → 331 |
 | Flush of 100 log lines | 1.670 → 1.519 ms (−9 %) | 300.4 → 226.1 KiB | 2,403 → 741 |
 | `DBLimiter` acquire and release | 724.3 → 693.4 µs (−4 %) | 49.9 → 12.0 KiB | 526 → 203 |
 
 The limiter's row is its resource without an override; the one with an override measured the same (716.6 →
 698.2 µs, 527 → 204 allocations). The follow-ups were already one shared multi-row insert on the executor, so
-that finalize barely moves; the barrier's gate, locked read, count and clear, and every limiter statement,
+that finalize barely moves; the group's gate, locked read, count and clear, and every limiter statement,
 came from the query builder before. The PostgreSQL sweep runs on a schema the benchmark analyzes after seeding
 it: a freshly written table has no statistics until autovacuum reaches it, and without them the same batch
 took about 98 ms.
@@ -2972,6 +2972,61 @@ go test -run '^$' -bench 'BenchmarkHotPathCalls$' -benchtime 1000x -benchmem -co
 
 <br/>
 
+## What follows a job
+
+Most jobs have nothing that follows them, and they should pay nothing for those that do. A group should cost the same
+however wide it is ([What runs next](guides/what-runs-next.md)).
+
+**A job that nothing follows.** `BenchmarkHotPathCalls` and `BenchmarkHotPathCallsPostgres`, before continuations and with
+them, taken in turn: medians of 14 samples a side for the finalize, and of 4 to 6 for the rest.
+
+| | SQLite, before → after | PostgreSQL, before → after |
+|---|---|---|
+| Claim of 32 | 2.85 → 2.88 ms | 848 → 1,015 µs, within the noise |
+| Run stub | 47.9 → 50.2 µs | 326 → 298 µs |
+| Lease renewal | 33.4 → 34.7 µs | 315 → 284 µs |
+| Finalize | 106.4 → 109.5 µs | 1.248 → 1.249 ms |
+
+Draining 100,000 jobs on PostgreSQL took 31.5 s before and 30.0 s after, the median of three.
+
+**The end of one child,** by how many children its parent has. Before, each end counted the parent's children. Now it looks
+for one that hasn't finished. `BenchmarkFinalizeByGroupWidth` finalizes a child and a job without a parent in turn, 2,000
+times each, in a group near its end that nothing has vacuumed. Median and 99th percentile in µs:
+
+| Children | PostgreSQL, before | PostgreSQL, after | SQLite, before | SQLite, after |
+|---|---|---|---|---|
+| 10 | 2,403 / 3,844 | 2,537 / 5,557 | 149 / 315 | 171 / 314 |
+| 10,000 | 5,296 / 9,402 | 2,526 / 5,513 | 1,986 / 2,288 | 168 / 382 |
+| 100,000 | 18,934 / 27,471 | 2,754 / 7,113 | 19,862 / 23,965 | 163 / 331 |
+
+A job without a parent took 1,646 to 1,812 µs on PostgreSQL and 108 to 122 µs on SQLite beside them.
+
+**A whole group.** The children of one parent commit their ends one after another, since each takes a turn on the parent's
+row. The load harness drained empty jobs with four runners of 16 slots, on a PostgreSQL that waits for its disk at each
+commit:
+
+| 10,000 to 20,000 empty jobs | Jobs a second, before | Jobs a second, after |
+|---|---|---|
+| in groups of 10 | 1,816 | 1,858 |
+| in one group of 9,999 | 296 | 541 |
+| in one group of 19,999 | refused: the limit was 10,000 | 559 |
+| in no group | – | 3,326 |
+
+- **One wide group is bound by the commit,** about 2 ms here, whatever the number of slots. With 64 slots, jobs that take
+  longer than about 64 × 2 ms, an eighth of a second, don't notice.
+- **Several groups drain side by side,** since each has a parent of its own.
+
+**Environment:** Apple M1 Max, 10 cores, go1.27.5 darwin/arm64, and PostgreSQL 18 in a container on the same machine,
+without `fsync` but for the whole groups. Other programs ran on it, so compare the ratios.
+
+```bash
+go test -run '^$' -bench 'BenchmarkHotPathCalls$' -benchtime 1000x -benchmem -count 6 ./internal/core/
+go test -run '^$' -bench 'BenchmarkFinalizeByGroupWidth$' -benchtime 2000x ./internal/core/
+go run -tags=loadtest ./loadtest/cmd/scenario -mix group -jobs 10000 -children 9999 -runners 4 -workers 16
+```
+
+<br/>
+
 ## Running the harness yourself
 
 The harness lives behind its own build tag and is excluded from the default test matrix, so it never
@@ -3065,7 +3120,7 @@ default `max_connections` — the harness needs `Runners × (Workers + 1) + over
 ### The full matrix, as documented procedure
 
 The complete 96-cell matrix — depth ∈ {100k, 500k, 1M} × workers ∈ {8, 16, 32, 64} × mix ∈ {enqueue,
-drain, steady, barrier} × index ∈ {full, correctness-only} — is shipped as a command, run against a server
+drain, steady, group} × index ∈ {full, correctness-only} — is shipped as a command, run against a server
 whose `max_connections` admits the high-worker cells:
 
 ```bash
@@ -3178,7 +3233,7 @@ scenario command: `-mix soak`.
   | snooze-once | 10% | snoozes its first attempt, then succeeds |
   | effect | 10% | calls a fake external system with `Job.EffectKey("effect")`, and fails its first attempt after the call, so the retry calls again with the same key |
   | fan-out | 8% | enqueues three children on success |
-  | barrier | 7% | enqueues three children and a continuation that runs once all three have finished |
+  | group | 7% | enqueues three children and a continuation that runs once all three have finished |
 
 - **Faults, one at a time.** `kill-worker` SIGKILLs one worker process's group. `kill-scheduler` SIGKILLs the
   scheduler's. `terminate-backends` runs `pg_terminate_backend` on every connection the run opened (each
@@ -3204,7 +3259,7 @@ inconclusive, with counts and a reason.
 | **no-overlap** | No two attempts of one job ran at once, across all processes. An attempt left open by a killed process ran until the supervisor reaped that process. |
 | **effects-once** | Each effect job sent one key, its own, and every effect job seen succeeded had called. The endpoint applies each key once. With the key built from the job's id, this checks that the key does not change across retries, and that the endpoint's dedup absorbs every repeat. |
 | **tx-consistent** | A committed transaction left its domain row and its job, and one rolled back, or failed before `COMMIT`, left neither. A `COMMIT` that returned an error left both or neither. No job of a transaction that did not commit ever ran. |
-| **follow-ups-complete** | Each fan-out or barrier parent seen succeeded has exactly one job per child slot, and a barrier parent exactly one continuation, which finished. |
+| **follow-ups-complete** | Each fan-out or group parent seen succeeded has exactly one job per child slot, and a group parent exactly one continuation, which finished. |
 | **faults-recovered** | Every window closed by its deadline, inside the envelope, and every failover command exited 0. |
 | **unexpected-exits** | Every process exit was a fault's SIGKILL, or a clean stop after the final SIGTERM. |
 | **plateau** | Each table retention prunes has stopped growing: its high-water mark in the run's final third rose above the one in its middle third by no more than a tenth of its size, projected over seven days (16 MiB at least). The settling after each failover is left out. It is inconclusive unless each third spans three retention cycles (retention plus its interval) and autovacuum ran at least three times on `jobs` in the final third. See [`TUNING.md`](TUNING.md#retention-and-table-growth). |
@@ -3263,7 +3318,7 @@ which a one-hour run cannot decide by design (below).
 | no-overlap | **pass** | 221,902 attempts across 10 process incarnations, no two of one job at once |
 | effects-once | **pass** | 11,570 effect jobs, one key each; 11,569 repeat calls answered from the record |
 | tx-consistent | **pass** | 15,302 commits with their domain rows; 1,745 rollbacks and 2 failures before `COMMIT` left nothing |
-| follow-ups-complete | **pass** | 17,304 fan-out and barrier parents, each with its three children and, for a barrier, one continuation |
+| follow-ups-complete | **pass** | 17,304 fan-out and group parents, each with its three children and, for a group, one continuation |
 | faults-recovered | **pass** | 13 windows, all inside the envelope |
 | unexpected-exits | **pass** | 10 incarnations: 7 killed by a fault, 3 stopped cleanly at the end |
 | plateau | inconclusive | each third of a one-hour run spans 1.6 retention cycles, short of the 3 it needs |

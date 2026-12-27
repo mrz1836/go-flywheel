@@ -25,6 +25,8 @@ who enqueued a job. Most name the anti-pattern they replace. For the guarantees 
 - [7. Record who enqueued a job](#7-record-who-enqueued-a-job--an-insert-hook-tags-and-metadata)
 - [8. Stop retrying, snooze or cancel from deep inside a helper](#8-stop-retrying-snooze-or-cancel-from-deep-inside-a-helper)
 - [9. Enqueue inside your own transaction](#9-enqueue-inside-your-own-transaction--pgx-databasesql-or-an-orm)
+- [10. Undo a job that failed for good](#10-undo-a-job-that-failed-for-good--insertoptsonend)
+- [11. Insert many jobs, and one that runs after them all](#11-insert-many-jobs-and-one-that-runs-after-them-all--insertbatch)
 
 <br>
 
@@ -298,7 +300,7 @@ Key the call on something that survives the retry: `Job.EffectKey(name)`, which 
 is the same on every attempt of the job, including a reclaim after a crash, a forced retry and a replay.
 
 ```go
-func (w *ChargeWorker) Work(ctx context.Context, job *flywheel.Job[ChargeArgs]) (flywheel.Result, error) {
+func (w *ChargeWorker) Work(ctx context.Context, job *flywheel.Job[ChargeInvoice]) (flywheel.Result, error) {
     req, err := http.NewRequestWithContext(ctx, http.MethodPost, w.url, body(job.Args))
     if err != nil {
         return flywheel.Result{}, err
@@ -407,6 +409,10 @@ return flywheel.Result{}, tx.Commit()
   returned with it.
 - **`ErrClaimLost` means roll back.** The sweep reclaimed the job, or an operator cancelled or retried it,
   and the fence refused the completion.
+- **Return the error of a conflict.** On PostgreSQL `CompleteTx` can fail with a deadlock (40P01), or, in a transaction
+  stricter than `READ COMMITTED`, with SQLSTATE 40001 when another child of the same parent ends at the same time. Roll back
+  and return it: the job is snoozed for a moment, and no attempt is spent. Keep the transaction `READ COMMITTED`, the
+  default.
 - **Successes only.** Return a snooze, a retry or a cancel from `Work`, as always.
 - **Call it last.** Until your commit, your transaction holds the job's row (on SQLite, the write lock), and
   the attempt's lease renewal waits for it.
@@ -431,6 +437,7 @@ before writing, kept only because the write and the job's completion commit apar
 | Correlate an effect to an attempt | *(not a unique key)*: use `Job.RunID` | — | — | — |
 | Make an external call happen once across attempts | *(not a job key)*: use `Job.EffectKey(name)` as the provider's idempotency key or a ledger's unique key | — | — | a new job has new keys |
 | Commit a write to the runtime's database and the job's completion together | *(not a job key)*: `CompleteTx` on the write's transaction | — | — | the job completes iff your transaction commits |
+| Insert many jobs together, once, and run another after them all | `BatchSpec.UniqueKey`, and any key on the items | any job that bears one of the keys; nothing of the batch is then inserted | the batch's own row is deleted, purged, or removed by retention; per the key type above for an item's | per the key type above |
 | Enqueue atomically with your own write | *(any key)* + `InsertOpts.Exec` (pgx, `database/sql`, or the `*sql.Tx` under an ORM's transaction) | per the key | per the key | the job exists iff your transaction commits; a collision leaves the transaction usable |
 
 **`UniqueKey` collides with a finished job on purpose:** that is what "at most once" means. If the key should
@@ -445,24 +452,24 @@ it or retention does; recipe 1 says what to do when the guarantee must outlast t
 ## 7. Record who enqueued a job — an insert hook, tags, and metadata
 
 An operator looking at a job wants to know where it came from: which user, which service, which request.
-A job already carries the request id of the context it was enqueued under, when there is one. The rest belongs in its metadata, and one
-`InsertHook` on the Client puts it there for every job, including the ones no call site of yours creates.
+A job already carries the request id of the context it was enqueued under, when there is one. The rest belongs in its
+metadata, and one `InsertHook` on the Client puts it there for every job, including the ones no call site of yours creates.
 
 ```go
 client := flywheel.NewClientWithOptions(db, flywheel.ClientOpts{
     InsertHook: func(ctx context.Context, in flywheel.InsertInfo) map[string]any {
-        meta := map[string]any{"via": string(in.Source)} // client, periodic, follow_up, barrier
+        meta := map[string]any{"via": string(in.Source)} // client, periodic, follow_up, continuation
         if user, ok := userFrom(ctx); ok {
             meta["enqueued_by"] = user.ID
         }
         if in.SpawnedBy != "" {
-            meta["spawned_by"] = in.SpawnedBy // the job whose finalize or discard caused this one
+            meta["spawned_by"] = in.SpawnedBy // the job that returned this one, or that it follows
         }
         return meta
     },
 })
 
-// The same Client on the Runner and the Scheduler carries the hook to the follow-ups, barrier
+// The same Client on the Runner and the Scheduler carries the hook to the follow-ups,
 // continuations, and periodic fires they insert.
 runner, err := flywheel.NewRunner(flywheel.RunnerConfig{ /* ... */ Client: client})
 scheduler, err := flywheel.NewScheduler(flywheel.SchedulerConfig{ /* ... */ Client: client})
@@ -491,17 +498,19 @@ replace `request_id`: the request-to-job trail holds whatever a caller or a hook
 one, it never reaches the follow-ups a worker returns or the jobs a schedule fires, and every new producer
 has to learn the convention. The hook is one place, and it sees every insert path the runtime has.
 
-**What it does not reach, by design:** a continuation fired by a control (`CancelJob`, `CancelByParent`,
-`BulkJobs` or `RestoreJob`), even one a worker calls inside `Work`. A control has no Client, and a worker's context does not carry the Runner's,
-so that continuation carries only the context's `request_id`.
+**What it does not reach, by design:** a [continuation](guides/what-runs-next.md) of a job that a control ends
+(`CancelJob`, `CancelByParent` or `BulkJobs`), even one a worker calls inside `Work`. A control has no Client, and a
+worker's context does not carry the Runner's. That continuation has the request id and the trace context of the job it
+follows, and nothing else.
 
 **Keep the hook small and quick.** It may run inside the transaction of a finalize or a sweep batch, so
 it must not block on I/O. It cannot refuse an insert, but its keys count toward `MaxMetadataBytes`
-(8 KiB): a result that pushes the merged object past it, or that JSON cannot encode, fails the insert,
-and inside a finalize or a sweep batch it fails that transaction. Tags follow their own limits, checked
-before the hook runs: at most `MaxTags` (16), each 1 to `MaxTagBytes` (64) bytes of valid UTF-8 with no
-control characters. A refusal writes nothing and names its field (`tags` or `metadata`) in a
-`*flywheel.ValidationError`; `InsertMany` names the item.
+(8 KiB): a result that pushes the merged object past it, or that JSON cannot encode, fails the insert. For a
+follow-up it fails the finalize that inserts it. A continuation is enqueued without what the hook returned.
+
+Tags follow their own limits, checked before the hook runs: at most `MaxTags` (16), each 1 to `MaxTagBytes`
+(64) bytes of valid UTF-8 with no control characters. A refusal writes nothing and names its field (`tags` or
+`metadata`) in a `*flywheel.ValidationError`; `InsertMany` and `InsertBatch` name the item.
 
 <br>
 
@@ -541,7 +550,8 @@ func (InvoiceWorker) Work(ctx context.Context, job *flywheel.Job[InvoiceArgs]) (
   explicitly.
 - `Snooze(d)` reschedules the job `d` from now and raises its `max_attempts` by one, so the attempt is not
   spent. A zero or negative `d` makes it claimable immediately.
-- `Cancel(err)` moves the job to `cancelled`, and a barrier waiting on it as its last child fires.
+- `Cancel(err)` moves the job to `cancelled`, which ends it: what follows it, or the group it was the last job of, is
+  enqueued.
 - The message of each lands on the run's `error_message`; `errors.Is` still reaches the cause.
 
 **Precedence.** A job cancelled under the attempt, then `Result.Cancel`, then `Result.Snooze`, then a
@@ -603,16 +613,17 @@ return tx.Commit()
 With an ORM over `database/sql`, take the `*sql.Tx` under its transaction and wrap that the same way
 ([Using an ORM](DATABASE.md#using-an-orm)).
 
-A batch and a seeded run join it the same way, through `BatchOpts` and `SeedRun`'s `db`:
+Many jobs and a seeded run join it the same way, through `BatchOpts` and `SeedRun`'s `db`, and so does an `InsertBatch`
+([recipe 11](#11-insert-many-jobs-and-one-that-runs-after-them-all--insertbatch)), through `BatchSpec.Exec`:
 
 ```go
-ex := pgxexec.Wrap(tx) // or flywheel.WrapSQL(tx)
+// ex is your transaction, wrapped as above: pgxexec.Wrap(tx), or flywheel.WrapSQL(tx, …) with its dialect.
 res, err := flywheel.InsertMany(ctx, client, items, flywheel.BatchOpts{Exec: ex})
 runID, err := flywheel.SeedRun(ctx, ex, flywheel.RunSeed{JobID: jobID, Attempt: 1, ExecutorID: "import"})
 ```
 
 A unique-key collision comes back as an `*AlreadyEnqueuedError` and leaves your transaction usable, so your
-other writes still commit; in a batch it is a skipped row, never an error. [`DATABASE.md`](DATABASE.md) has
+other writes still commit; for `InsertMany` it is a skipped row, never an error. [`DATABASE.md`](DATABASE.md) has
 the adapters and the dialect rules.
 
 **Wake the runners after you commit.** With a hub wired ([`TUNING.md`](TUNING.md#wake-ups)), go-flywheel wakes
@@ -645,3 +656,103 @@ A wrapper that adds `AfterCommit` must forward `Dialect` too: an executor withou
 so a wrapped SQLite transaction would be sent PostgreSQL's SQL. A rollback must never run the functions. With
 an ORM that has no after-commit callback, call `Wake` once its transaction call has returned nil. Either way
 the wake is a hint: without one, the runners find the job at their next poll.
+
+<br>
+
+## 10. Undo a job that failed for good — `InsertOpts.OnEnd`
+
+[What runs next](guides/what-runs-next.md#undo-a-job-that-failed-for-good) shows how a job names the one that undoes it, with
+an undo that does no harm when there is nothing to undo. A refund has to know more. A charge that is discarded, cancelled, or
+lost with its process may have taken the money or not, and a refund that is made twice is paid twice:
+
+<!-- snippet:refund -->
+```go
+// chargeTimeout is the Timeout in the Defaults of the charge's worker.
+const chargeTimeout = time.Minute
+
+// RefundWorker gives back what a failed charge took. Its args are the charge's.
+type RefundWorker struct {
+    DB   flywheel.Executor
+    Bank Bank
+}
+
+func (RefundWorker) Kind() string { return "refund_invoice" }
+
+func (RefundWorker) Defaults() flywheel.InsertOpts {
+    return flywheel.InsertOpts{OnEnd: []flywheel.Continuation{
+        {On: flywheel.EndFailure, Kind: "alert", Args: struct{}{}}, // the money is still gone: tell somebody
+    }}
+}
+
+func (w RefundWorker) Work(ctx context.Context, job *flywheel.Job[ChargeInvoice]) (flywheel.Result, error) {
+    ended, ok := job.Ended()
+    if !ok { // somebody enqueued it by hand
+        return flywheel.Result{}, flywheel.Permanent(errors.New("this refund follows no charge"))
+    }
+    if ended.Attempt == 0 {
+        return flywheel.Result{}, nil // the charge was cancelled before it started: it took nothing
+    }
+    if still, err := ended.StillEnded(ctx, w.DB); err != nil || !still {
+        return flywheel.Result{}, err // the charge was retried since
+    }
+    if wait := chargeTimeout - time.Since(ended.EndedAt); ended.AttemptMayRun && wait > 0 {
+        return flywheel.Result{}, flywheel.Snooze(wait) // its worker may still be charging
+    }
+    // The charge sent job.EffectKey("charge"), so the bank finds the payment by that key.
+    payment, found, err := w.Bank.Payment(ctx, ended.JobID+":charge")
+    if err != nil || !found {
+        return flywheel.Result{}, err // it took nothing, so send no refund
+    }
+    return flywheel.Result{}, w.Bank.Refund(ctx, payment, ended.JobID+":refund")
+}
+```
+
+- **Key the refund by the charge,** `ended.JobID`, not by `job.EffectKey`. A charge that is replayed and fails again has a
+  second refund job, whose effect keys are new, and the bank would pay that one too.
+- **Look the payment up before you send a refund.** The charge may have failed before it reached the bank. A bank may store
+  its answer for each key, "no such payment" too, and would then give that answer to the refund that is needed later, when
+  the charge has been replayed. If yours can't find a payment by its key, have the charge write the payment's id to a table
+  of your own, under the same key.
+- **Tell somebody when the refund fails for good.** An undo has attempts like any job, and an outage of the bank spends all 25
+  in about twenty minutes at the defaults. Without an [alert](guides/what-runs-next.md#hear-about-any-failure-of-a-kind)
+  nobody hears that the money is still gone. A higher `MaxAttempts` in the same `Defaults` rides out a longer outage.
+- **Wait for a charge that may still run.** The `Timeout` is on the job when its client has the registry
+  ([Worker defaults](guides/deploys-and-kinds.md#worker-defaults)). A worker that ignores its context can still charge after
+  the refund.
+- **After a refund, insert a new charge. Don't retry the old one.** It sends the key it sent before, so the bank does nothing,
+  and the job succeeds although the money went back. A new job has new keys. Before you replay many,
+  [find those that were undone](guides/replay.md#has-it-been-undone).
+
+**The anti-pattern it replaces:** a `defer` in the worker, or a check of `job.Attempt` for the last one. Neither runs when
+the process is killed, nor when somebody cancels a job that waits for its next retry.
+
+<br>
+
+## 11. Insert many jobs, and one that runs after them all — `InsertBatch`
+
+A customer uploads a gallery: resize each image, publish the gallery when all of them are done, and tell somebody when one
+can't be. [What runs next](guides/what-runs-next.md#start-a-batch-from-anywhere) shows how to build the items and what to do
+with the batch. Here the request may come twice, so the batch has a key:
+
+<!-- snippet:insert-batch -->
+```go
+key := "gallery:" + gallery.ID
+batch, err := flywheel.InsertBatch(ctx, client, flywheel.BatchSpec{
+    Items: images, UniqueKey: key,
+    OnEnd: []flywheel.Continuation{
+        {On: flywheel.EndSuccess, Kind: "publish_gallery", Args: gallery},
+        {On: flywheel.EndFailure, Kind: "alert_gallery", Args: gallery},
+    },
+})
+var held *flywheel.AlreadyEnqueuedError
+if errors.As(err, &held) && held.Key == key && held.ExistingID != "" {
+    return held.ExistingID, nil // the first request's batch: follow that one
+}
+return batch.BatchID, err // empty with an error, also when the first batch has just been removed
+```
+
+**The key holds until the batch's row is removed,** also after the batch failed or was given up. Replay that one rather than
+insert it again ([Batches](guides/what-runs-next.md#batches)).
+
+**The anti-pattern it replaces:** a job that inserts the others and waits until they are done. It holds a slot all the while,
+and starts over when its process dies.

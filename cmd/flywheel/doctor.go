@@ -56,7 +56,8 @@ func newDoctorCmd(configPath *string) *cobra.Command {
 // recorded schema version and inspects the schema strictly: a difference the
 // runtime works with unchanged, such as a uuid id column, is listed as
 // information, and one that changes how the runtime behaves fails the check
-// with a SchemaIncompatibleError naming it.
+// with a SchemaIncompatibleError naming it. A database that an older release has migrated
+// since fails with ErrSchemaOutdated instead, and is left alone (migrateOnStart).
 //
 // The schedules are compared with the database and their drift reported, but
 // drift does not fail the check: serve repairs every kind of it on its next start

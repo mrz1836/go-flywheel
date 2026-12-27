@@ -456,8 +456,8 @@ func seedFairness(ctx context.Context, db pgdb, cfg Config, specs []jobSpec, onI
 }
 
 // specToArgs renders a generated spec into the worker's args for the given mix.
-// A barrier-mix parent — a spec that fans out children — carries the barrier flag
-// so its worker declares the continuation; every other spec, including the mix's
+// A group parent — a spec that fans out children — carries ThenOne
+// so its worker names the continuation; every other spec, including the mix's
 // dynamically-enqueued children and continuations, carries it false.
 func specToArgs(spec jobSpec, mix Workload) loadArgs {
 	return loadArgs{
@@ -465,7 +465,7 @@ func specToArgs(spec jobSpec, mix Workload) loadArgs {
 		WorkNanos: spec.WorkNanos,
 		Payload:   spec.Payload,
 		Children:  spec.Children,
-		Barrier:   mix == WorkloadBarrier && spec.Children > 0,
+		ThenOne:   mix == WorkloadGroup && spec.Children > 0,
 		Fail:      spec.Fail,
 	}
 }

@@ -43,7 +43,7 @@ func TestHookInjectsOnlyForClientInserts(t *testing.T) {
 		flywheel.MetadataKeyTraceState:  "vendor=opaque",
 	}, hook(ctx, flywheel.InsertInfo{Kind: "report", Source: flywheel.InsertSourceClient}))
 	for _, src := range []flywheel.InsertSource{
-		flywheel.InsertSourceFollowUp, flywheel.InsertSourceBarrier, flywheel.InsertSourcePeriodic,
+		flywheel.InsertSourceFollowUp, flywheel.InsertSourceContinuation, flywheel.InsertSourcePeriodic,
 	} {
 		assert.Nil(t, hook(ctx, flywheel.InsertInfo{Kind: "report", Source: src}), "nothing for a %s insert", src)
 	}

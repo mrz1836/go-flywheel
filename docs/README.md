@@ -43,7 +43,7 @@ What is guaranteed, and what is yours to handle.
 | [The exactly-once contract](CONTRACT.md) | What the runtime guarantees and what a worker must make idempotent. Read it before you write a worker with side effects. |
 | [The local daemon](guides/local-daemon.md) | Running scripts, build tasks and HTTP calls from a config file, keeping their secrets out of the database, and reloading the file. Read it if you are replacing cron. |
 | [The `flywheel` CLI](../cmd/flywheel/README.md) | Installing the CLI, every command, and every config setting. Read it when you run or script the daemon. |
-| [Example programs](#examples) | Five complete programs, from the smallest to an API server. Read one to start from. |
+| [Example programs](#examples) | Six complete programs, from the smallest to an API server. Read one to start from. |
 
 ### Examples
 
@@ -54,6 +54,8 @@ Clone the repository and run one with `go run ./examples/<name>`:
 - **[`exec-cron`](../examples/exec-cron)**, a cron replacement: a shell command on an interval, with no job-specific Go.
 - **[`local-tasks`](../examples/local-tasks)**: a shell script, a Python script and a build target run as durable jobs,
   with their output captured.
+- **[`undo-and-batch`](../examples/undo-and-batch)**: a job that fails for good and the one that undoes it, then a batch and
+  what follows it. It ends by itself, and prints what happened.
 - **[`split-executors`](../examples/split-executors)**: one registry across a long-running pool and a bounded one,
   routed by `ExecutorClass`.
 - **[`dashboard-api`](../examples/dashboard-api)**: the operator API's read routes over an existing database, behind a
@@ -67,14 +69,14 @@ To test the jobs of your own program, see [Testing your jobs](guides/testing.md)
 
 | Page | What it covers, and when to read it |
 |---|---|
-| [Enqueueing](guides/enqueueing.md) | Tags and metadata, bulk enqueue, and waiting on a job. Read it when you write a producer. |
-| [Enqueue cookbook](COOKBOOK.md) | Recipes for deduplication, joining a job in flight, and side effects that must happen once. Read it when you choose a unique key. |
+| [Enqueueing](guides/enqueueing.md) | Insert options, tags and metadata, bulk enqueue, fairness between batches, and waiting on a job. Read it when you write a producer. |
+| [Enqueue cookbook](COOKBOOK.md) | Recipes for deduplication, joining a job in flight, side effects that must happen once, an undo, and a batch. Read it when you choose a unique key. |
 | [Database layers](DATABASE.md) | The executor every call takes, enqueueing inside your transaction, how writers share a SQLite file, using an ORM, and the schema files. Read it when you wire the database. |
 | [Workers and concurrency](guides/workers-and-concurrency.md) | Registering a worker, the ready-made ones, slots, claims, backoff, errors that are not retried, and draining. Read it when you write a worker or configure a runner. |
 | [Deploys and job kinds](guides/deploys-and-kinds.md) | Shipping a new kind, describing kinds, and worker defaults. Read it before a deploy that adds a worker. |
 | [Leases and cancellation](guides/leases-and-cancellation.md) | Crash recovery, the heartbeat, the fence, and stopping a running job. Read it when jobs run for longer than a few seconds. |
 | [Run output, progress, and logs](guides/run-output-and-logs.md) | What each attempt records, its limits, and how secrets are masked. Read it before you build a run table of your own. |
-| [Batches and barriers](guides/batches-and-barriers.md) | Following and controlling a fan-out, its continuation, and fairness between batches. Read it when one job spawns many. |
+| [What runs next](guides/what-runs-next.md) | Undoing a job that failed for good, going on when one succeeds or a whole batch is done, and hearing about failures. Read it when one job leads to others. |
 | [Periodic jobs](guides/periodic-jobs.md) | Declaring schedules, time zones and clock changes, pausing and triggering, overlap, and missed fires. Read it when work runs on a clock. |
 | [Executors and middleware](guides/executors-and-middleware.md) | Splitting work between two kinds of process, and running code around every attempt. Read it when one pool is not enough. |
 | [Testing your jobs](guides/testing.md) | Checking in a test that your code enqueued the right job, running a job through its worker, moving time to a retry or a schedule, and the database to test on. Read it when you write the first test of code that enqueues, or of a worker. |

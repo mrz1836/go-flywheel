@@ -3,6 +3,8 @@ package opsapi
 import (
 	"encoding/json"
 	"net/http"
+	"reflect"
+	"strings"
 	"testing"
 	"time"
 
@@ -80,4 +82,45 @@ func TestQueryParametersAreStrict(t *testing.T) {
 	rec = get(t, h, "/v1/periodics/hourly-digest/next")
 	require.Equal(t, http.StatusBadRequest, rec.Code, "n is required: the read refuses its zero value")
 	assert.Equal(t, "n", decodeError(t, rec).Error.Field)
+}
+
+// TestEveryJobFilterIsServed proves the list, its count and the bulk actions take every
+// field of flywheel.JobQuery that filters, under one name, and pass it on. A filter added to
+// JobQuery fails it until both do.
+func TestEveryJobFilterIsServed(t *testing.T) {
+	t.Parallel()
+	params := map[string]bool{}
+	for _, p := range jobFilters() {
+		params[p.name] = true
+	}
+	query, bulk := reflect.TypeFor[flywheel.JobQuery](), reflect.TypeFor[bulkFilter]()
+	for i := range query.NumField() {
+		field := query.Field(i)
+		switch field.Name {
+		case "Sort", "Cursor", "Limit": // they page a list
+			continue
+		case "Deleted": // it has a route of its own
+			continue
+		}
+		served, ok := bulk.FieldByName(field.Name)
+		require.True(t, ok, "a bulk action's filter has no %s", field.Name)
+		name, _, _ := strings.Cut(served.Tag.Get("json"), ",")
+		assert.True(t, params[name], "the list takes no %q", name)
+
+		var body bulkFilter
+		set := reflect.ValueOf(&body).Elem().FieldByName(field.Name)
+		switch set.Kind() {
+		case reflect.String:
+			set.SetString("x")
+		case reflect.Slice:
+			set.Set(reflect.MakeSlice(set.Type(), 1, 1))
+		case reflect.Pointer:
+			set.Set(reflect.New(set.Type().Elem()))
+		default:
+			require.Equal(t, reflect.TypeFor[time.Time](), set.Type(), "%s", field.Name)
+			set.Set(reflect.ValueOf(time.Unix(1, 0)))
+		}
+		q := body.query()
+		assert.Equal(t, set.Interface(), reflect.ValueOf(q).FieldByName(field.Name).Interface(), "%s is passed on", field.Name)
+	}
 }

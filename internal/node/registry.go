@@ -10,7 +10,6 @@ import (
 	"os"
 	"slices"
 	"strconv"
-	"strings"
 	"sync"
 	"time"
 
@@ -150,7 +149,8 @@ func newRegistration(
 }
 
 // checkSchema refuses a database whose job_nodes lacks a table or column the
-// runtime declares, before any component starts. An inspection that cannot run
+// runtime declares, and one that an older release has migrated since, before any
+// component starts and before the row says that one runs. An inspection that cannot run
 // is not a verdict: it is logged, and the row's writes retry at each beat.
 func (g *registration) checkSchema(ctx context.Context) error {
 	drift, err := core.InspectSchema(ctx, g.db)
@@ -158,21 +158,13 @@ func (g *registration) checkSchema(ctx context.Context) error {
 		g.logger.WarnContext(ctx, "flywheel: node registry schema check failed", "error", err)
 		return nil
 	}
-	var missing []string
-	for _, d := range drift {
-		if d.Table == "job_nodes" {
-			missing = append(missing, d.String())
-		}
-	}
-	if len(missing) == 0 {
+	drift = slices.DeleteFunc(drift, func(d core.SchemaDrift) bool {
+		return d.Table != "job_nodes" && d.Kind != core.SchemaDriftObsolete
+	})
+	if len(drift) == 0 {
 		return nil
 	}
-	return fmt.Errorf(
-		"flywheel: node registry: %w: missing %s; migrate before deploying this binary: run Migrate "+
-			"(`flywheel migrate`) on a library-owned install, or apply the new schema files with your "+
-			"migration tool on a host-owned one",
-		core.ErrSchemaOutdated, strings.Join(missing, ", "),
-	)
+	return fmt.Errorf("flywheel: node registry: %w", core.SchemaOutdatedError(drift))
 }
 
 // start writes the node's row: started and heartbeating now. The start is the

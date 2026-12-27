@@ -86,6 +86,7 @@ type queryJob struct {
 	state     JobState
 	tags      []string
 	child     bool // a child of the fixture's parent, "p"
+	follows   bool // a job that follows "p"
 	priority  int
 	attempt   int
 	scheduled time.Time
@@ -117,7 +118,7 @@ var queryFixture = []queryJob{
 		priority: 10, attempt: 2, scheduled: queryDay(3).Add(time.Hour),
 	},
 	{
-		key: "b2", day: 1, minute: 0, kind: "b", queue: "q2", state: StateScheduled, priority: 100,
+		key: "b2", day: 1, minute: 0, kind: "b", queue: "q2", state: StateScheduled, follows: true, priority: 100,
 		scheduled: queryDay(3),
 	},
 	{
@@ -125,7 +126,7 @@ var queryFixture = []queryJob{
 		priority: 200,
 	},
 	{
-		key: "c2", day: 1, minute: 3, kind: "c", queue: "q2", state: StateSucceeded, priority: 100, attempt: 1,
+		key: "c2", day: 1, minute: 3, kind: "c", queue: "q2", state: StateSucceeded, follows: true, priority: 100, attempt: 1,
 		finalized: queryDay(1).Add(time.Hour),
 	},
 	{
@@ -194,6 +195,10 @@ func seedQueryFixture(t *testing.T, db Executor) queryIDs {
 		if j.child {
 			parent := ids.id["p"]
 			row.ParentJobID = &parent
+		}
+		if j.follows {
+			source := ids.id["p"]
+			row.SourceJobID = &source
 		}
 		if len(j.tags) > 0 {
 			tags, err := json.Marshal(j.tags)
@@ -284,6 +289,16 @@ func queryFilterCases() []queryFilterCase {
 		{
 			"parent", func(ids queryIDs) JobQuery { return JobQuery{ParentJobID: ids.id["p"]} },
 			[]string{"c3", "c1", "b1", "a2"},
+		},
+		{
+			"source", func(ids queryIDs) JobQuery { return JobQuery{SourceJobID: ids.id["p"]} },
+			[]string{"c2", "b2"},
+		},
+		{
+			"source_and_state", func(ids queryIDs) JobQuery {
+				return JobQuery{SourceJobID: ids.id["p"], States: []JobState{StateScheduled}}
+			},
+			[]string{"b2"},
 		},
 		{
 			"priority_min", func(queryIDs) JobQuery { return JobQuery{PriorityMin: new(50)} },

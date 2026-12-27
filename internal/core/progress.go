@@ -3,9 +3,12 @@ package core
 import (
 	"context"
 	"database/sql"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
+	"strings"
 	"time"
 )
 
@@ -127,10 +130,18 @@ const progressCountsSQL = "SELECT state, count(*) AS n FROM jobs WHERE parent_jo
 // rather than being absent: that is what lets a caller distinguish "no children"
 // (Total zero, ParentState set) from "unknown parent" (Total zero, ParentState
 // empty). OldestPendingAge is left zero on every entry — see BatchProgress.
+//
+// The entries are under the ids as they were given, in whatever form.
 func ProgressMany(ctx context.Context, db Executor, parentJobIDs []string) (map[string]BatchProgress, error) {
 	out := make(map[string]BatchProgress, len(parentJobIDs))
+	// The database returns an id its own way: asked says which entries it is for.
+	asked := make(map[string][]string, len(parentJobIDs))
 	for _, id := range parentJobIDs {
+		if _, again := out[id]; again {
+			continue
+		}
 		out[id] = BatchProgress{ParentJobID: id, CountsByState: map[string]int{}}
+		asked[canonicalID(id)] = append(asked[canonicalID(id)], id)
 	}
 	if len(parentJobIDs) == 0 {
 		return out, nil
@@ -143,10 +154,12 @@ func ProgressMany(ctx context.Context, db Executor, parentJobIDs []string) (map[
 	if err != nil {
 		return nil, fmt.Errorf("flywheel: progress-many parent states: %w", err)
 	}
-	for id, state := range states {
-		bp := out[id]
-		bp.ParentState = state
-		out[id] = bp
+	for parentID, state := range states {
+		for _, id := range asked[canonicalID(parentID)] {
+			bp := out[id]
+			bp.ParentState = state
+			out[id] = bp
+		}
 	}
 
 	// The children's counts across every requested parent, in one GROUP BY.
@@ -157,19 +170,37 @@ func ProgressMany(ctx context.Context, db Executor, parentJobIDs []string) (map[
 		return nil, fmt.Errorf("flywheel: progress-many counts: %w", err)
 	}
 	for _, r := range rows {
-		bp := out[r.group]
-		bp.CountsByState[r.state] = r.n
-		bp.Total += r.n
-		if isTerminalStateString(r.state) {
-			bp.Terminal += r.n
+		for _, id := range asked[canonicalID(r.group)] {
+			bp := out[id]
+			bp.CountsByState[r.state] = r.n
+			bp.Total += r.n
+			if isTerminalStateString(r.state) {
+				bp.Terminal += r.n
+			}
+			out[id] = bp
 		}
-		out[r.group] = bp
 	}
 	for id, bp := range out {
 		bp.Pending = bp.Total - bp.Terminal
 		out[id] = bp
 	}
 	return out, nil
+}
+
+// canonicalID returns id as PostgreSQL writes it when it is a uuid in one of the forms
+// PostgreSQL reads, and any other id as it is. It is for holding a caller's id against one
+// the database returned, and for putting callers' ids in the database's order; what goes
+// to the database is always the caller's own.
+func canonicalID(id string) string {
+	digits := strings.ReplaceAll(strings.TrimSuffix(strings.TrimPrefix(id, "{"), "}"), "-", "")
+	if len(digits) != 32 {
+		return id
+	}
+	if _, err := hex.DecodeString(digits); err != nil {
+		return id
+	}
+	d := strings.ToLower(digits)
+	return d[:8] + "-" + d[8:12] + "-" + d[12:16] + "-" + d[16:20] + "-" + d[20:]
 }
 
 // readParentStates reads the state of each of ids that is a live job, in one
@@ -274,9 +305,8 @@ func isTerminalStateString(s string) bool {
 }
 
 // ChildOutput is one child of a parent, paired with the recorded output of its
-// latest attempt. ChildOutputs reads the terminal children: the fold a barrier
-// continuation reads, since the barrier fires when the generation is complete,
-// and this is how the continuation sees what the generation produced.
+// latest attempt. ChildOutputs reads the terminal children, which is how a continuation
+// that follows the end of a group (Result.OnChildrenEnd) sees what the group produced.
 // ChildOutputsWithOptions reads the children in any states.
 type ChildOutput struct {
 	JobID string `json:"job_id"`
@@ -312,21 +342,22 @@ type ChildOutputsOpts struct {
 // newest attempt per child, reading through db. It pages the terminal children by
 // created_at (newest first): p.Before is a created_at cursor (zero means newest),
 // p.BeforeAttempt is ignored, and a positive p.Limit caps the page; a zero
-// p.Limit reads every terminal child, which is the fold a barrier continuation
-// wants over a bounded generation.
+// p.Limit reads every terminal child, which is what a continuation of the whole group
+// wants.
 //
 // That zero is the one list read MaxReadLimit does not cap, on purpose: a
 // continuation that folded only the first MaxReadLimit children would act on
-// part of its generation as though it were the whole. The generation is bounded
-// instead, by DriverOpts.BarrierMaxChildren (10,000 by default), so a fold reads
-// at most that many children. A positive p.Limit is applied as given; a caller
-// that pages children for display passes one.
+// part of its group as though it were the whole. A positive p.Limit is applied as
+// given; a caller that shows children passes one. p.Before can't page among children
+// that one transaction inserted, such as the follow-ups of one result or the items of a
+// batch: they share a created_at. ListChildren pages any children, by id.
 //
-// The outputs come from a second read keyed by the page's child ids rather than a
-// SQL join, mirroring RecentFailures: the runs are loaded ordered by attempt, and
-// the last row seen per child — the highest attempt — is the one that reached the
-// terminal state. A terminal child with no recorded run (cancelled before it was
-// claimed) still gets an entry, with a zero Attempt and an empty Output.
+// The outputs come from a second read keyed by the page's child ids, 5,000 children
+// a statement, rather than a SQL join, mirroring RecentFailures: the runs are loaded
+// ordered by attempt, and the last row seen per child — the highest attempt — is the
+// one that reached the terminal state. A terminal child with no recorded run
+// (cancelled before it was claimed) still gets an entry, with a zero Attempt and an
+// empty Output.
 //
 // It is ChildOutputsWithOptions with the terminal states and p's Before and
 // Limit.
@@ -338,8 +369,8 @@ func ChildOutputs(ctx context.Context, db Executor, parentJobID string, p ListRu
 // with its latest recorded attempt's number and output, reading through db. It
 // reads what ChildOutputs reads, children newest first by created_at and id,
 // opts.Before and opts.Limit applied the same way, but in any states: with the
-// running and retryable states, a caller sees what a generation has produced
-// before the whole of it has finished. A running child reports its current
+// running and retryable states, a caller sees what a group has produced
+// before the whole of it has ended. A running child reports its current
 // attempt, whose output is empty until it finishes; a child never claimed
 // reports a zero Attempt.
 //
@@ -416,19 +447,25 @@ func queryChildStates(ctx context.Context, ex Executor, query string, args ...an
 // readLatestOutputs reads the runs of ids, each child's attempts in ascending
 // order, and returns the last one read per child: its highest attempt, with its
 // output as stored, nil when NULL.
+//
+// A parent can have any number of children, and a statement binds a value for each
+// id, so it reads maxBatchSize children at a time, which either dialect can
+// bind. A child's runs are all in one statement.
 func readLatestOutputs(ctx context.Context, ex Executor, ids []string) (map[string]ChildOutput, error) {
 	var (
-		a       sqlArgs
 		jobID   string
 		attempt int
 		output  []byte
 	)
 	out := make(map[string]ChildOutput, len(ids))
-	query := "SELECT job_id, attempt, output FROM job_runs WHERE job_id IN " + a.bindList(ids) + " ORDER BY attempt asc"
-	if err := scanEach(ctx, ex, []any{&jobID, &attempt, &output}, func() {
-		out[jobID] = ChildOutput{Attempt: attempt, Output: output}
-	}, query, a.vals...); err != nil {
-		return nil, err
+	for chunk := range slices.Chunk(ids, maxBatchSize) {
+		var a sqlArgs
+		query := "SELECT job_id, attempt, output FROM job_runs WHERE job_id IN " + a.bindList(chunk) + " ORDER BY attempt asc"
+		if err := scanEach(ctx, ex, []any{&jobID, &attempt, &output}, func() {
+			out[jobID] = ChildOutput{Attempt: attempt, Output: output}
+		}, query, a.vals...); err != nil {
+			return nil, err
+		}
 	}
 	return out, nil
 }

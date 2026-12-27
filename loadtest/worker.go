@@ -79,12 +79,12 @@ type loadArgs struct {
 	// Payload is deterministic filler.
 	Payload string `json:"payload"`
 	// Children, when positive, is how many follow-ups this job enqueues on
-	// success. It is zero except in the fan-out and barrier mixes.
+	// success. It is zero except in the fan-out and group mixes.
 	Children int `json:"children,omitempty"`
-	// Barrier, when true, declares a fan-in barrier over this job's children. It is
-	// set only on the barrier mix's parents; the children and the continuation carry
+	// ThenOne, when true, has one continuation follow this job's children. It is
+	// set only on the group mix's parents; the children and the continuation carry
 	// it false.
-	Barrier bool `json:"barrier,omitempty"`
+	ThenOne bool `json:"then_one,omitempty"`
 	// Fail, when true, makes the worker return a transient error every attempt, so
 	// the job exhausts its budget to discarded. It is how a replay run manufactures
 	// the failures it then recovers.
@@ -298,15 +298,15 @@ func (w loadWorker) Work(ctx context.Context, job *flywheel.Job[loadArgs]) (flyw
 		}
 	}
 	result := flywheel.Result{FollowUps: followUps}
-	if job.Args.Barrier {
-		// The barrier mix: declare a continuation over this generation. It is a leaf
-		// (Children zero, Barrier false), so it fans out nothing and declares nothing
-		// — one continuation per parent, run once the whole generation is terminal.
-		result.Barrier = &flywheel.Barrier{
+	if job.Args.ThenOne {
+		// The continuation is a leaf (Children zero, ThenOne false), so it fans out
+		// nothing: one per parent, once all of its children have ended.
+		result.OnChildrenEnd = []flywheel.Continuation{{
+			On:    flywheel.EndAny,
 			Kind:  loadKind,
 			Args:  loadArgs{N: job.Args.N, WorkNanos: job.Args.WorkNanos},
 			Queue: job.Queue,
-		}
+		}}
 	}
 	return result, nil
 }

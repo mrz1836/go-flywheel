@@ -90,7 +90,7 @@ func schedulerNode(db flywheel.Executor, reg *flywheel.Registry, queues []string
 		Runners: []flywheel.RunnerConfig{{DB: db, Driver: driver, Registry: reg, Queues: queues}},
 		Scheduler: &flywheel.SchedulerConfig{
 			DB:     db,
-			Client: flywheel.NewClient(db),
+			Client: flywheel.NewClientWithOptions(db, flywheel.ClientOpts{Registry: reg}),
 			Driver: driver, // the runner's driver, not a second one
 		},
 	})

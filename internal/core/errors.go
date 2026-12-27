@@ -53,23 +53,23 @@ var ErrAlreadyEnqueued = errors.New("jobs: already enqueued")
 // The holder is read after the collision, on the executor the write ran on — the
 // caller's transaction when InsertOpts.Exec is one. ExistingID is empty only when the
 // holder could not be identified: it left the key's scope before the read (a
-// UniqueActiveKey holder reached a terminal state, which frees the key, or
-// a delete or retention freed a UniqueKey holder's), or the read itself failed. A failed
-// read never masks the collision it follows. DeleteJob
-// clears the keys of the job it deletes, but a job a host soft-deleted with an
-// UPDATE of its own still holds its key, since neither unique index excludes
-// deleted_at, so ExistingID can then name a job FindJob reports as not found.
+// UniqueActiveKey holder reached a terminal state, which frees the key, or a delete or
+// retention freed a UniqueKey holder's), or the read itself failed. A failed read never
+// masks the collision it follows. DeleteJob clears the keys of the job it deletes, but
+// a job a host soft-deleted with an UPDATE of its own still holds its key, since
+// neither unique index excludes deleted_at, so ExistingID can then name a job FindJob
+// reports as not found.
 type AlreadyEnqueuedError struct {
 	// ExistingID is the id of the job holding Key, or empty when it could not be
 	// identified.
 	ExistingID string
 	// Key is the colliding key: the UniqueKey when a job holds it, otherwise the
-	// UniqueActiveKey a live job holds. When the read succeeded but found no
-	// holder, it is the UniqueActiveKey if the write set one, else the UniqueKey:
-	// the key freed between the collision and the read, and a live holder reaching
-	// a terminal state is what almost always frees one (a UniqueKey frees only
-	// when its holder is deleted, purged, or removed by retention). When the read failed, it is the
-	// first key the write set, UniqueKey before UniqueActiveKey.
+	// UniqueActiveKey a live job holds. When the read succeeded but found no holder, it
+	// is the UniqueActiveKey if the write set one, else the UniqueKey: the key freed
+	// between the collision and the read, and a live holder reaching a terminal state
+	// is what almost always frees one (a UniqueKey frees only when its holder is
+	// deleted, purged, or removed by retention). When the read failed, it is the first
+	// key the write set, UniqueKey before UniqueActiveKey.
 	Key string
 }
 
@@ -84,30 +84,20 @@ func (e *AlreadyEnqueuedError) Unwrap() error { return ErrAlreadyEnqueued }
 // silently dropping children would lose work with no signal, so the finalize
 // transaction rolls back and nothing is enqueued. The Runner then discards the job
 // with this error on its run, since every retry would return the same fan-out;
-// CompleteTx returns it to the worker like any other error. A fan-out larger than
-// the limit is a design error — spawn a fan-out coordinator job instead of
-// returning N children from one attempt.
+// CompleteTx returns it to the worker like any other error. A worker with more children
+// than the limit returns some and inserts the rest itself, with InsertMany and
+// InsertOpts.Parent set to its own job, or spawns jobs that each return a part.
 var ErrFollowUpLimit = errors.New("flywheel: follow-up count exceeds the configured limit")
 
-// ErrBarrierTooWide is returned by Finalize when a worker declares a Result.Barrier
-// over more children than DriverOpts.BarrierMaxChildren allows. It is separate from
-// ErrFollowUpLimit and checked in addition to it: a barrier costs an index-only
-// completion count per child finalize — O(children) per child, O(n²) over the
-// generation — which an operator may want to cap more tightly than the general
-// fan-out ceiling. Like ErrFollowUpLimit it is fatal rather than truncating, and
-// it ends the job, or is returned by CompleteTx, in the same way, directing the host
-// to a tree of bounded generations.
-var ErrBarrierTooWide = errors.New("flywheel: barrier-bearing generation exceeds the configured limit")
-
-// ErrBarrierNoChildren is returned by Finalize when a worker declares a
-// Result.Barrier but returns no FollowUp with Parent set. A barrier is scoped to a
-// job's children, so one with no children could never fire — a silently
-// never-running continuation is exactly the do-nothing footgun the runtime refuses.
-// It ends the job, or is returned by CompleteTx, as ErrFollowUpLimit is.
-var ErrBarrierNoChildren = errors.New("flywheel: barrier declared with no child follow-ups")
+// ErrNoChildren is returned by Finalize when a worker returns a Result.OnChildrenEnd
+// but no FollowUp with Parent set. The list follows the end of the job's children, so
+// a job without one has nothing for it to follow, and most likely a FollowUp is
+// missing its Parent. It ends the job, or is returned by CompleteTx, as
+// ErrFollowUpLimit is.
+var ErrNoChildren = errors.New("flywheel: OnChildrenEnd needs a follow-up with Parent set")
 
 // refusedResultError marks an error a finalize raised from what the worker itself
-// returned: an output, a follow-up or a barrier that cannot be stored. The same
+// returned: an output, a follow-up or a continuation that cannot be stored. The same
 // result is refused every time. A refusal of what the host's InsertHook added is
 // not one, since the worker did nothing wrong. Its text is the cause's own.
 type refusedResultError struct {
@@ -123,14 +113,13 @@ func (e *refusedResultError) Error() string { return e.cause.Error() }
 func (e *refusedResultError) Unwrap() error { return e.cause }
 
 // isRefusedResult reports whether a finalize failed because the attempt's result
-// cannot be stored, rather than because of the database. The three sentinels are
+// cannot be stored, rather than because of the database. The two sentinels are
 // matched by themselves too, for a Driver of the host's own that returns them.
 func isRefusedResult(err error) bool {
 	if _, ok := errors.AsType[*refusedResultError](err); ok {
 		return true
 	}
-	return errors.Is(err, ErrFollowUpLimit) || errors.Is(err, ErrBarrierTooWide) ||
-		errors.Is(err, ErrBarrierNoChildren)
+	return errors.Is(err, ErrFollowUpLimit) || errors.Is(err, ErrNoChildren)
 }
 
 // ErrRunAlreadyRecorded is returned by SeedRun when a seeded run collides with
@@ -504,6 +493,16 @@ var ErrJobStateChanged = errors.New("flywheel: job state changed")
 // ErrJobRunning.) The runtime refuses the write and leaves the job as it was:
 // cancel it first, or wait for it to finish.
 var ErrJobNotTerminal = errors.New("flywheel: job has not reached a terminal state")
+
+// ErrStillNeeded is returned by DeleteJob and PurgeJob for a finished job that its group, or
+// what follows it, still needs. The job is a parent or a child in a group that has not
+// ended and whose end something follows (Result.OnChildrenEnd). Or a job that has not
+// finished follows it, or follows its parent, and reads what it follows
+// (EndedJob.StillEnded) and what the children made (ChildOutputs). Or it is the row of a
+// batch (InsertBatch) of which an item has not finished, whether something follows the batch
+// or not. The runtime refuses the removal and leaves the job as it was: let what is live in
+// the group and what follows it finish, or cancel it, and remove the job then.
+var ErrStillNeeded = errors.New("flywheel: job is still needed by its group or by what follows it")
 
 // ErrReplayUnbounded is returned by Replay when neither Kinds nor FailedSince is
 // set. An unscoped replay of every discarded job in the database is almost never

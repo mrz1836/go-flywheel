@@ -1315,20 +1315,19 @@ func TestBulkAuditsEveryChangedJobWithItsOperation(t *testing.T) {
 	})
 }
 
-// seedBarrierFamily writes parent, a succeeded job on queue "parents" that
-// declared a barrier whose stored spec makes its continuation a "rollup" job on
+// seedGroupFamily writes parent, a succeeded job on queue "parents" whose stored list
+// has a "rollup" job follow its children, on
 // queue "work" with priority 50, three attempts, and the tag "rollup"; and its
 // children on queue "work", one per state, at indexes from from. It returns the
 // children's ids.
-func seedBarrierFamily(t *testing.T, db Executor, parent string, from int, states ...JobState) []string {
+func seedGroupFamily(t *testing.T, db Executor, parent string, from int, states ...JobState) []string {
 	t.Helper()
-	kind := "rollup"
-	spec := `{"args":{"report":"weekly"},"queue":"work","executor_class":"","priority":50,"max_attempts":3,"tags":["rollup"]}`
+	list := `{"next":[{"on":"any","kind":"rollup","args":{"report":"weekly"},"queue":"work","priority":50,"max_attempts":3,"tags":["rollup"]}]}`
 	finished := bulkDay
 	seedJob(t, db, jobRow{
 		ID: parent, Kind: "fanout", Queue: "parents", State: string(StateSucceeded), Attempt: 1, MaxAttempts: 5,
 		CreatedAt: bulkDay, UpdatedAt: bulkDay, ScheduledAt: bulkDay, FinalizedAt: &finished,
-		BarrierKind: &kind, BarrierSpec: []byte(spec),
+		Metadata: jsonText(`{"request_id":"req-` + parent + `"}`), OnChildrenEnd: jsonText(list),
 	})
 	ids := make([]string, len(states))
 	for k, state := range states {
@@ -1337,23 +1336,23 @@ func seedBarrierFamily(t *testing.T, db Executor, parent string, from int, state
 	return ids
 }
 
-// TestBulkCancelOfTheLastPendingChildrenFiresTheirParentsBarrier proves a bulk
-// cancel that ends a barrier's last pending children enqueues its continuation
-// once, from the spec the barrier stored, with the context's request id and no
+// TestBulkCancelOfTheLastPendingChildrenEndsTheirGroups proves a bulk
+// cancel that ends a group's last pending children enqueues its continuation
+// once, from the list the parent stored, with the parent's request id and no
 // hook metadata, and never for a parent with a child still running; that with
 // no MaxID and a selection that matches the continuation, later batches never
 // cancel the continuation the run enqueued; and that a run ending at MaxJobs is
 // not refused for it.
-func TestBulkCancelOfTheLastPendingChildrenFiresTheirParentsBarrier(t *testing.T) {
+func TestBulkCancelOfTheLastPendingChildrenEndsTheirGroups(t *testing.T) {
 	t.Parallel()
 	ctx := ctxutil.WithRequestID(context.Background(), "req-bulk")
 	work := JobQuery{Queues: []string{"work"}}
 
-	t.Run("the_continuation_is_enqueued_once_from_the_stored_spec", func(t *testing.T) {
+	t.Run("the_continuation_is_enqueued_once_from_the_stored_list", func(t *testing.T) {
 		t.Parallel()
 		db := newDB(t)
-		children := seedBarrierFamily(t, db, "parent-a", 0, StateAvailable, StateScheduled, StatePaused)
-		other := seedBarrierFamily(t, db, "parent-b", 3, StateAvailable, StateRunning)
+		children := seedGroupFamily(t, db, "parent-a", 0, StateAvailable, StateScheduled, StatePaused)
+		other := seedGroupFamily(t, db, "parent-b", 3, StateAvailable, StateRunning)
 		res, err := BulkJobs(ctx, db, BulkSpec{Query: work, Action: BulkCancel, MaxID: other[1], BatchSize: 2})
 		require.NoError(t, err)
 		assert.EqualValues(t, 4, res.Changed)
@@ -1364,29 +1363,26 @@ func TestBulkCancelOfTheLastPendingChildrenFiresTheirParentsBarrier(t *testing.T
 
 		require.EqualValues(t, 1, countJobsOfKind(t, db, "rollup"), "one continuation: parent-b's child still runs")
 		cont := jobRowOfKind(t, db, "rollup")
-		require.NotNil(t, cont.UniqueKey)
-		assert.Equal(t, "barrier:parent-a", *cont.UniqueKey)
-		require.NotNil(t, cont.ParentJobID)
-		assert.Equal(t, "parent-a", *cont.ParentJobID)
-		assert.Equal(t, "work", cont.Queue, "the queue the spec stored")
+		require.NotNil(t, cont.SourceJobID)
+		assert.Equal(t, "parent-a", *cont.SourceJobID)
+		assert.Equal(t, "work", cont.Queue, "the queue the list stored")
 		assert.Equal(t, 50, cont.Priority)
-		assert.Equal(t, 3, cont.MaxAttempts, "the attempts the spec stored")
+		assert.Equal(t, 3, cont.MaxAttempts, "the attempts the list stored")
 		assert.JSONEq(t, `["rollup"]`, string(cont.Tags))
 		assert.JSONEq(t, `{"report":"weekly"}`, string(cont.Args))
-		assert.JSONEq(t, `{"request_id":"req-bulk"}`, string(cont.Metadata), "the request id, and no hook's metadata")
+		assert.JSONEq(t, `{"request_id":"req-parent-a"}`, hostMetadata(t, cont), "the request id, and no hook's metadata")
 		assert.Equal(t, string(StateAvailable), cont.State)
-		assert.Nil(t, jobRowByID(t, db, "parent-a").BarrierKind, "the fired barrier is cleared")
-		assert.NotNil(t, jobRowByID(t, db, "parent-b").BarrierKind, "a barrier with a child still running stays armed")
+		assertGroupOpen(t, db, "parent-b")
 	})
 
 	t.Run("later_batches_never_cancel_the_continuation_the_run_enqueued", func(t *testing.T) {
 		t.Parallel()
 		db := newDB(t)
-		seedBarrierFamily(t, db, "parent-a", 0, StateAvailable, StateAvailable, StateAvailable)
+		seedGroupFamily(t, db, "parent-a", 0, StateAvailable, StateAvailable, StateAvailable)
 		res, err := BulkJobs(ctx, db, BulkSpec{Query: work, Action: BulkCancel, BatchSize: 3})
 		require.NoError(t, err)
 		assert.EqualValues(t, 3, res.Changed)
-		assert.Empty(t, res.Skipped)
+		assert.Empty(t, res.Skipped, "it was not there when the run began")
 		assert.True(t, res.Done)
 		require.EqualValues(t, 1, countJobsOfKind(t, db, "rollup"))
 		assert.Equal(t, string(StateAvailable), jobRowOfKind(t, db, "rollup").State,
@@ -1396,7 +1392,7 @@ func TestBulkCancelOfTheLastPendingChildrenFiresTheirParentsBarrier(t *testing.T
 	t.Run("a_run_that_ends_at_max_jobs_is_not_refused_for_its_continuation", func(t *testing.T) {
 		t.Parallel()
 		db := newDB(t)
-		seedBarrierFamily(t, db, "parent-a", 0, StateAvailable, StateAvailable, StateAvailable)
+		seedGroupFamily(t, db, "parent-a", 0, StateAvailable, StateAvailable, StateAvailable)
 		res, err := BulkJobs(ctx, db, BulkSpec{Query: work, Action: BulkCancel, MaxJobs: 3, BatchSize: 3})
 		require.NoError(t, err)
 		assert.EqualValues(t, 3, res.Changed)

@@ -54,8 +54,8 @@ func TestMigrateFastPathIsReadOnly(t *testing.T) {
 
 // TestMigrateWhileRunnerDrainsSQLite is a host that calls Migrate on every
 // command against a file a long-running process holds: a runner drains 500 jobs
-// on one pool while another pool calls Migrate 50 times, starting with the
-// database one schema file behind, so the first call applies it. No job is lost or run
+// on one pool while another pool calls Migrate 50 times, starting with an index and a
+// column missing that no runner needs, so the first call has something to write. No job is lost or run
 // twice, no Migrate fails except by waiting past the busy timeout, and the
 // version is recorded once.
 func TestMigrateWhileRunnerDrainsSQLite(t *testing.T) {
@@ -68,12 +68,11 @@ func TestMigrateWhileRunnerDrainsSQLite(t *testing.T) {
 	}
 	runnerDB, migrateDB := open(), open()
 	ctx := t.Context()
-	installPreviousReleaseByMigrate(t, runnerDB)
+	require.NoError(t, Migrate(ctx, runnerDB))
+	mustExec(t, runnerDB, `DROP INDEX job_queue_samples_time`)
+	mustExec(t, runnerDB, `ALTER TABLE limiter_buckets DROP COLUMN burst_override`)
 	files, err := schemaFiles(DialectSQLite)
 	require.NoError(t, err)
-	version, err := SchemaVersion(ctx, runnerDB)
-	require.NoError(t, err)
-	require.Equal(t, len(files)-1, version, "the database starts one file behind")
 
 	const jobs = 500
 	items := make([]BatchItem, jobs)
@@ -122,6 +121,7 @@ func TestMigrateWhileRunnerDrainsSQLite(t *testing.T) {
 		want[i] = i + 1
 	}
 	assert.Equal(t, want, recorded, "each version is recorded once")
+	assertNoSchemaOrIndexDrift(t, runnerDB)
 }
 
 // TestSchemaVersion reads the recorded version: none before Migrate, the files'

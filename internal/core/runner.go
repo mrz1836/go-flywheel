@@ -92,11 +92,11 @@ type RunnerConfig struct {
 	// runs through it too.
 	Driver Driver
 	// Registry maps job kinds to workers. Its workers' Defaults also fill the
-	// zero fields of the follow-ups this Runner's finalizes insert and of the
-	// barrier continuations they declare; see Defaults.
+	// zero fields of the follow-ups and of the continuations this Runner's finalizes
+	// insert; see Defaults.
 	Registry *Registry
 	// Client is the producer whose ClientOpts apply to this Runner's follow-ups
-	// and barrier continuations: its InsertHook stamps each one. Nil applies
+	// and continuations: its InsertHook stamps each one. Nil applies
 	// none. It reaches them through the context the Runner passes to
 	// Driver.Finalize, and never through a worker's own context, so a Driver that
 	// wraps a built-in one passes that context through.
@@ -386,7 +386,7 @@ type RunnerConfig struct {
 	// limiter's, and not a failing poll's, so a wake cannot hammer a database
 	// that is failing.
 	//
-	// The same hub wakes the Runner's own follow-ups and barrier continuations,
+	// The same hub wakes the Runner's own follow-ups and continuations,
 	// once each finalize commits; a hub on the context Run is given wins. Nil
 	// leaves the Runner polling as it always has. See Wakeups.
 	Wakeups *Wakeups
@@ -1608,21 +1608,25 @@ func (r *Runner) claimAndDispatch(ctx context.Context, queues []string, reserved
 // unknown-kind deferral or discard, a recovered panic, a timeout, and a
 // superseded finalize all return the permit.
 //
-// Its writes, and the read that confirms a completion, are tried again while the
-// SQLite database is busy, for as long as patience says (busyRetry). The permit
-// and the slot are held meanwhile, and the heartbeat goes on.
+// Its writes, the stub's among them, and the read that confirms a completion are tried
+// again while the SQLite database is busy, and when PostgreSQL failed them for the sake of
+// another transaction, for as long as patience says (writeRetry). The permit and the
+// slot are held meanwhile. The heartbeat, which starts once the stub is written, goes on.
 func (r *Runner) dispatch(ctx context.Context, raw RawJob, releasePermit func(), patience time.Duration) error {
 	defer releasePermit()
 
 	runID := ids.NewID()
-	busy := busyRetry{logger: r.cfg.Logger, raw: raw, runID: runID, patience: patience}
+	retry := writeRetry{logger: r.cfg.Logger, raw: raw, runID: runID, patience: patience}
 	// The stub's call is marked, so on PostgreSQL a built-in driver stamps the
 	// database's now() in place of startedAt, and hands back what it stored: the
 	// attempt's wait is then measured on one clock. startedAt stays the
 	// process's monotonic reading, which times the attempt.
 	var stub *runtimeCall
 	var startedAt time.Time
-	if err := busy.stub(ctx, time.Now(), func() error {
+	if err := retry.stub(ctx, time.Now(), func() error {
+		if err := r.giveKindList(ctx, &raw); err != nil {
+			return err
+		}
 		stub, startedAt = &runtimeCall{}, processNow(ctx)
 		return r.cfg.Driver.InsertRunStub(
 			withRuntimeCall(ctx, stub), runID, raw, startedAt, r.cfg.ExecutorClass, r.executorID,
@@ -1652,7 +1656,7 @@ func (r *Runner) dispatch(ctx context.Context, raw RawJob, releasePermit func(),
 
 	entry, known := r.cfg.Registry.lookup(raw.Kind)
 	if !known {
-		return r.finalizeUnknownKind(ctx, raw, runID, jobEv, at, busy)
+		return r.finalizeUnknownKind(ctx, raw, runID, jobEv, at, retry)
 	}
 
 	// The attempt's fields, under the keys the slog observer's own lines use, so
@@ -1744,36 +1748,30 @@ func (r *Runner) dispatch(ctx context.Context, raw RawJob, releasePermit func(),
 	// completion with its own writes. When its run says so, there is nothing
 	// left to finalize: what the worker returned after it is not recorded.
 	if hooks.completion.done() {
-		confirmed, err := r.confirmCompletedInTx(ctx, raw, jobEv, hooks.completion, workErr, &at, busy)
+		confirmed, err := r.confirmCompletedInTx(ctx, raw, jobEv, hooks.completion, workErr, &at, retry)
 		if err != nil || confirmed {
 			return err
 		}
 	}
 
-	result, finalErr := r.settle(workCtx, entry, raw, result, workErr)
+	result, finalErr := r.settle(workCtx, entry, raw, result, workErr, hooks.completion)
 	// Finalize first, then report what was actually persisted. Emitting the
 	// outcome before the driver has applied it means a superseded attempt is
 	// reported as a success it never had.
 	//
 	// Finalize runs on the parent ctx, not the (possibly expired) workCtx, so a
-	// timed-out attempt still records its outcome. The ctx carries the Registry,
-	// so the follow-ups and barrier continuations it declares take their kinds'
-	// Defaults, and the Client, whose InsertHook stamps them, without a change to
-	// the Driver interface. Only this context carries the Client: the worker's
-	// never does. It also carries the Runner's hub, so the follow-ups and the
-	// continuation wake their queues once the finalize commits.
-	finalizeCtx := withInsertClient(withKindRegistry(ctx, r.cfg.Registry), r.cfg.Client)
-	finalizeCtx = withDefaultWakeups(finalizeCtx, r.cfg.Wakeups)
-	out, err := r.finalize(finalizeCtx, raw, runID, result, finalErr, &at, busy)
+	// timed-out attempt still records its outcome.
+	finalizeCtx := r.stepContext(ctx)
+	out, err := r.finalize(finalizeCtx, raw, runID, result, finalErr, &at, retry)
 	// The finalize rolled back, so the attempt still holds its claim, and another
 	// one records the refusal under the same fence. Left leased, the job would be
 	// swept as crashed and its finished work run again, to be refused again. Any
 	// other error is the database's, and the sweep recovers it. Two rounds settle
-	// any result: the follow-ups or the barrier may be refused, then the output.
+	// any result: the follow-ups or what follows them may be refused, then the output.
 	// Each round is a write of its own to a busy database, tried again as the first.
 	for round := 0; round < 2 && isRefusedResult(err); round++ {
 		result, finalErr = refusedAttempt(result, finalErr, err)
-		out, err = r.finalize(finalizeCtx, raw, runID, result, finalErr, &at, busy)
+		out, err = r.finalize(finalizeCtx, raw, runID, result, finalErr, &at, retry)
 	}
 	if err != nil {
 		// Nothing was persisted, so there is nothing to report. Emitting an event
@@ -1784,6 +1782,40 @@ func (r *Runner) dispatch(ctx context.Context, raw RawJob, releasePermit func(),
 	return nil
 }
 
+// giveKindList writes on raw's job, which the runner has just claimed, the list of what
+// follows its end that its kind declares, when the claim found none there: a job whose
+// insert didn't know the worker (Defaults). It comes before the run stub, so that a job
+// whose worker has started has the list whoever ends it, a control too, which knows no
+// worker. A kind that declares none costs nothing, and another kind one statement, once.
+//
+// It writes under the claim's fence, as the stub does: a job taken since is left alone.
+// The statement looks for the list again, so it never replaces one.
+func (r *Runner) giveKindList(ctx context.Context, raw *RawJob) error {
+	if raw.hasKindList || !r.cfg.Registry.follows(raw.Kind) {
+		return nil
+	}
+	err := addKindList(ctx, r.claimDB(), kindList(raw.Kind, r.cfg.Registry), func(a *sqlArgs) string {
+		where := "id = " + a.bind(raw.ID) + " AND deleted_at IS NULL"
+		if raw.LeaseToken != "" {
+			where += " AND state = 'running' AND lease_token = " + a.bind(raw.LeaseToken)
+		}
+		return where
+	})
+	raw.hasKindList = err == nil
+	raw.lists = listsSome
+	return err
+}
+
+// stepContext returns ctx carrying what a finalize inserts jobs with, without a change
+// to the Driver interface: the Registry, so its follow-ups and continuations take their
+// kinds' Defaults; the Client, whose InsertHook stamps them; the hub, so they wake their
+// queues once the finalize commits; and the Logger, for what is left out of one. Only a
+// finalize's context carries the Client, never a worker's.
+func (r *Runner) stepContext(ctx context.Context) context.Context {
+	ctx = withInsertClient(withKindRegistry(ctx, r.cfg.Registry), r.cfg.Client)
+	return withStepLogger(withDefaultWakeups(ctx, r.cfg.Wakeups), r.cfg.Logger)
+}
+
 // refusedAttempt is what an attempt is recorded as when its finalize refused to
 // store part of what the worker returned. A success becomes a permanent error
 // carrying the refusal, since a retry would only return the same result. Any
@@ -1791,7 +1823,7 @@ func (r *Runner) dispatch(ctx context.Context, raw RawJob, releasePermit func(),
 // failed, snoozed or was cancelled whatever its output holds, and the refusal is
 // added to its error message.
 //
-// What is recorded has no follow-ups or barrier, and no output when the output is
+// What is recorded has no follow-ups and no OnChildrenEnd, and no output when the output is
 // what was refused. The cost the worker reported is kept.
 func refusedAttempt(result Result, workErr, refusal error) (Result, error) {
 	kept := Result{
@@ -1832,13 +1864,13 @@ type attemptTimes struct {
 // built-in driver stamps the database's now(), or on SQLite the clock's once it has
 // the file, in place of at.finished, and measures duration_ms from at.started to
 // at.finished. It fills in at's finishedOn and finalizeDuration, which includes the
-// time it waited for a busy database.
+// time it spent on tries that failed.
 func (r *Runner) finalize(
-	ctx context.Context, raw RawJob, runID string, result Result, finalErr error, at *attemptTimes, busy busyRetry,
+	ctx context.Context, raw RawJob, runID string, result Result, finalErr error, at *attemptTimes, retry writeRetry,
 ) (FinalizeOutcome, error) {
 	var call *runtimeCall
 	var out FinalizeOutcome
-	err := busy.result(ctx, "finalize", func() (err error) {
+	err := retry.result(ctx, "finalize", func() (err error) {
 		call = &runtimeCall{started: at.started}
 		out, err = r.cfg.Driver.Finalize(withRuntimeCall(ctx, call), raw, runID, result, finalErr, at.finished)
 		return err
@@ -1876,7 +1908,7 @@ func (r *Runner) finalize(
 // clock the rows hold, so a runner whose own clock is off neither defers nor
 // discards early.
 func (r *Runner) finalizeUnknownKind(
-	ctx context.Context, raw RawJob, runID string, ev JobEvent, at attemptTimes, busy busyRetry,
+	ctx context.Context, raw RawJob, runID string, ev JobEvent, at attemptTimes, retry writeRetry,
 ) error {
 	at.finished = processNow(ctx)
 	grace := r.unknownKindGrace()
@@ -1892,10 +1924,8 @@ func (r *Runner) finalizeUnknownKind(
 		result.Snooze = &delay
 		finalErr = ErrUnknownKind
 	}
-	// A discard can end a parent's last pending child: the Client stamps the
-	// continuation that fires, and the hub wakes its queue.
-	finalizeCtx := withDefaultWakeups(withInsertClient(ctx, r.cfg.Client), r.cfg.Wakeups)
-	out, err := r.finalize(finalizeCtx, raw, runID, result, finalErr, &at, busy)
+	// A discard ends the job, and may end the group it is in.
+	out, err := r.finalize(r.stepContext(ctx), raw, runID, result, finalErr, &at, retry)
 	if err != nil {
 		return err
 	}
@@ -2056,10 +2086,15 @@ func (r *Runner) runWork(
 // settle turns what an attempt returned into the result and error its finalize
 // records, with the Runner's retry delay on a classified failure.
 func (r *Runner) settle(
-	workCtx context.Context, entry registryEntry, raw RawJob, result Result, workErr error,
+	workCtx context.Context, entry registryEntry, raw RawJob, result Result, workErr error, completion *txCompletion,
 ) (Result, error) {
-	return settle(workCtx, result, workErr, func(err error) error { return r.classify(entry, err, raw) })
+	return settle(workCtx, result, workErr, completion, func(err error) error { return r.classify(entry, err, raw) })
 }
+
+// conflictSnooze is the longest an attempt whose CompleteTx lost to another
+// transaction waits before the job is due again. The wait is random, so that jobs
+// which met don't meet again.
+const conflictSnooze = time.Second
 
 // settle is the verdict an attempt's return comes to: the Result and error the
 // finalize records, which planFinalize maps onto the job's state. The Runner's
@@ -2079,7 +2114,16 @@ func (r *Runner) settle(
 // first, then Snooze, then Permanent) steers the job before classify runs, so
 // neither the worker's Classifier nor the deadline override reaches an outcome
 // the worker asked for by name.
-func settle(workCtx context.Context, result Result, workErr error, classify func(error) error) (Result, error) {
+//
+// completion is the attempt's (nil for none). When its last CompleteTx lost to
+// another transaction (lostConflict), the work was done and only its timing was
+// wrong, so the job is snoozed for a moment rather than failed, with the error on its
+// run. That holds whatever the error the worker returned says, and whatever its
+// Classifier makes of it, unless the worker's return is a verdict on the job itself
+// (judgesTheJob).
+func settle(
+	workCtx context.Context, result Result, workErr error, completion *txCompletion, classify func(error) error,
+) (Result, error) {
 	switch {
 	case workErr == nil:
 		return result, nil
@@ -2104,8 +2148,24 @@ func settle(workCtx context.Context, result Result, workErr error, classify func
 				return result, &classifiedError{cause: workErr, class: ErrorPermanent}
 			}
 		}
+		if completion.lostConflict() && !judgesTheJob(workErr) {
+			wait := rand.N(conflictSnooze) //nolint:gosec // jitter, not security
+			result.Snooze = &wait
+			return result, workErr
+		}
 	}
 	return result, classify(workErr)
+}
+
+// judgesTheJob reports whether a worker's error is a verdict on its job that a
+// conflict in its CompleteTx doesn't explain: the input is invalid, which no other
+// run changes, or the worker panicked, which is a fault of its own.
+func judgesTheJob(workErr error) bool {
+	if errors.Is(workErr, ErrValidation) || errors.Is(workErr, ErrDecodeArgs) {
+		return true
+	}
+	_, panicked := errors.AsType[*panicError](workErr)
+	return panicked
 }
 
 // classify wraps a worker error with the Runner's verdict — the error class

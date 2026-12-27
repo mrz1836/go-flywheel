@@ -2,6 +2,8 @@ package core
 
 import (
 	"encoding/json"
+	"fmt"
+	"strings"
 	"testing"
 	"time"
 
@@ -46,4 +48,69 @@ func TestJSONTextBindsAndScansAsTheColumnsExpect(t *testing.T) {
 	var back struct{ Args jsonText }
 	require.NoError(t, json.Unmarshal(out, &back))
 	assert.JSONEq(t, `{"a":1}`, back.Args.String())
+}
+
+// jsonNumber is a number as JSON writes it, and whether jsonb refuses it.
+type jsonNumber struct {
+	text    string
+	refused bool
+}
+
+// jsonNumbers are numbers on both sides of what jsonb stores: 131,072 digits before the
+// point and 16,383 after it, counted once the exponent has moved the point.
+func jsonNumbers() []jsonNumber {
+	digits := func(n int) string { return "1" + strings.Repeat("2", n-1) }
+	return []jsonNumber{
+		{"0", false},
+		{"-1", false},
+		{"1.5e3", false},
+		{"1e+308", false},
+		{"-2.5E-300", false},
+		{"1e131071", false},
+		{"1e131072", true},
+		{"1e200000", true},
+		{"-1E+200000", true},
+		{"99.5e131070", false},
+		{"99.5e131071", true},
+		{"0.001e131074", false},
+		{"0.001e131075", true},
+		{"1e-16383", false},
+		{"1e-16384", true},
+		{"12.34e-16381", false},
+		{"12.34e-16382", true},
+		{"1.50e-16381", false},
+		{"1.50e-16382", true},
+		{"0e200000", false},
+		{"0e-16383", false},
+		{"0e-16384", true},
+		{"0.0e200000", false},
+		{"1e99999999999999999999", true},
+		{"0e99999999999999999999", true},
+		{"0e2000000000", true},
+		{"1e-99999999999999999999", true},
+		{digits(131072), false},
+		{digits(131073), true},
+		{digits(131073) + "e-1", false},
+		{"0." + digits(16383), false},
+		{"0." + digits(16384), true},
+		{"0." + digits(16384) + "e1", false},
+	}
+}
+
+func TestNumbersPostgresCannotStore(t *testing.T) {
+	t.Parallel()
+	for _, n := range jsonNumbers() {
+		for _, format := range []string{"%s", `{"n":%s}`, `[1, %s ,2]`, `{"1e200000 \"1e200000":[%s]}`} {
+			text := fmt.Sprintf(format, n.text)
+			err := checkJSONNumbers([]byte(text))
+			if n.refused {
+				require.Error(t, err, "%.60s", text)
+				assert.Less(t, len(err.Error()), 150, "a long number is cut short")
+			} else {
+				require.NoError(t, err, "%.60s", text)
+			}
+		}
+	}
+	require.NoError(t, checkJSONNumbers([]byte(`{"text":"1e200000","\\":"-1e200000","ok":[true,false,null,"e"]}`)))
+	require.NoError(t, checkJSONNumbers(nil))
 }

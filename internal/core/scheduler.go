@@ -90,8 +90,9 @@ type SchedulerConfig struct {
 	// Client is the producer the Scheduler enqueues periodic jobs through. One
 	// built with ClientOpts.Registry gives each fire its kind's Defaults under
 	// the periodic's queue. Its ClientOpts.InsertHook stamps each fire, and also
-	// the barrier continuations the lease sweep fires, which it reaches through
-	// the context the Scheduler passes to Driver.Sweep.
+	// the continuations of the jobs the lease sweep discards, which it reaches through
+	// the context the Scheduler passes to Driver.Sweep; they take their kinds' Defaults
+	// from the same Registry.
 	Client *Client
 	// Driver is the seam the lease sweep runs through. Nil selects a default one
 	// for DB's dialect, which nothing else can see.
@@ -103,7 +104,7 @@ type SchedulerConfig struct {
 	// instance the host is holding, not the type.
 	//
 	// It is also the dialect seam. The sweep's reclaim differs by dialect
-	// (PostgreSQL takes its batch with FOR UPDATE SKIP LOCKED; SQLite has no such
+	// (PostgreSQL takes its batch with FOR NO KEY UPDATE SKIP LOCKED; SQLite has no such
 	// clause and needs none), so a Scheduler that picked its own implementation
 	// would be choosing a dialect it was never told.
 	Driver Driver
@@ -132,7 +133,7 @@ type SchedulerConfig struct {
 	// RetentionMaxAge enables the retention sweep: terminal jobs (and their
 	// job_runs) finalized longer ago than this are hard-deleted. Zero (the
 	// default) disables retention entirely — no surprise deletes for an embedded
-	// consumer that never asked for them. A parent whose Barrier waits on an
+	// consumer that never asked for them. A parent whose OnChildrenEnd waits for an
 	// unfinished child is kept past it (see DeleteFinishedJobsWithOptions).
 	//
 	// With the stats rollup enabled, retention never deletes a run the rollup has
@@ -1000,8 +1001,8 @@ const duePeriodicsSQL = `SELECT ` + periodicColumns + ` FROM job_periodics ` +
 // and each reclaimed job, whether the pass succeeded or a partial batch failed.
 // That keeps sweep timing in the same telemetry stream as claim and finalize
 // timing. The jobs reach the event on the context this passes to Driver.Sweep
-// (see SweepEvent.Jobs), and so does the Client whose InsertHook stamps the
-// barrier continuations a discard fires.
+// (see SweepEvent.Jobs), and so does the Client whose InsertHook stamps what follows a
+// job the pass discards.
 //
 // Sweep reclaims whether or not this Scheduler leads: the election gates only
 // the sweep activity Run drives, so a host that sweeps by hand keeps doing so.
@@ -1011,7 +1012,7 @@ func (s *Scheduler) Sweep(ctx context.Context) (int, error) {
 	if err := ensureUTCTimes(ctx, ctx, s.db, s.logger); err != nil {
 		return 0, err
 	}
-	return sweepLeases(ctx, s.driver, s.client, s.wakeups, s.observer)
+	return sweepLeases(ctx, s.driver, s.client, s.wakeups, s.observer, s.logger)
 }
 
 // PruneRetention hard-deletes terminal jobs (and their job_runs and captured

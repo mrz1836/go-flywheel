@@ -7,7 +7,7 @@ import (
 )
 
 // TestBulkNeverMatchesAJobAboveMaxIDPostgres runs the id-ceiling suite on
-// PostgreSQL, where a batch locks its candidates with FOR UPDATE.
+// PostgreSQL, where a batch locks its candidates.
 func TestBulkNeverMatchesAJobAboveMaxIDPostgres(t *testing.T) {
 	t.Parallel()
 	bulkMaxIDSuite(t, postgresOpener)

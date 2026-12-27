@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/mrz1836/go-foundation/clock"
+	"github.com/mrz1836/go-foundation/ids"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -483,7 +484,7 @@ func TestDefaultsReachFollowUps(t *testing.T) {
 	defaultsFollowUpSuite(t, newDB(t))
 }
 
-// rollupWorker is a barrier continuation kind that declares Defaults.
+// rollupWorker is a continuation kind that declares Defaults.
 type rollupWorker struct{}
 
 func (rollupWorker) Kind() string { return "report.rollup" }
@@ -497,7 +498,7 @@ func (rollupWorker) Defaults() InsertOpts {
 	}
 }
 
-// plainRollupWorker is a barrier continuation kind with no Defaults.
+// plainRollupWorker is a continuation kind with no Defaults.
 type plainRollupWorker struct{}
 
 func (plainRollupWorker) Kind() string { return "report.plain" }
@@ -506,36 +507,34 @@ func (plainRollupWorker) Work(context.Context, *Job[defaultsArgs]) (Result, erro
 	return Result{}, nil
 }
 
-// barrierChildWorker runs the barrier tests' children, of kind "child".
-type barrierChildWorker struct{}
+// groupChildWorker runs the group tests' children, of kind "child".
+type groupChildWorker struct{}
 
-func (barrierChildWorker) Kind() string { return "child" }
+func (groupChildWorker) Kind() string { return "child" }
 
-func (barrierChildWorker) Work(context.Context, *Job[map[string]int]) (Result, error) {
+func (groupChildWorker) Work(context.Context, *Job[map[string]int]) (Result, error) {
 	return Result{}, nil
 }
 
-// coordinatorWorker spawns two children of kind "child" and declares barrier
-// over them.
-type coordinatorWorker struct{ barrier Barrier }
+// coordinatorWorker spawns two children of kind "child", and next follows them.
+type coordinatorWorker struct{ next Continuation }
 
 func (coordinatorWorker) Kind() string { return "defaults.coordinator" }
 
 func (w coordinatorWorker) Work(context.Context, *Job[defaultsArgs]) (Result, error) {
-	b := w.barrier
-	return Result{FollowUps: barrierFollowUps("child", 2), Barrier: &b}, nil
+	return Result{FollowUps: childFollowUps("child", 2), OnChildrenEnd: []Continuation{w.next}}, nil
 }
 
-// coordinatorRouting is the spawning job's routing in the barrier tests.
+// coordinatorRouting is the spawning job's routing in the continuation tests.
 func coordinatorRouting() routing {
 	return routing{Queue: "coord", Priority: 60, MaxAttempts: defaultMaxAttempts, ExecutorClass: "coord-pool"}
 }
 
-// declareBarrierThroughARunner enqueues a coordinator on its own queue and runs
-// it through a Runner whose registry registers both continuation kinds, so the
-// barrier is declared in a finalize that knows their defaults. Its two children
+// declareGroupThroughARunner enqueues a coordinator on its own queue and runs
+// it through a Runner whose registry registers both continuation kinds, so next is
+// stored by a finalize that knows their defaults. Its two children
 // wait on the default queue. It returns the coordinator's id.
-func declareBarrierThroughARunner(t *testing.T, db Executor, b Barrier) string {
+func declareGroupThroughARunner(t *testing.T, db Executor, next Continuation) string {
 	t.Helper()
 	cr := coordinatorRouting()
 	parentID, err := Enqueue(context.Background(), NewClient(db), "defaults.coordinator", []byte(`{}`), InsertOpts{
@@ -544,7 +543,7 @@ func declareBarrierThroughARunner(t *testing.T, db Executor, b Barrier) string {
 	require.NoError(t, err)
 
 	reg := NewRegistry()
-	Register(reg, coordinatorWorker{barrier: b})
+	Register(reg, coordinatorWorker{next: next})
 	Register(reg, rollupWorker{})
 	Register(reg, plainRollupWorker{})
 	pollOneOn(t, db, reg, cr.Queue)
@@ -552,31 +551,31 @@ func declareBarrierThroughARunner(t *testing.T, db Executor, b Barrier) string {
 	return parentID
 }
 
-// barrierFiringPath is one way a generation's last pending child becomes
-// terminal. None of them runs under a context that carries a registry.
-type barrierFiringPath struct {
+// groupEndingPath is one way a group's last pending child ends. None of them runs under
+// a context that carries a registry.
+type groupEndingPath struct {
 	name string
-	fire func(t *testing.T, ctx context.Context, d Driver, db Executor, parentID string)
+	end  func(t *testing.T, ctx context.Context, d Driver, db Executor, parentID string)
 }
 
-// barrierFiringPaths are the four paths that fire a barrier: a child's
+// groupEndingPaths are the four paths that end a group: a child's
 // finalize, CancelByParent, CancelJob, and the lease sweep's discard.
-func barrierFiringPaths() []barrierFiringPath {
-	return []barrierFiringPath{
-		{name: "a child's finalize", fire: func(t *testing.T, ctx context.Context, d Driver, _ Executor, _ string) {
+func groupEndingPaths() []groupEndingPath {
+	return []groupEndingPath{
+		{name: "a child's finalize", end: func(t *testing.T, ctx context.Context, d Driver, _ Executor, _ string) {
 			finalizeJob(t, d, ctx, claimOne(t, d, ctx), Result{}, nil)
 			finalizeJob(t, d, ctx, claimOne(t, d, ctx), Result{}, nil)
 		}},
-		{name: "CancelByParent", fire: func(t *testing.T, ctx context.Context, _ Driver, db Executor, parentID string) {
+		{name: "CancelByParent", end: func(t *testing.T, ctx context.Context, _ Driver, db Executor, parentID string) {
 			_, err := CancelByParent(ctx, db, parentID, ScopeOpts{})
 			require.NoError(t, err)
 		}},
-		{name: "CancelJob", fire: func(t *testing.T, ctx context.Context, _ Driver, db Executor, parentID string) {
+		{name: "CancelJob", end: func(t *testing.T, ctx context.Context, _ Driver, db Executor, parentID string) {
 			for _, id := range pendingChildIDs(t, db, parentID, StateAvailable) {
 				require.NoError(t, CancelJob(ctx, db, id))
 			}
 		}},
-		{name: "the sweep's discard", fire: func(t *testing.T, ctx context.Context, d Driver, db Executor, parentID string) {
+		{name: "the sweep's discard", end: func(t *testing.T, ctx context.Context, d Driver, db Executor, parentID string) {
 			mustExec(t, db,
 				`UPDATE jobs SET max_attempts = $1, updated_at = $2 WHERE parent_job_id = $3 AND deleted_at IS NULL`,
 				1, time.Now(), parentID)
@@ -587,96 +586,91 @@ func barrierFiringPaths() []barrierFiringPath {
 	}
 }
 
-// continuationOf reads the one continuation of kind its parent's barrier
-// enqueued, and checks it is keyed on and joined to the parent.
+// continuationOf reads the one continuation of kind that follows parentID.
 func continuationOf(t testing.TB, db Executor, kind, parentID string) jobRow {
 	t.Helper()
 	rows := loadJobs(t, db, "kind = $1 AND deleted_at IS NULL", kind)
-	require.Len(t, rows, 1, "the barrier enqueues one continuation")
+	require.Len(t, rows, 1, "the end of the group enqueues one continuation")
 	cont := rows[0]
-	require.NotNil(t, cont.UniqueKey)
-	assert.Equal(t, "barrier:"+parentID, *cont.UniqueKey)
-	require.NotNil(t, cont.ParentJobID)
-	assert.Equal(t, parentID, *cont.ParentJobID)
+	require.NotNil(t, cont.SourceJobID)
+	assert.Equal(t, parentID, *cont.SourceJobID)
+	assert.Nil(t, cont.ParentJobID)
 	return cont
 }
 
-// defaultsBarrierSuite declares each barrier through a Runner, fires it on each
-// path, and checks the continuation's routing, which must be the same row
-// whichever path fired it.
-func defaultsBarrierSuite(t *testing.T, open dbOpener) {
+// defaultsContinuationSuite declares each continuation through a Runner, ends its group
+// on each path, and checks its routing, which must be the same whichever path ended the
+// group.
+func defaultsContinuationSuite(t *testing.T, open dbOpener) {
 	t.Helper()
 	cr := coordinatorRouting()
 	cases := []struct {
-		name    string
-		barrier Barrier
-		want    routing
+		name string
+		next Continuation
+		want routing
 	}{
 		{
-			name:    "an empty barrier takes the continuation kind's defaults",
-			barrier: Barrier{Kind: "report.rollup"},
+			name: "an entry that names no routing takes its kind's defaults",
+			next: Continuation{On: EndAny, Kind: "report.rollup"},
 			want: routing{
 				Queue: "reports", Priority: 30, MaxAttempts: 3, TimeoutMs: 20_000, ExecutorClass: "batch",
 				Tags: []string{"reports"},
 			},
 		},
 		{
-			name:    "the barrier's own fields win",
-			barrier: Barrier{Kind: "report.rollup", Queue: "x", Priority: 9, ExecutorClass: "y"},
+			name: "the entry's own fields win",
+			next: Continuation{On: EndAny, Kind: "report.rollup", Queue: "x", Priority: 9, ExecutorClass: "y"},
 			want: routing{
 				Queue: "x", Priority: 9, MaxAttempts: 3, TimeoutMs: 20_000, ExecutorClass: "y", Tags: []string{"reports"},
 			},
 		},
 		{
-			name:    "a kind without defaults takes the spawning job's routing",
-			barrier: Barrier{Kind: "report.plain"},
+			name: "a kind without defaults takes the routing of the job it follows",
+			next: Continuation{On: EndAny, Kind: "report.plain"},
 			want: routing{
 				Queue: cr.Queue, Priority: cr.Priority, MaxAttempts: defaultMaxAttempts, ExecutorClass: cr.ExecutorClass,
 			},
 		},
 	}
 	for _, tc := range cases {
-		for _, path := range barrierFiringPaths() {
+		for _, path := range groupEndingPaths() {
 			t.Run(tc.name+"/"+path.name, func(t *testing.T) {
 				t.Parallel()
 				db := open(t)
 				d := driverForTest(t, db)
 				ctx := context.Background()
-				parentID := declareBarrierThroughARunner(t, db, tc.barrier)
+				parentID := declareGroupThroughARunner(t, db, tc.next)
 
-				path.fire(t, ctx, d, db, parentID)
-				assert.Equal(t, tc.want, routingOfRow(continuationOf(t, db, tc.barrier.Kind, parentID)))
+				path.end(t, ctx, d, db, parentID)
+				assert.Equal(t, tc.want, routingOfRow(continuationOf(t, db, tc.next.Kind, parentID)))
 			})
 		}
 	}
 }
 
-// TestDefaultsReachBarrierContinuationsOnEveryFiringPath proves a barrier's
-// continuation is resolved when the barrier is declared: the Barrier's own
-// field, then the continuation kind's default, then the spawning job's routing,
-// then the runtime's default. Its max attempts, timeout, and tags are stored
-// with it, so a child's finalize, CancelByParent, CancelJob, and the sweep's
-// discard, none of which knows the registry, build the same row.
-func TestDefaultsReachBarrierContinuationsOnEveryFiringPath(t *testing.T) {
+// TestDefaultsReachContinuationsOnEveryEndingPath proves how a continuation is routed:
+// by its own field, then its kind's default, then the routing of the job it follows,
+// then the runtime's default. What the kind's defaults say, its max attempts, timeout,
+// and tags included, is stored with the list, so a child's finalize, CancelByParent,
+// CancelJob, and the sweep's discard, none of which knows the registry here, build the
+// same row.
+func TestDefaultsReachContinuationsOnEveryEndingPath(t *testing.T) {
 	t.Parallel()
-	defaultsBarrierSuite(t, sqliteOpener)
+	defaultsContinuationSuite(t, sqliteOpener)
 }
 
-// legacyBarrierSpec is a barrier spec as a release that stored only the routing
-// wrote it.
-const legacyBarrierSpec = `{"args":{"n":1},"queue":"legacy","executor_class":"legacy-pool","priority":45}`
-
-// seedLegacyBarrier writes a succeeded parent holding legacyBarrierSpec for the
-// continuation kind "report.rollup", and one pending child of kind "child" on
-// the default queue. It returns the parent's id.
-func seedLegacyBarrier(t *testing.T, db Executor) string {
+// seedStoredList writes a succeeded parent on queue "coord" with a stored continuation of
+// kind "report.rollup" that names a queue and args alone, as a finalize without a
+// registry stores one, and one pending child of kind "child" on the default queue. It
+// returns the parent's id.
+func seedStoredList(t *testing.T, db Executor) string {
 	t.Helper()
 	at := time.Now().Add(-time.Minute)
-	parentID, childID, contKind := "legacy-parent", "legacy-child", "report.rollup"
+	parentID, childID, cr := ids.NewID(), ids.NewID(), coordinatorRouting()
 	seedJob(t, db, jobRow{
-		ID: parentID, Kind: "defaults.coordinator", Queue: "coord", State: string(StateSucceeded),
-		MaxAttempts: defaultMaxAttempts, CreatedAt: at, UpdatedAt: at, ScheduledAt: at, FinalizedAt: &at,
-		BarrierKind: &contKind, BarrierSpec: jsonText(legacyBarrierSpec),
+		ID: parentID, Kind: "defaults.coordinator", Queue: cr.Queue, Priority: cr.Priority, ExecutorClass: cr.ExecutorClass,
+		State: string(StateSucceeded), MaxAttempts: defaultMaxAttempts, CreatedAt: at, UpdatedAt: at, ScheduledAt: at, FinalizedAt: &at,
+		OnChildrenEnd: jsonText(`{"next":[{"on":"any","kind":"report.rollup","args":{"n":1},"queue":"stored"}]}`),
 	})
 	seedJob(t, db, jobRow{
 		ID: childID, Kind: "child", Queue: defaultQueue, State: string(StateAvailable), ParentJobID: &parentID,
@@ -685,49 +679,65 @@ func seedLegacyBarrier(t *testing.T, db Executor) string {
 	return parentID
 }
 
-// legacyBarrierSuite fires a spec stored before the spec carried attempts, a
-// timeout, and tags, once through a Runner whose registry declares the
-// continuation kind's defaults and once through CancelByParent. Both build the
-// row the spec always built: its own routing, with the runtime's attempts, no
-// timeout, and no tags.
-func legacyBarrierSuite(t *testing.T, open dbOpener) {
+// storedListSuite ends a group whose list was stored without its kind's defaults: once
+// through a Runner, and once by a sweep, whose registries declare them, and once
+// through CancelByParent, which has no registry to read.
+func storedListSuite(t *testing.T, open dbOpener) {
 	t.Helper()
+	cr := coordinatorRouting()
+	filled := routing{
+		Queue: "stored", Priority: 30, MaxAttempts: 3, TimeoutMs: 20_000, ExecutorClass: "batch", Tags: []string{"reports"},
+	}
+	reg := NewRegistry()
+	Register(reg, groupChildWorker{})
+	Register(reg, rollupWorker{})
 	paths := []struct {
 		name string
-		fire func(t *testing.T, db Executor, parentID string)
+		end  func(t *testing.T, db Executor, parentID string)
+		want routing
 	}{
-		{name: "a child's finalize under a Runner that knows the kind's defaults", fire: func(t *testing.T, db Executor, _ string) {
-			reg := NewRegistry()
-			Register(reg, barrierChildWorker{})
-			Register(reg, rollupWorker{})
+		{name: "a child's finalize under a Runner that knows the kind", want: filled, end: func(t *testing.T, db Executor, _ string) {
 			pollOneOn(t, db, reg, defaultQueue)
 		}},
-		{name: "CancelByParent", fire: func(t *testing.T, db Executor, parentID string) {
-			_, err := CancelByParent(context.Background(), db, parentID, ScopeOpts{})
+		{name: "a sweep whose client knows the kind", want: filled, end: func(t *testing.T, db Executor, parentID string) {
+			mustExec(t, db, `UPDATE jobs SET max_attempts = 1 WHERE parent_job_id = $1`, parentID)
+			d := driverForTest(t, db)
+			_, err := d.Dequeue(t.Context(), []string{defaultQueue}, AnyClass, true, 1, time.Nanosecond)
 			require.NoError(t, err)
+			require.Eventually(t, func() bool {
+				n, err := SweepWithOptions(t.Context(), db, SweepOpts{
+					Driver: d, Client: NewClientWithOptions(db, ClientOpts{Registry: reg}),
+				})
+				return err == nil && n == 1
+			}, 5*time.Second, time.Millisecond)
 		}},
+		{
+			name: "CancelByParent",
+			want: routing{Queue: "stored", Priority: cr.Priority, MaxAttempts: defaultMaxAttempts, ExecutorClass: cr.ExecutorClass},
+			end: func(t *testing.T, db Executor, parentID string) {
+				_, err := CancelByParent(t.Context(), db, parentID, ScopeOpts{})
+				require.NoError(t, err)
+			},
+		},
 	}
 	for _, path := range paths {
 		t.Run(path.name, func(t *testing.T) {
 			t.Parallel()
 			db := open(t)
-			parentID := seedLegacyBarrier(t, db)
+			parentID := seedStoredList(t, db)
 
-			path.fire(t, db, parentID)
+			path.end(t, db, parentID)
 			cont := continuationOf(t, db, "report.rollup", parentID)
-			assert.Equal(t,
-				routing{Queue: "legacy", Priority: 45, MaxAttempts: defaultMaxAttempts, ExecutorClass: "legacy-pool"},
-				routingOfRow(cont))
+			assert.Equal(t, path.want, routingOfRow(cont))
 			assert.JSONEq(t, `{"n":1}`, string(cont.Args))
 		})
 	}
 }
 
-// TestABarrierSpecStoredWithoutDefaultsBuildsItsOldRow proves a barrier spec
-// that carries no attempts, timeout, or tags, as every spec stored before the
-// spec carried them, builds the continuation it always built, even when the
-// finalize that fires it knows the continuation kind's defaults.
-func TestABarrierSpecStoredWithoutDefaultsBuildsItsOldRow(t *testing.T) {
+// TestAStoredListIsFilledWhenTheGroupEnds proves that what a stored continuation leaves
+// empty is filled from its kind's defaults by whoever ends the group and knows them, and
+// from the job it follows otherwise.
+func TestAStoredListIsFilledWhenTheGroupEnds(t *testing.T) {
 	t.Parallel()
-	legacyBarrierSuite(t, sqliteOpener)
+	storedListSuite(t, sqliteOpener)
 }

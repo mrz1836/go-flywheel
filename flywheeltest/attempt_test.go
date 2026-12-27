@@ -4,11 +4,13 @@ import (
 	"context"
 	"errors"
 	"regexp"
+	"strings"
 	"testing"
 	"time"
 
 	flywheel "github.com/mrz1836/go-flywheel"
 	"github.com/mrz1836/go-flywheel/flywheeltest"
+	"github.com/mrz1836/go-flywheel/internal/stmthook"
 	"github.com/mrz1836/go-flywheel/observers"
 	"github.com/mrz1836/go-foundation/clock"
 	"github.com/stretchr/testify/assert"
@@ -255,6 +257,31 @@ func attemptRequireMessage(t *testing.T, db flywheel.Executor) {
 		)
 	})
 
+	// The error is what PostgreSQL's driver returns to a transaction stricter than
+	// READ COMMITTED. The job is due again at a random time within a second.
+	t.Run("a CompleteTx that lost to another transaction", func(t *testing.T) {
+		parent := flywheeltest.Work(newEnv(t, db, give(flywheel.Result{
+			FollowUps:     []flywheel.FollowUp{{Kind: "send_receipt", Args: sendReceipt{OrderID: 7}, Parent: true}},
+			OnChildrenEnd: []flywheel.Continuation{{On: flywheel.EndAny, Kind: "resize_image"}},
+		})), sendReceipt{}, flywheel.InsertOpts{})
+		parent.Require(t, flywheel.StateSucceeded)
+		var child string
+		require.NoError(t, db.QueryRow(t.Context(), `SELECT id FROM jobs WHERE parent_job_id = $1`, parent.Job.ID).Scan(&child))
+
+		losing := stmthook.Wrap(db)
+		stmthook.Install(t, losing, stmthook.Hook{Before: func(_ context.Context, query string, _ []any) error {
+			if strings.HasPrefix(stmthook.Normalize(query), "UPDATE jobs SET updated_at") {
+				return conflictError{}
+			}
+			return nil
+		}})
+		got := newEnv(t, losing, completeAndCommit(losing, nil)).RunJob(child)
+		message := failure(t, func(tb testing.TB) { got.Require(tb, flywheel.StateSucceeded) })
+		assert.Contains(t, message, "is scheduled, want succeeded\n"+
+			"  attempt 1 spent nothing: its CompleteTx lost to another transaction: "+
+			"jobs: complete in transaction: jobs: lock the parent of a group: could not serialize access\n")
+	})
+
 	t.Run("a job purged before its attempt", func(t *testing.T) {
 		id := enqueueAt(t, db, testStart(), flywheel.InsertOpts{})
 		cfg := runnerConfig(db, succeed)
@@ -358,6 +385,13 @@ func completeAndCommit(db flywheel.Executor, err error) sendWork {
 		return flywheel.Result{}, err
 	}
 }
+
+// conflictError carries PostgreSQL's code for a serialization failure, as its
+// driver's error does.
+type conflictError struct{}
+
+func (conflictError) Error() string    { return "could not serialize access" }
+func (conflictError) SQLState() string { return "40001" }
 
 // onClaim is an observer that does something once a job is claimed.
 type onClaim struct {

@@ -26,18 +26,14 @@ const (
 	// WorkloadFanOut has each seeded job enqueue children on success: one parent,
 	// many children.
 	//
-	// The name is deliberate. "One parent, many children" is fan-out; a fan-in
-	// would be many jobs converging on one, which needs a join primitive the
-	// runtime does not have. Naming this shape "fan-in" would put a promise in
-	// every committed JSON report that the runtime cannot keep.
+	// The name is deliberate: one parent, many children, and nothing that waits for
+	// them. Such a job is what WorkloadGroup adds.
 	WorkloadFanOut Workload = "fan-out"
-	// WorkloadBarrier is fan-out plus a fan-in barrier: each seeded parent fans out
-	// children and declares a continuation that the runtime enqueues once the whole
-	// generation reaches a terminal state. It is what measures the barrier's
-	// per-child completion count and the one-continuation-per-parent tail — the
-	// join primitive the fan-out mix's name deliberately did not promise, now that
-	// the runtime has it.
-	WorkloadBarrier Workload = "barrier"
+	// WorkloadGroup is fan-out plus a job after the children: each seeded parent fans out
+	// children and names a continuation (Result.OnChildrenEnd) that the runtime
+	// enqueues once they have all ended. It is what measures what the end of each child
+	// of a group costs, and the one continuation per parent after them.
+	WorkloadGroup Workload = "group"
 	// WorkloadMixedSpeed gives a minority of jobs a much longer work duration.
 	//
 	// It is the most informative of the five: a runner's poll waits for the whole
@@ -63,7 +59,7 @@ const (
 func (w Workload) Valid() bool {
 	switch w {
 	case WorkloadEnqueueOnly, WorkloadDrainOnly, WorkloadSteady, WorkloadFanOut,
-		WorkloadBarrier, WorkloadMixedSpeed, WorkloadFairness, WorkloadSoak:
+		WorkloadGroup, WorkloadMixedSpeed, WorkloadFairness, WorkloadSoak:
 		return true
 	default:
 		return false
@@ -83,7 +79,7 @@ const (
 	// FairnessRoundRobinParent bands the children's priorities at enqueue: a parent's
 	// n-th child shares a priority band with every other parent's n-th child, so the
 	// shipped claim interleaves the parents at O(batch) with no claim-path change.
-	// This is the mechanism docs/guides/batches-and-barriers.md documents; the
+	// This is the mechanism docs/guides/what-runs-next.md documents; the
 	// ranked-CTE alternative it replaces was measured O(ready) and disqualifying
 	// (see BENCHMARKS).
 	FairnessRoundRobinParent FairnessStrategy = "round-robin-parent"
@@ -259,9 +255,9 @@ type Config struct {
 	// Mix selects the workload shape.
 	Mix Workload
 	// Children overrides how many children each parent fans out in the fan-out and
-	// barrier mixes. Zero selects the mix's own default (fanOutChildren). It is the
+	// group mixes. Zero selects the mix's own default (fanOutChildren). It is the
 	// knob that turns a 100k-child parent — the rollup's subject at 1M — into a
-	// scenario, and that sizes a barrier-bearing generation.
+	// scenario, and that sizes a group.
 	Children int
 	// Indexes selects the schema condition.
 	Indexes IndexCondition

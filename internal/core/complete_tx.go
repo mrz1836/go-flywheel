@@ -37,8 +37,8 @@ import (
 // It writes on tx what the Runner's finalize writes for a success, through the
 // same code: the job's state advance, under the same fence (the job must still
 // be running under this attempt's claim); result's FollowUps, with their kinds'
-// Defaults and the Runner's InsertHook, and its Barrier; the barrier check of
-// the job's parent; and the attempt's run row, with result's Output and
+// Defaults and the Runner's InsertHook, and its OnChildrenEnd; what follows the end of
+// the job, and of the group it is in; and the attempt's run row, with result's Output and
 // CostMicros, and its finish entry. They run in a savepoint, so a failure
 // undoes only them and leaves tx usable. None of it is visible to anyone else
 // until tx commits, and a rollback undoes it with the worker's own writes.
@@ -53,6 +53,17 @@ import (
 // their queues only after the commit: through tx's AfterCommitter when it has
 // one, otherwise from the Runner once its read confirms the commit.
 //
+// On PostgreSQL a CompleteTx can lose to another transaction: with a deadlock
+// (SQLSTATE 40P01), or, when tx is stricter than READ COMMITTED, with a serialization
+// failure (40001) because the job's parent, or another child of the same parent, has
+// changed since tx began. Roll back and return the error, wrapped in any way: the
+// Runner snoozes the job for a random time of up to a second, with the error on its
+// run, and spends no attempt. A returned Cancel, Snooze, Permanent or ErrValidation
+// still decides, as does a panic, and a later call to CompleteTx takes the place of
+// this one. Any other 40001 is an error like any other, one on the job's own row or
+// at the worker's own commit included. READ COMMITTED, PostgreSQL's default, meets
+// none of the 40001s: use it.
+//
 // It returns ErrClaimLost, wrapped, when the attempt no longer holds its
 // claim: the lease sweep reclaimed the job, or an operator cancelled or retried
 // it. Roll back and return; the job belongs to another attempt now. It returns
@@ -66,7 +77,10 @@ import (
 // From its state advance until the commit, tx holds the job's row lock on
 // PostgreSQL, and the write lock on SQLite, so the attempt's lease renewal
 // waits for the commit, and one that waits past its deadline logs a failed
-// renewal and retries; that is why CompleteTx comes last. On SQLite every other
+// renewal and retries; that is why CompleteTx comes last. On PostgreSQL the renewals
+// of two others can wait for the commit as well: those of the live children the job
+// already has, when result has an OnChildrenEnd, since tx then holds their rows, and
+// that of the job's parent while the parent runs. On SQLite every other
 // write to the file waits for the commit too: the claims, and the renewals and
 // finalizes of the other jobs. Begin tx there with the Runner's own executor (a
 // Beginner), so that it takes its turn among them. A *sql.Tx takes none, and needs
@@ -79,8 +93,8 @@ import (
 // insert in it is. On SQLite, or with a clock attached to ctx, it is the
 // process's reading.
 //
-// A result it cannot store (ErrFollowUpLimit, ErrBarrierTooWide,
-// ErrBarrierNoChildren, an output that cannot be encoded) is an ordinary error
+// A result it cannot store (ErrFollowUpLimit, ErrNoChildren, a Continuation that is
+// refused, an output that cannot be encoded) is an ordinary error
 // too, returned to the worker, which may call again with another result. Returned
 // from Work it is classified as any error is; only the Runner's own finalize
 // discards the job for it. So is a busy SQLite database, which only the Runner's
@@ -118,6 +132,11 @@ type txCompletion struct {
 	started time.Time
 
 	state atomic.Int32
+	// conflicted is set while the last CompleteTx failed on a groupChangedError or a
+	// deadlock: it lost to another transaction, and running again is all it takes. It
+	// is what the Runner goes by, since the worker may return the error wrapped in any
+	// way, or as text (settle).
+	conflicted atomic.Bool
 	// returned is set once the worker has returned: from then on the Runner settles
 	// the attempt and reports how it ended.
 	returned atomic.Bool
@@ -157,9 +176,12 @@ func (c *txCompletion) complete(ctx context.Context, tx Executor, result Result)
 		return newValidationError("job", "is already completed in its transaction, or a CompleteTx for it "+
 			"is still running")
 	}
+	c.conflicted.Store(false)
 	finished := processNow(ctx)
 	finishedOn, err := c.write(ctx, tx, result, finished)
 	if err != nil {
+		_, changed := errors.AsType[*groupChangedError](err)
+		c.conflicted.Store(changed || isDeadlock(err))
 		c.state.Store(completionIdle)
 		return fmt.Errorf("jobs: complete in transaction: %w", err)
 	}
@@ -170,9 +192,9 @@ func (c *txCompletion) complete(ctx context.Context, tx Executor, result Result)
 
 // write runs a success finalize's statements on tx, in a savepoint, and returns
 // the finish the rows hold. Its context carries what the Runner's own finalize
-// context does, for the follow-ups and the barrier continuation: the Runner's
+// context does, for the follow-ups and the continuations: the Runner's
 // Registry, for their kinds' Defaults; its Client, whose InsertHook stamps
-// them; and its hub, whose wakes wait for the commit (completionTx).
+// them; its hub, whose wakes wait for the commit (completionTx); and its Logger.
 //
 // On PostgreSQL the state advance stamps the statement's time, and the run row
 // is given the instant the advance stored, so the job and the run agree. On SQLite
@@ -185,7 +207,7 @@ func (c *txCompletion) complete(ctx context.Context, tx Executor, result Result)
 func (c *txCompletion) write(ctx context.Context, tx Executor, result Result, finishedAt time.Time) (time.Time, error) {
 	r := c.runner
 	opts := driverOptsOf(r.cfg.Driver)
-	ctx = withDefaultWakeups(withInsertClient(withKindRegistry(ctx, r.cfg.Registry), r.cfg.Client), r.cfg.Wakeups)
+	ctx = r.stepContext(ctx)
 	plan := planFinalize(c.raw, result, nil, finishedAt)
 	clk := clockAt(ctx, tx, finishedAt)
 	clk.statement = true
@@ -194,19 +216,19 @@ func (c *txCompletion) write(ctx context.Context, tx Executor, result Result, fi
 	finishedOn := finishedAt
 	err := inTx(ctx, completionTx{Executor: tx, completion: c}, func(ex Executor) error {
 		var out FinalizeOutcome
-		advanced, stamped, err := advanceAttempt(ctx, ex, opts, c.raw, plan, result, clk, &out)
+		adv, err := advanceAttempt(ctx, ex, c.raw, plan, result, clk, &out)
 		if err != nil {
 			return err
 		}
-		if !advanced {
+		if !adv.held {
 			return ErrClaimLost
 		}
 		runClock := clk
-		if stamped != nil {
-			finishedOn = *stamped
-			runClock = dbClock{at: *stamped, postgres: true}
+		if adv.finished != nil {
+			finishedOn = *adv.finished
+			runClock = dbClock{at: *adv.finished, postgres: true}
 		}
-		_, err = recordAttempt(ctx, ex, opts, c.raw, c.runID, plan, result, nil, runClock, durationMs, false)
+		_, err = recordAttempt(ctx, ex, opts, c.raw, c.runID, plan, adv, result, nil, runClock, durationMs)
 		return err
 	})
 	return finishedOn, err
@@ -216,6 +238,13 @@ func (c *txCompletion) write(ctx context.Context, tx Executor, result Result, fi
 // the attempt's own end, or a loss the Runner is about to find and report itself.
 func (c *txCompletion) settling() bool {
 	return c != nil && c.returned.Load()
+}
+
+// lostConflict reports whether the attempt's last CompleteTx lost to another
+// transaction: a job of its group had changed since the worker's transaction began,
+// or the two deadlocked.
+func (c *txCompletion) lostConflict() bool {
+	return c != nil && c.conflicted.Load()
 }
 
 // done reports whether a CompleteTx of the attempt has succeeded. It says
@@ -277,8 +306,8 @@ func (t completionTx) AfterCommit(fn func()) {
 
 // driverOptsOf returns the options of d when it is, or unwraps to, a built-in
 // driver (builtinDriver), and the defaults for any other: the
-// follow-up limit and chunk size, the barrier's ceiling, and the output cap
-// CompleteTx applies as the driver's finalize would.
+// follow-up limit and chunk size and the output cap CompleteTx applies as the driver's
+// finalize would.
 func driverOptsOf(d Driver) DriverOpts {
 	switch drv := builtinDriver(d).(type) {
 	case *postgresDriver:
@@ -320,13 +349,13 @@ func runCompletedByAttempt(ctx context.Context, ex Executor, runID string) (bool
 // event and the run row agree. When it did not, the transaction rolled back:
 // the deferred wakes are dropped and the caller finalizes what the worker
 // returned. A read that meets a busy database is tried again as a finalize is
-// (busyRetry). One that fails is returned as a failed finalize is, with nothing
+// (writeRetry). One that fails is returned as a failed finalize is, with nothing
 // reported.
 func (r *Runner) confirmCompletedInTx(
-	ctx context.Context, raw RawJob, ev JobEvent, c *txCompletion, workErr error, at *attemptTimes, busy busyRetry,
+	ctx context.Context, raw RawJob, ev JobEvent, c *txCompletion, workErr error, at *attemptTimes, retry writeRetry,
 ) (confirmed bool, err error) {
 	var committed bool
-	err = busy.result(ctx, "completion check", func() (err error) {
+	err = retry.result(ctx, "completion check", func() (err error) {
 		committed, err = runCompletedByAttempt(context.WithoutCancel(ctx), r.cfg.DB, ev.RunID)
 		return err
 	})

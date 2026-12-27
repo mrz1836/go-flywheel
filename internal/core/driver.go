@@ -10,7 +10,7 @@ import (
 )
 
 // Driver is the database seam the Runner and Scheduler reach through. It has
-// two implementations — driver_postgres.go (FOR UPDATE SKIP LOCKED) and
+// two implementations — driver_postgres.go (FOR NO KEY UPDATE SKIP LOCKED) and
 // driver_sqlite.go (BEGIN IMMEDIATE + serialized claim) — so the runtime code
 // above it never sees the SQL dialect.
 //
@@ -50,12 +50,21 @@ type Driver interface {
 	// waited for. A direct call uses the time it passes.
 	//
 	// The Runner calls InsertRunStub and Finalize again after an error whose Code()
-	// method says SQLITE_BUSY, so a Driver may return one only when it wrote nothing.
+	// method says SQLITE_BUSY, and after one whose SQLState() method says 40P01 or 40001:
+	// PostgreSQL failed the transaction for the sake of another. So a Driver may return
+	// such an error only when it wrote nothing.
 	InsertRunStub(ctx context.Context, runID string, raw RawJob, startedAt time.Time, class ExecutorClass, execID string) error
 
 	// Finalize runs, in one transaction, the run-row outcome update, the
 	// jobs.state advance, and any follow-up inserts. A follow-up colliding with
 	// an existing unique_key is skipped, not fatal.
+	//
+	// When that ends the job, the built-in drivers also enqueue what follows it, in the
+	// same transaction: the continuations its insert named (InsertOpts.OnEnd) and those its
+	// kind declares, and, when the job was the last of a group to end, the ones its parent's
+	// Result.OnChildrenEnd or its batch named. Nothing above the Driver does any of that. So
+	// a Driver of the host's own does it all itself, or wraps a built-in one and calls that
+	// one's Finalize. Otherwise those jobs never run, and nothing reports it.
 	//
 	// It reports what it actually persisted, which is not always what the
 	// attempt's result implied: an attempt whose claim was superseded has its
@@ -85,6 +94,10 @@ type Driver interface {
 	// last attempt is, so a job whose process dies on every attempt ends instead
 	// of looping. Each crashed stub records the state the reclaim applied.
 	//
+	// A job it discards has ended, so the built-in drivers enqueue what follows the job, and
+	// its group, in the batch's transaction. That too is up to a Driver of the host's own,
+	// as in Finalize.
+	//
 	// The stub it crashes is the reclaimed attempt's, and no other. An older
 	// attempt that a retry with RetryOpts.AllowRunning left running keeps its stub
 	// started until it returns, so one reclaim is one crashed attempt.
@@ -109,7 +122,7 @@ type Driver interface {
 	// which makes an interrupted sweep work redone rather than work lost.
 	//
 	// One Sweep does not guarantee a drained backlog. On PostgreSQL a batch is
-	// taken with FOR UPDATE SKIP LOCKED, so a short batch may mean a concurrent
+	// taken with FOR NO KEY UPDATE SKIP LOCKED, so a short batch may mean a concurrent
 	// sweeper holds the rest rather than that none remain. The next sweep takes
 	// them.
 	Sweep(ctx context.Context, now time.Time) (reclaimed int, err error)
@@ -153,15 +166,10 @@ const (
 	// defaultFollowUpChunk is the number of child rows per INSERT during finalize.
 	// Like defaultSweepBatchSize it is a bound, not a knob to switch off.
 	defaultFollowUpChunk = 500
-	// defaultFollowUpLimit is the maximum children one attempt may enqueue. A
-	// larger fan-out is a design error: spawn a fan-out coordinator job instead of
-	// returning N children from one attempt.
+	// defaultFollowUpLimit is the maximum children one attempt may enqueue. A worker with
+	// more returns some and inserts the rest itself, with InsertMany and InsertOpts.Parent
+	// set to its own job, or spawns jobs that each return a part.
 	defaultFollowUpLimit = 10000
-	// defaultBarrierMaxChildren caps a barrier-bearing generation. It shares
-	// defaultFollowUpLimit's value but is a separate bound: a barrier adds an
-	// O(children) completion count per child finalize on top of the cheap chunked
-	// insert FollowUpLimit bounds, so an operator may want to cap it independently.
-	defaultBarrierMaxChildren = 10000
 	// defaultReclaimGrace is how long a lease must be expired before the sweep
 	// reclaims it, when DriverOpts.ReclaimGrace is left zero. It is sized to ride
 	// out a typical managed-database failover, which commonly outlasts the lease.
@@ -183,7 +191,7 @@ type DriverOpts struct {
 
 	// FollowUpChunkSize is the number of child rows per INSERT when a finalize
 	// enqueues a worker's Result.FollowUps. Zero or negative selects 500, and
-	// above what one statement can bind, 3,640 rows on PostgreSQL and 1,820 on
+	// above what one statement can bind, 3,276 rows on PostgreSQL and 1,638 on
 	// SQLite, reads that maximum. It bounds how long the finalize transaction
 	// holds its row lock while fanning out.
 	FollowUpChunkSize int
@@ -203,14 +211,6 @@ type DriverOpts struct {
 	// kilobyte. JobRunView.OutputTruncated reports the marker. SeedRun applies
 	// the default.
 	MaxOutputBytes int
-
-	// BarrierMaxChildren caps the children of a generation that carries a
-	// Result.Barrier. Zero or negative selects defaultBarrierMaxChildren. A wider
-	// barrier fails the finalize with ErrBarrierTooWide. It is a separate, and often
-	// tighter, bound than FollowUpLimit: the barrier's per-child completion count
-	// makes a barrier-bearing generation cost O(children²), where a plain fan-out is
-	// O(children).
-	BarrierMaxChildren int
 
 	// MaxCrashes, when positive, also discards a job on its MaxCrashes-th crashed
 	// attempt. Zero or negative gives crashes no budget of their own: a crash spends
@@ -279,15 +279,6 @@ func (o DriverOpts) maxOutputBytes() int {
 	return o.MaxOutputBytes
 }
 
-// barrierMaxChildren resolves the per-generation barrier ceiling, applying the
-// default for a non-positive value.
-func (o DriverOpts) barrierMaxChildren() int {
-	if o.BarrierMaxChildren <= 0 {
-		return defaultBarrierMaxChildren
-	}
-	return o.BarrierMaxChildren
-}
-
 // claimableStates are the job states Dequeue may claim from.
 var claimableStates = []string{ //nolint:gochecknoglobals // intentional shared constant slice
 	string(StateAvailable), string(StateRetryable), string(StateScheduled),
@@ -301,7 +292,7 @@ var claimableStates = []string{ //nolint:gochecknoglobals // intentional shared 
 // updated it, and the Postgres claim deliberately does not name lease_token in
 // its RETURNING list — the caller minted the token, so returning it would be
 // dead weight in the one statement on the hot path.
-func rawFromRow(r jobRow, attempt int, leaseToken string) (RawJob, error) {
+func rawFromRow(r claimedRow, attempt int, leaseToken string) (RawJob, error) {
 	var tags []string
 	if len(r.Tags) > 0 {
 		if err := json.Unmarshal(r.Tags, &tags); err != nil {
@@ -322,23 +313,51 @@ func rawFromRow(r jobRow, attempt int, leaseToken string) (RawJob, error) {
 		CreatedAt:   r.CreatedAt,
 		ScheduledAt: r.ScheduledAt,
 		Metadata:    []byte(r.Metadata),
+		hasKindList: r.HasKindList,
+		lists:       claimedLists(r.Lists), //nolint:gosec // claimedListsSQL reads 1 or 2
 	}, nil
 }
 
-// claimedColumns are the jobs columns a claim reads back, in the order
+// claimedRow is a jobs row as a claim reads it back: the columns rawFromRow reads, and
+// whether the job has its kind's own list (hasKindListSQL).
+type claimedRow struct {
+	jobRow
+
+	HasKindList bool
+	// Lists is what claimedListsSQL read, and zero, which is not known, on PostgreSQL: its claim
+	// doesn't ask, since its finalize reads the row back in any case.
+	Lists int64
+}
+
+// claimedColumns are what a claim reads back on dialect d, in the order
 // claimedDest scans them: exactly the ones rawFromRow reads. The PostgreSQL
 // claim names them in its RETURNING list, and the SQLite claim in its SELECT.
-const claimedColumns = `jobs.id, jobs.kind, jobs.queue, jobs.args, jobs.attempt, jobs.max_attempts,
-    jobs.timeout_ms, jobs.parent_job_id, jobs.tags, jobs.created_at, jobs.scheduled_at, jobs.metadata`
+func claimedColumns(d Dialect) string {
+	columns := `jobs.id, jobs.kind, jobs.queue, jobs.args, jobs.attempt, jobs.max_attempts,
+    jobs.timeout_ms, jobs.parent_job_id, jobs.tags, jobs.created_at, jobs.scheduled_at, jobs.metadata, ` + hasKindListSQL(d)
+	if d == DialectSQLite {
+		columns += `, ` + claimedListsSQL
+	}
+	return columns
+}
+
+// claimedListsSQL reads a job's claimedLists on SQLite, where a condition is 0 or 1.
+const claimedListsSQL = `1 + ` + hasNextSQL
 
 // claimedDest returns where a row selected as claimedColumns scans to: r's
 // fields, in the list's order. The JSON columns go through jsonText's
 // Scan, which copies the value whether the driver hands it over as bytes or as
 // text; ids scan into strings, so a uuid id reads as its text.
-func claimedDest(r *jobRow) []any {
+func claimedDest(r *claimedRow) []any {
+	return append(claimedDestPostgres(r), &r.Lists)
+}
+
+// claimedDestPostgres is claimedDest for the columns that a claim reads on PostgreSQL.
+func claimedDestPostgres(r *claimedRow) []any {
 	return []any{
 		&r.ID, &r.Kind, &r.Queue, &r.Args, &r.Attempt, &r.MaxAttempts,
 		&r.TimeoutMs, &r.ParentJobID, &r.Tags, &r.CreatedAt, &r.ScheduledAt, &r.Metadata,
+		&r.HasKindList,
 	}
 }
 
@@ -464,16 +483,17 @@ const insertRunStubSQL = `INSERT INTO job_runs (id, job_id, attempt, kind, queue
 // whole milliseconds, never below zero, as queueWaitMs measures it in Go. It
 // returns the start and the wait it stored, and no row for a job whose row ($13)
 // is gone or no longer the claim's ($14 and $15). The job's row is found by its
-// primary key, and locked against its delete, with the weakest lock that conflicts
-// with one, so a purge at that moment either deletes this run or leaves it
-// unwritten.
+// primary key, and locked against its delete and every change (lockToUpdate). A purge at
+// that moment either deletes this run or leaves it unwritten, and a sweep or a cancel
+// that is taking the claim is waited for, and then found to have taken it. A sweep could
+// otherwise look for the job's stub just before this one is there to be crashed.
 const insertRunStubPostgresSQL = `INSERT INTO job_runs (id, job_id, attempt, kind, queue, executor_class, ` +
 	`executor_id, started_at, outcome, queue_wait_ms, created_at) SELECT $1, $2, $3, $4, $5, $6, $7, ` +
 	`COALESCE($8::timestamptz, now()), $9, COALESCE($10::bigint, CASE WHEN $12::timestamptz IS NULL THEN NULL ` +
 	`ELSE GREATEST(floor(extract(epoch FROM now() - $12::timestamptz) * 1000), 0)::bigint END), ` +
 	`COALESCE($11::timestamptz, now()) FROM jobs WHERE id = $13 ` +
 	`AND ($14::text IS NULL OR (state = 'running' AND lease_token = $15)) ` +
-	`FOR KEY SHARE RETURNING started_at, queue_wait_ms`
+	`FOR SHARE RETURNING started_at, queue_wait_ms`
 
 // queueWaitMs is how long an attempt waited for a worker, as job_runs records it:
 // queueWaitOf in whole milliseconds, nil when the wait is unknown.

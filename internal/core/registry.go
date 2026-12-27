@@ -66,11 +66,24 @@ type kindDefaults struct {
 	timeout       time.Duration
 	executorClass ExecutorClass
 	tags          []string
+	// onEnd is the kind's own list of what follows the end of its jobs, as a row stores
+	// it. It is no option an insert may leave zero: every job of the kind has it, beside
+	// what its insert names (jobs.on_end), so applyTo leaves it alone.
+	onEnd []storedContinuation
 }
 
-// kindDefaultsOf keeps the fields of opts an insert reads from Defaults. The
-// tags are copied, so a worker that reuses its slice cannot change them later.
-func kindDefaultsOf(opts InsertOpts) *kindDefaults {
+// kindDefaultsOf keeps the fields of opts, the Defaults of kind, that an insert reads.
+// The tags are copied and the args of the OnEnd list encoded, so a worker that reuses
+// what it returned cannot change them later. It refuses an OnEnd that no job of the kind
+// could store, and one that names kind itself: each of its jobs would start another.
+func kindDefaultsOf(kind string, opts InsertOpts) (*kindDefaults, error) {
+	onEnd, err := storeContinuations("on_end", opts.OnEnd)
+	if err != nil {
+		return nil, err
+	}
+	if slices.ContainsFunc(onEnd, func(e storedContinuation) bool { return e.Kind == kind }) {
+		return nil, newValidationError("on_end", "names the kind itself, so each of its jobs would start another")
+	}
 	return &kindDefaults{
 		queue:         opts.Queue,
 		priority:      opts.Priority,
@@ -78,7 +91,8 @@ func kindDefaultsOf(opts InsertOpts) *kindDefaults {
 		timeout:       opts.Timeout,
 		executorClass: opts.ExecutorClass,
 		tags:          slices.Clone(opts.Tags),
-	}
+		onEnd:         onEnd,
+	}, nil
 }
 
 // applyTo fills each field opts leaves zero from d, and returns opts with
@@ -131,7 +145,9 @@ func NewRegistry() *Registry {
 // (Describer, ArgsSchemer, ArgsExampler, ArgsValidator). It panics the same way,
 // naming the kind and what failed, when w's args schema fails to build or is not
 // valid JSON, or its example args are not valid JSON, and the kind is not
-// registered.
+// registered. So it does when w's Defaults return an OnEnd that no job could store, or
+// that names w's own kind, and when the kind begins with "flywheel:", which the runtime
+// keeps for its own.
 func Register[A Args](reg *Registry, w Worker[A]) {
 	kind := w.Kind()
 
@@ -139,6 +155,9 @@ func Register[A Args](reg *Registry, w Worker[A]) {
 	defer reg.mu.Unlock()
 	if _, exists := reg.entries[kind]; exists {
 		panic(fmt.Sprintf("jobs: duplicate worker registration for kind %q", kind))
+	}
+	if err := checkKind(kind); err != nil {
+		panic(fmt.Sprintf("jobs: worker registration for kind %q: %v", kind, err))
 	}
 
 	entry := registryEntry{
@@ -175,7 +194,11 @@ func Register[A Args](reg *Registry, w Worker[A]) {
 		entry.retryable = r
 	}
 	if d, ok := any(w).(Defaults); ok {
-		entry.defaults = kindDefaultsOf(d.Defaults())
+		defaults, err := kindDefaultsOf(kind, d.Defaults())
+		if err != nil {
+			panic(fmt.Sprintf("jobs: the Defaults of kind %q: %v", kind, err))
+		}
+		entry.defaults = defaults
 	}
 	if to, ok := any(w).(Timeouter); ok {
 		entry.timeouter = to
@@ -185,14 +208,15 @@ func Register[A Args](reg *Registry, w Worker[A]) {
 	reg.entries[kind] = entry
 }
 
-// funcWorker is the Worker RegisterFunc registers: a kind and the function that
-// runs it. It implements no optional interface, so its kind takes every default.
+// funcWorker is the Worker RegisterFunc and RegisterKindFunc register: a kind and the
+// function that runs it. It implements no optional interface, so its kind takes every
+// default.
 type funcWorker[A Args] struct {
 	kind string
 	work func(ctx context.Context, job *Job[A]) (Result, error)
 }
 
-// Kind returns the kind read from the args type.
+// Kind returns the kind the function was registered for.
 func (w funcWorker[A]) Kind() string { return w.kind }
 
 // Work calls the function.
@@ -219,11 +243,32 @@ func (w funcWorker[A]) Work(ctx context.Context, job *Job[A]) (Result, error) {
 // nil, when A is an interface type, which no job's args decode into, and when A's
 // Kind is empty.
 func RegisterFunc[A kindNamer](reg *Registry, fn func(ctx context.Context, job *Job[A]) (Result, error)) {
-	kind := argsKind[A]()
+	RegisterKindFunc(reg, argsKind[A](), fn)
+}
+
+// RegisterKindFunc is RegisterFunc for a kind that is not its args' own, or whose args
+// name none. That is the kind of a job that follows others: an undo gets the args of the
+// job it undoes, and an alert that serves many kinds takes struct{}. A Kind method of the
+// args type is not read, so nothing holds the kind here against the one a job is enqueued
+// with.
+//
+// It panics as RegisterFunc does, and when kind is empty.
+func RegisterKindFunc[A Args](reg *Registry, kind string, fn func(ctx context.Context, job *Job[A]) (Result, error)) {
+	if kind == "" {
+		panic("jobs: a worker function registered for no kind")
+	}
 	if fn == nil {
 		panic(fmt.Sprintf("jobs: nil worker function for kind %q", kind))
 	}
+	if t := reflect.TypeFor[A](); t.Kind() == reflect.Interface {
+		panic(interfaceArgs(t))
+	}
 	Register(reg, funcWorker[A]{kind: kind, work: fn})
+}
+
+// interfaceArgs says that t, an interface, can't be a worker's args type.
+func interfaceArgs(t reflect.Type) string {
+	return fmt.Sprintf("jobs: args type %s is an interface: use the concrete type the job is enqueued with", t)
 }
 
 // argsKind returns the kind A names, calling its Kind on a value that is never a
@@ -234,7 +279,7 @@ func argsKind[A kindNamer]() string {
 	t := reflect.TypeFor[A]()
 	switch t.Kind() { //nolint:exhaustive // every other kind's zero value can be asked
 	case reflect.Interface:
-		panic(fmt.Sprintf("jobs: args type %s is an interface: use the concrete type the job is enqueued with", t))
+		panic(interfaceArgs(t))
 	case reflect.Pointer:
 		args, _ = reflect.New(t.Elem()).Interface().(A)
 	}
@@ -263,12 +308,20 @@ func (reg *Registry) defaultsFor(kind string) *kindDefaults {
 	return e.defaults
 }
 
-// kindRegistryKey carries a Runner's Registry on the context it finalizes on.
+// follows reports whether something follows every job of kind, by its worker's Defaults
+// in reg, which may be nil.
+func (reg *Registry) follows(kind string) bool {
+	d := reg.defaultsFor(kind)
+	return d != nil && len(d.onEnd) > 0
+}
+
+// kindRegistryKey carries a Registry on the context a Runner finalizes on, a Scheduler
+// sweeps on, or Registry.Enqueue inserts on.
 type kindRegistryKey struct{}
 
-// withKindRegistry returns ctx carrying reg, so the finalize it reaches applies
-// reg's worker defaults to the follow-ups and barrier continuations it inserts.
-// A nil reg returns ctx unchanged.
+// withKindRegistry returns ctx carrying reg, so the finalize or the sweep it reaches
+// applies reg's worker defaults to the follow-ups and continuations it inserts, and an
+// insert to the continuations the job names. A nil reg returns ctx unchanged.
 func withKindRegistry(ctx context.Context, reg *Registry) context.Context {
 	if reg == nil {
 		return ctx
@@ -276,10 +329,15 @@ func withKindRegistry(ctx context.Context, reg *Registry) context.Context {
 	return context.WithValue(ctx, kindRegistryKey{}, reg)
 }
 
+// kindRegistryFrom returns the Registry ctx carries, or nil when it carries none.
+func kindRegistryFrom(ctx context.Context) *Registry {
+	reg, _ := ctx.Value(kindRegistryKey{}).(*Registry)
+	return reg
+}
+
 // kindDefaultsFrom returns the defaults kind's worker declares in the Registry
 // ctx carries, or nil when ctx carries none or that registry does not register
 // the kind.
 func kindDefaultsFrom(ctx context.Context, kind string) *kindDefaults {
-	reg, _ := ctx.Value(kindRegistryKey{}).(*Registry)
-	return reg.defaultsFor(kind)
+	return kindRegistryFrom(ctx).defaultsFor(kind)
 }

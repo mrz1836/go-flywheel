@@ -1,7 +1,9 @@
 package core
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"reflect"
 	"regexp"
 	"strings"
@@ -155,7 +157,10 @@ func getJobDetailSuite(t *testing.T, open dbOpener) {
 		assert.Equal(t, got.Attempt, got.LatestRun.Attempt, "the run of the attempt the job names")
 		assert.Equal(t, string(OutcomeStarted), got.LatestRun.Outcome)
 		assert.False(t, got.CancelPending)
-		assert.Nil(t, got.Barrier)
+		assert.Empty(t, got.OnEnd)
+		assert.Empty(t, got.OnChildrenEnd)
+		assert.Empty(t, got.SourceJobID)
+		assert.Nil(t, got.Ended)
 	})
 
 	t.Run("never_claimed", func(t *testing.T) {
@@ -196,7 +201,7 @@ func getJobDetailSuite(t *testing.T, open dbOpener) {
 		assert.Equal(t, `{}`, string(got.Metadata))
 	})
 
-	t.Run("barrier_until_it_fires", func(t *testing.T) {
+	t.Run("what_follows_it_and_what_it_follows", func(t *testing.T) {
 		t.Parallel()
 		db := open(t)
 		ctx := context.Background()
@@ -205,31 +210,50 @@ func getJobDetailSuite(t *testing.T, open dbOpener) {
 		parent := claimOne(t, d, ctx)
 		require.Equal(t, ids[0], parent.ID)
 		finalizeJob(t, d, ctx, parent, Result{
-			FollowUps: []FollowUp{{Kind: "detail.child", Parent: true, Queue: "children"}},
-			Barrier: &Barrier{
-				Kind: "detail.cont", Args: map[string]int{"x": 1}, Queue: "cont", ExecutorClass: "gpu", Priority: 7,
-			},
+			FollowUps: []FollowUp{{
+				Kind: "detail.child", Parent: true, Queue: "children", OnEnd: []Continuation{{On: EndSuccess, Kind: "detail.next"}},
+			}},
+			OnChildrenEnd: []Continuation{{
+				On: EndFailure, Kind: "detail.cont", Args: map[string]int{"x": 1}, Queue: "cont", ExecutorClass: "gpu", Priority: 7,
+				Tags: []string{"undo"},
+			}, {On: EndAny, Kind: "detail.after"}},
 		}, nil)
 
 		got, err := GetJob(ctx, db, parent.ID)
 		require.NoError(t, err)
-		require.NotNil(t, got.Barrier, "a declared barrier that has not fired")
-		assert.Equal(t, "detail.cont", got.Barrier.Kind)
-		assert.Equal(t, "cont", got.Barrier.Queue)
-		assert.Equal(t, ExecutorClass("gpu"), got.Barrier.ExecutorClass)
-		assert.Equal(t, 7, got.Barrier.Priority)
-		assert.JSONEq(t, `{"x":1}`, string(got.Barrier.Args))
+		want := []ContinuationView{
+			{
+				On: EndFailure, Kind: "detail.cont", Args: json.RawMessage(`{"x":1}`), Queue: "cont", ExecutorClass: "gpu", Priority: 7,
+				Tags: []string{"undo"},
+			},
+			{On: EndAny, Kind: "detail.after"},
+		}
+		got.OnChildrenEnd[0].Args = compactJSON(t, got.OnChildrenEnd[0].Args)
+		assert.Equal(t, want, got.OnChildrenEnd)
+		assert.Empty(t, got.OnEnd)
 
-		finalizeJob(t, d, ctx, claimOneFrom(t, d, ctx, "children"), Result{}, nil)
+		child := finalizeJob(t, d, ctx, claimOneFrom(t, d, ctx, "children"), Result{}, nil)
+		require.Equal(t, StateSucceeded, child.State)
 		got, err = GetJob(ctx, db, parent.ID)
 		require.NoError(t, err)
-		assert.Nil(t, got.Barrier, "a fired barrier is cleared")
+		assert.Len(t, got.OnChildrenEnd, 2, "the list stays, since the group can end again")
+		got, err = GetJob(ctx, db, jobRowOfKind(t, db, "detail.child").ID)
+		require.NoError(t, err)
+		assert.Equal(t, []ContinuationView{{On: EndSuccess, Kind: "detail.next"}}, got.OnEnd)
 
-		// A spec that does not decode reads as the barrier's kind alone.
-		mustExec(t, db, `UPDATE jobs SET barrier_kind = 'detail.cont', barrier_spec = '[1]' WHERE id = $1`, parent.ID)
+		got, err = GetJob(ctx, db, jobRowOfKind(t, db, "detail.after").ID)
+		require.NoError(t, err)
+		assert.Equal(t, parent.ID, got.SourceJobID)
+		assert.Empty(t, got.ParentJobID)
+		require.NotNil(t, got.Ended)
+		assert.Equal(t, parent.ID, got.Ended.JobID)
+		assert.Equal(t, map[JobState]int{StateSucceeded: 1}, got.Ended.Children)
+
+		// A list that does not decode reads as none.
+		mustExec(t, db, `UPDATE jobs SET on_children_end = '[1]' WHERE id = $1`, parent.ID)
 		got, err = GetJob(ctx, db, parent.ID)
 		require.NoError(t, err)
-		assert.Equal(t, &BarrierView{Kind: "detail.cont"}, got.Barrier)
+		assert.Empty(t, got.OnChildrenEnd)
 	})
 
 	t.Run("missing_or_soft_deleted", func(t *testing.T) {
@@ -248,8 +272,8 @@ func getJobDetailSuite(t *testing.T, open dbOpener) {
 }
 
 // TestGetJobReturnsArgsMetadataKeysAndTheLatestRun proves GetJob reads a job in
-// full: its view, args as stored, metadata, keys, timeout, lease, an unfired
-// barrier, and the run of the attempt it names.
+// full: its view, args as stored, metadata, keys, timeout, lease, what follows it, what
+// it follows, and the run of the attempt it names.
 func TestGetJobReturnsArgsMetadataKeysAndTheLatestRun(t *testing.T) {
 	t.Parallel()
 	getJobDetailSuite(t, sqliteOpener)
@@ -366,4 +390,12 @@ func TestGetJobReportsACancelPendingOnACancelledRunningJob(t *testing.T) {
 	require.NoError(t, err)
 	assert.Nil(t, got.LatestRun)
 	assert.False(t, got.CancelPending, "a job cancelled before any claim has no attempt to wait on")
+}
+
+// compactJSON returns raw without the spaces PostgreSQL's jsonb writes.
+func compactJSON(t *testing.T, raw json.RawMessage) json.RawMessage {
+	t.Helper()
+	var b bytes.Buffer
+	require.NoError(t, json.Compact(&b, raw))
+	return b.Bytes()
 }

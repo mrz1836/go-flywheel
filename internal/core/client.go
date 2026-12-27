@@ -41,14 +41,15 @@ type Client struct {
 // ClientOpts configures a Client. The zero value applies no worker defaults and
 // stamps nothing, so NewClientWithOptions(db, ClientOpts{}) is NewClient(db).
 type ClientOpts struct {
-	// Registry applies each registered kind's Defaults on every insert; nil
-	// applies none. A kind the registry does not register takes the runtime's
-	// defaults. See Defaults for which fields it fills.
+	// Registry applies each registered kind's Defaults on every insert, and gives each
+	// job what its kind declares to follow it; nil applies none. A kind the registry
+	// does not register takes the runtime's defaults. See Defaults for which fields it
+	// fills.
 	Registry *Registry
 	// InsertHook is called once per job on every insert through the Client, and
 	// its keys are merged into the job's metadata; nil stamps nothing. Through
 	// RunnerConfig.Client and SchedulerConfig.Client it also reaches the
-	// follow-ups, barrier continuations, and periodic fires the runtime inserts.
+	// follow-ups, continuations, and periodic fires the runtime inserts.
 	// See InsertHook.
 	InsertHook InsertHook
 	// Wakeups is the hub an insert through the Client wakes once the job is
@@ -249,11 +250,12 @@ func rowDueAt(row *jobRow, now time.Time) bool {
 
 // insertJobColumns is the column list of a jobs insert, in insertArgs' order.
 const insertJobColumns = `id, created_at, updated_at, metadata, kind, queue, args, priority, state, attempt, ` +
-	`max_attempts, timeout_ms, scheduled_at, unique_key, unique_active_key, parent_job_id, executor_class, tags`
+	`max_attempts, timeout_ms, scheduled_at, unique_key, unique_active_key, parent_job_id, executor_class, tags, ` +
+	`on_end, source_job_id`
 
 // insertJobColumnCount is the number of columns in insertJobColumns: the values
 // one row binds.
-const insertJobColumnCount = 18
+const insertJobColumnCount = 20
 
 // insertJobSQL is the one statement a single insert runs on SQLite, and
 // insertJobPostgresSQL the one it runs on PostgreSQL.
@@ -282,7 +284,7 @@ const (
 // targetless DO NOTHING skips a row that violates any unique index, including a
 // row that repeats the key of one earlier in the same statement. RETURNING id
 // then returns exactly the rows that landed: a skipped row returns nothing. Both
-// PostgreSQL and SQLite (3.35 or later) render it.
+// PostgreSQL and SQLite (3.35.5 or later) render it.
 func insertJobsSQL(n int, d Dialect) string {
 	const head = `INSERT INTO jobs (` + insertJobColumns + `) VALUES `
 	const tail = ` ON CONFLICT DO NOTHING RETURNING id`
@@ -307,6 +309,7 @@ func insertArgs(row *jobRow) []any {
 		row.ID, row.CreatedAt, row.UpdatedAt, string(row.Metadata), row.Kind, row.Queue, string(row.Args),
 		row.Priority, row.State, row.Attempt, row.MaxAttempts, row.TimeoutMs, row.ScheduledAt,
 		row.UniqueKey, row.UniqueActiveKey, row.ParentJobID, row.ExecutorClass, string(row.Tags),
+		jsonOrNull(row.OnEnd), row.SourceJobID,
 	}
 }
 
@@ -464,26 +467,39 @@ func (h keyHolders) holderOf(uniqueKey, activeKey string) (id, key string) {
 
 // stampFor stamps the row of one insert through c: it resolves the request id
 // (opts.RequestID, else the context's) and calls stampRow with c's hook and what
-// the row will record, the queue's default resolved.
+// the row will record, the queue's default resolved. It also encodes opts.OnEnd
+// (storeOnEnd), beside what kind itself declares, filling what an entry leaves empty from
+// its own kind's defaults: each from the Registry ctx carries, Registry.Enqueue's, and
+// then from c's. Every insert through a Client comes by here, so it is also where a
+// reserved kind is refused.
 func (c *Client) stampFor(ctx context.Context, kind string, opts InsertOpts, origin insertOrigin) (stamp, error) {
 	requestID := opts.RequestID
 	if requestID == "" {
 		requestID = ctxutil.RequestIDFrom(ctx)
 	}
-	return stampRow(ctx, c.hook, InsertInfo{
+	if err := checkKind(kind); err != nil {
+		return stamp{}, err
+	}
+	onEnd, err := storeOnEnd(kind, opts.OnEnd, kindRegistryFrom(ctx), c.registry)
+	if err != nil {
+		return stamp{}, err
+	}
+	st, err := stampRow(ctx, c.hook, InsertInfo{
 		Kind:         kind,
 		Queue:        orString(opts.Queue, defaultQueue),
 		Source:       origin.source,
 		ParentJobID:  deref(opts.Parent),
 		PeriodicSlug: origin.periodicSlug,
 	}, opts.Tags, opts.Metadata, requestID, traceContext{})
+	st.onEnd = onEnd
+	return st, err
 }
 
 // buildRow constructs the jobs row for one enqueue from kind, payload, and opts:
 // it stamps the row with now, applies the producer defaults, and sets the four
-// optional columns (schedule, unique key, unique-active key, timeout). Its tags
-// and metadata are the stamp's (stampFor, then stamp.apply); a row inserted
-// without one takes the columns' defaults, [] and {}.
+// optional columns (schedule, unique key, unique-active key, timeout). Its tags,
+// metadata and on_end are the stamp's (stampFor, then stamp.apply); a row inserted
+// without one takes the columns' defaults, [], {} and NULL.
 //
 // When the database decides, the row's created_at, updated_at and (without
 // opts.ScheduleAt) scheduled_at are left zero for the insert to stamp with the

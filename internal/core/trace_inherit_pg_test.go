@@ -12,9 +12,9 @@ func TestFollowUpInheritsTraceContextPostgres(t *testing.T) {
 	followUpInheritsTraceContextCase(t, postgresOpener(t))
 }
 
-// TestBarrierContinuationInheritsTraceContextPostgres runs the continuation's
-// inheritance on PostgreSQL, whose barrier fire locks the parent row first.
-func TestBarrierContinuationInheritsTraceContextPostgres(t *testing.T) {
+// TestContinuationInheritsTraceContextPostgres runs the continuation's
+// inheritance on PostgreSQL, where the end of a child locks the parent row first.
+func TestContinuationInheritsTraceContextPostgres(t *testing.T) {
 	t.Parallel()
-	barrierContinuationInheritsTraceContextCase(t, postgresOpener(t))
+	continuationInheritsTraceContextCase(t, postgresOpener(t))
 }

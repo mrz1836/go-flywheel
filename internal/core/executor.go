@@ -6,6 +6,7 @@ import (
 	"database/sql/driver"
 	"errors"
 	"fmt"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -18,7 +19,7 @@ type Dialect string
 const (
 	// DialectPostgres is PostgreSQL: $n placeholders and jsonb columns.
 	DialectPostgres Dialect = "postgres"
-	// DialectSQLite is SQLite 3.35 or later: ? placeholders and text JSON.
+	// DialectSQLite is SQLite 3.35.5 or later: ? placeholders and text JSON.
 	DialectSQLite Dialect = "sqlite"
 )
 
@@ -395,8 +396,9 @@ type errRow struct{ err error }
 // Scan returns the error.
 func (r errRow) Scan(...any) error { return r.err }
 
-// The oldest SQLite with RETURNING.
-const sqliteMinMajor, sqliteMinMinor = 3, 35
+// sqliteMinVersion is the oldest SQLite the runtime runs on (ErrSQLiteTooOld), as its
+// major, minor and patch numbers.
+var sqliteMinVersion = [3]int{3, 35, 5} //nolint:gochecknoglobals // a constant, which an array can't be
 
 var sqliteGate struct {
 	mu   sync.Mutex
@@ -404,8 +406,9 @@ var sqliteGate struct {
 	err  error
 }
 
-// ErrSQLiteTooOld reports a SQLite library older than 3.35, which has no RETURNING.
-var ErrSQLiteTooOld = errors.New("flywheel: SQLite 3.35 or later is required (RETURNING)")
+// ErrSQLiteTooOld reports a SQLite library older than 3.35.5. RETURNING came with 3.35.0,
+// and until 3.35.5 the DROP COLUMN in a schema file could damage the database file.
+var ErrSQLiteTooOld = errors.New("flywheel: SQLite 3.35.5 or later is required (RETURNING and DROP COLUMN)")
 
 // prepareSQL readies a statement for e's dialect: it rebinds the placeholders
 // for SQLite, after checking once per process that the library is new enough.
@@ -437,7 +440,7 @@ func checkSQLiteVersion(ctx context.Context, conn SQLConn) error {
 	defer sqliteGate.mu.Unlock()
 	if !sqliteGate.done {
 		sqliteGate.done = true
-		if !sqliteAtLeast(v, sqliteMinMajor, sqliteMinMinor) {
+		if !sqliteAtLeast(v, sqliteMinVersion) {
 			sqliteGate.err = fmt.Errorf("%w (found %s)", ErrSQLiteTooOld, v)
 		}
 	}
@@ -451,19 +454,22 @@ func sqliteGateResult() (done bool, err error) {
 	return sqliteGate.done, sqliteGate.err
 }
 
-// sqliteAtLeast reports whether version "major.minor.patch" is at least
-// major.minor.
-func sqliteAtLeast(version string, major, minor int) bool {
+// sqliteAtLeast reports whether version, "major.minor.patch" or "major.minor", is
+// least or a later one.
+func sqliteAtLeast(version string, least [3]int) bool {
 	parts := strings.Split(version, ".")
 	if len(parts) < 2 {
 		return false
 	}
-	maj, err1 := strconv.Atoi(parts[0])
-	mnr, err2 := strconv.Atoi(parts[1])
-	if err1 != nil || err2 != nil {
-		return false
+	var v [3]int
+	for i := range min(len(parts), len(v)) {
+		n, err := strconv.Atoi(parts[i])
+		if err != nil {
+			return false
+		}
+		v[i] = n
 	}
-	return maj > major || (maj == major && mnr >= minor)
+	return slices.Compare(v[:], least[:]) >= 0
 }
 
 // rebindQuestion rewrites $n placeholders as ?, leaving anything inside a
@@ -500,13 +506,36 @@ func isDataException(err error) bool {
 	return errors.As(err, &pg) && strings.HasPrefix(pg.SQLState(), "22")
 }
 
+// isTxConflict reports whether err is PostgreSQL failing a transaction because of
+// another one: a deadlock (SQLSTATE 40P01), or a serialization failure (40001), which
+// is how a transaction stricter than READ COMMITTED meets a row changed since its
+// snapshot. The transaction has rolled back whole, at the commit too, so running it
+// again is safe, and is the way past it. The code is read as isUniqueViolation reads
+// it. SQLite raises neither: its writers take turns.
+func isTxConflict(err error) bool {
+	return isSerializationFailure(err) || isDeadlock(err)
+}
+
+// isDeadlock reports whether err is PostgreSQL's 40P01 (isTxConflict).
+func isDeadlock(err error) bool { return hasSQLState(err, "40P01") }
+
+// isSerializationFailure reports whether err is PostgreSQL's 40001 (isTxConflict).
+func isSerializationFailure(err error) bool { return hasSQLState(err, "40001") }
+
+// hasSQLState reports whether err carries the SQLSTATE state, which it reads through
+// the SQLState method pgconn.PgError has, so the runtime does not import the driver
+// for it.
+func hasSQLState(err error, state string) bool {
+	var coded interface{ SQLState() string }
+	return errors.As(err, &coded) && coded.SQLState() == state
+}
+
 // isUniqueViolation reports whether err carries a unique-constraint violation in
 // a driver-neutral way: a PostgreSQL SQLSTATE 23505 through SQLState(), or one of
 // SQLite's unique / primary-key constraint codes through Code(). It imports
 // neither driver.
 func isUniqueViolation(err error) bool {
-	var pg interface{ SQLState() string }
-	if errors.As(err, &pg) && pg.SQLState() == "23505" {
+	if hasSQLState(err, "23505") {
 		return true
 	}
 	var lite interface{ Code() int }

@@ -48,13 +48,23 @@ budget only if it never snoozed: every snooze raised it by one. Set `Budget` to 
 is never lowered: it is the `job_runs(job_id, attempt)` audit key, so the replay's runs continue the sequence
 rather than colliding with the recorded failures.
 
+**Replaying children ends their group again.** When the last of them has ended, [what follows them](what-runs-next.md) is
+enqueued once more, and it sees how all the children stand then. A replay in several batches can end the group once per
+batch, when one batch has finished before the next one starts. To have one end, raise `BatchSize` until one batch holds them
+all, or [pause the queue](nodes-and-queues.md#nodes-and-queue-pause) first.
+
 <br>
 
 ## What a replay leaves alone
 
-**A replay must be bounded.** Empty `States` replays discarded jobs only. Naming `StateSucceeded` requires
-`Force`, and is refused with `ErrJobTerminal` without it. A `Replay` with neither `Kinds` nor `FailedSince` is
-refused with `ErrReplayUnbounded`, so no call replays every discarded job in the database by accident.
+**Empty `States` replays discarded jobs only.** To run a parent's children again after a `CancelByParent`, name
+`StateCancelled`. Naming `StateSucceeded` requires `Force`, and is refused with `ErrJobTerminal` without it.
+
+**A replay must be bounded.** A `Replay` with neither `Kinds` nor `FailedSince` is refused with `ErrReplayUnbounded`, so no
+call replays every discarded job in the database by accident.
+
+**A batch has nothing to run in its own row.** A replay leaves the row of a [batch](what-runs-next.md#batches), counted in
+`SkippedTerminal`. Replay its items, with `ReplayByParent` and the batch's id.
 
 **A replay never touches a job whose attempt still runs.** A `States` that names `running` is refused before any
 write with a `*ValidationError` on `states`, whatever `AllowRunning` says. So is a set `IfState`, on `if_state`:
@@ -96,6 +106,25 @@ the jobs are claimed once they are due: for that, give the runner a limiter (see
 
 ## Retry or re-enqueue
 
+<a name="has-it-been-undone"></a>**Before you run failed work again, look whether it has been undone.** A job that failed for
+good may have had [an undo](what-runs-next.md#undo-a-job-that-failed-for-good), which ran while you repaired the cause.
+`flywheel jobs ls --source <job-id>` lists what followed one job, and `flywheel jobs tree <job-id>` shows it too. For all
+the failures of a kind:
+
+```sql
+SELECT failed.id, undo.kind, undo.state FROM jobs AS failed JOIN jobs AS undo ON undo.source_job_id = failed.id
+WHERE failed.kind = 'charge_invoice' AND failed.state IN ('discarded', 'cancelled')
+  AND failed.deleted_at IS NULL AND undo.deleted_at IS NULL
+ORDER BY failed.id;
+```
+
+- **The undo still waits:** retry the job. The undo then finds it live again and does nothing, if it asks `StillEnded`.
+- **It has run, and the work can be done again,** as stock that was released can be reserved again: retry the job.
+- **It has run, and the effect has a key of the job's,** as a charge that was refunded: don't retry it. The provider has seen
+  the key and does nothing, so the job ends `succeeded` and nobody has paid. Enqueue a new job, which has new keys.
+
+To retry the others in bulk, name them in `BulkSpec.IDs`.
+
 **To run failed work again, retry its job.** Which call to use depends on the intent:
 
 | Intent | Mechanism | Key |
@@ -118,4 +147,4 @@ the jobs are claimed once they are due: for that, give the runner a limiter (see
 
 ---
 
-**Next: [Limits and admission](limits-and-admission.md)** · [All documentation](../README.md) · Related: [Job controls](job-controls.md), [Batches and barriers](batches-and-barriers.md), [Deploys and job kinds](deploys-and-kinds.md)
+**Next: [Limits and admission](limits-and-admission.md)** · [All documentation](../README.md) · Related: [Job controls](job-controls.md), [What runs next](what-runs-next.md), [Deploys and job kinds](deploys-and-kinds.md)

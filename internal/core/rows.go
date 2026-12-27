@@ -41,17 +41,17 @@ type jobRow struct {
 	ParentJobID     *string
 	ExecutorClass   string
 	FinalizedAt     *time.Time
-	// BarrierKind and BarrierSpec carry a fan-in barrier a job declared over its
-	// own children. They are set on the spawning job's row when its Finalize
-	// processes Result.Barrier, and read by each child's Finalize to decide whether
-	// that child completed the generation. BarrierKind IS NULL is the fast gate that
-	// skips the completion count for the overwhelmingly common non-barrier finalize;
-	// BarrierSpec is the fully-resolved continuation (args, queue, executor_class,
-	// priority), so the child that fires the barrier needs no further defaulting.
-	// Both are cleared back to NULL once the barrier fires.
-	BarrierKind *string
-	BarrierSpec jsonText
-	Tags        jsonText
+	Tags            jsonText
+	// OnEnd is what the job's insert asked to follow its end (onEndList), and
+	// OnChildrenEnd what its last successful run asked to follow the end of its children
+	// (childrenEndList). Both are NULL for most jobs, and that is all the end of such a
+	// job looks at. They stay after what they name was enqueued, since a job that is
+	// retried can end again.
+	OnEnd         jsonText
+	OnChildrenEnd jsonText
+	// SourceJobID is the job this one was enqueued to follow, nil for a job that follows
+	// none. jobs_source is its index.
+	SourceJobID *string
 	// DeletedAt is when the job was soft-deleted, nil while it is live. Only the
 	// reads that reach deleted jobs, and the locks of the single-job controls,
 	// select it.
@@ -343,7 +343,8 @@ type jobAuditRow struct {
 // registry reported for it, who published it last and when, and when it was
 // first published. PublishKinds upserts it and never deletes it, so a kind no
 // release registers any more stays listed with an old published_at. TimeoutMs
-// is NULL when the kind declares no timeout. The times are UTC.
+// is NULL when the kind declares no timeout, and OnEnd, a list of ContinuationView, when
+// it declares nothing to follow its jobs. The times are UTC.
 type jobKindRow struct {
 	Kind             string
 	Description      string
@@ -360,6 +361,7 @@ type jobKindRow struct {
 	PublishedBy      string
 	FirstPublishedAt time.Time
 	PublishedAt      time.Time
+	OnEnd            jsonText
 }
 
 // jobErrorGroupHourlyRow is one hour of one error group: the failed attempts of

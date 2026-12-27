@@ -108,6 +108,9 @@ func (s PeriodicSpec) validate() error {
 	if s.Kind == "" {
 		return newValidationError("kind", "is required")
 	}
+	if err := checkKind(s.Kind); err != nil {
+		return err
+	}
 	hasCron := s.Cron != ""
 	hasEvery := s.Every > 0
 	if hasCron == hasEvery {

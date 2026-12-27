@@ -171,4 +171,4 @@ Overrides outlive the incident that set them until someone clears them, so check
 
 ---
 
-**Next: [Nodes and queues](nodes-and-queues.md)** · [All documentation](../README.md) · Related: [Workers and concurrency](workers-and-concurrency.md), [Nodes and queues](nodes-and-queues.md), [Batches and barriers](batches-and-barriers.md)
+**Next: [Nodes and queues](nodes-and-queues.md)** · [All documentation](../README.md) · Related: [Workers and concurrency](workers-and-concurrency.md), [Nodes and queues](nodes-and-queues.md), [What runs next](what-runs-next.md)

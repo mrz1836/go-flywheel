@@ -19,7 +19,7 @@ import (
 // exactly as it was. It returns ErrJobNotFound when no live job has the id.
 //
 // It runs in a transaction of its own — a savepoint when db is a caller's
-// transaction — in which it reads the job under a row lock (FOR UPDATE on
+// transaction — in which it reads the job under a row lock (FOR NO KEY UPDATE on
 // PostgreSQL), refuses from the state it read, and writes one AuditRescheduled
 // entry to the control history: attributed to the context's actor (WithActor;
 // the system when there is none), with the state the job was in (from_state)
@@ -40,12 +40,12 @@ func RescheduleJob(ctx context.Context, db Executor, id string, at time.Time) er
 			// A paused job stays paused, and a job due later is found by polling.
 			wakes := wakeupsFrom(ctx) != nil && JobState(job.State) != StatePaused && !at.After(processNow(ctx))
 			upd := map[string]any{"scheduled_at": at, "updated_at": now.value()}
-			queue, err := updateLockedJob(ctx, ex, job, upd, wakes)
+			changed, err := updateLockedJob(ctx, ex, job, upd, wakes)
 			if err != nil {
 				return nil, false, err
 			}
 			if wakes {
-				noteRunnable(ctx, ex, queue)
+				noteRunnable(ctx, ex, changed.Queue)
 			}
 			return map[string]any{
 				"from_state": job.State,
@@ -148,12 +148,12 @@ func ResumeJob(ctx context.Context, db Executor, id string) error {
 			// deferred, and polling finds it when it is due.
 			wakes := wakeupsFrom(ctx) != nil && !job.ScheduledAt.After(processNow(ctx))
 			upd := map[string]any{"state": string(StateAvailable), "updated_at": now.value()}
-			queue, err := updateLockedJob(ctx, ex, job, upd, wakes)
+			changed, err := updateLockedJob(ctx, ex, job, upd, wakes)
 			if err != nil {
 				return nil, false, err
 			}
 			if wakes {
-				noteRunnable(ctx, ex, queue)
+				noteRunnable(ctx, ex, changed.Queue)
 			}
 			return map[string]any{"from_state": job.State}, true, nil
 		})
@@ -180,17 +180,16 @@ func ResumeJob(ctx context.Context, db Executor, id string) error {
 //
 // It deletes only a finished job, and never touches a running one: a running
 // job is refused with ErrJobRunning, and a job that is available, retryable,
-// scheduled, or paused with ErrJobNotTerminal, each left exactly as it was. It
-// returns ErrJobNotFound when no live job has the id; a job already deleted is
+// scheduled, or paused with ErrJobNotTerminal, each left exactly as it was. So is
+// a finished job that its group or what follows it still needs, with ErrStillNeeded.
+// It returns ErrJobNotFound when no live job has the id; a job already deleted is
 // left as it is.
 //
 // The job's history stays, and the delete adds one AuditDeleted entry, with the
 // state the job was in (from_state and state), its kind, and the keys it cleared
 // (unique_key and unique_active_key, each only when set), written as
 // RescheduleJob writes its own, under a row lock in a transaction of its own.
-// Its children are not deleted and keep their parent_job_id. A barrier it
-// declared and had not fired does not fire while the job is deleted; RestoreJob
-// runs the check it missed.
+// Its children are not deleted and keep their parent_job_id.
 func DeleteJob(ctx context.Context, db Executor, id string) error {
 	actor, err := resolveActor(ctx)
 	if err != nil {
@@ -198,6 +197,9 @@ func DeleteJob(ctx context.Context, db Executor, id string) error {
 	}
 	return controlJob(ctx, db, actor, "delete", AuditDeleted, id, TerminalStates(),
 		func(ex Executor, job jobRow, now dbClock) (map[string]any, bool, error) {
+			if err := refuseNeeded(ctx, ex, job); err != nil {
+				return nil, false, err
+			}
 			if _, err := updateLockedJob(ctx, ex, job, softDeleteUpdates(now), false); err != nil {
 				return nil, false, err
 			}
@@ -240,11 +242,6 @@ const restoreJobSQL = `UPDATE jobs SET %s WHERE id = %s AND deleted_at IS NOT NU
 // does not collide with the restored job, and enqueues the work again. The
 // delete's AuditDeleted entry names the keys.
 //
-// When the job had declared a Barrier that had not fired, the restore runs its
-// completion check, which nothing ran while the job was deleted: if every child
-// has finished meanwhile, it enqueues the continuation in the same transaction,
-// and otherwise the last child to finish does.
-//
 // A job that is not deleted is left exactly as it is, updated_at included, and
 // records nothing, as ResumeJob leaves a job that is not paused. It returns
 // ErrJobNotFound when no row has the id: the job never existed, or retention or
@@ -275,11 +272,6 @@ func RestoreJob(ctx context.Context, db Executor, id string) error {
 			if n != 1 {
 				return nil, false, fmt.Errorf("flywheel: job %q changed while it was locked", job.ID)
 			}
-			// The children that finished while the job was deleted found no parent
-			// to check.
-			if _, err := fireBarrierIfCompleteOn(ctx, ex, job.ID, job.ID, nil); err != nil {
-				return nil, false, err
-			}
 			return map[string]any{
 				"from_state": job.State, "kind": job.Kind, "state": job.State,
 				"deleted_at": job.DeletedAt.UTC().Format(time.RFC3339Nano),
@@ -306,21 +298,25 @@ func RestoreJob(ctx context.Context, db Executor, id string) error {
 //
 // It never touches a job that has not finished: a running job is refused with
 // ErrJobRunning, and a job that is available, retryable, scheduled, or paused
-// with ErrJobNotTerminal, each left exactly as it was. It returns ErrJobNotFound
-// when no row has the id. A purge frees the job's unique keys.
+// with ErrJobNotTerminal, each left exactly as it was. A finished job that its
+// group or what follows it still needs is refused with ErrStillNeeded: to remove it
+// now, cancel what is live in its group, and then what follows. It returns
+// ErrJobNotFound when no row has the id. A purge frees the job's unique keys.
 //
 // It reads the job under a row lock in a transaction of its own, as
 // RescheduleJob does, and writes one AuditPurged entry, with the state the job
 // was in (from_state and state) and its kind. The job's children keep their
-// parent_job_id, and a barrier it declared and had not fired goes with its row,
-// so that barrier never fires.
+// parent_job_id.
 func PurgeJob(ctx context.Context, db Executor, id string) error {
 	actor, err := resolveActor(ctx)
 	if err != nil {
 		return err
 	}
-	return controlLockedJob(ctx, db, actor, "purge", AuditPurged, id, TerminalStates(), lockAnyJob,
+	return controlLockedJob(ctx, db, actor, "purge", AuditPurged, id, TerminalStates(), lockDoomedJob,
 		func(ex Executor, job jobRow, _ dbClock) (map[string]any, bool, error) {
+			if err := refuseNeeded(ctx, ex, job); err != nil {
+				return nil, false, err
+			}
 			deleted, err := deleteJobRowsOn(ctx, ex, []string{job.ID})
 			if err != nil {
 				return nil, false, err
@@ -358,8 +354,13 @@ func controlJob(
 }
 
 // controlLockedJob is controlJob with the job read by lock: lockJob, which finds
-// a live job alone, or lockAnyJob, for the controls that act on a deleted one.
+// a live job alone, or lockAnyJob or lockDoomedJob, for the controls that act on a
+// deleted one.
 // Nil acts refuses no state.
+//
+// From the lock on, a control goes by the id the job's row holds, never by the caller's:
+// where ids are uuids, a caller may write one in upper case or without dashes, and finds
+// the job all the same.
 func controlLockedJob(
 	ctx context.Context, db Executor, actor Actor, op string, action AuditAction, id string, acts []JobState,
 	lock func(ctx context.Context, ex Executor, id string) (jobRow, error), change jobChange,
@@ -381,14 +382,14 @@ func controlLockedJob(
 			return err
 		}
 		return recordAudit(ctx, ex, actor, now, []auditChange{{
-			target: AuditTargetJob, targetID: id, action: action, details: details,
+			target: AuditTargetJob, targetID: job.ID, action: action, details: details,
 		}})
 	})
 	switch {
 	case err == nil:
 		return nil
 	case errors.Is(err, ErrJobNotFound), errors.Is(err, ErrJobRunning), errors.Is(err, ErrJobTerminal),
-		errors.Is(err, ErrJobNotTerminal):
+		errors.Is(err, ErrJobNotTerminal), errors.Is(err, ErrStillNeeded):
 		return err
 	default:
 		return fmt.Errorf("flywheel: %s job %q: %w", op, id, err)
@@ -404,7 +405,8 @@ type RetryOpts struct {
 	// including a succeeded one. Without it a terminal job is refused with
 	// ErrJobTerminal, so an operator "retry now" can never silently re-run finished
 	// work. Re-running a completed job is a legitimate action; it just has to be
-	// deliberate.
+	// deliberate. The row that stands for a batch, of the kind flywheel:batch, is refused
+	// with it too: it has no work of its own. Replay the batch's items instead (ReplayByParent).
 	//
 	// Force never retries a running job, nor a cancelled one whose attempt is still
 	// running: a cancel fences a running attempt without awaiting it, so the
@@ -497,7 +499,7 @@ func RetryJob(ctx context.Context, db Executor, id string) error {
 // leaves a caller's PostgreSQL transaction usable, for the read that names the holder and for the caller's
 // own writes after it.
 //
-// In that transaction it reads the job under a row lock (FOR UPDATE on
+// In that transaction it reads the job under a row lock (FOR NO KEY UPDATE on
 // PostgreSQL), refuses from the state it read, and, when it changes the job,
 // writes one AuditRetried entry to the control history: attributed to the
 // context's actor (WithActor; the system when there is none), stamped with the
@@ -536,6 +538,9 @@ func RetryJobWithOptions(ctx context.Context, db Executor, id string, opts Retry
 		if !slices.Contains(retryStateStrings(opts), job.State) {
 			return controlMiss(from)
 		}
+		if job.Kind == BatchKind { // no worker has the kind, so there is nothing to run again
+			return ErrJobTerminal
+		}
 		if from == StateCancelled && opts.Force && !opts.AllowRunning {
 			// A cancelled job is terminal by state while its attempt may still be
 			// running; re-queueing it then would run its work twice at once.
@@ -550,15 +555,20 @@ func RetryJobWithOptions(ctx context.Context, db Executor, id string, opts Retry
 		now := clockOf(ctx, ex)
 		// A Delay defers the re-run, and polling finds it when it is due.
 		wakes := wakeupsFrom(ctx) != nil && opts.Delay <= 0
-		queue, err := updateLockedJob(ctx, ex, job, retryUpdates(now, opts), wakes)
+		changed, err := updateLockedJob(ctx, ex, job, retryUpdates(now, opts), wakes)
 		if err != nil {
 			return err
 		}
 		if wakes {
-			noteRunnable(ctx, ex, queue)
+			noteRunnable(ctx, ex, changed.Queue)
+		}
+		if err := afterTransitions(ctx, ex, []transition{{
+			JobID: job.ID, ParentJobID: job.ParentJobID, From: from, To: StateAvailable, HasNext: changed.HasNext,
+		}}); err != nil {
+			return err
 		}
 		return recordAudit(ctx, ex, actor, now, []auditChange{{
-			target: AuditTargetJob, targetID: id, action: AuditRetried, details: retryDetails(from, opts),
+			target: AuditTargetJob, targetID: job.ID, action: AuditRetried, details: retryDetails(from, opts),
 		}})
 	})
 	switch {
@@ -713,28 +723,27 @@ func applyRetryBudget(upd map[string]any, opts RetryOpts) {
 // at the job's attempt still reads outcome started (LatestRun, ListRuns): that
 // is a cancel still waiting on a running attempt.
 //
-// When the job is a child whose parent declared a Barrier and it was the last of
-// its generation still pending, the cancel enqueues the barrier's continuation, in
-// the same transaction, as a finalize that ended the child would have. A running
-// child's cancel fires it at once: the child is terminal, and its attempt's late
-// finalize is superseded and fires nothing. The continuation can therefore start
-// while the cancelled attempt's worker is still running, since a cancel fences an
-// attempt's result and does not wait for its worker to stop.
+// What follows the job's end is enqueued in the same transaction, as a finalize that
+// ended the job would have: its OnEnd, and its parent's OnChildrenEnd when it was the
+// last job of its group still pending. A cancel is a failure to both. It ends a running
+// job at once, and the attempt's late finalize is superseded and enqueues nothing. A
+// continuation can therefore start while the cancelled attempt's worker is still
+// running, since a cancel fences an attempt's result and does not wait for its worker
+// to stop: EndedJob.AttemptMayRun tells it so.
 //
 // A job that has already reached a terminal state (succeeded, cancelled, or
 // discarded) is left exactly as it is and ErrJobTerminal is returned: cancelling
 // must never overwrite a recorded outcome or its finalized_at stamp. It returns
 // ErrJobNotFound when no live job has the id.
 //
-// The update and the barrier check run in a transaction of their own — a
-// savepoint when db is a caller's transaction. In it the cancel reads the job under a row lock (FOR
-// UPDATE on PostgreSQL), so a concurrent change commits first, refuses from the
-// state it read, and writes one AuditCancelled entry to the control history:
-// attributed to the context's actor (WithActor; the system when there is none),
-// and recording the state the job changed from and whether its attempt was
-// running. A caller's rollback removes the entry with the cancel. An actor the
-// history can't record is refused with a *ValidationError before anything is
-// read.
+// The update and what follows it run in a transaction of their own — a savepoint when
+// db is a caller's transaction. In it the cancel reads the job under a row lock (FOR NO
+// KEY UPDATE on PostgreSQL), so a concurrent change commits first, refuses from the
+// state it read, and writes one AuditCancelled entry to the control history: attributed
+// to the context's actor (WithActor; the system when there is none), and recording the
+// state the job changed from and whether its attempt was running. A caller's rollback
+// removes the entry with the cancel. An actor the history can't record is refused with
+// a *ValidationError before anything is read.
 func CancelJob(ctx context.Context, db Executor, id string) error {
 	actor, err := resolveActor(ctx)
 	if err != nil {
@@ -754,7 +763,7 @@ func CancelJob(ctx context.Context, db Executor, id string) error {
 			return controlMiss(from)
 		}
 		now := clockOf(ctx, ex)
-		if _, err := updateLockedJob(ctx, ex, job, map[string]any{
+		changed, err := updateLockedJob(ctx, ex, job, map[string]any{
 			"state":        string(StateCancelled),
 			"leased_until": nil,
 			// The running attempt is not interrupted here, but its claim is:
@@ -763,16 +772,18 @@ func CancelJob(ctx context.Context, db Executor, id string) error {
 			"lease_token":  nil,
 			"finalized_at": now.value(),
 			"updated_at":   now.value(),
-		}, false); err != nil {
+		}, false)
+		if err != nil {
 			return err
 		}
-		if job.ParentJobID != nil {
-			if _, err := fireBarrierIfCompleteOn(ctx, ex, *job.ParentJobID, id, nil); err != nil {
-				return err
-			}
+		if err := afterTransitions(ctx, ex, []transition{{
+			JobID: job.ID, ParentJobID: job.ParentJobID, From: from, To: StateCancelled, Reason: ReasonCancelled,
+			HasNext: changed.HasNext,
+		}}); err != nil {
+			return err
 		}
 		return recordAudit(ctx, ex, actor, now, []auditChange{{
-			target: AuditTargetJob, targetID: id, action: AuditCancelled,
+			target: AuditTargetJob, targetID: job.ID, action: AuditCancelled,
 			details: map[string]any{"from_state": string(from), "was_running": from == StateRunning},
 		}})
 	})
@@ -845,17 +856,13 @@ func (o ScopeOpts) batchSize() int {
 }
 
 // scopeTransition is one parent-scoped operation's state machine: the states it
-// moves children out of, the columns it writes, and whether the move can end the
-// parent's generation. The three operations differ only in these and share
-// scopeByParent's batched, guarded loop.
+// moves children out of and the columns it writes. The three operations differ
+// only in these and share scopeByParent's batched, guarded loop.
 type scopeTransition struct {
 	op      string
 	action  AuditAction
 	source  []string
 	updates func(now dbClock) map[string]any
-	// fireBarrier runs the parent's barrier check after each batch that changed a
-	// child. Only a transition into a terminal state sets it: the cancel.
-	fireBarrier bool
 	// wakes wakes the queues of the children each batch changed, once it
 	// commits, when the context carries a hub: the resume. The batch reads no
 	// scheduled_at, so a child paused while deferred costs a woken runner one
@@ -873,9 +880,10 @@ type scopeTransition struct {
 // exactly like the lease sweep. A held child leaves the claimable scope, so the
 // loop terminates on a short batch with no cursor. Cancellation is checked between
 // batches and committed batches are kept, so a cancelled pause is partial progress,
-// returned alongside the wrapped context error.
+// returned alongside the wrapped context error. A batch that deadlocks with another
+// transaction, or fails to serialize, rolls back and runs again, at most three times.
 //
-// Each batch locks the children it selected, in id order (FOR UPDATE on
+// Each batch locks the children it selected, in id order (FOR NO KEY UPDATE on
 // PostgreSQL), and writes one AuditPaused entry per child it changed, in its own
 // transaction: attributed to the context's actor (WithActor; the system when
 // there is none), with the state the child changed from, via "parent", and the
@@ -921,16 +929,13 @@ func ResumeByParent(ctx context.Context, db Executor, parentJobID string, opts S
 // (SkippedRunning) and a terminal child is left exactly as it is (SkippedTerminal),
 // so a succeeded child's state and finalized_at are never overwritten.
 //
-// When the parent declared a Barrier and a batch leaves no child pending, that
-// batch enqueues the barrier's continuation in its own transaction, as a finalize
-// that ended the last child would have, and the call returns: the continuation is
-// now the parent's one pending child, and the call never cancels the
-// continuation it enqueued. With a child still running, the continuation fires
-// when that child finishes. A later CancelByParent on the same parent cancels a
-// still-pending continuation like any other pending child.
+// What follows the end of each child, and of the group when a batch leaves none
+// pending, is enqueued in that batch's transaction, as CancelJob does. With a child
+// still running, the group ends when that child finishes. A continuation is not a child
+// of the parent, so the call never cancels one: cancel it by its own id.
 //
 // It is bounded and cancellable on the same terms as PauseByParent. Each batch
-// locks the children it selected, in id order (FOR UPDATE on PostgreSQL), and
+// locks the children it selected, in id order (FOR NO KEY UPDATE on PostgreSQL), and
 // writes one AuditCancelled entry per child it cancelled, in its own transaction:
 // attributed to the context's actor (WithActor; the system when there is none),
 // with the state the child changed from as it read it under the lock,
@@ -951,7 +956,6 @@ func CancelByParent(ctx context.Context, db Executor, parentJobID string, opts S
 				"leased_until": nil, "lease_token": nil, "updated_at": now.value(),
 			}
 		},
-		fireBarrier: true,
 	})
 }
 
@@ -1008,18 +1012,21 @@ func scopeByParent(
 				"flywheel: %s by parent cancelled after %d changed: %w", t.op, result.Changed, err,
 			)
 		}
-		selected, changed, fired, err := scopeBatch(ctx, db, parentJobID, t, batchSize, actor)
-		if err != nil {
+		var (
+			selected int
+			changed  int64
+		)
+		if err := rerunBatch(isTxConflict, func() (err error) {
+			selected, changed, err = scopeBatch(ctx, db, parentJobID, t, batchSize, actor)
+			return err
+		}); err != nil {
 			return result, fmt.Errorf("flywheel: %s by parent: %w", t.op, err)
 		}
 		result.Changed += changed
 		if changed > 0 {
 			result.Batches++
 		}
-		// A batch that fired the parent's barrier left no child pending but the
-		// continuation it enqueued, an available child of this parent. Another
-		// batch, which a full batch would otherwise run, would select and cancel it.
-		if fired || selected < batchSize {
+		if selected < batchSize {
 			return result, nil
 		}
 	}
@@ -1028,8 +1035,7 @@ func scopeByParent(
 // scopeBatch moves one bounded batch of a parent's source-state children to the
 // target inside a single transaction, and records one entry per child it changed,
 // attributed to actor. It returns how many rows it selected (which drives the
-// loop's termination), how many it actually changed, and, for a transition that
-// runs the barrier check, whether the batch fired the parent's barrier.
+// loop's termination) and how many it actually changed.
 //
 // The UPDATE re-guards on the source states — WHERE id IN ? AND state IN ? — rather
 // than trusting the ids the SELECT found: without SKIP LOCKED a concurrent operation
@@ -1039,20 +1045,25 @@ func scopeByParent(
 // transitions and no terminal row is ever revived.
 //
 // Before the UPDATE the batch reads the selected rows' states under a lock, in id
-// order (FOR UPDATE on PostgreSQL), so an entry names the state its child changed
-// from; the UPDATE returns the ids it changed, so a child the re-guard skipped gets
+// order (FOR NO KEY UPDATE on PostgreSQL), so an entry names the state its child changed
+// from; the UPDATE returns the jobs it changed, so a child the re-guard skipped gets
 // no entry.
 func scopeBatch(
 	ctx context.Context, db Executor, parentJobID string, t scopeTransition, batchSize int, actor Actor,
-) (selected int, changed int64, fired bool, err error) {
+) (selected int, changed int64, err error) {
 	err = inTx(ctx, db, func(ex Executor) error {
 		// The batch is any batchSize of the source-state children, in no order:
 		// the lock below takes them in id order.
-		var a sqlArgs
-		q := "SELECT id FROM jobs WHERE parent_job_id = " + a.bind(parentJobID) + " AND state IN " +
+		// The parent's id is read from the children too: the caller may have written it
+		// another way (controlLockedJob).
+		var (
+			a          sqlArgs
+			id, parent string
+			ids        []string
+		)
+		q := "SELECT id, parent_job_id FROM jobs WHERE parent_job_id = " + a.bind(parentJobID) + " AND state IN " +
 			a.bindList(t.source) + " AND deleted_at IS NULL " + limitSQL(&a, dialectOf(ex), batchSize)
-		ids, e := queryStrings(ctx, ex, q, a.vals...)
-		if e != nil {
+		if e := scanEach(ctx, ex, []any{&id, &parent}, func() { ids = append(ids, id) }, q, a.vals...); e != nil {
 			return e
 		}
 		selected = len(ids)
@@ -1065,7 +1076,7 @@ func scopeBatch(
 		}
 		now := clockOf(ctx, ex)
 		wakes := t.wakes && wakeupsFrom(ctx) != nil
-		moved, queues, e := updateJobsReturningIDs(ctx, ex, t.updates(now), func(a *sqlArgs) string {
+		moved, e := updateJobs(ctx, ex, t.updates(now), func(a *sqlArgs) string {
 			return "id IN " + a.bindList(ids) + " AND state IN " + a.bindList(t.source)
 		}, wakes)
 		if e != nil {
@@ -1076,22 +1087,29 @@ func scopeBatch(
 			return nil
 		}
 		if wakes {
-			noteRunnable(ctx, ex, distinctQueues(queues)...)
+			noteRunnable(ctx, ex, queuesOf(moved)...)
 		}
-		if t.fireBarrier {
-			if fired, e = fireBarrierIfCompleteOn(ctx, ex, parentJobID, "", nil); e != nil {
+		if t.action == AuditCancelled {
+			moves := make([]transition, len(moved))
+			for i, m := range moved {
+				moves[i] = transition{
+					JobID: m.ID, ParentJobID: &parent, From: states[m.ID], To: StateCancelled, Reason: ReasonCancelled,
+					HasNext: m.HasNext,
+				}
+			}
+			if e := afterTransitions(ctx, ex, moves); e != nil {
 				return e
 			}
 		}
 		changes := make([]auditChange, len(moved))
-		for i, id := range moved {
-			details := map[string]any{"from_state": string(states[id]), "via": "parent", "parent_job_id": parentJobID}
+		for i, m := range moved {
+			details := map[string]any{"from_state": string(states[m.ID]), "via": "parent", "parent_job_id": parent}
 			if t.action == AuditCancelled {
 				details["was_running"] = false
 			}
-			changes[i] = auditChange{target: AuditTargetJob, targetID: id, action: t.action, details: details}
+			changes[i] = auditChange{target: AuditTargetJob, targetID: m.ID, action: t.action, details: details}
 		}
 		return recordAudit(ctx, ex, actor, now, changes)
 	})
-	return selected, changed, fired, err
+	return selected, changed, err
 }

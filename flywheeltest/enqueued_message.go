@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"maps"
+	"reflect"
 	"regexp"
 	"slices"
 	"strconv"
@@ -24,6 +25,10 @@ const (
 	maxValueBytes = 200
 )
 
+// openTransactionLine ends the message of a check that found nothing through a pool.
+const openTransactionLine = "  a job enqueued in a transaction that is still open is seen only through it: " +
+	"if yours is, pass the transaction as db"
+
 // noMatchMessage says that no job of kind is the wanted one, and shows what is
 // there instead: the jobs of the kind, the closest first, how many of them were
 // deleted, and how many jobs there are of each other kind.
@@ -40,7 +45,7 @@ func noMatchMessage(t testing.TB, db core.Executor, kind string, want wantedJob,
 	} else if deleted > 1 {
 		text = append(text, fmt.Sprintf("  %d deleted jobs of this kind don't count", deleted))
 	}
-	if others := countOtherKinds(t, db, kind); others != "" {
+	if others := countOtherKinds(t, db, core.JobQuery{}, kind); others != "" {
 		text = append(text, "  jobs of other kinds: "+others)
 	} else if len(found)+deleted == 0 {
 		text = append(text, emptyTableLine(t, db))
@@ -51,8 +56,7 @@ func noMatchMessage(t testing.TB, db core.Executor, kind string, want wantedJob,
 	// option that is wrong.
 	_, isPool := db.(core.Beginner)
 	if isPool && !slices.ContainsFunc(found, func(c candidate) bool { return !c.argsDiffer }) {
-		text = append(text, "  a job enqueued in a transaction that is still open is seen only through it: "+
-			"if yours is, pass the transaction as db")
+		text = append(text, openTransactionLine)
 	}
 	return strings.Join(text, "\n")
 }
@@ -117,6 +121,68 @@ func notWantedMessage(kind string, shown []core.JobDetail, count int) string {
 	return strings.Join(appendMore(text, count), "\n")
 }
 
+// noJobMessage says that no job matches q, and what there is: the job that one should
+// follow and what does, and how many jobs there are of each kind.
+func noJobMessage(t testing.TB, db core.Executor, q core.JobQuery) string {
+	t.Helper()
+	text := []string{"no job matches", wantQueryLine(q)}
+	if q.SourceJobID != "" {
+		text = append(text, "  the "+followedLine(t, db, q.SourceJobID))
+	}
+	if kinds := countOtherKinds(t, db, core.JobQuery{}, ""); kinds != "" {
+		text = append(text, "  jobs there are: "+kinds)
+	} else {
+		text = append(text, emptyTableLine(t, db))
+	}
+	if _, isPool := db.(core.Beginner); isPool {
+		text = append(text, openTransactionLine)
+	}
+	return strings.Join(text, "\n")
+}
+
+// followedLine says what became of the job with this id, and what followed it.
+func followedLine(t testing.TB, db core.Executor, id string) string {
+	t.Helper()
+	jobs := listJobs(t, db, core.JobQuery{IDs: []string{id}})
+	if len(jobs) == 0 {
+		return "job it should follow is not in this database"
+	}
+	said := fmt.Sprintf("%s job it should follow is %s", jobs[0].Kind, jobs[0].State)
+	if kinds := countOtherKinds(t, db, core.JobQuery{SourceJobID: id}, ""); kinds != "" {
+		return said + ", and is followed by " + kinds
+	}
+	if slices.Contains(core.NonTerminalStates(), core.JobState(jobs[0].State)) {
+		return said + ", so nothing follows it yet"
+	}
+	return said + ", and nothing follows it"
+}
+
+// manyJobsMessage says that count jobs match q, and shows the first of them.
+func manyJobsMessage(q core.JobQuery, shown []core.JobDetail, count int) string {
+	text := []string{fmt.Sprintf("%d jobs match, want exactly one", count), wantQueryLine(q), "  found:"}
+	for _, job := range shown {
+		text = append(text, jobLine(job)+"   kind "+orNone(job.Kind))
+	}
+	text = append(appendMore(text, count),
+		"  if the code should enqueue them all, ask for more to pick one, or read them with flywheel.QueryJobs")
+	return strings.Join(text, "\n")
+}
+
+// wantQueryLine shows each filter of q that is set, by the name of its field.
+func wantQueryLine(q core.JobQuery) string {
+	var parts []string
+	for i, v := 0, reflect.ValueOf(q); i < v.NumField(); i++ {
+		if !v.Field(i).IsZero() {
+			value, _ := json.Marshal(v.Field(i).Interface()) // a filter that can't be written was refused by the read
+			parts = append(parts, v.Type().Field(i).Name+" "+string(value))
+		}
+	}
+	if len(parts) == 0 {
+		parts = []string{"any job"}
+	}
+	return "  want  " + strings.Join(parts, "   ")
+}
+
 // failedReadMessage says that reading what from db failed with err, and what to do
 // about it.
 func failedReadMessage(db core.Executor, what string, err error) string {
@@ -165,12 +231,12 @@ func emptyTableLine(t testing.TB, db core.Executor) string {
 	return "  the jobs table is empty"
 }
 
-// countOtherKinds counts the jobs of every kind but kind, or returns "" when
-// there are none.
-func countOtherKinds(t testing.TB, db core.Executor, kind string) string {
+// countOtherKinds counts the jobs that q matches of every kind but kind, or returns ""
+// when there are none.
+func countOtherKinds(t testing.TB, db core.Executor, q core.JobQuery, kind string) string {
 	t.Helper()
 	counts := map[string]int{}
-	for _, job := range listJobs(t, db, core.JobQuery{}) {
+	for _, job := range listJobs(t, db, q) {
 		if job.Kind != kind {
 			counts[job.Kind]++
 		}

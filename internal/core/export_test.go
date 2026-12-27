@@ -153,8 +153,8 @@ var diffTargetRe = regexp.MustCompile(`^(?:CREATE TABLE (\w+) \(|ALTER TABLE (\w
 
 // assertSchemaDiff checks SchemaDiff on db, built by a release before the stats
 // tables: its statements add exactly the tables and columns that release lacks;
-// applied as a host would, with the indexes and storage parameters after them,
-// they leave no difference at all; and a Migrate afterwards refuses the database,
+// applied as a host would, with the later files, the indexes and the storage parameters
+// after them, they leave no difference at all; and a Migrate afterwards refuses the database,
 // which its host's tool owns, and writes nothing.
 func assertSchemaDiff(t *testing.T, db Executor, log *boundLog) {
 	t.Helper()
@@ -187,8 +187,6 @@ func assertSchemaDiff(t *testing.T, db Executor, log *boundLog) {
 		_, err := db.Exec(ctx, stmt)
 		require.NoError(t, err, stmt)
 	}
-	require.NoError(t, InstallStorageParameters(ctx, db))
-	require.NoError(t, InstallIndexes(ctx, db))
 	drift, err := InspectSchemaWithOptions(ctx, db, InspectSchemaOpts{Strict: true})
 	require.NoError(t, err)
 	assert.Equal(t, laterSchemaFileGaps(t, dialectOf(db)), schemaDriftNames(drift),
@@ -202,6 +200,11 @@ func assertSchemaDiff(t *testing.T, db Executor, log *boundLog) {
 	drift, err = InspectSchemaWithOptions(ctx, db, InspectSchemaOpts{Strict: true})
 	require.NoError(t, err)
 	assert.Empty(t, drift, "the later files reach the latest schema exactly")
+	after, err := SchemaDiff(ctx, db)
+	require.NoError(t, err)
+	assert.Empty(t, after, "nor does a diff name a column that a later file dropped")
+	require.NoError(t, InstallStorageParameters(ctx, db))
+	require.NoError(t, InstallIndexes(ctx, db))
 
 	log.take()
 	require.ErrorIs(t, Migrate(t.Context(), db), ErrSchemaUnversioned)
@@ -279,5 +282,22 @@ func TestSchemaFilesSplitAtLineEnds(t *testing.T) {
 		stmts, problems := gooseStatements(tc.sql)
 		broken := len(problems) > 0 || !assert.ObjectsAreEqual(splitStatements(tc.sql), stmts)
 		assert.True(t, broken, "the check catches %s", tc.name)
+	}
+}
+
+// TestSchemaFilesHoldNoQuestionMark holds every schema file to statements without a
+// question mark, in a string too: a host's tool may send them through a driver that reads
+// one as a placeholder. PostgreSQL's jsonb operator of that name has another spelling.
+func TestSchemaFilesHoldNoQuestionMark(t *testing.T) {
+	t.Parallel()
+	for _, d := range []Dialect{DialectPostgres, DialectSQLite} {
+		files, err := schemaFiles(d)
+		require.NoError(t, err)
+		for _, f := range files {
+			stmts, _ := gooseStatements(f.sql) // comments left out
+			for _, stmt := range stmts {
+				assert.NotContains(t, stmt, "?", "%s/%s", d, f.name)
+			}
+		}
 	}
 }

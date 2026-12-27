@@ -2,7 +2,6 @@ package core
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"slices"
 	"strings"
@@ -31,6 +30,8 @@ type ReplayOpts struct {
 	// the overwhelmingly common intent, and the safe default: a bulk replay must
 	// never re-run work that succeeded by accident. Naming StateSucceeded here
 	// additionally requires RetryOpts.Force, or the call returns ErrJobTerminal.
+	// It never replays the row that stands for a batch, of the kind flywheel:batch, which
+	// counts in ScopeResult.SkippedTerminal: replay the batch's items (ReplayByParent).
 	// Naming StateRunning is refused, before any write, with a *ValidationError on
 	// "states". Naming StateCancelled replays the cancelled jobs whose attempt has
 	// returned and leaves a cancelled job whose attempt is still running as it is,
@@ -119,7 +120,7 @@ func (o ReplayOpts) replayStates() []JobState {
 // progress returned alongside the wrapped context error, with the committed batches
 // kept.
 //
-// Each batch locks the children it is about to replay, in id order (FOR UPDATE on
+// Each batch locks the children it is about to replay, in id order (FOR NO KEY UPDATE on
 // PostgreSQL), and writes one AuditReplayed entry per child it returned to
 // available, in its own transaction: attributed to the context's actor
 // (WithActor; the system when there is none), with via "parent" and the parent's
@@ -264,9 +265,18 @@ func replay(
 		return ScopeResult{}, fmt.Errorf("flywheel: %s: count running: %w", label, err)
 	}
 	if result.SkippedTerminal, err = countReplayScope(ctx, ex, scope, func(a *sqlArgs) []string {
-		return []string{"state IN " + a.bindList(terminalStateStrings()), "state NOT IN " + a.bindList(stateStrs)}
+		terminal, untargeted := "state IN "+a.bindList(terminalStateStrings()), "state NOT IN "+a.bindList(stateStrs)
+		if slices.Contains(states, StateSucceeded) {
+			untargeted = "(" + untargeted + " OR kind = '" + BatchKind + "')"
+		}
+		return []string{terminal, untargeted}
 	}); err != nil {
 		return ScopeResult{}, fmt.Errorf("flywheel: %s: count terminal: %w", label, err)
+	}
+	// The row of a batch has always succeeded, and there is nothing in it to run again.
+	if slices.Contains(states, StateSucceeded) {
+		all := scope
+		scope = func(a *sqlArgs) []string { return append(all(a), notBatchSQL) }
 	}
 	// A targeted cancelled job whose attempt is still running is left as it is, and
 	// counted with the running attempts the replay never interrupts.
@@ -306,23 +316,20 @@ func replay(
 	// row so a re-guard skip, or a job left terminal for its key, leaves only a
 	// negligible gap in the distribution rather than shifting the jobs after it.
 	var cursor string
-	placed, races := 0, 0
+	placed := 0
 	for {
 		if err := ctx.Err(); err != nil {
 			return result, fmt.Errorf("flywheel: %s cancelled after %d changed: %w", label, result.Changed, err)
 		}
-		b, err := replayBatch(ctx, db, scope, stateStrs, opts, cursor, batchSize, now, base, total, placed, actor, audit)
-		if err != nil {
-			// A batch that lost a race for a key rolled back whole, so running it
-			// again is safe, and the rerun reads the new holder and leaves that job
-			// terminal.
-			if races < replayBatchRetries && retryableBatchError(err) {
-				races++
-				continue
-			}
+		// The rerun of a batch that lost a race for a key reads the new holder and
+		// leaves that job terminal.
+		var b replayBatchResult
+		if err := rerunBatch(retryableBatchError, func() (err error) {
+			b, err = replayBatch(ctx, db, scope, stateStrs, opts, cursor, batchSize, now, base, total, placed, actor, audit)
+			return err
+		}); err != nil {
 			return result, fmt.Errorf("flywheel: %s: %w", label, err)
 		}
-		races = 0
 		result.Changed += b.changed
 		result.SkippedActiveKey += b.skippedActiveKey
 		placed += b.selected
@@ -367,11 +374,23 @@ func countReplayScope(ctx context.Context, ex Executor, scope replayScope, more 
 	return n, err
 }
 
-// replayBatchRetries bounds how many times in a row a replay reruns a batch that
-// lost a race (retryableBatchError), so a key that keeps changing hands ends the
-// replay with the error rather than looping. A batch that commits resets the
-// count, so the budget is per batch.
+// replayBatchRetries bounds how many times in a row a batched control reruns a batch
+// that lost a race (rerunBatch), so a key that keeps changing hands ends a replay
+// with the error rather than looping. The budget is per batch.
 const replayBatchRetries = 3
+
+// rerunBatch calls run, one batch in a transaction of its own, and calls it again
+// while it fails with an error that again reports, at most replayBatchRetries times
+// more. It returns run's last error. A batch that failed rolled back whole, so its
+// rerun starts from what the database holds by then.
+func rerunBatch(again func(err error) bool, run func() error) error {
+	for races := 0; ; races++ {
+		err := run()
+		if err == nil || races == replayBatchRetries || !again(err) {
+			return err
+		}
+	}
+}
 
 // retryableBatchError reports whether a replay batch failed in a way that running
 // it again resolves. The batch's transaction rolls back on any error, so none of
@@ -386,25 +405,12 @@ const replayBatchRetries = 3
 //     whose cohorts share keys can meet the same way.
 //   - a serialization failure (40001), the form the same conflict takes when the
 //     host runs transactions at a stricter isolation level.
-//
-// The SQLSTATE is read through the SQLState method pgconn.PgError carries, so the
-// runtime does not import the driver for it.
-func retryableBatchError(err error) bool {
-	if isUniqueViolation(err) {
-		return true
-	}
-	var coded interface{ SQLState() string }
-	if errors.As(err, &coded) {
-		switch coded.SQLState() {
-		case "40P01", "40001":
-			return true
-		}
-	}
-	return false
-}
+func retryableBatchError(err error) bool { return isUniqueViolation(err) || isTxConflict(err) }
 
 // auditScope is what bounded a replay's cohort, which its entries record: via is
-// "parent", with the parent's id, for ReplayByParent, and "replay" for Replay.
+// "parent", with the parent's id, for ReplayByParent, and "replay" for Replay. A batch
+// takes the parent's id as its jobs hold it, since the caller may have written it another
+// way (controlLockedJob).
 type auditScope struct {
 	via         string
 	parentJobID string
@@ -429,6 +435,8 @@ type replayCandidate struct {
 	ID              string
 	UniqueActiveKey *string
 	Held            bool
+	// ParentJobID is the job's parent, nil for none.
+	ParentJobID *string
 }
 
 // replayBatch selects and replays one bounded batch inside a single transaction,
@@ -468,6 +476,9 @@ func replayBatch(
 			return nil
 		}
 		b.last = rows[b.selected-1].ID
+		if audit.parentJobID != "" {
+			audit.parentJobID = deref(rows[0].ParentJobID)
+		}
 
 		live := liveReplayCandidates(rows)
 		b.skippedActiveKey = int64(b.selected - len(live))
@@ -498,7 +509,7 @@ func replayBatch(
 		// A Delay defers the cohort, and polling finds it when it is due; a
 		// Stagger's first jobs are due at once, so it wakes.
 		wakes := wakeupsFrom(ctx) != nil && opts.Delay <= 0
-		replayed, queues, e := updateJobsReturningIDs(ctx, ex, upd, func(a *sqlArgs) string {
+		replayed, e := updateJobs(ctx, ex, upd, func(a *sqlArgs) string {
 			guard := "id IN " + a.bindList(live) + " AND state IN " + a.bindList(stateStrs) + " AND NOT " + activeKeyHeld("jobs")
 			if namesCancelled(stateStrs) {
 				guard += " AND NOT " + cancelledAttemptStillRuns("jobs")
@@ -510,7 +521,14 @@ func replayBatch(
 		}
 		b.changed = int64(len(replayed))
 		if wakes {
-			noteRunnable(ctx, ex, distinctQueues(queues)...)
+			noteRunnable(ctx, ex, queuesOf(replayed)...)
+		}
+		moves := make([]transition, len(replayed))
+		for i, r := range replayed {
+			moves[i] = transition{JobID: r.ID, From: states[r.ID], To: StateAvailable, HasNext: r.HasNext}
+		}
+		if err := afterTransitions(ctx, ex, moves); err != nil {
+			return err
 		}
 		return recordAudit(ctx, ex, actor, clockOf(ctx, ex), replayChanges(replayed, states, opts, audit))
 	})
@@ -538,28 +556,28 @@ func readReplayBatch(
 	if cursor != "" {
 		conds = append(conds, "id > "+a.bind(cursor))
 	}
-	inner := "SELECT id, unique_active_key FROM jobs WHERE " + strings.Join(conds, " AND ") +
+	inner := "SELECT id, unique_active_key, parent_job_id FROM jobs WHERE " + strings.Join(conds, " AND ") +
 		" AND deleted_at IS NULL ORDER BY id " + limitSQL(&a, dialectOf(ex), batchSize)
 	return queryAll(ctx, ex, func(c *replayCandidate) []any {
-		return []any{&c.ID, &c.UniqueActiveKey, &c.Held}
-	}, "SELECT batch.id, batch.unique_active_key, "+activeKeyHeld("batch")+
+		return []any{&c.ID, &c.UniqueActiveKey, &c.ParentJobID, &c.Held}
+	}, "SELECT batch.id, batch.unique_active_key, batch.parent_job_id, "+activeKeyHeld("batch")+
 		" AS held FROM ("+inner+") AS batch ORDER BY batch.id", a.vals...)
 }
 
-// replayChanges is one AuditReplayed change per replayed id: the state it
+// replayChanges is one AuditReplayed change per replayed job: the state it
 // changed from, the retry options the replay used (allow_running false, since a
 // replay ignores it), and what bounded the cohort.
-func replayChanges(ids []string, states map[string]JobState, opts ReplayOpts, audit auditScope) []auditChange {
+func replayChanges(jobs []changedJob, states map[string]JobState, opts ReplayOpts, audit auditScope) []auditChange {
 	retry := opts.RetryOpts
 	retry.AllowRunning = false
-	changes := make([]auditChange, len(ids))
-	for i, id := range ids {
-		details := retryDetails(states[id], retry)
+	changes := make([]auditChange, len(jobs))
+	for i, j := range jobs {
+		details := retryDetails(states[j.ID], retry)
 		details["via"] = audit.via
 		if audit.parentJobID != "" {
 			details["parent_job_id"] = audit.parentJobID
 		}
-		changes[i] = auditChange{target: AuditTargetJob, targetID: id, action: AuditReplayed, details: details}
+		changes[i] = auditChange{target: AuditTargetJob, targetID: j.ID, action: AuditReplayed, details: details}
 	}
 	return changes
 }

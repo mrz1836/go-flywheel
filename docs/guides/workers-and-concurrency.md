@@ -38,14 +38,28 @@ flywheel.RegisterFunc(registry, func(ctx context.Context, job *flywheel.Job[Summ
 A named function or a method value works the same way. `Kind` is called once, at registration, on a zero value,
 so it must return a constant rather than read the args' fields.
 
+**`RegisterKindFunc` takes the kind as well,** for a function whose args don't name it. A job that [follows another
+one](what-runs-next.md) gets that one's args, and an alert that serves many kinds takes `struct{}`:
+
+<!-- snippet:register-kind-func -->
+```go
+flywheel.RegisterKindFunc(registry, "alert", func(ctx context.Context, job *flywheel.Job[struct{}]) (flywheel.Result, error) {
+    ended, _ := job.Ended()
+    job.Logger.ErrorContext(ctx, "a job failed for good", "kind", ended.Kind, "id", ended.JobID)
+    return flywheel.Result{}, nil
+})
+```
+
 **A worker that declares more is a type.** A function's kind has the runtime's defaults. For its own
-[queue, attempts or timeout](deploys-and-kinds.md#worker-defaults), a [description, schema or args
+[queue, attempts or timeout](deploys-and-kinds.md#worker-defaults), a job that
+[undoes or follows each of its jobs](what-runs-next.md), a [description, schema or args
 check](deploys-and-kinds.md#describing-kinds), a `Timeouter`, a `Retryable` or a `Classifier`, write a type with a
 `Kind` and a `Work` method, add the interface's method to it, and pass it to `Register`. The runtime reads those
 interfaces from the worker, never from the args type.
 
-Both panic at startup on a kind that is already registered. `RegisterFunc` also panics on a nil function, an
-empty kind, and an args type that is an interface.
+All three panic at startup on a kind that is already registered, and on one that begins with `flywheel:`, which the runtime
+keeps for its own. The two that take a function also panic on a nil one, an empty kind, and an args type that is an
+interface.
 
 **To test a worker, [run a job through it](testing.md#run-one-job).** One call in an ordinary Go test runs it with your own
 runner's config, and says what became of the job.
@@ -173,7 +187,7 @@ It depends on what a job spends its time on:
 **A worker that waits for another job takes two slots.** `WaitForJob` on a job in the worker's own queue needs a slot
 free to run that job in, and when every slot holds a worker that waits, none of them ever ends. It also needs a runner in
 `Run`, as a `Node`'s are. `RunUntilIdle`, once it finds nothing to claim, waits for its running jobs to end before it
-looks again. To go on when other jobs are done without holding a slot, use a [barrier](batches-and-barriers.md).
+looks again. To go on when other jobs are done without holding a slot, name [what runs next](what-runs-next.md).
 
 <br>
 
@@ -259,7 +273,9 @@ message on the run. Each survives wrapping (`errors.As`), so a helper several ca
 without the worker translating it. A zero or negative `Snooze` delay makes the job available at once. When
 several apply, the order is: a job cancelled under the attempt, `Result.Cancel`, `Result.Snooze`, a returned
 `Cancel`, `Snooze`, then `Permanent` (which the worker's `Classifier` and the timeout override do not
-change), then `ErrDecodeArgs`, the `Classifier`, and the timeout override. See the
+change), then a `CompleteTx` that [lost to another
+transaction](../CONTRACT.md#completing-a-job-inside-your-own-transaction), which snoozes the job for a moment, then
+`ErrDecodeArgs`, the `Classifier`, and the timeout override. See the
 [cookbook](../COOKBOOK.md#8-stop-retrying-snooze-or-cancel-from-deep-inside-a-helper).
 
 **A worker's `ErrValidation` is not retried.** A worker error that wraps `ErrValidation` (or a

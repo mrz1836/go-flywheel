@@ -25,7 +25,7 @@ import (
 // drift: there is one installer and every real caller uses it. An index-reduced
 // fixture makes a passing test prove something other than what it says — and on
 // Postgres that is sharper than on SQLite, because this is the only dialect that
-// runs the FOR UPDATE SKIP LOCKED claim. Without jobs_ready that claim is a
+// runs the SKIP LOCKED claim. Without jobs_ready that claim is a
 // sequential scan under a row lock, so a concurrency test on a reduced schema
 // exercises a plan production never uses.
 //
@@ -118,7 +118,8 @@ func execSeriesInSlicesPG(t testing.TB, db Executor, sql string, n int, args ...
 // newPostgresUUIDDB returns a database on the runtime's current schema whose
 // every job and run id column is uuid rather than text, as a host that owns its
 // schema may declare them (docs/DATABASE.md, "Comparing a database with the
-// schema files"). migrateUUIDSchema builds it from the runtime's own schema files.
+// schema files"). migrateUUIDSchema builds it from the runtime's own schema files, whose
+// later ones declare source_job_id text; a host that edits its copy declares it uuid too.
 //
 // SQL that works on text ids can fail on uuid ones: a comparison of an id with a
 // string literal, a bound id cast to text, an id mixed with text in a UNION or a
@@ -128,6 +129,7 @@ func newPostgresUUIDDB(t *testing.T) *testDB {
 	t.Helper()
 	db := newBarePostgres(t)
 	migrateUUIDSchema(t, db)
+	mustExec(t, db, `ALTER TABLE jobs ALTER COLUMN source_job_id TYPE uuid USING source_job_id::uuid`)
 	return db
 }
 

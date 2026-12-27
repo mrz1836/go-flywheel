@@ -33,30 +33,65 @@ type softDeleteHandling struct {
 // leaves it out, so each one is listed here with the decision behind it.
 func softDeleteInventory() map[string]softDeleteHandling {
 	return map[string]softDeleteHandling{
-		"bulk.go bulkRun.countSelection": {filters: true},
-		"bulk.go bulkRun.lockCandidates": {filters: true},
-		"bulk.go bulkRun.probe":          {filters: true},
-		"bulk.go bulkRun.readBatch":      {filters: true},
-		"bulk.go bulkRun.readSample":     {filters: true},
-		"bulk.go bulkRun.write":          {filters: true},
-		"client.go insertJobsSQL":        {unscoped: "an insert: there is no row yet to have been deleted"},
+		"bulk.go bulkRun.countContinuations": {filters: true},
+		"bulk.go bulkRun.countSelection":     {filters: true},
+		"bulk.go bulkRun.lockCandidates":     {filters: true},
+		"bulk.go bulkRun.probe":              {filters: true},
+		"bulk.go bulkRun.readBatch":          {filters: true},
+		"bulk.go bulkRun.readSample":         {filters: true},
+		"bulk.go bulkRun.write":              {filters: true},
+		"client.go insertJobsSQL":            {unscoped: "an insert: there is no row yet to have been deleted"},
+		"insert_batch.go insertBatchSQL":     {unscoped: "an insert: there is no row yet to have been deleted"},
 		"client.go keyHoldersSQL": {
 			unscoped: "the unique indexes have no deleted_at condition, so a soft-deleted job still holds its key",
 		},
-		"barrier.go barrierGateSQL": {
-			unscoped: "a deleted parent's barrier is locked too, so a finishing child and a restore take turns",
+		"continuations.go stillEndedSQL": {
+			unscoped: "a followed job that was soft-deleted since has still ended",
 		},
-		"barrier.go barrierLockSQL": {
-			unscoped: "it reads deleted_at under the lock, and a deleted parent's barrier does not fire",
+		"continuations.go stillEndedGroupSQL": {
+			unscoped: "as stillEndedSQL; its probe for a live child leaves deleted ones out (liveChildQuery)",
 		},
-		"barrier.go barrierRoutingSQL": {
-			unscoped: "a job deleted under its attempt still has its routing; the fence after it finds the claim lost",
+		"continuations.go followedJobsSQL": {
+			unscoped: "a job's end is followed whether or not the job is soft-deleted",
+		},
+		"continuations.go lastRunsSQL": {
+			unscoped: "it reads how a job ended whose end is followed, soft-deleted or not",
+		},
+		"continuations.go addKindListSQL": {
+			unscoped: "it writes the jobs its caller names: one the runner has just claimed and that is not deleted, or some that the transaction has just ended",
+		},
+		"continuations.go addKindListPostgresSQL": {unscoped: "as addKindListSQL, on PostgreSQL"},
+		"groups.go groupGateSQL": {
+			unscoped: "a soft-deleted parent's group is judged as any other",
+		},
+		"groups.go groupGatePostgresSQL":  {unscoped: "as groupGateSQL, on PostgreSQL"},
+		"groups.go groupKeyShareSQL":      {unscoped: "as groupGateSQL, of which it is a second, locked read"},
+		"groups.go groupShareSQL":         {unscoped: "as groupKeyShareSQL"},
+		"groups.go lockDeclaringSQL":      {unscoped: "the finalize's fence, right after it, finds no deleted job"},
+		"groups.go groupLockSQL":          {unscoped: "as groupGateSQL"},
+		"groups.go setListCount #1":       {unscoped: "it writes the row of a parent the transaction has updated, soft-deleted or not"},
+		"groups.go setListCount #2":       {unscoped: "as the other, on PostgreSQL"},
+		"groups.go liveChildSQL":          {filters: true},
+		"groups.go liveChildInStateSQL":   {filters: true},
+		"groups.go lockLiveChildrenSQL":   {filters: true},
+		"groups.go childAttemptMayRunSQL": {filters: true},
+		"groups.go groupKeyHoldersSQL":    {filters: true},
+		"groups.go openGroupsSQL":         {filters: true},
+		"groups.go forgetGroupsSQL": {
+			unscoped: "the ids are of jobs a retry has just put back to work, which finds live ones alone",
 		},
 		"finalize.go attemptJobStateSQL": {
 			unscoped: "a worker hears that its job was cancelled even when the job was deleted since",
 		},
-		"barrier.go barrierSiblingsSQL": {filters: true},
-		"barrier.go clearBarrierSQL":    {filters: true},
+		"still_needed.go anyFollowerSQL": {filters: true},
+		"still_needed.go batchItemSQL":   {filters: true},
+		"still_needed.go followerSQL":    {filters: true},
+		"still_needed.go openParentSQL": {
+			unscoped: "a soft-deleted parent's group is judged as any other",
+		},
+		"still_needed.go readNeeded": {
+			unscoped: "the ids are of jobs its caller has read: live ones, or with a purge also a deleted one",
+		},
 		"sweep.go crashStaleStubs": {
 			unscoped: "the job ids come from the reclaim, which already left soft-deleted jobs out",
 		},
@@ -100,12 +135,12 @@ func softDeleteInventory() map[string]softDeleteHandling {
 		"job_controls.go restoreJobSQL": {
 			unscoped: "it changes only a soft-deleted job: it spells deleted_at IS NOT NULL",
 		},
-		"job_audit.go lockJobStatesSQL":       {filters: true},
-		"job_audit.go updateJobsReturningIDs": {filters: true},
-		"job_audit.go updateLockedJob":        {filters: true},
-		"job_detail.go GetJobWithOptions":     {filters: true},
-		"job_count.go CountJobsWithOptions":   {filters: true}, // or, for JobQuery.Deleted, deleted jobs alone
-		"job_query.go listPageSQL":            {filters: true},
+		"job_audit.go lockJobStatesSQL":     {filters: true},
+		"job_audit.go updateJobs":           {filters: true},
+		"job_audit.go updateLockedJob":      {filters: true},
+		"job_detail.go GetJobWithOptions":   {filters: true},
+		"job_count.go CountJobsWithOptions": {filters: true}, // or, for JobQuery.Deleted, deleted jobs alone
+		"job_query.go listPageSQL":          {filters: true},
 		"job_query.go deletedPageSQL": {
 			unscoped: "it lists the soft-deleted jobs alone: it spells deleted_at IS NOT NULL",
 		},
@@ -139,7 +174,6 @@ func softDeleteInventory() map[string]softDeleteHandling {
 		"retention.go deleteJobRowsOn": {
 			unscoped: "a hard delete of jobs already chosen, soft-deleted ones included; never a soft delete",
 		},
-		"retention.go retentionBarrierSQL": {filters: true}, // the children a barrier still waits on
 		"retention_status.go retentionDue": {
 			unscoped: "it counts what a retention pass would delete, which includes soft-deleted jobs",
 		},
@@ -173,9 +207,10 @@ func softDeleteInventory() map[string]softDeleteHandling {
 		"stats_rollup.go probeJobIDs": {
 			unscoped: "an ordered probe of inserted ids, soft-deleted jobs included, to match countEnqueued",
 		},
-		"tree.go countChildren":     {filters: true},
-		"tree.go newestChildrenSQL": {filters: true},
-		"tree.go readChildren":      {filters: true},
+		"tree.go treeCountsSQL #1":  {filters: true},
+		"tree.go treeCountsSQL #2":  {filters: true},
+		"tree.go treeLinkSQL":       {filters: true},
+		"tree.go treeLinkNewestSQL": {filters: true},
 	}
 }
 

@@ -43,6 +43,7 @@ func newJobsCmd(configPath *string) *cobra.Command {
 // repeated flag matches any of its values; different flags must all match.
 type jobFilterFlags struct {
 	states, kinds, queues, tags []string
+	parent, source              string
 	createdAfter, createdBefore string
 	errorClasses                []string
 	fingerprint, errorContains  string
@@ -56,6 +57,8 @@ func (f *jobFilterFlags) register(cmd *cobra.Command) {
 	cmd.Flags().StringArrayVar(&f.kinds, "kind", nil, "filter by job kind; repeat for any of several")
 	cmd.Flags().StringArrayVar(&f.queues, "queue", nil, "filter by queue; repeat for any of several")
 	cmd.Flags().StringArrayVar(&f.tags, "tag", nil, "filter by tag: a job carrying any of the repeated tags")
+	cmd.Flags().StringVar(&f.parent, "parent", "", "only the children of this job, by its id")
+	cmd.Flags().StringVar(&f.source, "source", "", "only the jobs that follow this job, by its id: its continuations, and its batch's")
 	cmd.Flags().StringVar(&f.createdAfter, "created-after", "", "only jobs created at or after this RFC 3339 time")
 	cmd.Flags().StringVar(&f.createdBefore, "created-before", "", "only jobs created before this RFC 3339 time")
 	cmd.Flags().StringArrayVar(&f.errorClasses, "error-class", nil,
@@ -72,7 +75,7 @@ func (f *jobFilterFlags) register(cmd *cobra.Command) {
 func (f *jobFilterFlags) query() (flywheel.JobQuery, error) {
 	q := flywheel.JobQuery{
 		Kinds: f.kinds, Queues: f.queues, Tags: f.tags, Fingerprint: f.fingerprint, ErrorContains: f.errorContains,
-		Deleted: f.deleted,
+		Deleted: f.deleted, ParentJobID: f.parent, SourceJobID: f.source,
 	}
 	for _, s := range f.states {
 		q.States = append(q.States, flywheel.JobState(s))
@@ -318,8 +321,8 @@ func newJobsInspectCmd(configPath *string) *cobra.Command {
 	return cmd
 }
 
-// newJobsTreeCmd prints a job and its descendants through JobTree, one line per
-// node indented by its depth, within the walk's depth and node bounds.
+// newJobsTreeCmd prints what came of a job through JobTree, one line per node indented
+// by its depth, within the walk's depth and node bounds.
 func newJobsTreeCmd(configPath *string) *cobra.Command {
 	var (
 		depth, nodes int
@@ -327,7 +330,7 @@ func newJobsTreeCmd(configPath *string) *cobra.Command {
 	)
 	cmd := &cobra.Command{
 		Use:   "tree <job-id>",
-		Short: "Show a job and its descendants, newest child first",
+		Short: "Show a job, what follows it, and its children, down the tree",
 		Args:  cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			_, db, err := loadAndOpen(cmd.Context(), *configPath)
@@ -343,10 +346,10 @@ func newJobsTreeCmd(configPath *string) *cobra.Command {
 			if asJSON {
 				return writeJSON(cmd.OutOrStdout(), res)
 			}
-			writeTreeNode(cmd.OutOrStdout(), screenFor(cmd.OutOrStdout()), res.Root)
+			writeTreeNode(cmd.OutOrStdout(), screenFor(cmd.OutOrStdout()), res.Root, "")
 			if res.Truncated {
 				_, _ = fmt.Fprintln(cmd.OutOrStdout(),
-					"truncated: a bound left children unlisted; raise --depth or --nodes to see more")
+					"truncated: a bound left jobs unlisted; raise --depth or --nodes to see more")
 			}
 			return nil
 		},
@@ -357,13 +360,22 @@ func newJobsTreeCmd(configPath *string) *cobra.Command {
 	return cmd
 }
 
-// writeTreeNode writes n and the nodes listed under it, one line each, indented
-// two spaces a level: the job's id, kind, state, and how many children it has.
-func writeTreeNode(w io.Writer, s screen, n flywheel.JobTreeNode) {
-	_, _ = fmt.Fprintf(w, "%s%s  %s  %s  children: %d\n", strings.Repeat("  ", n.Depth), n.ID, n.Kind,
-		s.paint(stateColor(flywheel.JobState(n.State)), n.State), n.ChildCount)
+// writeTreeNode writes n and the nodes listed under it, one line each, indented two spaces
+// a level: the job's id, kind, state, how many children it has, and the job it follows
+// (source), which is empty for the root and for a child. What follows a job comes before its
+// children.
+func writeTreeNode(w io.Writer, s screen, n flywheel.JobTreeNode, source string) {
+	follows := ""
+	if source != "" {
+		follows = "  follows " + source
+	}
+	_, _ = fmt.Fprintf(w, "%s%s  %s  %s  children: %d%s\n", strings.Repeat("  ", n.Depth), n.ID, n.Kind,
+		s.paint(stateColor(flywheel.JobState(n.State)), n.State), n.ChildCount, follows)
+	for _, c := range n.Continuations {
+		writeTreeNode(w, s, c, n.ID)
+	}
 	for _, c := range n.Children {
-		writeTreeNode(w, s, c)
+		writeTreeNode(w, s, c, "")
 	}
 }
 
@@ -527,8 +539,14 @@ func writeJobDetail(out io.Writer, job flywheel.JobDetail, runs []flywheel.JobRu
 	if job.LeasedUntil != nil {
 		field("leased until", localTime(*job.LeasedUntil))
 	}
-	if job.Barrier != nil {
-		field("barrier", job.Barrier.Kind+" on "+job.Barrier.Queue)
+	if job.Ended != nil {
+		field("follows", fmt.Sprintf("%s (%s, %s)", job.SourceJobID, job.Ended.Kind, job.Ended.Reason))
+	}
+	if len(job.OnEnd) > 0 {
+		field("when it ends", nextJobs(job.OnEnd))
+	}
+	if len(job.OnChildrenEnd) > 0 {
+		field("when its children end", nextJobs(job.OnChildrenEnd))
 	}
 	// The payloads, as stored, each on a line of its own.
 	field("metadata", string(job.Metadata))
@@ -660,6 +678,25 @@ func writeJSON(w io.Writer, v any) error {
 	enc := json.NewEncoder(w)
 	enc.SetIndent("", "  ")
 	return enc.Encode(v)
+}
+
+// nextJobs names the kinds of a list of continuations, each with the queue it names, if
+// any, and the end it follows: "refund_invoice (failure, by its kind), email_receipt on
+// mail (success)". The first is one that the job's own kind declares.
+func nextJobs(list []flywheel.ContinuationView) string {
+	names := make([]string, len(list))
+	for i, next := range list {
+		name := next.Kind
+		if next.Queue != "" {
+			name += " on " + next.Queue
+		}
+		by := ""
+		if next.FromKind {
+			by = ", by its kind"
+		}
+		names[i] = fmt.Sprintf("%s (%s%s)", name, next.On, by)
+	}
+	return strings.Join(names, ", ")
 }
 
 // orDash returns s, or "-" when s is empty (the wildcard executor class).

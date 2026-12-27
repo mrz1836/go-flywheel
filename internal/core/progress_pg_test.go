@@ -59,7 +59,7 @@ func TestChildOutputsPostgres(t *testing.T) {
 	d := NewPostgresDriver(db)
 	ctx := context.Background()
 
-	parent := declareBarrierParent(t, d, db, ctx, "child", "finalize", 4)
+	parent := declareGroup(t, d, db, ctx, "child", "finalize", 4)
 	for i := range 4 {
 		finalizeJob(t, d, ctx, claimOne(t, d, ctx), Result{Output: map[string]int{"n": i}}, nil)
 	}
@@ -70,5 +70,17 @@ func TestChildOutputsPostgres(t *testing.T) {
 	for _, o := range outs {
 		assert.Equal(t, StateSucceeded, o.State)
 		assert.NotEmpty(t, o.Output)
+	}
+}
+
+// TestChildOutputsBeyondTheBindLimitPostgres is TestChildOutputsBeyondTheBindLimit on
+// PostgreSQL, whose protocol counts a statement's values in 16 bits.
+func TestChildOutputsBeyondTheBindLimitPostgres(t *testing.T) {
+	t.Parallel()
+	for _, schema := range postgresIDSchemas() {
+		t.Run(schema.name, func(t *testing.T) {
+			t.Parallel()
+			assertChildOutputsBeyondTheBindLimit(t, schema.open(t))
+		})
 	}
 }

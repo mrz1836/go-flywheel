@@ -225,7 +225,7 @@ func (r *Runner) canClaimSQL(a *sqlArgs, queues []string) string {
 // On PostgreSQL the same condition is in a subselect that locks the row, so one
 // another transaction holds is passed over rather than waited for:
 //
-//	WHERE id = (SELECT id FROM jobs WHERE id = <id> AND … FOR UPDATE SKIP LOCKED)
+//	WHERE id = (SELECT id FROM jobs WHERE id = <id> AND … FOR NO KEY UPDATE SKIP LOCKED)
 //
 // Every value is bound, and now as Dequeue's claim binds it on each dialect
 // (dbClock).
@@ -243,10 +243,14 @@ func (r *Runner) claimByID(ctx context.Context, id string, queues []string) (Raw
 	where := "id = " + a.bind(id) + " AND scheduled_at <= " + a.now(c) + " AND " + r.canClaimSQL(&a, queues) +
 		" AND deleted_at IS NULL"
 	if c.postgres {
-		where = "id = (SELECT id FROM jobs WHERE " + where + " FOR UPDATE SKIP LOCKED)"
+		where = "id = (SELECT id FROM jobs WHERE " + where + lockToUpdate + " SKIP LOCKED)"
 	}
-	rows, err := queryAll(ctx, ex, claimedDest, "UPDATE jobs SET state = 'running', attempt = attempt + 1, "+set+
-		" WHERE "+where+" RETURNING "+claimedColumns, a.vals...)
+	dest := claimedDest
+	if dialectOf(ex) == DialectPostgres {
+		dest = claimedDestPostgres
+	}
+	rows, err := queryAll(ctx, ex, dest, "UPDATE jobs SET state = 'running', attempt = attempt + 1, "+set+
+		" WHERE "+where+" RETURNING "+claimedColumns(dialectOf(ex)), a.vals...)
 	if err != nil || len(rows) == 0 {
 		return RawJob{}, false, err
 	}

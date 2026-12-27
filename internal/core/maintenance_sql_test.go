@@ -585,7 +585,14 @@ func maintenanceStatementSuite(t *testing.T, open dbOpener) {
 	if pg {
 		parentType = []string{"WITH"}
 	}
-	assert.Equal(t, cat(parentType, tx("SELECT", "SELECT", "DELETE", "DELETE", "DELETE", "DELETE"), tx("SELECT")), log.take(),
+	// And it turns its JIT off in each transaction.
+	uncompiled := func(stmts ...string) []string {
+		if pg {
+			return tx(append([]string{"SET"}, stmts...)...)
+		}
+		return tx(stmts...)
+	}
+	assert.Equal(t, cat(parentType, uncompiled("SELECT", "SELECT", "DELETE", "DELETE", "DELETE", "DELETE"), uncompiled("SELECT")), log.take(),
 		"a retention batch: the ids, the runs' finish keys, the four deletes; then the empty batch")
 
 	for i := range 2 {
@@ -602,7 +609,11 @@ func maintenanceStatementSuite(t *testing.T, open dbOpener) {
 
 	_, err = RetentionStatus(ctx, db, time.Hour, []RetentionRule{{State: StateDiscarded, MaxAge: 2 * time.Hour}})
 	require.NoError(t, err)
-	assert.Equal(t, cat([]string{"SELECT"}, parentType, []string{"SELECT", "SELECT", "SELECT", "SELECT", "SELECT", "SELECT"}), log.take(),
+	status := cat([]string{"SELECT"}, parentType, []string{"SELECT", "SELECT", "SELECT", "SELECT", "SELECT", "SELECT"})
+	if pg {
+		status = uncompiled(status...)
+	}
+	assert.Equal(t, status, log.take(),
 		"RetentionStatus: the progress read; the rule's oldest and count; the default's three oldest and count")
 
 	_, err = Enqueue(ctx, NewClient(db), "count.kind", []byte(`{}`), InsertOpts{})

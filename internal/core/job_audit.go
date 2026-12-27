@@ -365,8 +365,22 @@ func recordAudit(ctx context.Context, ex Executor, actor Actor, now dbClock, cha
 const lockJobColumns = `id, state, kind, parent_job_id, priority, scheduled_at, attempt, ` +
 	`unique_key, unique_active_key, deleted_at`
 
+// The locks a statement takes on the jobs it reads, on PostgreSQL. Whoever is about to
+// change a job takes lockToUpdate, which is the lock its UPDATE takes anyway: two of them
+// wait for each other, and SKIP LOCKED passes such a job over. It lets a key-share lock
+// by, the one a child's end holds on its parent (groupDeclared), so nothing that happens
+// to a parent waits for its children.
+//
+// lockToDelete is for a row about to be deleted. A DELETE conflicts with a key-share lock,
+// so whoever deletes waits for it before it does anything else, holding nothing the other
+// may want.
+const (
+	lockToUpdate = " FOR NO KEY UPDATE"
+	lockToDelete = " FOR UPDATE"
+)
+
 // The statements that lock the jobs a control changes. Each reads live jobs
-// only, but lockAnyJobSQL; PostgreSQL appends FOR UPDATE, after the ORDER BY
+// only, but lockAnyJobSQL; PostgreSQL appends the lock, after the ORDER BY
 // and LIMIT.
 const (
 	// lockJobSQL reads the job a single-job control decides from.
@@ -389,19 +403,25 @@ const (
 // but can't build a *sql.Row that carries one, so a failed QueryRow would
 // surface as some other statement's error.
 func lockJob(ctx context.Context, ex Executor, id string) (jobRow, error) {
-	return lockJobRow(ctx, ex, lockJobSQL, id)
+	return lockJobRow(ctx, ex, lockJobSQL, lockToUpdate, id)
 }
 
 // lockAnyJob is lockJob for a job soft-deleted or not: only a missing row is
 // ErrJobNotFound, and DeletedAt tells a deleted job from a live one.
 func lockAnyJob(ctx context.Context, ex Executor, id string) (jobRow, error) {
-	return lockJobRow(ctx, ex, lockAnyJobSQL, id)
+	return lockJobRow(ctx, ex, lockAnyJobSQL, lockToUpdate, id)
 }
 
-// lockJobRow runs q, lockJobSQL or lockAnyJobSQL, for id, as lockJob documents.
-func lockJobRow(ctx context.Context, ex Executor, q, id string) (jobRow, error) {
+// lockDoomedJob is lockAnyJob for a job about to be deleted.
+func lockDoomedJob(ctx context.Context, ex Executor, id string) (jobRow, error) {
+	return lockJobRow(ctx, ex, lockAnyJobSQL, lockToDelete, id)
+}
+
+// lockJobRow runs q, lockJobSQL or lockAnyJobSQL, for id, as lockJob documents, with
+// lock on PostgreSQL.
+func lockJobRow(ctx context.Context, ex Executor, q, lock, id string) (jobRow, error) {
 	if dialectOf(ex) == DialectPostgres {
-		q += " FOR UPDATE"
+		q += lock
 	}
 	rows, err := ex.Query(ctx, q, id)
 	if err != nil {
@@ -432,34 +452,45 @@ func lockJobRow(ctx context.Context, ex Executor, q, id string) (jobRow, error) 
 // under the lock, and the control fails rather than record a change it didn't
 // make. Every caller's upd sets updated_at itself.
 //
-// With readQueue it also returns the job's queue, read back from the update
-// itself with RETURNING queue, for the wake its control sends once it commits.
-// Without it the statement has no RETURNING and the queue is empty: a control
-// reads the queue only when it has a hub to wake.
-func updateLockedJob(ctx context.Context, ex Executor, job jobRow, upd map[string]any, readQueue bool) (string, error) {
+// It reads back, from the update itself, whether something follows the job (hasNextSQL),
+// for the step, and with readQueue also the job's queue, for the wake its control
+// sends once it commits: a control reads the queue only when it has a hub to wake.
+func updateLockedJob(
+	ctx context.Context, ex Executor, job jobRow, upd map[string]any, readQueue bool,
+) (changedJob, error) {
 	var a sqlArgs
 	set := setList(&a, upd)
 	query := "UPDATE jobs SET " + set + " WHERE id = " + a.bind(job.ID) + " AND state = " + a.bind(job.State) +
 		" AND deleted_at IS NULL"
-	changed := fmt.Errorf("flywheel: job %q changed while it was locked", job.ID)
-	if !readQueue {
-		n, err := ex.Exec(ctx, query, a.vals...)
-		if err != nil {
-			return "", err
-		}
-		if n != 1 {
-			return "", changed
-		}
-		return "", nil
-	}
-	queues, err := queryStrings(ctx, ex, query+" RETURNING queue", a.vals...)
+	changed, err := queryChangedJobs(ctx, ex, query, a.vals, readQueue)
 	if err != nil {
-		return "", err
+		return changedJob{}, err
 	}
-	if len(queues) != 1 {
-		return "", changed
+	if len(changed) != 1 {
+		return changedJob{}, fmt.Errorf("flywheel: job %q changed while it was locked", job.ID)
 	}
-	return queues[0], nil
+	return changed[0], nil
+}
+
+// changedJob is what a control's update reads back of a job it changed.
+type changedJob struct {
+	ID string
+	// HasNext is whether something follows the job (transition.HasNext).
+	HasNext bool
+	// Queue is empty when the control did not ask for it.
+	Queue string
+}
+
+// queryChangedJobs runs update, an UPDATE of jobs without its RETURNING, on ex and reads
+// back each job it changed, with its queue when readQueue is set.
+func queryChangedJobs(ctx context.Context, ex Executor, update string, args []any, readQueue bool) ([]changedJob, error) {
+	update += " RETURNING id, " + hasNextSQL
+	dest := func(c *changedJob) []any { return []any{&c.ID, &c.HasNext} }
+	if readQueue {
+		update += ", queue"
+		dest = func(c *changedJob) []any { return []any{&c.ID, &c.HasNext, &c.Queue} }
+	}
+	return queryAll(ctx, ex, dest, update, args...)
 }
 
 // lockJobStates reads, on ex, the state of each job in ids, in id order, locking
@@ -470,7 +501,7 @@ func lockJobStates(ctx context.Context, ex Executor, ids []string) (map[string]J
 	var a sqlArgs
 	q := fmt.Sprintf(lockJobStatesSQL, a.bindList(ids))
 	if dialectOf(ex) == DialectPostgres {
-		q += " FOR UPDATE"
+		q += lockToUpdate
 	}
 	var id, state string
 	states := make(map[string]JobState, len(ids))
@@ -480,53 +511,35 @@ func lockJobStates(ctx context.Context, ex Executor, ids []string) (map[string]J
 	return states, nil
 }
 
-// updateJobsReturningIDs runs upd on the live jobs rows where selects, on ex,
-// and returns the ids it changed, in id order, read back with RETURNING id.
+// updateJobs runs upd on the live jobs rows where selects, on ex, and returns the jobs
+// it changed, in id order, each with whether something follows it, and with readQueues
+// also its queue, as updateLockedJob does for one.
 // where writes the statement's conditions, joined by AND, binding their values
 // on a after the SET list's, so the placeholders follow in the order their
 // values were bound. Every caller's upd sets updated_at itself.
 //
-// With readQueues it also returns each changed job's queue, queues[i] being
-// ids[i]'s, read back with RETURNING id, queue, for the wake its control sends
-// once it commits. Without it the statement returns the ids alone and queues is
-// nil: a control reads the queues only when it has a hub to wake.
-//
 // Its error is the update's own, unwrapped, so a caller still recognizes a
 // duplicate key or a deadlock.
-func updateJobsReturningIDs(
+func updateJobs(
 	ctx context.Context, ex Executor, upd map[string]any, where func(a *sqlArgs) string, readQueues bool,
-) (ids, queues []string, err error) {
+) ([]changedJob, error) {
 	var a sqlArgs
 	set := setList(&a, upd)
-	query := "UPDATE jobs SET " + set + " WHERE " + where(&a) + " AND deleted_at IS NULL RETURNING id"
-	if !readQueues {
-		ids, err := queryStrings(ctx, ex, query, a.vals...)
-		if err != nil {
-			return nil, nil, err
-		}
-		slices.Sort(ids)
-		return ids, nil, nil
-	}
-	type changedJob struct{ id, queue string }
-	changed, err := queryAll(ctx, ex, func(c *changedJob) []any { return []any{&c.id, &c.queue} },
-		query+", queue", a.vals...)
+	query := "UPDATE jobs SET " + set + " WHERE " + where(&a) + " AND deleted_at IS NULL"
+	changed, err := queryChangedJobs(ctx, ex, query, a.vals, readQueues)
 	if err != nil {
-		return nil, nil, err
+		return nil, err
 	}
-	slices.SortFunc(changed, func(x, y changedJob) int { return strings.Compare(x.id, y.id) })
-	ids, queues = make([]string, len(changed)), make([]string, len(changed))
-	for i, c := range changed {
-		ids[i], queues[i] = c.id, c.queue
-	}
-	return ids, queues, nil
+	slices.SortFunc(changed, func(x, y changedJob) int { return strings.Compare(x.ID, y.ID) })
+	return changed, nil
 }
 
-// distinctQueues returns queues without repeats, in first-seen order.
-func distinctQueues(queues []string) []string {
+// queuesOf returns the queues of jobs without repeats, in first-seen order.
+func queuesOf(jobs []changedJob) []string {
 	var out []string
-	for _, q := range queues {
-		if !slices.Contains(out, q) {
-			out = append(out, q)
+	for _, j := range jobs {
+		if !slices.Contains(out, j.Queue) {
+			out = append(out, j.Queue)
 		}
 	}
 	return out

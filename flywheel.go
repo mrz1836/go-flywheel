@@ -22,6 +22,17 @@
 // DBLimiter begin transactions of their own on every claim, sweep or acquire,
 // so they take a pool, and refuse a transaction when they are built.
 //
+// # What runs next
+//
+// A job can name the jobs to enqueue when it ends, in the transaction that ends it: one
+// that undoes it when it fails for good, or one that goes on when it succeeds
+// (InsertOpts.OnEnd, and the OnEnd of its worker's Defaults). A worker that returns
+// children can name what follows them all (Result.OnChildrenEnd), and InsertBatch does
+// the same from anywhere. Continuation has the rules, and docs/guides/what-runs-next.md
+// an example of each.
+//
+// # The facade
+//
 // This package is a thin, API-stable facade over the implementation in
 // internal/core. Every exported symbol below is a type alias, a re-exported
 // sentinel, or a forwarding function, so a consumer imports
@@ -92,6 +103,8 @@ type (
 	AfterCommitter        = core.AfterCommitter
 	AlreadyEnqueuedError  = core.AlreadyEnqueuedError
 	ConnPinner            = core.ConnPinner
+	Continuation          = core.Continuation
+	ContinuationView      = core.ContinuationView
 	PinnedConn            = core.PinnedConn
 	Notification          = core.Notification
 	NotificationWaiter    = core.NotificationWaiter
@@ -118,13 +131,12 @@ type (
 	AuditTarget           = core.AuditTarget
 	Attempt               = core.Attempt
 	AttemptFunc           = core.AttemptFunc
-	Barrier               = core.Barrier
-	BarrierView           = core.BarrierView
 	Baseline              = core.Baseline
 	BatchItem             = core.BatchItem
 	BatchOpts             = core.BatchOpts
 	BatchProgress         = core.BatchProgress
 	BatchResult           = core.BatchResult
+	BatchSpec             = core.BatchSpec
 	BulkAction            = core.BulkAction
 	BulkResult            = core.BulkResult
 	BulkSkipReason        = core.BulkSkipReason
@@ -147,6 +159,9 @@ type (
 	DriverOpts            = core.DriverOpts
 	DurationSummary       = core.DurationSummary
 	ElectionMode          = core.ElectionMode
+	EndCondition          = core.EndCondition
+	EndReason             = core.EndReason
+	EndedJob              = core.EndedJob
 	ErrorClass            = core.ErrorClass
 	ErrorFingerprinter    = core.ErrorFingerprinter
 	ErrorGroup            = core.ErrorGroup
@@ -319,6 +334,7 @@ const (
 	AuditTargetPeriodic      = core.AuditTargetPeriodic
 	AuditTargetQueue         = core.AuditTargetQueue
 	AuditTriggered           = core.AuditTriggered
+	BatchKind                = core.BatchKind
 	BulkCancel               = core.BulkCancel
 	BulkDelete               = core.BulkDelete
 	BulkPause                = core.BulkPause
@@ -326,9 +342,11 @@ const (
 	BulkResume               = core.BulkResume
 	BulkRetry                = core.BulkRetry
 	BulkSkipActiveKey        = core.BulkSkipActiveKey
+	BulkSkipContinuation     = core.BulkSkipContinuation
 	BulkSkipNotTerminal      = core.BulkSkipNotTerminal
 	BulkSkipRunning          = core.BulkSkipRunning
 	BulkSkipState            = core.BulkSkipState
+	BulkSkipStillNeeded      = core.BulkSkipStillNeeded
 	BulkSkipTerminal         = core.BulkSkipTerminal
 	CatchUpLatest            = core.CatchUpLatest
 	CatchUpMissed            = core.CatchUpMissed
@@ -343,6 +361,9 @@ const (
 	ElectionOff              = core.ElectionOff
 	ElectionOn               = core.ElectionOn
 	ElectionSole             = core.ElectionSole
+	EndAny                   = core.EndAny
+	EndFailure               = core.EndFailure
+	EndSuccess               = core.EndSuccess
 	ErrorFingerprintVersion  = core.ErrorFingerprintVersion
 	ErrorPermanent           = core.ErrorPermanent
 	ErrorTimeout             = core.ErrorTimeout
@@ -350,8 +371,8 @@ const (
 	ErrorValidation          = core.ErrorValidation
 	IndexCorrectness         = core.IndexCorrectness
 	IndexPerformance         = core.IndexPerformance
-	InsertSourceBarrier      = core.InsertSourceBarrier
 	InsertSourceClient       = core.InsertSourceClient
+	InsertSourceContinuation = core.InsertSourceContinuation
 	InsertSourceFollowUp     = core.InsertSourceFollowUp
 	InsertSourcePeriodic     = core.InsertSourcePeriodic
 	IntervalDay              = core.IntervalDay
@@ -361,8 +382,10 @@ const (
 	JobSortOldest            = core.JobSortOldest
 	JobSortScheduled         = core.JobSortScheduled
 	MaxActorSourceBytes      = core.MaxActorSourceBytes
+	MaxBatchItems            = core.MaxBatchItems
 	MaxBulkJobs              = core.MaxBulkJobs
 	MaxContainmentWindow     = core.MaxContainmentWindow
+	MaxContinuations         = core.MaxContinuations
 	MaxCountCap              = core.MaxCountCap
 	MaxHistoryPoints         = core.MaxHistoryPoints
 	MaxMetadataBytes         = core.MaxMetadataBytes
@@ -392,8 +415,13 @@ const (
 	PeriodicDeclared         = core.PeriodicDeclared
 	PeriodicHistorySize      = core.PeriodicHistorySize
 	PeriodicUpserted         = core.PeriodicUpserted
+	ReasonCancelled          = core.ReasonCancelled
+	ReasonCrashed            = core.ReasonCrashed
+	ReasonFailed             = core.ReasonFailed
+	ReasonSucceeded          = core.ReasonSucceeded
 	SchemaDriftDefault       = core.SchemaDriftDefault
 	SchemaDriftMissing       = core.SchemaDriftMissing
+	SchemaDriftObsolete      = core.SchemaDriftObsolete
 	SchemaDriftNullability   = core.SchemaDriftNullability
 	SchemaDriftPrimaryKey    = core.SchemaDriftPrimaryKey
 	SchemaDriftType          = core.SchemaDriftType
@@ -414,8 +442,6 @@ const (
 
 var (
 	ErrAlreadyEnqueued    = core.ErrAlreadyEnqueued
-	ErrBarrierNoChildren  = core.ErrBarrierNoChildren
-	ErrBarrierTooWide     = core.ErrBarrierTooWide
 	ErrBulkTooLarge       = core.ErrBulkTooLarge
 	ErrBulkUnbounded      = core.ErrBulkUnbounded
 	ErrClaimLost          = core.ErrClaimLost
@@ -430,6 +456,7 @@ var (
 	ErrJobStateChanged    = core.ErrJobStateChanged
 	ErrJobTerminal        = core.ErrJobTerminal
 	ErrMissingKind        = core.ErrMissingKind
+	ErrNoChildren         = core.ErrNoChildren
 	ErrNoLeader           = core.ErrNoLeader
 	ErrNodeDraining       = node.ErrNodeDraining
 	ErrNodeNotFound       = core.ErrNodeNotFound
@@ -443,6 +470,7 @@ var (
 	ErrSchemaOutdated     = core.ErrSchemaOutdated
 	ErrSchemaUnversioned  = core.ErrSchemaUnversioned
 	ErrStatsNotRolledUp   = core.ErrStatsNotRolledUp
+	ErrStillNeeded        = core.ErrStillNeeded
 	ErrUnknownKind        = core.ErrUnknownKind
 	ErrUnknownRunner      = node.ErrUnknownRunner
 	ErrUnsupportedDialect = core.ErrUnsupportedDialect
@@ -580,6 +608,18 @@ func IndexSet(dialect string) ([]Index, error) {
 
 func Indexes(dialect string) ([]string, error) {
 	return core.Indexes(dialect)
+}
+
+// InsertBatch inserts jobs and what follows them all, or nothing: in one transaction, or
+// on the caller's when BatchSpec.Exec is one. When another job holds the batch's UniqueKey or a
+// key of any item, it inserts nothing and returns an *AlreadyEnqueuedError.
+//
+// BatchResult.BatchID is the id of a job, of the kind BatchKind, whose children the items are.
+// It works wherever a parent's id does: Progress, ListChildren, ChildOutputs, CancelByParent
+// and the others. WaitForJob on it returns at once, since that job has finished from the
+// start: poll Progress to wait for the items.
+func InsertBatch(ctx context.Context, c *Client, spec BatchSpec) (BatchResult, error) {
+	return core.InsertBatch(ctx, c, spec)
 }
 
 // InsertMany enqueues many jobs in bounded chunks, on BatchOpts.Exec when set,
@@ -1113,4 +1153,22 @@ func RegisterFunc[A interface{ Kind() string }](
 	reg *Registry, fn func(ctx context.Context, job *Job[A]) (Result, error),
 ) {
 	core.RegisterFunc[A](reg, fn)
+}
+
+// RegisterKindFunc is RegisterFunc for a kind that is not its args' own, or whose args
+// name none. That is the kind of a job that follows others (Continuation): an undo gets
+// the args of the job it undoes, and an alert that serves many kinds takes struct{}:
+//
+//	flywheel.RegisterKindFunc(registry, "release_stock", func(ctx context.Context, job *flywheel.Job[ReserveStock]) (flywheel.Result, error) {
+//		return flywheel.Result{}, release(ctx, job.Args.OrderID)
+//	})
+//
+// docs/guides/what-runs-next.md has what an undo should ask first.
+//
+// A Kind method of the args type is not read, so nothing holds the kind here against the
+// one a job is enqueued with. It panics as RegisterFunc does, and when kind is empty.
+func RegisterKindFunc[A Args](
+	reg *Registry, kind string, fn func(ctx context.Context, job *Job[A]) (Result, error),
+) {
+	core.RegisterKindFunc[A](reg, kind, fn)
 }

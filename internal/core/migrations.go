@@ -226,8 +226,9 @@ func schemaVersionTableDDL(d Dialect) string {
 // its version row.
 //
 // A recorded version this release does not embed is accepted: a later release
-// migrated the database, and since every schema change is additive, the tables
-// carry everything this release reads and writes.
+// migrated the database, and since a schema change is additive, the tables
+// carry everything this release reads and writes. Version 4 alone is not, for the
+// releases before it (docs/COMPATIBILITY.md, "The schema").
 func applySchemaFiles(ctx context.Context, ex Executor,
 	inTx func(context.Context, func(Executor) error) error, lockTimeout time.Duration,
 ) error {
@@ -312,12 +313,20 @@ func applySchemaFile(ctx context.Context, tx Executor, f schemaFile, createVersi
 			return fmt.Errorf("create %s: %w", schemaVersionTable, err)
 		}
 	}
-	for i, stmt := range splitStatements(f.sql) {
+	if err := runSchemaStatements(ctx, tx, splitStatements(f.sql)); err != nil {
+		return err
+	}
+	return recordSchemaFile(ctx, tx, f)
+}
+
+// runSchemaStatements runs statements on tx, one per call, and names the one that fails.
+func runSchemaStatements(ctx context.Context, tx Executor, statements []string) error {
+	for i, stmt := range statements {
 		if _, err := tx.Exec(ctx, stmt); err != nil {
 			return fmt.Errorf("statement %d (%s): %w", i+1, statementLabel(stmt), err)
 		}
 	}
-	return recordSchemaFile(ctx, tx, f)
+	return nil
 }
 
 // recordSchemaFile records f in job_schema_migrations as applied now, by the

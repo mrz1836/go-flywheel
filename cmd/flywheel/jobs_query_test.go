@@ -204,3 +204,42 @@ func TestCLIJobsLsFiltersByTheLatestRun(t *testing.T) {
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "fingerprint")
 }
+
+// TestCLIJobsFindsAJobsFamily proves `jobs ls` and `jobs count` list what follows a job with
+// --source and its children with --parent, beside the other filters.
+func TestCLIJobsFindsAJobsFamily(t *testing.T) {
+	t.Parallel()
+	cfg := migratedCLIConfig(t)
+	db := openCLIConfigDB(t, cfg)
+	insertTreeJob(t, db, "j-batch", "", "batch", "succeeded", statusAnchor)
+	insertTreeJob(t, db, "j-page-1", "j-batch", "page", "succeeded", statusAnchor)
+	insertTreeJob(t, db, "j-page-2", "j-batch", "page", "paused", statusAnchor)
+	insertTreeJob(t, db, "j-join", "", "join", "available", statusAnchor)
+	insertTreeJob(t, db, "j-log", "", "log", "succeeded", statusAnchor)
+	insertTreeJob(t, db, "j-other", "", "log", "available", statusAnchor)
+	mustExec(t, db.ex, `UPDATE jobs SET source_job_id = 'j-batch' WHERE id IN ('j-join', 'j-log')`)
+
+	for _, c := range []struct {
+		flags []string
+		want  []string
+	}{
+		{[]string{"--source", "j-batch"}, []string{"j-log", "j-join"}},
+		{[]string{"--source", "j-batch", "--state", "available"}, []string{"j-join"}},
+		{[]string{"--parent", "j-batch"}, []string{"j-page-2", "j-page-1"}},
+		{[]string{"--parent", "j-batch", "--state", "paused"}, []string{"j-page-2"}},
+		{[]string{"--source", "j-other"}, nil},
+	} {
+		out, err := runRoot(context.Background(), append([]string{"--config", cfg, "jobs", "ls", "--json"}, c.flags...)...)
+		require.NoError(t, err, "%v", c.flags)
+		var page flywheel.JobPage
+		require.NoError(t, json.Unmarshal([]byte(out), &page))
+		var got []string
+		for _, item := range page.Items {
+			got = append(got, item.ID)
+		}
+		assert.ElementsMatch(t, c.want, got, "%v", c.flags)
+		out, err = runRoot(context.Background(), append([]string{"--config", cfg, "jobs", "count"}, c.flags...)...)
+		require.NoError(t, err, "%v", c.flags)
+		assert.Equal(t, fmt.Sprintf("%d\n", len(c.want)), out, "%v", c.flags)
+	}
+}

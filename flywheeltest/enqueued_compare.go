@@ -59,8 +59,28 @@ func newWantedJob(t testing.TB, args any, want core.InsertOpts) wantedJob {
 	if err != nil {
 		t.Fatalf("want.Metadata can't be stored as JSON, so no job has it: %v", err)
 	}
+	next := make([]core.ContinuationView, len(want.OnEnd))
+	for i, c := range want.OnEnd {
+		if next[i], err = storedNext(c); err != nil {
+			t.Fatalf("the args of want.OnEnd[%d] can't be stored as JSON, so no job has them: %v", i, err)
+		}
+	}
 	keys, _ := metadata.(map[string]any)
-	return wantedJob{args: decodedArgs, options: wantedOptions(want, keys)}
+	return wantedJob{args: decodedArgs, options: wantedOptions(want, keys, next)}
+}
+
+// storedNext returns c as a job that has it shows it. Args left nil stay absent, which
+// is how the job stores that its own args are passed on.
+func storedNext(c core.Continuation) (core.ContinuationView, error) {
+	view := core.ContinuationView{
+		On: c.On, Kind: c.Kind, Queue: c.Queue, Priority: c.Priority, ExecutorClass: c.ExecutorClass, Tags: c.Tags,
+	}
+	if c.Args == nil {
+		return view, nil
+	}
+	var err error
+	view.Args, err = json.Marshal(c.Args)
+	return view, err
 }
 
 // storedForm returns v as a read of the database decodes it: through JSON.
@@ -110,9 +130,9 @@ func writesJSON(typ reflect.Type) bool {
 }
 
 // wantedOptions returns every option set in want, whose Metadata decodes to
-// metadata, in the order a message shows them. A new field of InsertOpts is
-// compared here, as the insert stores it.
-func wantedOptions(want core.InsertOpts, metadata map[string]any) []wantedOption {
+// metadata and whose OnEnd is stored as next, in the order a message shows them. A new
+// field of InsertOpts is compared here, as the insert stores it.
+func wantedOptions(want core.InsertOpts, metadata map[string]any, next []core.ContinuationView) []wantedOption {
 	var options []wantedOption
 	equal := func(name, value string, stored func(core.JobDetail) string) {
 		options = append(options, wantedOption{name, orNone(value), func(job core.JobDetail) []string {
@@ -169,6 +189,9 @@ func wantedOptions(want core.InsertOpts, metadata map[string]any) []wantedOption
 		id, _ := keys[core.MetadataKeyRequestID].(string)
 		return id
 	})
+	if len(next) > 0 {
+		options = append(options, wantedOnEnd(next))
+	}
 	return options
 }
 
@@ -229,6 +252,51 @@ func wantedMetadata(wanted map[string]any) wantedOption {
 		}
 		return differences
 	}}
+}
+
+// wantedOnEnd wants a job that has every one of wanted among what follows its end.
+func wantedOnEnd(wanted []core.ContinuationView) wantedOption {
+	const name = "on_end"
+	return wantedOption{name, readable(showJSON(wanted)), func(job core.JobDetail) []string {
+		var missing []core.ContinuationView
+		for _, want := range wanted {
+			if !slices.ContainsFunc(job.OnEnd, func(got core.ContinuationView) bool { return isNext(got, want) }) {
+				missing = append(missing, want)
+			}
+		}
+		if missing == nil {
+			return nil
+		}
+		got := "none"
+		if len(job.OnEnd) > 0 {
+			got = showJSON(job.OnEnd)
+		}
+		gotText, missingText := readablePair(got, showJSON(missing))
+		return []string{fmt.Sprintf("%s: got %s, missing %s", name, gotText, missingText)}
+	}}
+}
+
+// isNext reports whether got, which a job has, is the continuation want describes: the
+// same condition, kind and args, and the same routing where want has any. Its tags must
+// all be there.
+func isNext(got, want core.ContinuationView) bool {
+	if got.On != want.On || got.Kind != want.Kind || (got.Args == nil) != (want.Args == nil) ||
+		want.Queue != "" && got.Queue != want.Queue ||
+		want.Priority != 0 && got.Priority != want.Priority ||
+		want.ExecutorClass != "" && got.ExecutorClass != want.ExecutorClass {
+		return false
+	}
+	for _, tag := range want.Tags {
+		if !slices.Contains(got.Tags, tag) {
+			return false
+		}
+	}
+	if want.Args == nil {
+		return true
+	}
+	gotArgs, gotErr := decodeJSON(got.Args)
+	wantArgs, wantErr := decodeJSON(want.Args)
+	return gotErr == nil && wantErr == nil && firstDifference("args", gotArgs, wantArgs) == ""
 }
 
 // compare holds job against the wanted one.

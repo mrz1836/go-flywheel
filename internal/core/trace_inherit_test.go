@@ -21,7 +21,7 @@ const (
 	testHookTraceParent  = "00-1e2f3a4b5c6d7e8f90a1b2c3d4e5f607-1a2b3c4d5e6f7081-01"
 )
 
-// traceRunner builds a single-slot Runner over db whose follow-ups and barrier
+// traceRunner builds a single-slot Runner over db whose follow-ups and
 // continuations take client's options, with a one-millisecond retry backoff so a
 // retried attempt is due at once.
 func traceRunner(t *testing.T, db Executor, reg *Registry, client *Client) *Runner {
@@ -96,31 +96,31 @@ func followUpInheritsTraceContextCase(t *testing.T, db Executor) {
 		string(jobRowOfKind(t, db, "trace.hooked").Metadata), "the hook's traceparent wins over the inherited pair")
 }
 
-// barrierContinuationInheritsTraceContextCase runs a job that declares a
-// barrier over one child carrying a trace context of its own: the continuation
-// the child's finalize fires inherits the child's pair, the finishing job's,
-// not the spawning job's.
-func barrierContinuationInheritsTraceContextCase(t *testing.T, db Executor) {
+// continuationInheritsTraceContextCase runs a job with one child that carries a trace
+// context of its own, and a continuation after it: the continuation the child's
+// finalize enqueues inherits the pair of the job it follows, the parent, not the
+// finishing child's.
+func continuationInheritsTraceContextCase(t *testing.T, db Executor) {
 	reg := NewRegistry()
 	Register(reg, stampTestWorker{kind: "trace.spawner", fn: func(context.Context, *Job[json.RawMessage]) (Result, error) {
 		return Result{
 			FollowUps: []FollowUp{{Kind: "trace.member", Parent: true, Metadata: map[string]any{
 				"traceparent": testChildTraceParent, "tracestate": "member=1",
 			}}},
-			Barrier: &Barrier{Kind: "trace.cont"},
+			OnChildrenEnd: []Continuation{{On: EndAny, Kind: "trace.cont"}},
 		}, nil
 	}})
 	Register(reg, stampTestWorker{kind: "trace.member"})
 	Register(reg, stampTestWorker{kind: "trace.cont"})
-	enqueueTraced(t, db, "trace.spawner", "req-barrier", map[string]any{
+	enqueueTraced(t, db, "trace.spawner", "req-group", map[string]any{
 		"traceparent": testTraceParent, "tracestate": testTraceState,
 	})
 	require.NoError(t, drainWithin(traceRunner(t, db, reg, nil)))
 
 	cont := jobRowOfKind(t, db, "trace.cont")
 	assert.Equal(t, string(StateSucceeded), cont.State)
-	assert.JSONEq(t, `{"request_id":"req-barrier","traceparent":"`+testChildTraceParent+`","tracestate":"member=1"}`,
-		string(cont.Metadata), "the continuation inherits the finishing child's trace context")
+	assert.JSONEq(t, `{"request_id":"req-group","traceparent":"`+testTraceParent+`","tracestate":"`+testTraceState+`"}`,
+		hostMetadata(t, cont), "the continuation inherits the trace context of the job it follows")
 }
 
 // TestFollowUpInheritsTraceContext proves a finalize's follow-ups carry the
@@ -131,11 +131,11 @@ func TestFollowUpInheritsTraceContext(t *testing.T) {
 	followUpInheritsTraceContextCase(t, newDB(t))
 }
 
-// TestBarrierContinuationInheritsTraceContext proves the continuation a
-// child's finalize fires carries that child's trace context.
-func TestBarrierContinuationInheritsTraceContext(t *testing.T) {
+// TestContinuationInheritsTraceContext proves the continuation a child's finalize
+// enqueues inherits the trace context of the parent it follows.
+func TestContinuationInheritsTraceContext(t *testing.T) {
 	t.Parallel()
-	barrierContinuationInheritsTraceContextCase(t, newDB(t))
+	continuationInheritsTraceContextCase(t, newDB(t))
 }
 
 // sizedPad returns a pad value that makes keys plus "pad" marshal to exactly

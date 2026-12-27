@@ -29,6 +29,33 @@ func summarizeDoc(context.Context, *flywheel.Job[SummarizeDoc]) (flywheel.Result
 	return flywheel.Result{}, nil
 }
 
+// TestGuideWorkersRegisterKindFunc registers the guide's alert and runs it after a job that
+// failed.
+func TestGuideWorkersRegisterKindFunc(t *testing.T) {
+	t.Parallel()
+	registry := flywheel.NewRegistry()
+	// snippet:register-kind-func
+	flywheel.RegisterKindFunc(registry, "alert", func(ctx context.Context, job *flywheel.Job[struct{}]) (flywheel.Result, error) {
+		ended, _ := job.Ended()
+		job.Logger.ErrorContext(ctx, "a job failed for good", "kind", ended.Kind, "id", ended.JobID)
+		return flywheel.Result{}, nil
+	})
+	// end snippet
+	db := flywheeltest.NewDB(t)
+	flywheel.RegisterFunc(registry, func(context.Context, *flywheel.Job[SummarizeDoc]) (flywheel.Result, error) {
+		return flywheel.Result{}, flywheel.Permanent(errors.New("no such document"))
+	})
+	env := flywheeltest.New(t, flywheeltest.Config{
+		Runner: flywheel.RunnerConfig{DB: db, Registry: registry, Queues: []string{"default"}},
+	})
+	failed := flywheeltest.Work(env, SummarizeDoc{}, flywheel.InsertOpts{
+		OnEnd: []flywheel.Continuation{{On: flywheel.EndFailure, Kind: "alert", Args: struct{}{}}},
+	})
+	failed.Require(t, flywheel.StateDiscarded)
+	alert := flywheeltest.RequireJob[struct{}](t, db, flywheel.JobQuery{Kinds: []string{"alert"}, SourceJobID: failed.Job.ID})
+	env.RunJob(alert.ID).Require(t, flywheel.StateSucceeded)
+}
+
 // TestGuideWorkersRegisterFunc registers the guide's function and a named one,
 // both with the args type inferred, and runs a job through the guide's on a
 // Runner that selects its own Driver.

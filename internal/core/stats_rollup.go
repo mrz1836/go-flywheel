@@ -358,7 +358,8 @@ func (w windowAgg) observeFailure(
 // idFloor(to)), one range of the jobs primary key. It counts by the id rather
 // than created_at, which a fixed or simulated clock can stamp with another
 // time, and counts soft-deleted jobs too — the insert happened. A job a host
-// inserted with an id of its own counts in the hour its leading 48 bits name.
+// inserted with an id of its own counts in the hour its leading 48 bits name. The row that
+// stands for a batch is left out: it is no arrival, and no runner will ever finish it.
 func countEnqueued(
 	ctx context.Context, ex Executor, from, to time.Time, f statsFilter,
 ) (map[statsGroup]int64, error) {
@@ -367,7 +368,8 @@ func countEnqueued(
 		return out, nil
 	}
 	var a sqlArgs
-	query := `SELECT kind, queue, count(*) FROM jobs WHERE id >= ` + a.bind(idFloor(from)) + ` AND id < ` + a.bind(idFloor(to))
+	query := `SELECT kind, queue, count(*) FROM jobs WHERE id >= ` + a.bind(idFloor(from)) + ` AND id < ` + a.bind(idFloor(to)) +
+		` AND ` + notBatchSQL
 	if f.Kind != "" {
 		query += ` AND kind = ` + a.bind(f.Kind)
 	}

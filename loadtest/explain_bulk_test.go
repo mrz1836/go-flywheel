@@ -20,7 +20,7 @@ func TestBulkBatchSpansSplitsARunAtEachBatchRead(t *testing.T) {
 	statements := []bulkStatement{
 		{sql: `SELECT count(*) FROM (SELECT 1 FROM "jobs" WHERE jobs.kind IN ($1) LIMIT 1001) AS s`, begin: at(0)},
 		{sql: `SELECT jobs.id,jobs.state,jobs.kind FROM "jobs" ORDER BY jobs.id LIMIT 500`, begin: at(5)},
-		{sql: `SELECT jobs.id, jobs.state, jobs.kind FROM "jobs" WHERE jobs.id IN ($1) FOR UPDATE`, begin: at(7)},
+		{sql: `SELECT jobs.id, jobs.state, jobs.kind FROM "jobs" WHERE jobs.id IN ($1) FOR NO KEY UPDATE`, begin: at(7)},
 		{sql: `UPDATE "jobs" SET "state"=$1 WHERE id IN (SELECT jobs.id FROM "jobs") RETURNING "id"`, begin: at(9)},
 		{sql: `SELECT batch.*, EXISTS (SELECT 1) AS held FROM (SELECT jobs.id FROM "jobs") AS batch`, begin: at(15)},
 		{sql: `SELECT jobs.id,jobs.state,jobs.kind FROM "jobs" WHERE jobs.id > $1 ORDER BY jobs.id LIMIT 500`, begin: at(40)},
@@ -39,7 +39,7 @@ func TestBulkBatchSpansSplitsARunAtEachBatchRead(t *testing.T) {
 	if !isBulkBatchRead(`SELECT jobs.id, jobs.state, jobs.kind FROM jobs WHERE jobs.id > $1 ORDER BY jobs.id LIMIT $2`) {
 		t.Error("a hand-written batch read is not recognized")
 	}
-	if isBulkBatchRead(`SELECT jobs.id, jobs.state, jobs.kind FROM jobs WHERE jobs.id IN ($1) ORDER BY jobs.id FOR UPDATE`) {
+	if isBulkBatchRead(`SELECT jobs.id, jobs.state, jobs.kind FROM jobs WHERE jobs.id IN ($1) ORDER BY jobs.id FOR NO KEY UPDATE`) {
 		t.Error("a locked re-read is taken for a batch read")
 	}
 }

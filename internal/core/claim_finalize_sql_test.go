@@ -53,7 +53,7 @@ func hotPathRunner(t *testing.T, db Executor, d Driver) *Runner {
 }
 
 // unscopedJob reads a whole jobs row, soft-deleted or not.
-func unscopedJob(t *testing.T, db Executor, id string) jobRow {
+func unscopedJob(t testing.TB, db Executor, id string) jobRow {
 	t.Helper()
 	row, err := findJobIncludingDeleted(context.Background(), db, id)
 	require.NoError(t, err)

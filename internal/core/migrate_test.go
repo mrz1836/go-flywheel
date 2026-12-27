@@ -30,6 +30,7 @@ var (
 		"jobs_unique_active_key",
 		"jobs_ready",
 		"jobs_parent_state",
+		"jobs_source",
 		"jobs_running_leased",
 		"jobs_state",
 		"idx_jobs_deleted_at",

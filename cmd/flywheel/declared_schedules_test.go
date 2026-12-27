@@ -101,7 +101,7 @@ func TestServeSchedulerConfigDeclaresTheConfiguredSchedules(t *testing.T) {
 		"negative passes through": {Duration(-time.Second), -time.Second},
 	} {
 		cfg.Runtime.ScheduleReconcile = tt.knob
-		sc, err := serveSchedulerConfig(cfg, db.ex, mustSQLiteDriver(t, db.ex), logger, nil)
+		sc, err := serveSchedulerConfig(cfg, db.ex, mustSQLiteDriver(t, db.ex), logger, nil, buildRegistry(cfg, nil))
 		require.NoError(t, err, name)
 		assert.Same(t, logger, sc.Logger, "the scheduler logs through the daemon's logger")
 		assert.Equal(t, tt.want, sc.ReconcileInterval, name)

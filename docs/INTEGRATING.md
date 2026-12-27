@@ -55,11 +55,11 @@ If your database is behind the release you run, start with
 | One job's attempts | `ListRuns` | `job_runs_job_attempt` | sub-ms |
 | One attempt, by its run id | `GetRun` | `job_runs` primary key | sub-ms |
 | One job's latest attempt and its output | `LatestRun` | `job_runs_job_attempt` | sub-ms |
-| One job in full: args (bounded), metadata, keys, barrier, latest run | `GetJob` | `jobs` primary key + `job_runs_job_attempt` | 0.3 ms |
+| One job in full: args (bounded), metadata, keys, what follows it and what it follows, latest run | `GetJob` | `jobs` primary key + `job_runs_job_attempt` | 0.3 ms |
 | Which jobs match a filter, a page at a time? | `QueryJobs` | the primary key (newest, oldest, a created window); `jobs_finished`, `jobs_ready`, `jobs_parent_state`; an [explorer index](#the-explorer-index-set-opt-in) for a kind, queue, state, or tag | 1–13 ms; 80 ms for the scheduled sort over a deep queue |
 | How many match, honestly? | `CountJobs` | the filter's index; exact to 10,000, then the cap and an estimate | 0.7–8 ms |
 | Which jobs' latest attempt failed this way? | `QueryJobs` with `ErrorClasses`, `Fingerprint`, or `ErrorContains` | each candidate's latest run, by `job_runs_job_attempt` | 3–26 ms |
-| A fan-out's children, or its whole tree? | `ListChildren`, `JobTree` | `jobs_parent_state` | 45 ms for a 2,000-node tree |
+| A fan-out's children, or its whole tree, with what follows each job? | `ListChildren`, `JobTree` | `jobs_parent_state`, `jobs_source` | 45 ms for a 2,000-node tree |
 | Has this job finished yet? | `WaitForJob` | `jobs` primary key | sub-ms per poll |
 
 The [measured latencies](#measured-cost) are at the end. Every read above is bounded by a window, a `LIMIT`, or
@@ -70,6 +70,11 @@ both.
 
 ## Upgrading an existing database
 
+**Coming from v0.50.0 or an older release, stop every process first,** whichever database you run and whoever owns the
+schema: `0004_continuations.sql` converts two columns of `jobs` and drops them.
+[The upgrade guide](UPGRADING.md#stop-everything-then-migrate) has the steps. What this section says of the previous
+release's binaries holds for every other upgrade.
+
 A release that changes the schema only adds to it: a new table, or a column that is nullable or carries a
 default. So:
 
@@ -79,7 +84,8 @@ default. So:
 - **a release's binaries need the database migrated first.** A Runner, a Scheduler, and a Node each
   check the tables they use at startup and stop with `ErrSchemaOutdated`, naming every missing column and
   table and the fix — rather than claiming work whose audit row they cannot write, or ticking schedules on
-  a column that is not there — and a call that writes a table the database lacks fails naming it.
+  a column that is not there — and a call that writes a table the database lacks fails naming it. They stop with it too
+  when [an older release has migrated the database since](RUNBOOK.md#symptom-an-older-release-has-migrated-the-database-since).
 
 **So the order is always: migrate the database, then deploy the binaries.** [`UPGRADING.md`](UPGRADING.md) has
 what each release changes besides.
@@ -130,7 +136,8 @@ table](DATABASE.md#a-database-without-a-version-table) has the command). If your
 `Migrate` out and follow [the host-owned install](#host-owned-install-your-migration-tool).
 
 **What `Migrate` repairs, and what it doesn't.** On a versioned database it adds back any table or column
-that was dropped by hand. It stops with a `SchemaIncompatibleError` (`errors.Is(err,
+that was dropped by hand. It also converts and drops the two columns of `jobs` that v0.50.0 or an older release puts back
+when it migrates the database again. It stops with a `SchemaIncompatibleError` (`errors.Is(err,
 flywheel.ErrSchemaIncompatible)`), before it adds any, when a missing column can't be added in place: a
 `NOT NULL` column without a default, or part of a primary key. It leaves a column whose type, default or
 nullability was changed alone. `flywheel doctor` checks those: it fails with the same error when a
@@ -153,8 +160,10 @@ a Runner started without it rides out the outage on its poll backoff.
 
 `flywheel serve` and `flywheel doctor` (on SQLite, only when the schema is out of date) migrate too, with
 concurrent index builds, so either can be the first thing to touch a live database without blocking the
-queue's writers; both also repair an index an interrupted `migrate --concurrently` left invalid. Running `flywheel migrate --concurrently --lock-timeout
-5s` first is still the better order: it is the step you can watch and retry.
+queue's writers; both also repair an index an interrupted `migrate --concurrently` left invalid. They don't convert what
+an older release put back: they refuse the database, since that release may still be running. Running
+`flywheel migrate --concurrently --lock-timeout 5s` first is still the better order: it is the step you can watch and
+retry.
 
 ### Host-owned install (your migration tool)
 
@@ -187,14 +196,17 @@ migrate -path db/migrations/flywheel \
   -database "postgres://app@db.internal/app?sslmode=require&x-migrations-table=flywheel_schema_migrations" up
 ```
 
-Each file creates tables and adds columns, and runs whole in the transaction your tool wraps it in. Its
-statements end at a semicolon that ends a line, and none refuses a transaction, so a tool that splits a file
+Each file creates tables and adds columns, and runs whole in the transaction your tool wraps it in. One does more:
+`0004_continuations.sql` also converts and drops two columns of `jobs`, and holds that table for as long as it takes to
+read it through a few times, with every process of the runtime stopped.
+
+A file's statements end at a semicolon that ends a line, and none refuses a transaction, so a tool that splits a file
 at line ends runs it as written. An `ADD COLUMN` takes a brief `ACCESS EXCLUSIVE` lock on its table, so on
 a live database give your tool's connection the lock timeout you give your own migrations. The files
 leave the timeout to you on purpose: a `SET` in a file would override yours. The columns
 `0003_periodic_policies.sql` adds to `job_periodics` carry constant defaults, which PostgreSQL 11 and later
 apply from the catalog without rewriting the table, so the lock is held only while each statement runs,
-once it has it.
+once it has it. Apply the files before step 3: the index `jobs_source` is on a column that `0004_continuations.sql` adds.
 
 **3. Install the storage parameters and the indexes at deploy**, from your install or deploy path:
 
@@ -222,7 +234,7 @@ every deploy, after the files.
 the storage drift are empty, and the strict report has no entry with `Compatible` false:
 
 ```go
-schemaGaps, _ := flywheel.InspectSchema(ctx, db)              // missing tables and columns
+schemaGaps, _ := flywheel.InspectSchema(ctx, db)              // missing tables and columns, and obsolete columns
 indexDrift, _ := flywheel.InspectIndexes(ctx, db)             // missing, drifted, or invalid indexes
 storageDrift, _ := flywheel.InspectStorageParameters(ctx, db) // the jobs table's storage parameters
 // Also each column whose type, default or nullability differs, and each table whose primary key does,
@@ -314,11 +326,14 @@ something new once the deploy has replaced the previous release's processes. A s
 catch-up policies, for one, take effect once every scheduler runs the release that brings them: a
 scheduler of the previous release that leads meanwhile fires every schedule as `allow` and `missed`.
 
+**The upgrade from v0.50.0 or older can't be rolled out this way.** Stop every process of the old release first
+([the upgrade guide](UPGRADING.md#stop-everything-then-migrate)).
+
 A deploy that adds a job kind has its own overlap to plan for: a runner of the previous release can claim
 a job of the new kind. See
 [Rolling deploys and new job kinds](guides/deploys-and-kinds.md#rolling-deploys-and-new-job-kinds).
 
-On SQLite there is one exception. v0.47.0 and older releases stored times in the clock's zone, and misread the ones that
+On SQLite there is another exception. v0.47.0 and older releases stored times in the clock's zone, and misread the ones that
 later releases store in UTC ([Time](DATABASE.md#time)). Stop every process of such a release before the first one of a
 later release starts.
 
@@ -327,7 +342,7 @@ later release starts.
 On a library-owned install:
 
 ```bash
-flywheel doctor # schema: up to date · version: 3 · differences: none · indexes: in sync · …
+flywheel doctor # schema: up to date · version: 4 · differences: none · indexes: in sync · …
 ```
 
 On a host-owned one, the parity check of step 4 above: empty gaps, index drift and storage drift, and no
@@ -337,9 +352,13 @@ incompatible entry in the strict report.
 
 Deploy the previous release's binaries: they run unchanged against the migrated schema, and never read or
 write what the release added. Nothing needs to be dropped. An older binary that runs `Migrate` accepts a
-recorded version it doesn't carry, since a later release's schema only adds to its own. On SQLite, a
-release that stored times in the clock's zone reads the UTC ones hours off, so let the queue drain before you
-go back to it, or restore the file from before the upgrade.
+recorded version it doesn't carry, since a later release's schema only adds to its own.
+
+- **There is no such way back to v0.50.0 or older.** Those releases would end jobs without enqueueing what follows them.
+  Restore the backup you made before that upgrade
+  ([how to make one](UPGRADING.md#stop-everything-then-migrate), on SQLite too).
+- **On SQLite, a release that stored times in the clock's zone** reads the UTC ones hours off. Let the queue drain before
+  you go back to it, or restore the file from before the upgrade.
 
 <br>
 
@@ -397,10 +416,17 @@ building a Scheduler, calls `SweepWithOptions` with its runners' driver.
 ### Tables and columns
 
 **`jobs`** — one row per job. Stable for SQL: `id`, `kind`, `queue`, `state`, `attempt`, `max_attempts`,
-`priority`, `executor_class`, `parent_job_id`, `created_at` (enqueue time), `scheduled_at` (claimable at;
+`priority`, `executor_class`, `parent_job_id`, `source_job_id` (the job this one
+[follows](guides/what-runs-next.md), `NULL` for most), `created_at` (enqueue time), `scheduled_at` (claimable at;
 moves on retry and snooze), `finalized_at` (set once, on reaching a terminal state), `updated_at` (moves on
-every transition *and every lease renewal* — a liveness signal, not a start time), `deleted_at` (set
-while the job is deleted, `NULL` otherwise: say `deleted_at IS NULL` to read live jobs).
+every transition, *on every lease renewal*, and on a finished parent when a child ends and something is to follow —
+a liveness signal, not a start time), `deleted_at` (set while the job is deleted, `NULL` otherwise: say
+`deleted_at IS NULL` to read live jobs).
+
+- **A row of the kind `flywheel:batch` is no work.** It stands for a [batch](guides/what-runs-next.md#batches), as the
+  parent of its items, and is `succeeded` from its insert on, without a run. Leave it out where you count work done.
+- **`on_end` and `on_children_end` are internal:** what follows the job, and what follows its children. Read them through
+  `GetJob`, as `OnEnd` and `OnChildrenEnd`.
 
 **`job_runs`** — one row per attempt: inserted with `outcome = 'started'` when the attempt begins, updated
 once when it ends (by its finalize, or by the lease sweep if its process died).
@@ -506,6 +532,7 @@ by each publish and never deleted, so a kind no release registers any more keeps
 | `description`, `args_schema`, `example_args` | what the worker declares: `''` and NULL when it declares nothing |
 | `queue`, `priority`, `max_attempts`, `timeout_ms`, `executor_class` | what an insert of the kind defaults to; `timeout_ms` is NULL when there is no timeout |
 | `validates_args`, `custom_backoff`, `classifies_errors` | whether the worker implements `ArgsValidator`, `Retryable`, and `Classifier` |
+| `on_end` | what follows the kind's jobs ([a kind's own list](guides/what-runs-next.md#a-kinds-own-list)), as the JSON of `KindInfo.OnEnd`; NULL for nothing |
 | `published_by` | the last publisher: `PublishKindsOpts.Publisher`, else the process's `host:pid` |
 | `first_published_at`, `published_at` | the kind's first publish, which never moves, and its last, in UTC |
 
@@ -602,28 +629,27 @@ refused for day buckets.
 ### Metadata keys the runtime reads
 
 A job's metadata object is the producer's: `InsertOpts.Metadata`, a `FollowUp`'s, and an `InsertHook`'s
-keys, which a worker reads back as `Job.Metadata` and `GetJob` returns. Three keys are the runtime's:
+keys, which a worker reads back as `Job.Metadata` and `GetJob` returns. Four keys are the runtime's:
 
 | Key | Constant | Set by | Read by |
 |---|---|---|---|
 | `request_id` | `MetadataKeyRequestID` | the insert: `InsertOpts.RequestID`, else the inserting context's. No caller or hook can set it | the Runner, onto the worker's context and `Job.Logger` |
 | `traceparent` | `MetadataKeyTraceParent` | the host, usually through an `InsertHook` such as `flywheelotel.NewInsertHook` | the finalize, which copies it forward; a tracing middleware |
 | `tracestate` | `MetadataKeyTraceState` | the host, beside `traceparent` | as `traceparent` |
+| `flywheel_ended` | none: read it with `Job.Ended` | the end of a job, on each [continuation](guides/what-runs-next.md) it enqueues. An insert drops it from a caller's or a hook's metadata, so a copy of `Job.Metadata` carries none | `Job.Ended`, `JobDetail.Ended` |
 
 What a new job takes from the job that caused it:
 
 | New job | `request_id` | `traceparent` and `tracestate` |
 |---|---|---|
 | A worker's follow-up (`Result.FollowUps`) | the finishing job's | the finishing job's, unless the follow-up's metadata or the Runner's hook sets either key |
-| A barrier continuation a child's finalize fires | the finishing child's | the finishing child's, unless the Runner's hook sets either key |
-| A barrier continuation the lease sweep fires | the sweep's context's, usually none | none |
-| A continuation `CancelJob` or `CancelByParent` fires | the control's context's | none |
+| A continuation, whoever ends the job | that of the job it follows, which for a group is the parent | the same job's, unless the hook of the Runner or the Scheduler sets either key |
 | A periodic fire | the Scheduler's context's, usually none | none: it starts a new trace |
 | A retry, a snooze, a replay | its own: a job's metadata never changes | its own |
 
 The two trace keys travel together, and each is inherited only as a string of 1 to 512 bytes. They count
-toward `MaxMetadataBytes`, but never fail a finalize: a follow-up they would push past the limit is inserted
-without them. The finalize decodes them only when it inserts a row.
+toward `MaxMetadataBytes`, but never fail a finalize: a job they would push past the limit is inserted
+without them. `flywheel_ended` doesn't count toward it. The finalize decodes the metadata only when it inserts a row.
 
 <br>
 
@@ -724,17 +750,16 @@ an `Observer` event, or a feed entry opens. A run that doesn't exist, or that re
 with the worker's `Output`. A job that `FindJob` reads `cancelled` while its run at the job's `Attempt` still
 reads outcome `started` is a cancel still waiting on a running attempt: the worker has not returned yet.
 
-**`GetJob(ctx, db, id)` / `GetJobWithOptions(ctx, db, id, GetJobOpts{MaxArgsBytes})`** — one job in full,
-the read behind a page that shows a single job: its `JobView`, plus its args as stored, its metadata, both
-unique keys, its timeout and lease, a declared barrier that has not fired (`BarrierView`), `CancelPending`,
-and `LatestRun`, the run of the attempt the job names. It returns what is stored, unredacted. Args are
-measured in SQL and selected in the same statement only within `MaxArgsBytes` (1 MiB at zero; a negative
-bound loads any size), so a larger payload never leaves the database: the detail reports its size
-(`ArgsBytes`) and `ArgsOmitted`. `CancelPending` is the cancel `LatestRun` shows above, read for you: the job
-is cancelled and the run of its current attempt still reads `started`; it stays true if that attempt's
-process died. Two keyed reads — the `jobs` primary key, then `job_runs_job_attempt` — with no transaction
-of their own; a missing or soft-deleted job returns `ErrJobNotFound`. `JobView`, and every list read here,
-carries no args or metadata.
+**`GetJob(ctx, db, id)` / `GetJobWithOptions(ctx, db, id, GetJobOpts{MaxArgsBytes})`** — one job in full, the read
+behind a page that shows a single job: its `JobView`, plus its args as stored, its metadata, both unique keys, its
+timeout and lease, what follows it and its children (`OnEnd`, `OnChildrenEnd`), what it follows (`SourceJobID`, and
+`Ended`, how that job ended), `CancelPending`, and `LatestRun`, the run of the attempt the job names. It returns what
+is stored, unredacted. Args are measured in SQL and selected in the same statement only within `MaxArgsBytes` (1 MiB
+at zero; a negative bound loads any size), so a larger payload never leaves the database: the detail reports its size
+(`ArgsBytes`) and `ArgsOmitted`. `CancelPending` is the cancel `LatestRun` shows above, read for you: the job is
+cancelled and the run of its current attempt still reads `started`; it stays true if that attempt's process died. Two
+keyed reads — the `jobs` primary key, then `job_runs_job_attempt` — with no transaction of their own; a missing or
+soft-deleted job returns `ErrJobNotFound`. `JobView`, and every list read here, carries no args or metadata.
 
 **`SlowRuns(ctx, db, SlowRunsParams{Kind, Since, MinDuration, Limit})`** — the slowest finished runs in a
 short window (24 hours by default), any outcome — a timeout is a slow run. A range of `job_run_finishes`;
@@ -797,6 +822,7 @@ filtered job list. Every field narrows the match, and the values within a field 
 | `Tags` | a job carrying any of the tags |
 | `IDs` | these ids, at most 200 |
 | `ParentJobID` | the children of one job |
+| `SourceJobID` | the jobs that follow one job, or the end of its children: its [continuations](guides/what-runs-next.md), whatever became of them. The index `jobs_source` serves it |
 | `PriorityMin`, `PriorityMax`, `AttemptMin`, `AttemptMax` | an inclusive range; a nil end is open |
 | `CreatedFrom`, `CreatedTo` | `[from, to)` by insert time, applied to the UUIDv7 id at millisecond precision, so the primary key serves it and a job inserted under a simulated clock is found where its id puts it |
 | `ScheduledFrom`, `ScheduledTo`, `FinalizedFrom`, `FinalizedTo` | `[from, to)` on `scheduled_at` or `finalized_at` |
@@ -804,6 +830,10 @@ filtered job list. Every field narrows the match, and the values within a field 
 | `ErrorClasses` | a job whose latest attempt failed with any of these error classes |
 | `Fingerprint` | a job whose latest attempt stored this error fingerprint, 16 lowercase hex characters, as [error groups](#error-groups-what-is-failing) name them |
 | `ErrorContains` | a job whose latest attempt's error message contains this text, in any case, with `%`, `_`, and `\` matching only themselves; within a created window of at most `MaxContainmentWindow`, on PostgreSQL |
+
+The database compares the ids. Where `parent_job_id` and `source_job_id` are `uuid` columns, an id matches in any form
+that PostgreSQL reads, and one that is no uuid is its error (a 400 `invalid_request` in the operator API). Where they are
+text, an id matches only as the runtime writes it.
 
 Soft-deleted jobs never match, unless `Deleted` is set, which lists those alone, each with its `DeletedAt`.
 Each `JobListItem` is the job's `JobView`, its metadata as stored, and
@@ -906,20 +936,26 @@ metadata, and its latest run. `States` keeps any of its states; `Limit` is 50 at
 parent with none, or one that does not exist, reads an empty page. Each page is one range of
 `jobs_parent_state`.
 
-**`JobTree(ctx, db, rootJobID, JobTreeParams{MaxDepth, MaxNodes})`** — a job and its descendants, breadth
-first, each node's children newest first by id. It lists at most `MaxDepth` levels below the root
-(`DefaultTreeDepth`, 5, at zero; `MaxTreeDepth`, 10, at most) and `MaxNodes` nodes in all, the root
-included (`DefaultTreeNodes`, 500; `MaxTreeNodes`, 2,000). Each `JobTreeNode` is the job's `JobView`, its
-`Depth`, its `ChildCount` (every child, listed or not), and the `Children` it listed; `Nodes` counts the
-nodes listed, and `Truncated` says a bound left a child unlisted. The node budget takes each parent's
-children in level order, the newest first, so a cut tree shows the newest work. A job whose parent chain
-loops is listed once, and an unknown or soft-deleted root returns `ErrJobNotFound`. The walk reads one
-level at a time, the same statements on PostgreSQL and SQLite, so both return the same tree: a grouped
-count of the level's children, then the children that fit the budget, at most three statements a level
-and each served by `jobs_parent_state`. A fan-out of any width costs what the bounds allow.
+**`JobTree(ctx, db, rootJobID, JobTreeParams{MaxDepth, MaxNodes})`** — a job and what came of it, breadth
+first: under each job, the jobs that [follow it](guides/what-runs-next.md) (`Continuations`) and its children
+(`Children`), both newest first by id.
+
+- **The bounds.** It lists at most `MaxDepth` levels below the root (`DefaultTreeDepth`, 5, at zero; `MaxTreeDepth`,
+  10, at most) and `MaxNodes` nodes in all, the root included (`DefaultTreeNodes`, 500; `MaxTreeNodes`, 2,000).
+- **A node** is the job's `JobView`, its `Depth`, its `ChildCount` (every child, listed or not), and what the walk listed
+  under it: `Continuations`, the jobs that follow it, and `Children`. `Nodes` counts the nodes listed, and `Truncated`
+  says a bound left a job unlisted.
+- **What a cut tree shows.** The node budget takes a level's jobs in order, and what follows a job before its
+  children, the newest first. So it shows what follows a wide batch, and its newest work.
+- **A job that a chain comes back to** is listed once, and an unknown or soft-deleted root returns `ErrJobNotFound`.
+- **The cost.** The walk reads one level at a time, the same statements on PostgreSQL and SQLite: a grouped count of
+  what is under the level's jobs, then the jobs that fit the budget, at most three statements a level, and one more
+  where something follows. `jobs_parent_state` and `jobs_source` serve them, so a fan-out of any width costs what the
+  bounds allow.
 
 **`Progress(ctx, db, parentJobID)`** — a batch's children counted by state; `ProgressMany` counts several batches
-in one read ([Batches and barriers](guides/batches-and-barriers.md)).
+in one read ([Progress and controls](guides/what-runs-next.md#progress-and-controls)). Every read here takes the
+`BatchID` of an `InsertBatch` as it takes a parent's id.
 
 **`ChildOutputsWithOptions(ctx, db, parentJobID, ChildOutputsOpts{States, Before, Limit})`** —
 `ChildOutputs` for any states: each matching child with its latest recorded attempt's number and output,
@@ -927,7 +963,8 @@ newest first by `created_at`, `Before` a `created_at` cursor. With `States` set 
 and running, a batch's view shows what its children have produced before the batch has finished; a running
 child reports its current attempt, whose output is empty until it finishes. Zero `States` reads the
 terminal states, as `ChildOutputs` does, and a zero `Limit` reads every match, so a display page passes
-one.
+one. Children that one transaction inserted, such as the follow-ups of one result, share a `created_at`, so
+`Before` can't page among them: use `ListChildren` for that.
 
 ### History: how it has been going
 
@@ -941,8 +978,8 @@ throughput, failure rate, and wait need no summing on your side.
 
 `Enqueued` counts the jobs inserted in the window, by the insert time their UUIDv7 ids carry rather than
 `created_at` (which a fixed or simulated clock can stamp with another time), soft-deleted jobs included:
-the arrivals to set against the attempts that finished. A queue whose `Enqueued` outruns its `Attempts`,
-hour after hour, is falling behind. A job inserted with an id of your own counts in the hour its id's
+the arrivals to set against the attempts that finished. Of a batch, its items count, and its own row doesn't. A
+queue whose `Enqueued` outruns its `Attempts`, hour after hour, is falling behind. A job inserted with an id of your own counts in the hour its id's
 leading 48 bits name.
 
 It is a hybrid read. Whole hours the rollups cover — `[Coverage.RolledFrom, Coverage.RolledThrough)`, the
@@ -1044,8 +1081,8 @@ that transaction, writes its record there and needs no hook.
 
 **`ListKinds(ctx, db)`** — every kind of the published catalog, sorted by kind, as `KindRecord` values:
 the `KindInfo` a process's `PublishKinds` wrote (the description, args schema and example, the queue,
-priority, attempts, and timeout an insert of the kind defaults to, and which optional interfaces its
-worker implements), its last publisher, and when it was first and last published. It is one ordered read
+priority, attempts, and timeout an insert of the kind defaults to, what follows its jobs, and which optional
+interfaces its worker implements), its last publisher, and when it was first and last published. It is one ordered read
 of `job_kinds`, a table as small as your list of kinds. Against a database without the table it fails,
 naming it. A process that holds the registry reads the same catalog, live, from `Registry.Kinds`.
 
@@ -1127,7 +1164,7 @@ holds a row per process lifetime, pruned at `NodeRetention`, which is also how f
 | The latest finishes | `RecentRunFinishes`, its first page | 5–60 s | one backward range of the finish log, at most 1,000 entries, each joined to its run by key |
 | A filtered job list | `QueryJobs` | on demand, or 10–30 s | one page: a `LIMIT 51` read (one per state for the finished sort), each job joined to its run by key |
 | A lens's count | `CountJobs` | 30–60 s | at most 10,001 index entries, plus one `EXPLAIN` past the cap |
-| A job's children or tree | `ListChildren`, `JobTree` | on demand | one `jobs_parent_state` range a page; a tree, at most three bounded statements a level |
+| A job's children or tree | `ListChildren`, `JobTree` | on demand | one `jobs_parent_state` range a page; a tree, at most three bounded statements a level, and one more where something follows |
 | Today's stats | `Stats` (24 h) | 30–60 s | 24 × kinds rollup rows by primary key + the open hour raw |
 | Trends | `StatsSeries` (30 d) | 5–15 min | 720 rollup rows (one per hour) + the open hour raw |
 | Anomalies | `Anomalies` | hourly, after the rollup | ~190 × kinds rollup rows |
@@ -1371,6 +1408,7 @@ input is at fault.
 | 404 | `not_configured` | `/v1/retention`, with no `Config.RetentionMaxAge` |
 | 404, 405 | `route_not_found`, `method_not_allowed` | no route serves the path, or the method; `Allow` lists the methods |
 | 409 | `job_running`, `job_terminal`, `job_not_terminal` | `ErrJobRunning`, `ErrJobTerminal`, `ErrJobNotTerminal`: the job is not in a state the control acts on |
+| 409 | `job_still_needed` | `ErrStillNeeded`: a delete or a purge of a job that its group or what follows it still needs. The same request works once [what needs it](guides/job-controls.md#a-job-that-is-still-needed) has finished; a bulk delete skips the job as `still_needed` |
 | 409 | `already_enqueued` | `ErrAlreadyEnqueued`: a live job holds the unique key a forced retry or a trigger needs; the message names it |
 | 413, 415 | `body_too_large`, `unsupported_media_type` | a write's body is over 8 MiB, or is not sent as `application/json` |
 | 500 | `audit_hook_failed` | `Config.AuditHook` returned an error, so the write rolled back; `OnError` gets it |
@@ -1443,12 +1481,13 @@ api, err := opsapi.New(opsapi.Config{
   fields are the control's options in snake_case: `force`, `reset_attempts`, `budget` and `delay` on a retry;
   `at` on a reschedule; `priority`; `batch_size` on the children controls; `states`, `kinds`, `failed_since`,
   `stagger` and the retry options on a replay; `max_concurrency` (`null` clears the cap); `max_concurrent`,
-  `rate` and `burst` (each `null`, or absent, clears its override). A bulk body is `query` (the filter fields of
-  `GET /v1/jobs`, by the same names) or `ids`, with `max_jobs`, `batch_size`, `after`, `max_id`,
-  `operation_id`, `reschedule_at`, `retry` and `stagger`. Durations are strings, `"90s"` or `"1h30m"`; times
-  are RFC 3339. A field the route does not read, a value of the wrong type, data after the object, and any
-  query parameter are each a 400 naming the field by its path (`query.kind`); a body over 8 MiB is a 413. The
-  document lists every body.
+  `rate` and `burst` (each `null`, or absent, clears its override). A bulk body is `query` (the filter fields
+  of `GET /v1/jobs`, by the same names) or `ids`, with `max_jobs`, `batch_size`, `after`, `max_id`,
+  `operation_id`, `reschedule_at`, `retry` and `stagger`. A cancel by `query` leaves
+  [every waiting continuation](guides/job-controls.md#a-bulk-cancel-and-the-undos) alone, unless the query is by
+  `source_job_id`. Durations are strings, `"90s"` or `"1h30m"`; times are RFC 3339. A field the route does not read, a value of the wrong type, data
+  after the object, and any query parameter are each a 400 naming the field by its path (`query.kind`); a body
+  over 8 MiB is a 413. The document lists every body.
 - **The reason.** Every body takes `reason`, recorded in the history with your actor. A write that changes
   state needs one, the body's or the `Actor.Reason` your `Authorize` returned (a ticket id from a header, say),
   or it is a 400 naming `reason` and nothing runs; set `Config.ReasonOptional` to drop the rule. At most
@@ -1504,8 +1543,8 @@ history ties every entry to the request; a key that differs from the body's `ope
 A bulk apply is synchronous and bounded: at most `max_jobs` jobs (10,000 when absent, at most 100,000), in
 transactions of `batch_size`. A run the write timeout or a failure stops keeps the batches it committed and
 answers with its `result` beside the error. Send the same body again with `after` set to
-`result.resume_after`, and it continues without repeating or skipping a job. The handler never retries a
-bulk run itself.
+`result.resume_after`, and it continues without repeating or skipping a job. The handler never retries a bulk run
+itself.
 
 #### Cookies and CSRF
 
@@ -1581,6 +1620,13 @@ WHERE j.state = 'running' AND j.deleted_at IS NULL
 ORDER BY r.started_at NULLS LAST LIMIT 100;
 ```
 
+**What followed one job, or the end of its children:**
+
+```sql
+SELECT id, kind, state, created_at FROM jobs
+WHERE source_job_id = $1 AND deleted_at IS NULL ORDER BY id;
+```
+
 **Runs that finished in a window,** through the finish log:
 
 ```sql
@@ -1600,7 +1646,9 @@ WHERE f.finished_at >= $1 AND f.finished_at < $2;
   `job_run_finishes`.
 - **Raw `job_runs` windows longer than a day.** Read `job_stats_hourly` for anything past the last few
   hours.
-- **Treating `updated_at` as a start time.** Lease renewals move it.
+- **Treating `updated_at` as a start time.** Lease renewals move it, and so does a child that ends.
+- **Changing `state` with an `UPDATE` of your own.** It ends the job without enqueueing
+  [what follows it](guides/what-runs-next.md), and records nobody. Use the controls.
 
 <br>
 

@@ -33,3 +33,14 @@ func TestJobTreeIsTheSameOnBothDialectsUUIDPostgres(t *testing.T) {
 		assert.Equal(t, liteWalks[w.name], pgWalks[w.name], w.name)
 	}
 }
+
+func TestJobTreeListsWhatFollowsPostgres(t *testing.T) {
+	t.Parallel()
+	onBothIDTypes(t, treeFollowsSuite)
+	for name, open := range mixedIDSchemas() {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			treeFollowsSuite(t, open)
+		})
+	}
+}

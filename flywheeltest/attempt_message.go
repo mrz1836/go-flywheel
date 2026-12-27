@@ -42,6 +42,8 @@ func (a Attempt) whatItDid() string {
 	switch {
 	case outcome == core.OutcomeSnooze && a.ranNothing:
 		return attempt + " ran nothing: " + a.noWorker()
+	case outcome == core.OutcomeSnooze && !a.askedToSnooze():
+		return attempt + " spent nothing: its CompleteTx lost to another transaction" + a.because()
 	case outcome == core.OutcomeSnooze && a.Run.Superseded:
 		return attempt + " asked to snooze the job" + a.because()
 	case outcome == core.OutcomeSnooze:
@@ -130,6 +132,16 @@ func (a Attempt) nextDue() string {
 		return "due again at once"
 	}
 	return fmt.Sprintf("next due %s, in %s", at, wait.Round(time.Millisecond))
+}
+
+// askedToSnooze reports whether the attempt itself asked to snooze its job. When it
+// did not, the runner snoozed the job for a conflict in the attempt's CompleteTx.
+func (a Attempt) askedToSnooze() bool {
+	if a.Result.Snooze != nil {
+		return true
+	}
+	_, asked := errors.AsType[*core.SnoozeError](a.Err)
+	return asked
 }
 
 // askedToCancel reports whether the attempt itself asked to cancel its job.

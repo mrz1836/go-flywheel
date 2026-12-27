@@ -297,9 +297,9 @@ func TestPoolNeverExceedsConcurrencyInFlight(t *testing.T) {
 		"the pool did run jobs concurrently, so the bound above is not vacuous")
 }
 
-// TestRunnerKeepsClaimingWhileOneJobIsSlow is the anti-barrier test.
+// TestRunnerKeepsClaimingWhileOneJobIsSlow proves no job holds up the ones behind it.
 //
-// Under the old semantics Concurrency was a barrier: pollOnce claimed a batch of
+// Under the old semantics Concurrency was the size of a batch: pollOnce claimed a batch of
 // N and blocked on all N before the loop could claim again. With one job that
 // never returns, that loop claims exactly one batch and stops — so the jobs
 // beyond the first batch would never run at all.

@@ -73,16 +73,16 @@ func claimForFinalize(ctx context.Context, t *testing.T, env *wakePathEnv, queue
 	require.NoError(t, env.driver.InsertRunStub(ctx, env.runID, env.raw, time.Now(), "local", "exec"))
 }
 
-// declareWakeBarrier finalizes a parent on queue "src" with one child on queue
-// "kids" and a barrier whose continuation runs on queue "cont". It leaves the
+// declareWakeGroup finalizes a parent on queue "src" with one child on queue
+// "kids" and a continuation after it on queue "cont". It leaves the
 // parent's id and the child's in env.
-func declareWakeBarrier(ctx context.Context, t *testing.T, env *wakePathEnv) {
+func declareWakeGroup(ctx context.Context, t *testing.T, env *wakePathEnv) {
 	t.Helper()
 	claimForFinalize(ctx, t, env, "src")
 	env.parent = env.id
 	_, err := env.driver.Finalize(ctx, env.raw, env.runID, Result{
-		FollowUps: []FollowUp{{Kind: "wake.mail", Queue: "kids", Parent: true, Args: map[string]int{}}},
-		Barrier:   &Barrier{Kind: "wake.cont", Queue: "cont"},
+		FollowUps:     []FollowUp{{Kind: "wake.mail", Queue: "kids", Parent: true, Args: map[string]int{}}},
+		OnChildrenEnd: []Continuation{{On: EndAny, Kind: "wake.cont", Queue: "cont"}},
 	}, nil, time.Now())
 	require.NoError(t, err)
 	env.id = queryStringList(t, env.db, `SELECT id FROM jobs WHERE parent_job_id = $1 AND queue = 'kids'`, env.parent)[0]
@@ -176,9 +176,9 @@ func wakePaths() []wakePath {
 			}}, nil),
 		},
 		{
-			name: "a finalize's barrier continuation", queue: "cont", wake: true,
+			name: "a finalize's continuation", queue: "cont", wake: true,
 			setup: func(ctx context.Context, t *testing.T, env *wakePathEnv) {
-				declareWakeBarrier(ctx, t, env)
+				declareWakeGroup(ctx, t, env)
 				env.raw = claimOneFrom(t, env.driver, ctx, "kids")
 				env.runID = ids.NewID()
 				require.NoError(t, env.driver.InsertRunStub(ctx, env.runID, env.raw, time.Now(), "local", "exec"))
@@ -186,32 +186,32 @@ func wakePaths() []wakePath {
 			act: finalize(Result{}, nil),
 		},
 		{
-			name: "a cancel's barrier continuation", queue: "cont", wake: true,
-			setup: declareWakeBarrier,
+			name: "a cancel's continuation", queue: "cont", wake: true,
+			setup: declareWakeGroup,
 			act: func(ctx context.Context, t *testing.T, env *wakePathEnv) {
 				require.NoError(t, CancelJob(env.hubCtx(ctx), env.db, env.id))
 			},
 		},
 		{
-			name: "a cancel by parent's barrier continuation", queue: "cont", wake: true,
-			setup: declareWakeBarrier,
+			name: "a cancel by parent's continuation", queue: "cont", wake: true,
+			setup: declareWakeGroup,
 			act: func(ctx context.Context, t *testing.T, env *wakePathEnv) {
 				_, err := CancelByParent(env.hubCtx(ctx), env.db, env.parent, ScopeOpts{})
 				require.NoError(t, err)
 			},
 		},
 		{
-			name: "a bulk cancel's barrier continuation", queue: "cont", wake: true,
-			setup: declareWakeBarrier,
+			name: "a bulk cancel's continuation", queue: "cont", wake: true,
+			setup: declareWakeGroup,
 			act: func(ctx context.Context, t *testing.T, env *wakePathEnv) {
 				_, err := BulkJobs(env.hubCtx(ctx), env.db, BulkSpec{Action: BulkCancel, IDs: []string{env.id}})
 				require.NoError(t, err)
 			},
 		},
 		{
-			name: "a sweep discard's barrier continuation", queue: "cont", wake: true,
+			name: "a sweep discard's continuation", queue: "cont", wake: true,
 			setup: func(ctx context.Context, t *testing.T, env *wakePathEnv) {
-				declareWakeBarrier(ctx, t, env)
+				declareWakeGroup(ctx, t, env)
 				expireLease(ctx, t, env, "kids", true)
 			},
 			act: func(ctx context.Context, t *testing.T, env *wakePathEnv) {

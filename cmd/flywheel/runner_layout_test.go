@@ -61,7 +61,7 @@ func layoutConfigs(t *testing.T, path string, db *database) []flywheel.RunnerCon
 	t.Helper()
 	cfg, err := LoadConfig(path)
 	require.NoError(t, err)
-	return serveRunnerConfigs(cfg, db.ex, db.driver, slog.New(slog.DiscardHandler), nil, nil)
+	return serveRunnerConfigs(cfg, db.ex, db.driver, slog.New(slog.DiscardHandler), nil, buildRegistry(cfg, nil))
 }
 
 // TestServeRunnerPerQueueKeyWinsOnSQLite proves runtime.runner_per_queue: true

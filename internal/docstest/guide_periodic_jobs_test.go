@@ -68,7 +68,7 @@ func periodicDeclared(
 		Runners: []flywheel.RunnerConfig{{DB: db, Driver: driver, Registry: reg, Queues: queues}},
 		Scheduler: &flywheel.SchedulerConfig{
 			DB:     db,
-			Client: flywheel.NewClient(db),
+			Client: flywheel.NewClientWithOptions(db, flywheel.ClientOpts{Registry: reg}),
 			Driver: driver,
 			Periodics: []flywheel.PeriodicSpec{
 				{

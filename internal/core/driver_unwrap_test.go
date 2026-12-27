@@ -31,7 +31,7 @@ func TestWrappedDriverKeepsItsSettings(t *testing.T) {
 	t.Run("the options CompleteTx applies", func(t *testing.T) {
 		t.Parallel()
 		db := newDB(t)
-		opts := DriverOpts{FollowUpLimit: 3, BarrierMaxChildren: 2, MaxOutputBytes: 100}
+		opts := DriverOpts{FollowUpLimit: 3, FollowUpChunkSize: 2, MaxOutputBytes: 100}
 		sqlite, err := NewSQLiteDriverWithOptions(db, SQLiteOpts{DriverOpts: opts})
 		require.NoError(t, err)
 		assert.Equal(t, opts, driverOptsOf(wrapDriver(sqlite)))

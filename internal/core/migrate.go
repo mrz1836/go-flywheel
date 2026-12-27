@@ -138,7 +138,7 @@ type MigrateOpts struct {
 	// EXCLUSIVE lock an ADD COLUMN takes on job_runs is released the moment
 	// job_runs is done, not held while the rest of the schema is migrated. A
 	// Migrate that fails part-way therefore leaves the steps before the failure
-	// applied; every step is additive and idempotent, so the retry completes it.
+	// applied; every step can run again, so the retry completes it.
 	LockTimeout time.Duration
 
 	// ExtraIndexes are indexes the host chooses to install beside IndexSet's,
@@ -186,6 +186,13 @@ type MigrateOpts struct {
 // default is a catalog change only), and binaries still running the older
 // release keep working against the result. Migrate, then deploy.
 //
+// Version 4 of the schema is the exception: it converts jobs.barrier_kind and
+// jobs.barrier_spec, which v0.50.0 and older releases read and write, and drops them.
+// Stop every process of such a release before Migrate crosses it, and don't start one
+// again. Its Migrate would put the two columns back, and then nothing of this release
+// starts (ErrSchemaOutdated). Once that release is stopped, Migrate converts what it wrote
+// and drops the columns again, in one transaction. docs/UPGRADING.md has the steps.
+//
 // # Concurrent callers
 //
 // On PostgreSQL, handed an executor that can lend it a connection (a
@@ -206,8 +213,8 @@ type MigrateOpts struct {
 //
 // ctx reaches every statement, and the wait for the migration lock. When it
 // ends, Migrate gives up with an error that wraps ctx's, and leaves the steps it
-// committed: each is additive and idempotent, so the next Migrate with the same
-// options carries on from there.
+// committed: each can run again, so the next Migrate with the same options carries
+// on from there.
 //
 // On PostgreSQL the statement in flight is cancelled too, with one exception: a
 // concurrent build of a correctness index (IndexCorrectness) that has started
@@ -244,23 +251,24 @@ func MigrateWithOptions(ctx context.Context, db Executor, opts MigrateOpts) erro
 }
 
 // migrateSchema applies the schema files (refusing a database whose tables
-// have no recorded version), then fills any column gap, then on SQLite rewrites in UTC
+// have no recorded version), then fills any column gap and converts the columns that an
+// older release has put back (repairSchema), then on SQLite rewrites in UTC
 // the times an earlier release stored in another zone (NormalizeRunTimestamps),
 // then applies the storage parameters, then the indexes. The order is
 // load-bearing rather than tidy: fillfactor governs only pages written after it
 // is set, so applying it after rows exist leaves every existing page at the old
 // target. On SQLite the storage step is a no-op.
 //
-// The gap step compares the tables with the latest expected catalog and adds a
-// table or column that was dropped by hand, which is what ErrSchemaOutdated
-// tells an operator to run Migrate for. On an up-to-date database it is one
+// The repair compares the tables with the latest expected catalog, which finds both
+// things that ErrSchemaOutdated tells an operator to run Migrate for: a table or column
+// that was dropped by hand, and a column that is back. On an up-to-date database it is one
 // catalog read: no transaction, no DDL and no write. Every statement runs on
 // ex, the connection the caller pinned and locked.
 func migrateSchema(ctx context.Context, ex Executor, opts MigrateOpts) error {
 	if err := applySchemaFiles(ctx, ex, txEach(ex), opts.LockTimeout); err != nil {
 		return err
 	}
-	if err := fillSchemaGaps(ctx, ex, txEach(ex), opts.LockTimeout); err != nil {
+	if err := repairSchema(ctx, ex, txEach(ex), opts.LockTimeout); err != nil {
 		return err
 	}
 	if _, err := NormalizeRunTimestamps(ctx, ex); err != nil {

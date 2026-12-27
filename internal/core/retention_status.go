@@ -22,14 +22,13 @@ type RetentionStatusRow struct {
 	// finalized before it.
 	Cutoff time.Time `json:"cutoff"`
 	// Oldest is when the oldest finished job the row decides finalized, in UTC;
-	// nil when it decides none. A parent kept for its barrier counts here, so this
-	// can stay older than Cutoff after a pass.
+	// nil when it decides none. A job that a pass keeps because it is still needed counts
+	// here, so this can stay older than Cutoff after a pass.
 	Oldest *time.Time `json:"oldest,omitempty"`
-	// Due counts the jobs the row decides that finalized before Cutoff, less the
-	// parents a pass keeps because their barrier waits on an unfinished child,
-	// exactly
-	// up to DefaultCountCap, with the planner's estimate past it on PostgreSQL,
-	// as CountJobs counts.
+	// Due counts the jobs the row decides that finalized before Cutoff, less those
+	// that a pass keeps (DeleteFinishedJobsWithOptions), exactly up to
+	// DefaultCountCap, with the planner's estimate past it on PostgreSQL, as CountJobs
+	// counts.
 	Due JobCount `json:"due"`
 }
 
@@ -50,7 +49,8 @@ type RetentionStatusRow struct {
 // maxAge zero or less is a *ValidationError naming max_age, and rules are
 // refused as RetentionOpts.Rules refuses them, before any read. It reads every
 // terminal state's range of jobs_finished that each row needs, twice: an
-// operator's read, not one to poll.
+// operator's read, not one to poll. On PostgreSQL it reads in a transaction of
+// its own, unless db is one already.
 func RetentionStatus(
 	ctx context.Context, db Executor, maxAge time.Duration, rules []RetentionRule,
 ) ([]RetentionStatusRow, error) {
@@ -60,24 +60,46 @@ func RetentionStatus(
 	if err := validateRetentionRules(rules); err != nil {
 		return nil, err
 	}
-	now, err := clockOf(ctx, db).read(ctx, db)
+	var (
+		out  []RetentionStatusRow
+		read = func(ex Executor) (err error) {
+			out, err = readRetentionStatus(ctx, ex, maxAge, rules)
+			return err
+		}
+		err error
+	)
+	if beginsPostgresTx(db) {
+		err = inUncompiledTx(ctx, db, read)
+	} else {
+		err = read(withSQLiteTimes(db))
+	}
 	if err != nil {
 		return nil, fmt.Errorf("flywheel: retention status: %w", err)
 	}
-	held, holds, err := statsRetentionCap(ctx, db)
+	return out, nil
+}
+
+// readRetentionStatus is RetentionStatus of a policy that was checked, on ex.
+func readRetentionStatus(
+	ctx context.Context, ex Executor, maxAge time.Duration, rules []RetentionRule,
+) ([]RetentionStatusRow, error) {
+	now, err := clockOf(ctx, ex).read(ctx, ex)
 	if err != nil {
-		return nil, fmt.Errorf("flywheel: retention status: %w", err)
+		return nil, err
 	}
-	ex := withSQLiteTimes(db)
+	held, holds, err := statsRetentionCap(ctx, ex)
+	if err != nil {
+		return nil, err
+	}
 	// The row each job falls to, as the pass's CASE picks its cutoff.
 	rowOf := func(a *sqlArgs) string {
 		return retentionCase(a, rules, func(_ *sqlArgs, i int) string { return strconv.Itoa(i) },
 			func(*sqlArgs) string { return strconv.Itoa(len(rules)) })
 	}
 
-	noBarrierWaits, err := retentionBarrierSQL(ctx, ex)
+	keep, err := keptByRetentionSQL(ctx, ex)
 	if err != nil {
-		return nil, fmt.Errorf("flywheel: retention status: %w", err)
+		return nil, err
 	}
 	out := make([]RetentionStatusRow, 0, len(rules)+1)
 	for i := range len(rules) + 1 {
@@ -95,11 +117,14 @@ func RetentionStatus(
 		}
 		decides := func(a *sqlArgs) string { return rowOf(a) + " = " + strconv.Itoa(i) }
 		if row.Oldest, err = retentionOldest(ctx, ex, states, decides); err != nil {
-			return nil, fmt.Errorf("flywheel: retention status: %w", err)
+			return nil, err
 		}
-		due := func(a *sqlArgs) string { return decides(a) + " AND " + noBarrierWaits(a) }
+		// Written so that PostgreSQL expects most of the jobs to pass. Of a plain NOT it
+		// expects a handful, reports that as the estimate, and prepares to read the whole
+		// table for them.
+		due := func(a *sqlArgs) string { return decides(a) + " AND CASE WHEN " + keep + " THEN 1 ELSE 0 END <> 1" }
 		if row.Due, err = retentionDue(ctx, ex, states, row.Cutoff, due); err != nil {
-			return nil, fmt.Errorf("flywheel: retention status: %w", err)
+			return nil, err
 		}
 		out = append(out, row)
 	}

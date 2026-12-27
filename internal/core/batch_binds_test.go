@@ -261,7 +261,7 @@ func TestOversizedFollowUpChunkSplitsAtTheBindLimit(t *testing.T) {
 			log := &boundLog{}
 			ex := &bindRecorder{next: discardExec{dialect: dialect.name}, log: log}
 			insert := func(children int) {
-				_, err := insertFollowUps(t.Context(), ex, DriverOpts{FollowUpChunkSize: oversizedBatch, FollowUpLimit: children},
+				_, _, err := insertFollowUps(t.Context(), ex, DriverOpts{FollowUpChunkSize: oversizedBatch, FollowUpLimit: children},
 					slices.Repeat([]FollowUp{{Kind: "child"}}, children), "parent", nil)
 				require.NoError(t, err)
 			}

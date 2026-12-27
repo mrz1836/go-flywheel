@@ -35,11 +35,12 @@ cadence. Two always run, the reconcile runs unless you turn it off, and the rest
 | The queue-depth sampler | `QueueSampleInterval` | `QueueSampleInterval` |
 | The reconcile that keeps [declared periodics](periodic-jobs.md#declared-periodics) present | `ReconcileInterval` (1 min) | always, unless `ReconcileInterval` is negative |
 
-A slow retention prune does not delay the lease sweep, which is the only path by which work lost to a crashed
-process comes back. An activity never overlaps itself: the next pass starts only once the last has ended. One that takes longer than its interval is logged
-at warn, as `jobs: maintenance pass took longer than its interval`, with the time it took. One is a slow pass;
-one after another means the interval is too short for your deployment. Each activity's first pass runs one interval
-after the scheduler starts, so a scheduler that restarts more often than that never runs it.
+A slow retention prune does not delay the lease sweep, which is the only path by which work lost to a crashed process
+comes back. An activity never overlaps itself: the next pass starts only once the last has ended. One that takes
+longer than its interval is logged at warn, as `jobs: maintenance pass took longer than its interval`, with the time
+it took. One is a slow pass; one after another means the interval is too short for your deployment. Each activity's
+first pass runs one interval after the scheduler starts, so a scheduler that restarts more often than that never runs
+it.
 
 <!-- snippet:node-scheduler -->
 ```go
@@ -49,7 +50,7 @@ node, err := flywheel.NewNode(flywheel.NodeConfig{
     Runners: []flywheel.RunnerConfig{{DB: db, Driver: driver, Registry: reg, Queues: queues}},
     Scheduler: &flywheel.SchedulerConfig{
         DB:     db,
-        Client: flywheel.NewClient(db),
+        Client: flywheel.NewClientWithOptions(db, flywheel.ClientOpts{Registry: reg}),
         Driver: driver, // the runner's driver, not a second one
     },
 })
@@ -62,8 +63,9 @@ is the wrapper you passed here. Give a wrapper an `Unwrap() flywheel.Driver` met
 Without one, the runtime can't see that driver: `CompleteTx` applies the default `DriverOpts` limits instead of yours,
 and a PostgreSQL driver built on a transaction, which could never commit a claim, isn't refused.
 
-On SQLite, the runner calls `InsertRunStub` or `Finalize` again when the file was busy, so a wrapper can see more than one
-call for an attempt. It may return an error whose `Code()` says `SQLITE_BUSY` only when nothing was written.
+The runner can call `InsertRunStub` or `Finalize` more than once for an attempt: on SQLite when the file was busy, and on
+PostgreSQL when the write lost to another transaction. So a wrapper may return an error whose `Code()` says `SQLITE_BUSY`,
+or whose `SQLState()` says `40P01` or `40001`, only when nothing was written.
 
 On SQLite, a scheduler first rewrites in UTC any time an earlier release stored in another zone, and starts no
 activity until that has succeeded ([Time](../DATABASE.md#time)).
@@ -149,23 +151,21 @@ cfg := flywheel.SchedulerConfig{
 ```
 
 `RetentionMaxBatches` bounds how much a single scheduled prune does, which makes its duty cycle
-predictable when the backlog is months deep. The sweep has no equivalent ceiling on purpose: an
+predictable when the backlog is months deep: a pass deletes at most `RetentionMaxBatches` × `RetentionBatchSize`
+jobs, not counting the ones it [keeps for a continuation](#retention). The sweep has no equivalent ceiling on purpose: an
 unpruned row is only storage, while an unreclaimed lease is stalled work.
-A pass deletes at most `RetentionMaxBatches` × `RetentionBatchSize` jobs; parents it keeps for a barrier don't count.
 
 A cancelled pass reports the rows it committed alongside the context error — the completed batches are
 not rolled back — so treat a non-nil error as "partial progress", not "nothing happened".
 
 The reads are bounded the same way. Every read that takes a `Limit` — `QueryJobs`, `ListJobs`, `ListChildren`,
-`ListFinished`, `ListRunning`, `SlowRuns`, `RecentFailures`, `ErrorGroups`, `ListRuns`, `ListRunLogs`,
-`ListAudit`, `ListRunFinishes`, `RecentRunFinishes`, `ListNodes`, and `ListNodeStarts` — returns at most
-`flywheel.MaxReadLimit` (200) rows: a larger `Limit` is clamped, so a handler can pass a request's limit
-straight through. `ListRuns` with no
+`ListFinished`, `ListRunning`, `SlowRuns`, `RecentFailures`, `ErrorGroups`, `ListRuns`, `ListRunLogs`, `ListAudit`,
+`ListRunFinishes`, `RecentRunFinishes`, `ListNodes`, and `ListNodeStarts` — returns at most `flywheel.MaxReadLimit`
+(200) rows: a larger `Limit` is clamped, so a handler can pass a request's limit straight through. `ListRuns` with no
 `Limit` reads a job's newest 200 attempts; page past them with `BeforeAttempt`. `ChildOutputs` and
-`ChildOutputsWithOptions` are the exception: with no `Limit` they read every matching child, the fold
-a barrier continuation needs, and `DriverOpts.BarrierMaxChildren` bounds that generation. `JobTree` has
-bounds of its own: 10 levels and 2,000 nodes at most. The lists your own code bounds (queues, schedules, and
-kinds) come back whole.
+`ChildOutputsWithOptions` are the exception: with no `Limit` they read every matching child, the fold a continuation
+needs, so pass one where you show children. `JobTree` has bounds of its own: 10 levels and 2,000 nodes at most. The
+lists your own code bounds (queues, schedules, and kinds) come back whole.
 
 <br>
 
@@ -248,10 +248,19 @@ do their captured log lines, so a Scheduler with `RetentionMaxAge` set refuses t
 job frees its key, and an `Insert` with that key afterwards runs the work again. If a key must keep
 refusing duplicates for longer than the window, see [Replaying work](replay.md#retry-or-re-enqueue) for where to hold it.
 
-**Retention keeps a parent whose barrier waits.** A parent that declared a `Barrier` has finished, but it stays past
-its age while the barrier has not fired and a child is unfinished. `flywheel retention` leaves it out of DUE, though it
-can be the OLDEST. The first pass after the barrier fires removes it. See
-[the fan-in barrier](batches-and-barriers.md#batch-progress-controls-and-the-fan-in-barrier).
+**Retention keeps what is still needed,** whatever its age: a job whose undo hasn't run, for instance, or the
+finished items of a batch that is still at work ([What is kept](what-runs-next.md#what-is-kept)). So a batch whose
+continuation is paused stays whole. The first pass after the continuation has finished removes such jobs. Until then
+`flywheel retention` leaves them out of DUE, though one can be the OLDEST. A pass still reads each of them, a page at a time,
+so finish or cancel a large batch that is held up.
+
+**The row of a batch goes last,** in the pass after the one that removed its last item. Until then it holds the batch's
+`UniqueKey`, and what follows the batch also follows a replay of its items. A rule for the kind `flywheel:batch` can keep the
+row for longer than that, and never makes it go sooner.
+
+**Keep the window longer than your longest parent runs.** A parent says what follows its children when it ends, and a child
+that finished before that is kept by nothing. When it is past its age it goes, and what follows the group doesn't find its
+output.
 
 **The control history has a window of its own.** Retention keeps a pruned job's `job_audit` entries, so
 the history of who changed what outlives the jobs. Set `AuditRetention` to bound it; zero, the default,

@@ -58,6 +58,9 @@ type EnqueuedJob[A core.Args] struct {
 //   - Metadata must all be in the job's metadata, each key with an equal value.
 //     The job may have more keys.
 //   - RequestID must be the request id in the job's metadata.
+//   - OnEnd must all be on the job, which may have more. On, Kind and Args must be
+//     equal, where nil Args want a continuation that is passed the job's own. Its other
+//     fields are checked when they are set.
 //   - Exec must be nil. It says where to write a job, and db says where to look.
 func RequireEnqueued[A core.Args](t testing.TB, db core.Executor, args A, want core.InsertOpts) EnqueuedJob[A] {
 	t.Helper()
@@ -123,6 +126,41 @@ func Enqueued[A core.Args](t testing.TB, db core.Executor) []EnqueuedJob[A] {
 		jobs[i] = decodeJob[A](t, job)
 	}
 	return jobs
+}
+
+// RequireJob fails the test unless exactly one job matches q, and returns that job with its
+// args decoded into A. It finds the jobs RequireEnqueued can't, whose kind is not their args'
+// own: a continuation, such as an undo, gets the args of the job it follows.
+//
+//	undo := flywheeltest.RequireJob[ReserveStock](t, db, flywheel.JobQuery{
+//		Kinds: []string{"release_stock"}, SourceJobID: reserve.Job.ID,
+//	})
+//
+// The failure shows the jobs that match, or what there is instead: whether the job of
+// q.SourceJobID has ended, and what followed it.
+//
+// Every filter of q counts, and an empty q matches any job. Sort, Cursor and Limit, which
+// say how to read a page, make no difference, and Deleted must be false. db is any executor,
+// a transaction included. To check that nothing matches, use flywheel.CountJobs.
+func RequireJob[A core.Args](t testing.TB, db core.Executor, q core.JobQuery) EnqueuedJob[A] {
+	t.Helper()
+	if q.Deleted {
+		t.Fatal("RequireJob finds no deleted job, since nothing runs one: leave JobQuery.Deleted false")
+	}
+	q.Sort, q.Cursor, q.Limit = "", "", 0
+	found := listJobs(t, db, q)
+	switch len(found) {
+	case 1:
+		if jobs := loadJobs(t, db, found); len(jobs) == 1 {
+			return decodeJob[A](t, jobs[0])
+		}
+		t.Fatal(noJobMessage(t, db, q)) // it was deleted since it was listed
+	case 0:
+		t.Fatal(noJobMessage(t, db, q))
+	default:
+		t.Fatal(manyJobsMessage(q, loadJobs(t, db, found[:min(len(found), maxJobsShown)]), len(found)))
+	}
+	return EnqueuedJob[A]{}
 }
 
 // kindNamer is the method that names a job's kind.

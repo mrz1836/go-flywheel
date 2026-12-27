@@ -271,7 +271,7 @@ func (w *stragglerWorker) Work(_ context.Context, job *Job[slotArgs]) (Result, e
 // Ordering is load-bearing. The claim is ORDER BY priority, scheduled_at, so a
 // lower priority number is claimed first — and the straggler has to land in the
 // *first* batch for this to test anything. If it were claimed last, a
-// batch-and-barrier loop would have already finished every other job and the
+// batch-at-a-time loop would have already finished every other job and the
 // assertion would pass against the very behavior it exists to reject.
 func seedStraggler(t *testing.T, db Executor) {
 	t.Helper()
@@ -304,7 +304,7 @@ func seedFastJobs(t *testing.T, db Executor, n int) {
 // a deliberate run on a named machine, which is the only place a number like that
 // means anything.
 //
-// What is left is hardware-independent and still rejects the batch-and-barrier
+// What is left is hardware-independent and still rejects the batch-at-a-time
 // loop outright. The straggler is claimed in the first batch, so a loop that
 // waited for its whole batch before claiming again would stop there: it would finish
 // at most slots-1 of the fast jobs.

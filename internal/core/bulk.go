@@ -47,7 +47,8 @@ const (
 	BulkSkipRunning BulkSkipReason = "running"
 	// BulkSkipTerminal is a succeeded, cancelled, or discarded job an action that
 	// needs a live job left alone: a retry without Retry.Force, a cancel, a
-	// reschedule, a pause, or a resume.
+	// reschedule, a pause, or a resume. A forced retry leaves the row that stands for a
+	// batch (BatchKind) too.
 	BulkSkipTerminal BulkSkipReason = "terminal"
 	// BulkSkipNotTerminal is a job a delete left alone because it has not
 	// finished: available, retryable, scheduled, or paused.
@@ -59,6 +60,17 @@ const (
 	// another live job holds its UniqueActiveKey, or an earlier job in the run
 	// took the same free key.
 	BulkSkipActiveKey BulkSkipReason = "active_key"
+	// BulkSkipStillNeeded is a finished job a delete left alone because its group or what
+	// follows it still needs it: a job of a group that has not ended and whose end something
+	// follows, one that an unfinished job follows, or whose parent one does, or the row of a
+	// batch of which an item has not finished. DeleteJob refuses it with ErrStillNeeded.
+	BulkSkipStillNeeded BulkSkipReason = "still_needed"
+	// BulkSkipContinuation is a waiting continuation (its SourceJobID is set) that a cancel by
+	// a query left alone, whatever it follows: the undo of a charge should still run when the
+	// queue it waits on is cancelled. Counted as the run begins, so what the run itself
+	// enqueues is not in it. To cancel such a job, name it, by IDs or by the SourceJobID it
+	// follows. A Queue or a Kind doesn't name it.
+	BulkSkipContinuation BulkSkipReason = "continuation"
 )
 
 // The bounds on how many jobs one BulkJobs call acts on.
@@ -131,7 +143,8 @@ type BulkSpec struct {
 // error.
 type BulkResult struct {
 	// Matched is the number of jobs the spec matched past After, counted before
-	// the walk and at most MaxJobs.
+	// the walk and at most MaxJobs. A cancel by a query leaves out the waiting
+	// continuations it skips, here and in what it counts toward MaxJobs.
 	Matched int64 `json:"matched"`
 	// MatchedCapped reports that more than MaxJobs jobs matched.
 	MatchedCapped bool `json:"matched_capped"`
@@ -211,13 +224,15 @@ const defaultBulkBatchSize = 500
 // apply over an unchanged selection would. An apply runs each batch in a
 // transaction of its own (a savepoint when db is a caller's transaction): it
 // re-reads the batch's jobs through the selection itself, locking their rows
-// (FOR UPDATE on PostgreSQL; SQLite serializes writers), classifies each by the
+// (FOR NO KEY UPDATE on PostgreSQL; SQLite serializes writers), classifies each by the
 // state it reads then, and updates exactly the rows still selected and in the
 // action's source states. A job a concurrent call moved is classified by its
 // new state; one that left the selection, or was deleted, is changed by nothing
 // and counted in no bucket. A batch holds its rows' locks until it commits. A
 // delete sets deleted_at and clears both unique keys, as DeleteJob does, and
-// removes no row.
+// removes no row. It leaves the finished jobs that their group, or what follows
+// them, still needs, which DeleteJob refuses with ErrStillNeeded, and counts them
+// as BulkSkipStillNeeded: a later run takes them once what needs them has finished.
 //
 // # A forced retry
 //
@@ -238,7 +253,7 @@ const defaultBulkBatchSize = 500
 // rolls back whole, and the committed ones stay. Called again with After set to
 // its ResumeAfter, the run continues without repeating or skipping a job.
 //
-// # The history and barriers
+// # The history, and what follows
 //
 // Each changed job gets one job_audit entry, in its batch's transaction,
 // attributed to the context's actor (WithActor; the system when there is none),
@@ -246,10 +261,14 @@ const defaultBulkBatchSize = 500
 // action's own keys, as its single-job control records them; a skipped job gets
 // none. The context's AuditHook runs once per batch that wrote entries; its
 // error rolls that batch back and is returned with the result so far. A cancel
-// batch runs the barrier check of each parent whose last pending child it
-// cancelled, so the continuation is enqueued once, from the spec the barrier
-// stored, with the context's request id; the run never cancels a continuation
-// it enqueued.
+// batch enqueues what follows each job it cancelled, and each group whose last pending
+// job it cancelled, as CancelJob does.
+//
+// A cancel by a Query leaves every waiting continuation alone, whatever job it follows and
+// whoever enqueued it: the undo of a charge should still run, also when it waits on the queue
+// that is being cancelled, or is of a kind the Query names. The ones there are when the run
+// begins are counted as BulkSkipContinuation. Two things name such a job, and have a cancel
+// take it: its id, and the SourceJobID it follows.
 func BulkJobs(ctx context.Context, db Executor, spec BulkSpec) (BulkResult, error) {
 	ex := withSQLiteTimes(db)
 	run, err := newBulkRun(ctx, dialectOf(ex), spec)
@@ -275,6 +294,8 @@ type bulkRun struct {
 	next int
 	// sources is the states the action changes a job from.
 	sources []string
+	// needed is, for a delete, the condition that a job is still needed (stillNeededSQL).
+	needed string
 	// now is the call's clock reading, which a retry's due times count from: the
 	// database's when it decides, read once for the whole run.
 	now time.Time
@@ -285,9 +306,6 @@ type bulkRun struct {
 	passed int
 	// taken holds the UniqueActiveKeys a forced retry has put live in this run.
 	taken map[string]bool
-	// fired holds the unique keys, barrier:<parent id>, of the continuations a
-	// cancel run has enqueued.
-	fired map[string]bool
 	// sample holds the last bulkSampleSize ids a dry run would change, in id
 	// order.
 	sample []string
@@ -308,6 +326,9 @@ type bulkCandidate struct {
 	// while its attempt still runs.
 	Held        bool
 	AttemptRuns bool
+	// StillNeeded is read for a delete alone, of a finished job: whether its group, or what
+	// follows it, still needs it.
+	StillNeeded bool
 }
 
 // bulkReadSelect is what a batch reads of each job, in the order
@@ -332,6 +353,25 @@ func bulkCandidateDest(c *bulkCandidate) []any {
 // bulkFlagsSelect's.
 func bulkFlaggedDest(c *bulkCandidate) []any {
 	return append(bulkCandidateDest(c), &c.Held, &c.AttemptRuns)
+}
+
+// waitingStatesSQL is the waiting states as a list of literals, which an index condition can
+// be matched with, as liveStatesSQL is the live ones.
+func waitingStatesSQL() string {
+	return "('" + strings.Join(stateStrings(waitingStates()), "', '") + "')"
+}
+
+// waitingContinuationSQL is the condition that a jobs row is a continuation that waits. Its
+// two parts are each a condition an index can serve.
+func waitingContinuationSQL() string {
+	return "jobs.source_job_id IS NOT NULL AND jobs.state IN " + waitingStatesSQL()
+}
+
+// sparesContinuations reports whether the run leaves the waiting continuations alone: a
+// cancel does, unless it names the jobs, by their ids or by the job they follow.
+func (r *bulkRun) sparesContinuations() bool {
+	q := r.spec.Query
+	return r.spec.Action == BulkCancel && r.ids == nil && len(q.IDs) == 0 && q.SourceJobID == ""
 }
 
 // bulkBatch is one batch the walk read.
@@ -361,6 +401,11 @@ func (r *bulkRun) walk(ctx context.Context, db, ex Executor) (BulkResult, error)
 		return r.failed(err)
 	}
 	r.now = now
+	if r.spec.Action == BulkDelete {
+		if r.needed, err = stillNeededSQL(ctx, ex); err != nil {
+			return r.failed(err)
+		}
+	}
 	matched, err := r.countSelection(ctx, ex)
 	if err != nil {
 		return r.failed(fmt.Errorf("count the selection: %w", err))
@@ -370,6 +415,9 @@ func (r *bulkRun) walk(ctx context.Context, db, ex Executor) (BulkResult, error)
 	if r.result.MatchedCapped && !r.spec.DryRun {
 		return r.snapshot(), ErrBulkTooLarge
 	}
+	if err := r.countContinuations(ctx, ex); err != nil {
+		return r.failed(err)
+	}
 
 	for {
 		if err := ctx.Err(); err != nil {
@@ -377,18 +425,19 @@ func (r *bulkRun) walk(ctx context.Context, db, ex Executor) (BulkResult, error)
 		}
 		limit := min(r.batchSize, r.maxJobs-r.passed)
 		if limit == 0 {
-			if r.spec.DryRun {
-				r.result.Done = !r.result.MatchedCapped
+			if r.spec.DryRun && r.result.MatchedCapped {
 				break
 			}
-			// The walk passed MaxJobs matches: one more past the cursor means the
-			// selection grew while it walked.
-			more, err := r.probe(ctx, ex)
-			if err != nil {
-				return r.failed(err)
-			}
-			if more {
-				return r.snapshot(), ErrBulkTooLarge
+			if !r.spec.DryRun {
+				// The walk passed MaxJobs matches: one more past the cursor means the
+				// selection grew while it walked.
+				more, err := r.probe(ctx, ex)
+				if err != nil {
+					return r.failed(err)
+				}
+				if more {
+					return r.snapshot(), ErrBulkTooLarge
+				}
 			}
 			r.result.Done = true
 			break
@@ -398,6 +447,9 @@ func (r *bulkRun) walk(ctx context.Context, db, ex Executor) (BulkResult, error)
 			return r.failed(err)
 		}
 		if r.spec.DryRun {
+			if err := r.markNeeded(ctx, ex, b.rows); err != nil {
+				return r.failed(err)
+			}
 			r.preview(b.rows)
 		} else if len(b.rows) > 0 {
 			if err := r.apply(ctx, db, b.rows); err != nil {
@@ -505,9 +557,9 @@ func (r *bulkRun) readBatch(ctx context.Context, ex Executor, limit int, flags b
 			conds = append(conds, "jobs.id > "+a.bind(r.cursor))
 		}
 	}
+	dest := bulkCandidateDest
 	q := "SELECT " + bulkReadSelect + " FROM jobs WHERE " + strings.Join(conds, " AND ") +
 		" AND jobs.deleted_at IS NULL ORDER BY jobs.id " + limitSQL(&a, r.dialect, limit)
-	dest := bulkCandidateDest
 	if flags {
 		q = "SELECT batch.*, " + bulkFlagsSelect("batch") + " FROM (" + q + ") AS batch ORDER BY batch.id"
 		dest = bulkFlaggedDest
@@ -529,50 +581,70 @@ func (r *bulkRun) readBatch(ctx context.Context, ex Executor, limit int, flags b
 			b.last = rows[len(rows)-1].ID
 		}
 	}
-	for _, c := range rows {
-		if !r.continuation(c) {
-			b.rows = append(b.rows, c)
-		}
-	}
+	b.rows = rows
 	return b, nil
 }
 
-// probe reports whether the selection holds a match past the cursor, other
-// than a continuation the run enqueued, reading past those a batch at a time.
-// With IDs it never does: the walk reads every id, and there are at most
-// MaxJobs.
+// countContinuations counts, by state and kind, the continuations the spec selects that the
+// run leaves alone (sparesContinuations), and that no batch of the walk reads. It reads the
+// waiting jobs, through jobs_state, or the ones that follow something, through jobs_source,
+// and none of the many that have finished.
+func (r *bulkRun) countContinuations(ctx context.Context, ex Executor) error {
+	if !r.sparesContinuations() {
+		return nil
+	}
+	var (
+		a           sqlArgs
+		state, kind string
+		n           int64
+	)
+	query := "SELECT jobs.state, jobs.kind, count(*) FROM jobs WHERE " +
+		strings.Join(append(r.specConds(&a, nil), waitingContinuationSQL()), " AND ") +
+		" AND jobs.deleted_at IS NULL GROUP BY jobs.state, jobs.kind"
+	if err := scanEach(ctx, ex, []any{&state, &kind, &n}, func() {
+		r.result.ByState[JobState(state)] += n
+		r.result.ByKind[kind] += n
+		r.result.Skipped[BulkSkipContinuation] += n
+	}, query, a.vals...); err != nil {
+		return fmt.Errorf("count the continuations: %w", err)
+	}
+	return nil
+}
+
+// probe reports whether the selection holds a match past the cursor. With IDs it never
+// does: the walk reads every id, and there are at most MaxJobs.
 func (r *bulkRun) probe(ctx context.Context, ex Executor) (bool, error) {
 	if r.ids != nil {
 		return false, nil
 	}
-	for after := r.cursor; ; {
-		var a sqlArgs
-		conds := append(r.selectionConds(&a, nil), "jobs.id > "+a.bind(after))
-		read, err := queryAll(ctx, ex, func(c *bulkCandidate) []any { return []any{&c.ID, &c.UniqueKey} },
-			"SELECT jobs.id, jobs.unique_key FROM jobs WHERE "+strings.Join(conds, " AND ")+
-				" AND jobs.deleted_at IS NULL ORDER BY jobs.id "+limitSQL(&a, r.dialect, r.batchSize), a.vals...)
-		if err != nil {
-			return false, fmt.Errorf("probe past MaxJobs: %w", err)
-		}
-		for _, c := range read {
-			if !r.continuation(c) {
-				return true, nil
-			}
-		}
-		if len(read) < r.batchSize {
-			return false, nil
-		}
-		after = read[len(read)-1].ID
+	var a sqlArgs
+	conds := append(r.selectionConds(&a, nil), "jobs.id > "+a.bind(r.cursor))
+	more, err := queryStrings(ctx, ex, "SELECT jobs.id FROM jobs WHERE "+strings.Join(conds, " AND ")+
+		" AND jobs.deleted_at IS NULL ORDER BY jobs.id "+limitSQL(&a, r.dialect, 1), a.vals...)
+	if err != nil {
+		return false, fmt.Errorf("probe past MaxJobs: %w", err)
 	}
+	return len(more) > 0, nil
 }
 
 // selectionConds writes the conditions that narrow a statement on jobs to the
-// jobs the spec selects, binding each value on a: the query's filter, through
-// QueryJobs' own code (jobFilterConds), or the given chunk of IDs; then past
-// After and at or below MaxID, each a bound value, or none at all under
-// matchesNoID. Every statement the run
-// issues selects through it, and adds the soft-delete scope itself.
+// jobs the run goes through, binding each value on a: the ones the spec selects
+// (specConds), without the waiting continuations when the run leaves them alone
+// (sparesContinuations). Every statement of the walk selects through it, and adds
+// the soft-delete scope itself.
 func (r *bulkRun) selectionConds(a *sqlArgs, chunk []string) []string {
+	conds := r.specConds(a, chunk)
+	if r.sparesContinuations() {
+		conds = append(conds, "NOT ("+waitingContinuationSQL()+")")
+	}
+	return conds
+}
+
+// specConds writes the conditions that narrow a statement on jobs to the jobs the
+// spec selects, binding each value on a: the query's filter, through QueryJobs'
+// own code (jobFilterConds), or the given chunk of IDs; then past After and at or
+// below MaxID, each a bound value, or none at all under matchesNoID.
+func (r *bulkRun) specConds(a *sqlArgs, chunk []string) []string {
 	var conds []string
 	if r.ids != nil {
 		conds = append(conds, "jobs.id IN "+a.bindList(chunk))
@@ -610,8 +682,6 @@ type bulkApplied struct {
 	skips []BulkSkipReason
 	// changed is the rows the batch changed, in id order.
 	changed []bulkCandidate
-	// fired is the parents whose barrier a cancel batch fired.
-	fired []string
 }
 
 // apply changes one batch in a transaction of its own. A batch that fails rolls
@@ -627,18 +697,12 @@ func (r *bulkRun) apply(ctx context.Context, db Executor, read []bulkCandidate) 
 		hook(ids)
 	}
 	var out bulkApplied
-	for races := 0; ; races++ {
-		err := inTx(ctx, db, func(ex Executor) error {
-			var err error
+	if err := rerunBatch(retryableBatchError, func() error {
+		return inTx(ctx, db, func(ex Executor) (err error) {
 			out, err = r.applyBatch(ctx, ex, ids)
 			return err
 		})
-		if err == nil {
-			break
-		}
-		if races < replayBatchRetries && retryableBatchError(err) {
-			continue
-		}
+	}); err != nil {
 		return err
 	}
 	r.tally(out.rows, out.skips)
@@ -647,9 +711,6 @@ func (r *bulkRun) apply(ctx context.Context, db Executor, read []bulkCandidate) 
 		r.result.Batches++
 	}
 	r.take(out.changed)
-	for _, parent := range out.fired {
-		r.fired["barrier:"+parent] = true
-	}
 	return nil
 }
 
@@ -661,6 +722,9 @@ func (r *bulkRun) applyBatch(ctx context.Context, ex Executor, ids []string) (bu
 	if err != nil {
 		return bulkApplied{}, err
 	}
+	if err := r.markNeeded(ctx, ex, locked); err != nil {
+		return bulkApplied{}, err
+	}
 	change, skips := r.classify(locked)
 	out := bulkApplied{rows: locked, skips: skips}
 	if len(change) == 0 {
@@ -668,16 +732,20 @@ func (r *bulkRun) applyBatch(ctx context.Context, ex Executor, ids []string) (bu
 	}
 	now := clockOf(ctx, ex)
 	wakes := r.wakes(ctx)
-	moved, queues, err := r.write(ctx, ex, change, ids, now, wakes)
+	written, err := r.write(ctx, ex, change, ids, now, wakes)
 	if err != nil {
 		return bulkApplied{}, err
 	}
+	moved := make(map[string]changedJob, len(written))
+	for _, j := range written {
+		moved[j.ID] = j
+	}
 	out.changed = rowsIn(locked, moved)
 	if wakes {
-		r.noteRunnable(ctx, ex, out.changed, moved, queues)
+		r.noteRunnable(ctx, ex, out.changed, moved)
 	}
-	if r.spec.Action == BulkCancel {
-		if out.fired, err = fireParentsBarriers(ctx, ex, out.changed); err != nil {
+	if moves := r.transitions(out.changed, moved); len(moves) > 0 {
+		if err := afterTransitions(ctx, ex, moves); err != nil {
 			return bulkApplied{}, err
 		}
 	}
@@ -685,6 +753,37 @@ func (r *bulkRun) applyBatch(ctx context.Context, ex Executor, ids []string) (bu
 		return bulkApplied{}, err
 	}
 	return out, nil
+}
+
+// markNeeded sets StillNeeded on the finished jobs among rows, for a delete, on ex. An
+// apply calls it once the rows are locked, in statements of its own: a job that ended while
+// the lock waited for it has what follows its end by then, which the statement that took
+// the lock does not see.
+func (r *bulkRun) markNeeded(ctx context.Context, ex Executor, rows []bulkCandidate) error {
+	if r.spec.Action != BulkDelete {
+		return nil
+	}
+	var finished []jobRow
+	for _, c := range rows {
+		if isTerminalStateString(c.State) {
+			finished = append(finished, jobRow{ID: c.ID, ParentJobID: c.ParentJobID})
+		}
+	}
+	if len(finished) == 0 {
+		return nil
+	}
+	read := lockNeeded
+	if r.spec.DryRun {
+		read = readNeeded
+	}
+	still, err := read(ctx, ex, r.needed, finished)
+	if err != nil {
+		return err
+	}
+	for i := range rows {
+		rows[i].StillNeeded = still[rows[i].ID]
+	}
+	return nil
 }
 
 // wakes reports whether a batch of the run wakes the queues of the jobs it
@@ -708,16 +807,12 @@ func (r *bulkRun) wakes(ctx context.Context) bool {
 }
 
 // noteRunnable wakes, once the batch on ex commits, the queues of the changed
-// jobs now claimable: queues[i] is moved[i]'s. A resumed job keeps its
+// jobs now claimable, as moved, by id, read them back. A resumed job keeps its
 // scheduled_at, so one due later wakes nothing; a rescheduled job that was
 // paused stays paused.
-func (r *bulkRun) noteRunnable(ctx context.Context, ex Executor, changed []bulkCandidate, moved, queues []string) {
-	queueOf := make(map[string]string, len(moved))
-	for i, id := range moved {
-		queueOf[id] = queues[i]
-	}
+func (r *bulkRun) noteRunnable(ctx context.Context, ex Executor, changed []bulkCandidate, moved map[string]changedJob) {
 	now := processNow(ctx)
-	var due []string
+	var due []changedJob
 	for _, c := range changed {
 		switch {
 		case r.spec.Action == BulkResume && c.ScheduledAt.After(now):
@@ -725,63 +820,44 @@ func (r *bulkRun) noteRunnable(ctx context.Context, ex Executor, changed []bulkC
 		case r.spec.Action == BulkReschedule && JobState(c.State) == StatePaused:
 			continue
 		}
-		due = append(due, queueOf[c.ID])
+		due = append(due, moved[c.ID])
 	}
-	noteRunnable(ctx, ex, distinctQueues(due)...)
+	noteRunnable(ctx, ex, queuesOf(due)...)
 }
 
-// rowsIn returns the rows whose ids are in ids, in the rows' order.
-func rowsIn(rows []bulkCandidate, ids []string) []bulkCandidate {
-	in := make(map[string]bool, len(ids))
-	for _, id := range ids {
-		in[id] = true
-	}
-	out := make([]bulkCandidate, 0, len(ids))
+// rowsIn returns the rows whose ids are in moved, in the rows' order.
+func rowsIn(rows []bulkCandidate, moved map[string]changedJob) []bulkCandidate {
+	out := make([]bulkCandidate, 0, len(moved))
 	for _, c := range rows {
-		if in[c.ID] {
+		if _, ok := moved[c.ID]; ok {
 			out = append(out, c)
 		}
 	}
 	return out
 }
 
-// fireParentsBarriers runs the barrier check, on ex, once for each distinct
-// parent of the jobs a cancel batch cancelled, in id order, as each
-// CancelByParent batch does, so a batch that ends a generation's last pending
-// children enqueues its continuation from the spec the barrier stored. It
-// returns the parents whose barrier fired.
-func fireParentsBarriers(ctx context.Context, ex Executor, cancelled []bulkCandidate) ([]string, error) {
-	seen := map[string]bool{}
-	var parents []string
-	for _, c := range cancelled {
-		if c.ParentJobID != nil && !seen[*c.ParentJobID] {
-			seen[*c.ParentJobID] = true
-			parents = append(parents, *c.ParentJobID)
+// transitions returns the moves a batch made to the changed jobs, in id order, for
+// a cancel and a retry, the two actions that end a job or bring a finished one
+// back, and nil for any other. moved, by id, is what the update read back.
+func (r *bulkRun) transitions(changed []bulkCandidate, moved map[string]changedJob) []transition {
+	var to JobState
+	var reason EndReason
+	switch r.spec.Action {
+	case BulkCancel:
+		to, reason = StateCancelled, ReasonCancelled
+	case BulkRetry:
+		to = StateAvailable
+	default:
+		return nil
+	}
+	moves := make([]transition, len(changed))
+	for i, c := range changed {
+		moves[i] = transition{
+			JobID: c.ID, ParentJobID: c.ParentJobID, From: JobState(c.State), To: to, Reason: reason,
+			HasNext: moved[c.ID].HasNext,
 		}
 	}
-	slices.Sort(parents)
-	var fired []string
-	for _, parent := range parents {
-		ok, err := fireBarrierIfCompleteOn(ctx, ex, parent, "", nil)
-		if err != nil {
-			return nil, err
-		}
-		if ok {
-			fired = append(fired, parent)
-		}
-	}
-	return fired, nil
-}
-
-// continuation reports whether c is the barrier continuation of a parent this
-// run fired. A continuation's UUIDv7 id sorts after every job matched before
-// it, so a walk without MaxID would reach it in a later batch, and a selection
-// that matches it (its queue, say) would cancel what the run just enqueued. The
-// walk leaves such a job out after each read rather than in SQL: a NOT IN over
-// the fired keys would bind one value per parent the run fired, which past tens
-// of thousands of parents no driver accepts.
-func (r *bulkRun) continuation(c bulkCandidate) bool {
-	return c.UniqueKey != nil && r.fired[*c.UniqueKey]
+	return moves
 }
 
 // auditChanges is one entry per job a batch changed: the action's, with
@@ -847,7 +923,7 @@ func (r *bulkRun) dueAt(i int) time.Time {
 }
 
 // lockCandidates re-reads the jobs in ids the selection still selects, in id
-// order, on ex, locking their rows on PostgreSQL (FOR UPDATE, after the ORDER
+// order, on ex, locking their rows on PostgreSQL (lockToUpdate, after the ORDER
 // BY; SQLite serializes writers), with a forced retry's key and running-attempt
 // flags read under the lock.
 func (r *bulkRun) lockCandidates(ctx context.Context, ex Executor, ids []string) ([]bulkCandidate, error) {
@@ -860,7 +936,7 @@ func (r *bulkRun) lockCandidates(ctx context.Context, ex Executor, ids []string)
 	q := "SELECT " + cols + " FROM jobs WHERE " + strings.Join(r.candidateConds(&a, ids), " AND ") +
 		" AND jobs.deleted_at IS NULL ORDER BY jobs.id"
 	if r.dialect == DialectPostgres {
-		q += " FOR UPDATE"
+		q += lockToUpdate
 	}
 	locked, err := queryAll(ctx, ex, dest, q, a.vals...)
 	if err != nil {
@@ -870,20 +946,19 @@ func (r *bulkRun) lockCandidates(ctx context.Context, ex Executor, ids []string)
 }
 
 // write makes the action's change to change, on ex, at now, and returns the
-// ids it changed, in id order; slots is the batch's read, every job of which
+// jobs it changed, in id order (updateJobs); slots is the batch's read, every job of which
 // keeps its stagger slot. The update goes through the selection again, guarded
 // on the action's source states, and under a forced retry never puts a second
 // live job on a key nor a cancelled job whose attempt still runs back to
-// available. With readQueues it also returns each changed job's queue,
-// queues[i] being the i-th id's (updateJobsReturningIDs).
+// available.
 func (r *bulkRun) write(
 	ctx context.Context, ex Executor, change []bulkCandidate, slots []string, now dbClock, readQueues bool,
-) (moved, queues []string, err error) {
+) ([]changedJob, error) {
 	ids := make([]string, len(change))
 	for i, c := range change {
 		ids[i] = c.ID
 	}
-	return updateJobsReturningIDs(ctx, ex, r.updates(slots, now), func(a *sqlArgs) string {
+	return updateJobs(ctx, ex, r.updates(slots, now), func(a *sqlArgs) string {
 		guard := "id IN (SELECT jobs.id FROM jobs WHERE " + strings.Join(r.candidateConds(a, ids), " AND ") +
 			" AND jobs.deleted_at IS NULL) AND state IN " + a.bindList(r.sources)
 		if r.forced() {
@@ -1022,14 +1097,21 @@ func (r *bulkRun) take(changed []bulkCandidate) {
 }
 
 // skipReason is why the action leaves c as it is, or "" when it changes it,
-// by c's state: a source state changes, except a cancelled job under a forced
-// retry whose attempt still runs, which counts as running; a running job is
-// never changed; a terminal job is terminal, a live one a delete needs finished
-// is not_terminal, and any other is already in the action's target state.
+// by c's state: the row of a batch is never retried, since there is nothing to run; a source
+// state changes, except a cancelled job under a forced retry whose attempt still runs, which
+// counts as running, and one that is still needed under a delete (markNeeded); a running job
+// is never changed; a terminal job is terminal, a live one a delete needs finished is
+// not_terminal, and any other is already in the action's target state.
 func (r *bulkRun) skipReason(c bulkCandidate) BulkSkipReason {
+	if r.spec.Action == BulkRetry && c.Kind == BatchKind {
+		return BulkSkipTerminal
+	}
 	if slices.Contains(r.sources, c.State) {
 		if r.forced() && c.State == string(StateCancelled) && c.AttemptRuns {
 			return BulkSkipRunning
+		}
+		if c.StillNeeded {
+			return BulkSkipStillNeeded
 		}
 		return ""
 	}
@@ -1110,7 +1192,7 @@ func newBulkRun(ctx context.Context, dialect Dialect, spec BulkSpec) (*bulkRun, 
 	return &bulkRun{
 		spec: spec, actor: actor, dialect: dialect, maxJobs: maxJobs,
 		batchSize: boundedBatchSize(spec.BatchSize, defaultBulkBatchSize), ids: ids,
-		sources: bulkSources(spec), taken: map[string]bool{}, fired: map[string]bool{},
+		sources: bulkSources(spec), taken: map[string]bool{},
 	}, nil
 }
 
@@ -1161,7 +1243,7 @@ func validateBulkOptions(spec BulkSpec) error {
 // this doesn't name.
 func jobQueryFilters(q JobQuery) bool {
 	return q.Deleted || len(q.IDs) > 0 || len(q.States) > 0 || len(q.Kinds) > 0 || len(q.Queues) > 0 || len(q.Tags) > 0 ||
-		q.ParentJobID != "" ||
+		q.ParentJobID != "" || q.SourceJobID != "" ||
 		q.PriorityMin != nil || q.PriorityMax != nil || q.AttemptMin != nil || q.AttemptMax != nil ||
 		!q.CreatedFrom.IsZero() || !q.CreatedTo.IsZero() ||
 		!q.ScheduledFrom.IsZero() || !q.ScheduledTo.IsZero() ||
@@ -1170,14 +1252,29 @@ func jobQueryFilters(q JobQuery) bool {
 		len(q.ErrorClasses) > 0 || q.Fingerprint != "" || q.ErrorContains != ""
 }
 
-// sortedUnique returns ids sorted, each once; nil for none.
+// sortedUnique returns ids in the database's order, each once; nil for none. One uuid
+// written in two ways is one id (canonicalID).
 func sortedUnique(ids []string) []string {
 	if len(ids) == 0 {
 		return nil
 	}
 	out := slices.Clone(ids)
-	slices.Sort(out)
-	return slices.Compact(out)
+	slices.SortFunc(out, func(a, b string) int {
+		stored := canonicalID(a)
+		if order := strings.Compare(stored, canonicalID(b)); order != 0 || a == b {
+			return order
+		}
+		// Of one uuid's forms the database's own comes first, and is the one that stays:
+		// where ids are text, no other finds the job.
+		switch stored {
+		case a:
+			return -1
+		case b:
+			return 1
+		}
+		return strings.Compare(a, b)
+	})
+	return slices.CompactFunc(out, func(a, b string) bool { return canonicalID(a) == canonicalID(b) })
 }
 
 // bulkHooks are two points inside a bulk walk a test reaches through the

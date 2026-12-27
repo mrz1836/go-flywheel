@@ -212,8 +212,8 @@ func stateStrings(states []JobState) []string {
 // page below MaxReadLimit, or the extra row is clamped away.
 //
 // ChildOutputs is the one exception, with ChildOutputsWithOptions: at a zero
-// Limit it reads every terminal child, because a barrier continuation folds its
-// whole generation, which DriverOpts.BarrierMaxChildren bounds.
+// Limit it reads every terminal child, because a continuation folds the whole group it
+// follows.
 const MaxReadLimit = 200
 
 // readLimit resolves a list read's page size: def when limit is not positive,
