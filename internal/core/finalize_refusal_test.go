@@ -55,6 +55,14 @@ func refusedResultSuite(t *testing.T, open dbOpener) {
 			result: Result{FollowUps: []FollowUp{child}, OnChildrenEnd: []Continuation{{On: EndAny, Kind: "finalize", Args: unencodable}}},
 			is:     ErrValidation, message: "Args that can't be encoded",
 		},
+		"continuation args that are bytes of no JSON": {
+			result: Result{FollowUps: []FollowUp{child}, OnChildrenEnd: []Continuation{{On: EndAny, Kind: "finalize", Args: []byte("page 7")}}},
+			is:     ErrValidation, message: "entry 0 has Args that can't be encoded: they are a []byte, which is taken as JSON, and isn't valid",
+		},
+		"follow-up args that are bytes of no JSON": {
+			result:  Result{FollowUps: []FollowUp{{Kind: "child", Args: []byte("page 7")}}},
+			message: "marshal child args: they are a []byte, which is taken as JSON, and isn't valid",
+		},
 		"a follow-up's continuation with no condition": {
 			result: Result{FollowUps: []FollowUp{{Kind: "child", OnEnd: []Continuation{{Kind: "receipt"}}}}},
 			is:     ErrValidation, message: "on_end entry 0",

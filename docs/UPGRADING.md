@@ -28,6 +28,7 @@ you do in the table:
 |---|---|
 | run anything on v0.50.0 or older | [Stop everything, then migrate](#stop-everything-then-migrate) |
 | return a `Result.Barrier` | [Barriers are now continuations](#barriers-are-now-continuations), from its start: the compiler doesn't find two of the changes |
+| pass a `[]byte` as the `Args` of a `FollowUp` or a `Barrier` | [Args given as bytes](#args-given-as-bytes): the compiler doesn't find it |
 | delete, purge or prune jobs, and had barriers | [A job that something still needs stays](#a-job-that-something-still-needs-stays) |
 | run `flywheel serve`, on SQLite or on PostgreSQL | [`serve` runs four jobs at once](#serve-runs-four-jobs-at-once), and [A schedule in the file waits for its last run](#a-schedule-in-the-file-waits-for-its-last-run) |
 | run jobs on SQLite from Go | [Jobs on SQLite](#jobs-on-sqlite) |
@@ -176,6 +177,26 @@ The rest asks nothing of most programs:
 - **A finished parent's `updated_at` moves** when a child ends, if something follows the children.
 - **`DriverOpts.FollowUpChunkSize` stops at 3,276** on PostgreSQL and at 1,638 on SQLite, where it was 3,640 and 1,820. A
   larger value reads as that maximum.
+
+### Args given as bytes
+
+A `[]byte` in the `Args` of a `FollowUp` or a `Continuation` is now taken as JSON that is encoded already, as `Enqueue` and
+`BatchItem.Args` have always taken it. It was stored as a string of base64. An empty one is `{}`, and one that isn't valid
+JSON discards the job that returns it. If a worker of yours reads such a string, encode it yourself:
+
+Before:
+
+```go
+flywheel.FollowUp{Kind: "store_blob", Args: blob} // blob is a []byte
+```
+
+After:
+
+```go
+flywheel.FollowUp{Kind: "store_blob", Args: base64.StdEncoding.EncodeToString(blob)} // the same string
+```
+
+A `[]byte` in a field of your args is still base64, as before.
 
 ### A job that something still needs stays
 

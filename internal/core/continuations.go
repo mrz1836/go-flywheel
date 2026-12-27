@@ -103,8 +103,13 @@ type Continuation struct {
 	On EndCondition
 	// Kind is its worker kind. Required.
 	Kind string
-	// Args is its payload. Nil passes on the args of the job it follows; for a worker
-	// that takes none, pass struct{}{}. A BatchSpec.OnEnd needs them, since a batch has none.
+	// Args is its payload, encoded as JSON. Nil passes on the args of the job it follows; for
+	// a worker that takes none, pass struct{}{}. A BatchSpec.OnEnd needs them, since a batch
+	// has none.
+	//
+	// A []byte is taken as JSON that is encoded already, as BatchItem.Args and Enqueue take it,
+	// and refused when it isn't valid. An empty one is {}, as there: a nil []byte is no args,
+	// and passes nothing on.
 	Args any
 	// Queue and ExecutorClass route it, and Priority orders it. An empty one takes
 	// its kind's Defaults, then the followed job's. Neither they nor Kind may be longer
@@ -389,6 +394,26 @@ func (e *storedContinuation) refusal() string {
 	return ""
 }
 
+// encodeArgs returns the Args of a Continuation or a FollowUp as JSON. A []byte is JSON
+// already, and empty for no args, as in a BatchItem, which stands beside a Continuation in one
+// BatchSpec. Encoded like any other value it would be a string of base64, which its worker
+// can't decode, on the day the job runs. What is returned shares no memory with args.
+func encodeArgs(args any) ([]byte, error) {
+	raw, ok := args.([]byte)
+	switch {
+	case !ok:
+		return json.Marshal(args)
+	case len(raw) == 0:
+		return []byte("{}"), nil
+	case !json.Valid(raw):
+		return nil, errBytesNoJSON
+	}
+	return json.Marshal(json.RawMessage(raw))
+}
+
+// errBytesNoJSON is why a []byte given as Args is refused.
+var errBytesNoJSON = errors.New("they are a []byte, which is taken as JSON, and isn't valid")
+
 // storeContinuations returns list as it is stored: each entry checked, its args
 // encoded, and what it leaves empty filled from its kind's defaults in the first of
 // regs that has them. field is the option a *ValidationError names, on_end or
@@ -408,7 +433,7 @@ func storeContinuations(field string, list []Continuation, regs ...*Registry) ([
 			Tags: slices.Clone(c.Tags),
 		}
 		if c.Args != nil {
-			args, err := json.Marshal(c.Args)
+			args, err := encodeArgs(c.Args)
 			if err != nil {
 				return nil, newValidationError(field, fmt.Sprintf("entry %d has Args that can't be encoded: %v", i, err))
 			}

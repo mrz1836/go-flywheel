@@ -772,7 +772,7 @@ const attemptJobStateSQL = `SELECT state FROM jobs WHERE id = $1 LIMIT 1`
 func buildChildRow(
 	ctx context.Context, now dbClock, fu FollowUp, parentID string, d *kindDefaults, inherited traceContext,
 ) (jobRow, error) {
-	payload, err := json.Marshal(fu.Args)
+	payload, err := encodeArgs(fu.Args)
 	if err != nil {
 		return jobRow{}, fmt.Errorf("jobs: marshal child args: %w", err)
 	}

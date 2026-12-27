@@ -382,7 +382,10 @@ type Result struct {
 // runtime's. A kind the Runner's Registry does not register takes the runtime's
 // defaults alone.
 type FollowUp struct {
-	Kind      string
+	Kind string
+	// Args is the child's payload, encoded as JSON. A []byte is taken as JSON that is encoded
+	// already, as BatchItem.Args and Enqueue take it, and empty for {}. One that isn't valid
+	// JSON discards the job that returns it, as any args that can't be encoded do.
 	Args      any
 	Queue     string
 	UniqueKey string

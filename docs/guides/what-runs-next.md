@@ -330,7 +330,7 @@ that of a job, where `FromKind` marks its kind's entries.
 
 | Field | Where it comes from |
 |---|---|
-| `Args` | the entry; nil passes on the args of the job it follows. For a worker that takes none, pass `struct{}{}` |
+| `Args` | the entry; nil passes on the args of the job it follows. For a worker that takes none, pass `struct{}{}`. A `[]byte` is taken as JSON that is encoded already, and an empty one is `{}` |
 | `Queue`, `Priority`, `ExecutorClass` | the entry, then its kind's `Defaults`, then the job it follows. For a batch that is `BatchSpec.Queue` (or `default`), priority 100 and any executor class |
 | `Tags` | the entry, then its kind's `Defaults` |
 | Max attempts, timeout | its kind's `Defaults`, then the runtime's |
