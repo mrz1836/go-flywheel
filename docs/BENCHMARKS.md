@@ -2972,6 +2972,61 @@ go test -run '^$' -bench 'BenchmarkHotPathCalls$' -benchtime 1000x -benchmem -co
 
 <br/>
 
+## What follows a job
+
+Most jobs have nothing that follows them, and they should pay nothing for those that do. A group should cost the same
+however wide it is ([What runs next](guides/what-runs-next.md)).
+
+**A job that nothing follows.** `BenchmarkHotPathCalls` and `BenchmarkHotPathCallsPostgres`, before continuations and with
+them, taken in turn: medians of 14 samples a side for the finalize, and of 4 to 6 for the rest.
+
+| | SQLite, before → after | PostgreSQL, before → after |
+|---|---|---|
+| Claim of 32 | 2.85 → 2.88 ms | 848 → 1,015 µs, within the noise |
+| Run stub | 47.9 → 50.2 µs | 326 → 298 µs |
+| Lease renewal | 33.4 → 34.7 µs | 315 → 284 µs |
+| Finalize | 106.4 → 109.5 µs | 1.248 → 1.249 ms |
+
+Draining 100,000 jobs on PostgreSQL took 31.5 s before and 30.0 s after, the median of three.
+
+**The end of one child,** by how many children its parent has. Before, each end counted the parent's children. Now it looks
+for one that hasn't finished. `BenchmarkFinalizeByGroupWidth` finalizes a child and a job without a parent in turn, 2,000
+times each, in a group near its end that nothing has vacuumed. Median and 99th percentile in µs:
+
+| Children | PostgreSQL, before | PostgreSQL, after | SQLite, before | SQLite, after |
+|---|---|---|---|---|
+| 10 | 2,403 / 3,844 | 2,537 / 5,557 | 149 / 315 | 171 / 314 |
+| 10,000 | 5,296 / 9,402 | 2,526 / 5,513 | 1,986 / 2,288 | 168 / 382 |
+| 100,000 | 18,934 / 27,471 | 2,754 / 7,113 | 19,862 / 23,965 | 163 / 331 |
+
+A job without a parent took 1,646 to 1,812 µs on PostgreSQL and 108 to 122 µs on SQLite beside them.
+
+**A whole group.** The children of one parent commit their ends one after another, since each takes a turn on the parent's
+row. The load harness drained empty jobs with four runners of 16 slots, on a PostgreSQL that waits for its disk at each
+commit:
+
+| 10,000 to 20,000 empty jobs | Jobs a second, before | Jobs a second, after |
+|---|---|---|
+| in groups of 10 | 1,816 | 1,858 |
+| in one group of 9,999 | 296 | 541 |
+| in one group of 19,999 | refused: the limit was 10,000 | 559 |
+| in no group | – | 3,326 |
+
+- **One wide group is bound by the commit,** about 2 ms here, whatever the number of slots. With 64 slots, jobs that take
+  longer than about 64 × 2 ms, an eighth of a second, don't notice.
+- **Several groups drain side by side,** since each has a parent of its own.
+
+**Environment:** Apple M1 Max, 10 cores, go1.27.5 darwin/arm64, and PostgreSQL 18 in a container on the same machine,
+without `fsync` but for the whole groups. Other programs ran on it, so compare the ratios.
+
+```bash
+go test -run '^$' -bench 'BenchmarkHotPathCalls$' -benchtime 1000x -benchmem -count 6 ./internal/core/
+go test -run '^$' -bench 'BenchmarkFinalizeByGroupWidth$' -benchtime 2000x ./internal/core/
+go run -tags=loadtest ./loadtest/cmd/scenario -mix group -jobs 10000 -children 9999 -runners 4 -workers 16
+```
+
+<br/>
+
 ## Running the harness yourself
 
 The harness lives behind its own build tag and is excluded from the default test matrix, so it never

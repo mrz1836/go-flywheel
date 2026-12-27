@@ -329,9 +329,11 @@ fails at depth: it binds one parameter per row, and PostgreSQL rejects a stateme
 parent's row and looks for one child that is still live. The children are counted once, by the last of them. No setting
 bounds the width, and none needs to.
 
-- **The turns bound a wide group's throughput.** Its children commit their ends one after another, so more slots help only as
-  long as the work itself takes most of the time. When many children do very little, give each of them more to do. A child
-  whose parent has nothing to follow takes no turn.
+- **The turns bound a wide group's throughput.** Its children commit their ends one after another, so one group ends about
+  as many jobs a second as the database makes commits one by one: some 550 empty jobs
+  [measured](BENCHMARKS.md#what-follows-a-job), where jobs of no group ran at 3,300. More slots help only as long as the work
+  itself takes most of the time. When many children do very little, give each of them more to do. A child whose parent has
+  nothing to follow takes no turn.
 - **Close old transactions.** While one is open anywhere in a PostgreSQL database, the index entries of the children that
   ended since can't be cleaned up, and every end reads past them.
 - **Keep the outputs small.** A continuation that calls `ChildOutputs` reads all of them into memory. For a very wide group,
