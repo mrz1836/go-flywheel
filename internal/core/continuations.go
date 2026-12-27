@@ -18,15 +18,16 @@ import (
 )
 
 // MaxContinuations is the most entries one list of continuations holds: an
-// InsertOpts.OnEnd, a FollowUp.OnEnd, a Result.OnChildrenEnd, or the OnEnd of a worker's
-// Defaults, which is a list beside the first two.
+// InsertOpts.OnEnd, a FollowUp.OnEnd, a Result.OnChildrenEnd, a BatchSpec.OnEnd, or the
+// OnEnd of a worker's Defaults, which is a list beside the first two.
 const MaxContinuations = 4
 
 // EndCondition says which end a Continuation follows. It has no default: an undo
 // that ran after a success because nobody said when would be worse than an error.
 type EndCondition string
 
-// The conditions of a Continuation. For the end of a group (Result.OnChildrenEnd),
+// The conditions of a Continuation. For the end of a group (Result.OnChildrenEnd and
+// BatchSpec.OnEnd),
 // it is the children that decide: success is every one of them succeeded, and
 // failure at least one did not.
 const (
@@ -84,7 +85,8 @@ func (r EndReason) Valid() bool {
 // Continuation is a job the runtime enqueues when something ends, in the
 // transaction that ends it: when one job ends (InsertOpts.OnEnd, FollowUp.OnEnd, and the
 // OnEnd of its worker's Defaults),
-// or when a job's children have all ended (Result.OnChildrenEnd). It is enqueued
+// or when a job's children have all ended (Result.OnChildrenEnd), or the items of a batch
+// (BatchSpec.OnEnd). It is enqueued
 // also when the process that ran the job was killed, once for every end that On
 // names. The runtime's own retries are not ends; a finished job that somebody
 // retries can end again.
@@ -104,7 +106,7 @@ type Continuation struct {
 	// Kind is its worker kind. Required.
 	Kind string
 	// Args is its payload. Nil passes on the args of the job it follows; for a worker
-	// that takes none, pass struct{}{}.
+	// that takes none, pass struct{}{}. A BatchSpec.OnEnd needs them, since a batch has none.
 	Args any
 	// Queue and ExecutorClass route it, and Priority orders it. An empty one takes
 	// its kind's Defaults, then the followed job's. Neither they nor Kind may be longer
@@ -117,7 +119,12 @@ type Continuation struct {
 }
 
 // EndedJob is what a continuation follows, as it was when it ended (Job.Ended). For
-// the end of a group it is the parent, and Children counts its children.
+// the end of a group it is the parent, and Children counts its children. For a batch it is the
+// batch's own row, of the kind flywheel:batch.
+//
+// The other fields say how the parent went, not how its children did. A parent that
+// succeeded reads so when every child of it failed: State and Reason are succeeded, and Error
+// is empty. Children alone tells, and the EndCondition the continuation asked for.
 type EndedJob struct {
 	JobID string `json:"job_id"`
 	Kind  string `json:"kind"`
@@ -127,7 +134,7 @@ type EndedJob struct {
 	// error.
 	RunID string   `json:"run_id,omitempty"`
 	State JobState `json:"state"`
-	// EndedAt is the job's finalized_at.
+	// EndedAt is the job's finalized_at. A batch's is the time it was inserted.
 	EndedAt time.Time `json:"ended_at,omitzero"`
 	Reason  EndReason `json:"reason"`
 	Attempt int       `json:"attempt"`
@@ -208,6 +215,9 @@ func (j *Job[A]) Ended() (EndedJob, bool) { return endedOf(j.Metadata) }
 // WithEnded returns a copy of job that follows ended, for a test that calls a worker itself:
 // its Ended returns ended, as it does for a job the runtime enqueued as a Continuation. The
 // rest of job is kept, its other metadata included.
+//
+// ended.JobID should name no job of the database: StillEnded compares one that is there with
+// Attempt and EndedAt, and says false when ended leaves them out.
 func WithEnded[A Args](job *Job[A], ended EndedJob) *Job[A] {
 	metadata := map[string]json.RawMessage{}
 	_ = json.Unmarshal(job.Metadata, &metadata) // empty, or no object, on a Job nobody enqueued

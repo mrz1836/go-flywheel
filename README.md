@@ -333,7 +333,8 @@ Prometheus, OpenTelemetry, and stats in SQL.
 
 - **Transactional enqueue** — insert a job on your own pgx, `database/sql` or ORM transaction, and it exists if and only if that transaction commits ([Database layers](docs/DATABASE.md#enqueueing-in-your-transaction))
 - **Deduplication** — unique keys allow one job ever, or one live job per subject, and a collision names the job holding the key ([Cookbook](docs/COOKBOOK.md))
-- **Bulk enqueue** — `InsertMany` writes a batch in bounded chunks, with the same keys and transactions ([Enqueueing](docs/guides/enqueueing.md#bulk-enqueue-and-the-follow-up-ceiling))
+- **Bulk enqueue** — `InsertMany` writes many jobs in bounded chunks, with the same keys and transactions ([Enqueueing](docs/guides/enqueueing.md#bulk-enqueue-and-the-follow-up-ceiling))
+- **Batches** — `InsertBatch` inserts jobs and what runs after them all, or nothing, in your transaction, and gives you one id to follow, cancel or replay them by ([What runs next](docs/guides/what-runs-next.md#start-a-batch-from-anywhere))
 - **Waiting on a job** — `WaitForJob` blocks until a job finishes, bounded by your context ([Enqueueing](docs/guides/enqueueing.md#waiting-on-a-job))
 - **Priorities, delays, tags and metadata** — set per insert; an insert hook can stamp every job ([Enqueueing](docs/guides/enqueueing.md))
 

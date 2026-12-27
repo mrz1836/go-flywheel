@@ -30,6 +30,8 @@ type ReplayOpts struct {
 	// the overwhelmingly common intent, and the safe default: a bulk replay must
 	// never re-run work that succeeded by accident. Naming StateSucceeded here
 	// additionally requires RetryOpts.Force, or the call returns ErrJobTerminal.
+	// It never replays the row that stands for a batch, of the kind flywheel:batch, which
+	// counts in ScopeResult.SkippedTerminal: replay the batch's items (ReplayByParent).
 	// Naming StateRunning is refused, before any write, with a *ValidationError on
 	// "states". Naming StateCancelled replays the cancelled jobs whose attempt has
 	// returned and leaves a cancelled job whose attempt is still running as it is,
@@ -263,9 +265,18 @@ func replay(
 		return ScopeResult{}, fmt.Errorf("flywheel: %s: count running: %w", label, err)
 	}
 	if result.SkippedTerminal, err = countReplayScope(ctx, ex, scope, func(a *sqlArgs) []string {
-		return []string{"state IN " + a.bindList(terminalStateStrings()), "state NOT IN " + a.bindList(stateStrs)}
+		terminal, untargeted := "state IN "+a.bindList(terminalStateStrings()), "state NOT IN "+a.bindList(stateStrs)
+		if slices.Contains(states, StateSucceeded) {
+			untargeted = "(" + untargeted + " OR kind = '" + BatchKind + "')"
+		}
+		return []string{terminal, untargeted}
 	}); err != nil {
 		return ScopeResult{}, fmt.Errorf("flywheel: %s: count terminal: %w", label, err)
+	}
+	// The row of a batch has always succeeded, and there is nothing in it to run again.
+	if slices.Contains(states, StateSucceeded) {
+		all := scope
+		scope = func(a *sqlArgs) []string { return append(all(a), notBatchSQL) }
 	}
 	// A targeted cancelled job whose attempt is still running is left as it is, and
 	// counted with the running attempts the replay never interrupts.

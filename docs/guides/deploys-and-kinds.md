@@ -219,7 +219,7 @@ and it gets it even from an insert that doesn't know the registry, once a runner
 | Insert | Takes the kind's `Defaults` |
 |---|---|
 | `Registry.Enqueue`, through any Client | yes, once the kind and its args pass `Registry.Validate` |
-| `Insert`, `Enqueue`, `InsertMany`, `InsertManyTyped` on a Client built with `ClientOpts.Registry` | yes |
+| `Insert`, `Enqueue`, `InsertMany`, `InsertManyTyped`, and each item of an `InsertBatch`, on a Client built with `ClientOpts.Registry` | yes |
 | A Scheduler's periodic fires through such a Client | yes, on the periodic's queue |
 | A worker's `Result.FollowUps`, inserted by a Runner's finalize | yes, from `RunnerConfig.Registry` |
 | A [continuation](what-runs-next.md), of an `OnEnd` or an `OnChildrenEnd` | yes: from the registry of the Client or the Runner that stores the list, then from that of the Runner or the Scheduler that ends the job |

@@ -3,6 +3,7 @@ package docstest
 import (
 	"context"
 	"errors"
+	"fmt"
 	"testing"
 
 	flywheel "github.com/mrz1836/go-flywheel"
@@ -115,7 +116,12 @@ func (w RefundInvoice) Work(ctx context.Context, job *flywheel.Job[ChargeArgs]) 
 // snippet:alert
 func (w Alert) Work(ctx context.Context, job *flywheel.Job[struct{}]) (flywheel.Result, error) {
 	ended, _ := job.Ended()
-	return flywheel.Result{}, w.Post(ctx, ended.Kind+" "+ended.JobID+": "+ended.Error)
+	text := fmt.Sprintf("%s %s %s: %s", ended.Kind, ended.JobID, ended.Reason, ended.Error)
+	if ended.Children != nil { // the end of a parent's children, or of a batch: the parent itself may have succeeded
+		text = fmt.Sprintf("%s %s: %d of its jobs failed, %d cancelled", ended.Kind, ended.JobID,
+			ended.Children[flywheel.StateDiscarded], ended.Children[flywheel.StateCancelled])
+	}
+	return flywheel.Result{}, w.Post(ctx, text)
 }
 
 // end snippet
@@ -171,7 +177,15 @@ func TestGuideWhatFollowsAJob(t *testing.T) {
 	broken = false
 	env.RunDue()
 	assert.Equal(t, []int64{7}, refunded, "the second charge was retried before its refund ran")
-	assert.Equal(t, []string{"export " + exported + ": the disk is full"}, posted)
+	require.Equal(t, []string{"export " + exported + " failed: the disk is full"}, posted)
+	batch, err := flywheel.InsertBatch(ctx, client, flywheel.BatchSpec{
+		Items: []flywheel.BatchItem{{Kind: "export", Args: []byte(`{}`)}, {Kind: "export", Args: []byte(`{}`)}},
+		OnEnd: []flywheel.Continuation{{On: flywheel.EndFailure, Kind: "alert", Args: struct{}{}}},
+	})
+	require.NoError(t, err)
+	require.NoError(t, flywheel.CancelJob(ctx, db, batch.IDs[0]))
+	env.RunDue()
+	assert.Contains(t, posted, "flywheel:batch "+batch.BatchID+": 1 of its jobs failed, 1 cancelled")
 
 	id, err = nextCharge(ctx, client, ChargeArgs{InvoiceID: 9})
 	require.NoError(t, err)
@@ -204,6 +218,54 @@ func TestGuideWhatFollowsTheChildren(t *testing.T) {
 	flywheeltest.Work(env, nextReport{Pages: 3}, flywheel.InsertOpts{}).Require(t, flywheel.StateSucceeded)
 	env.RunDue()
 	assert.Len(t, got, 3)
+}
+
+// TestGuideInsertBatch runs the guide's gallery: a batch that is inserted in a transaction, of
+// which one image fails, and is replayed.
+func TestGuideInsertBatch(t *testing.T) {
+	t.Parallel()
+	sqlDB := flywheeltest.NewSQLDB(t)
+	db := flywheel.WrapSQL(sqlDB)
+	require.NoError(t, flywheel.Migrate(t.Context(), db))
+	broken := true
+	var ran []string
+	reg := flywheel.NewRegistry()
+	flywheel.RegisterFunc(reg, func(_ context.Context, job *flywheel.Job[nextPage]) (flywheel.Result, error) {
+		if job.Args.Page == 2 && broken {
+			return flywheel.Result{}, flywheel.Permanent(errors.New("it isn't an image"))
+		}
+		return flywheel.Result{}, nil
+	})
+	for _, kind := range []string{"publish_gallery", "alert_gallery"} {
+		flywheel.RegisterKindFunc(reg, kind, func(_ context.Context, _ *flywheel.Job[nextReport]) (flywheel.Result, error) {
+			ran = append(ran, kind)
+			return flywheel.Result{}, nil
+		})
+	}
+	env := nextEnv(t, db, reg)
+	ctx := env.Context()
+
+	tx, err := sqlDB.BeginTx(ctx, nil)
+	require.NoError(t, err)
+	images := []flywheel.BatchItem{{Kind: "page", Args: []byte(`{"page":1}`)}, {Kind: "page", Args: []byte(`{"page":2}`)}}
+	batch, err := nextBatch(ctx, flywheel.NewClient(db), flywheel.WrapSQL(tx, flywheel.WithDialect(flywheel.DialectSQLite)), images, nextReport{Pages: 2})
+	require.NoError(t, err)
+	require.NoError(t, tx.Commit())
+	env.RunDue()
+	assert.Equal(t, []string{"alert_gallery"}, ran)
+	p, err := batchesProgress(ctx, db, batch.BatchID)
+	require.NoError(t, err)
+	assert.Zero(t, p.Pending)
+
+	broken = false
+	replayed, err := flywheel.ReplayByParent(ctx, db, batch.BatchID, flywheel.ReplayOpts{})
+	require.NoError(t, err)
+	assert.EqualValues(t, 1, replayed.Changed)
+	env.RunDue()
+	assert.Equal(t, []string{"alert_gallery", "publish_gallery"}, ran)
+	batches, err := flywheel.QueryJobs(ctx, db, flywheel.JobQuery{Kinds: []string{flywheel.BatchKind}})
+	require.NoError(t, err)
+	assert.Len(t, batches.Items, 1)
 }
 
 // TestGuideBatchControls runs the guide's rollup and cancel: the cancel of a parent's
@@ -276,6 +338,23 @@ func nextCharge(ctx context.Context, client *flywheel.Client, charge ChargeArgs)
 	}})
 	// end snippet
 	return id, err
+}
+
+// nextBatch inserts the images of a gallery on tx, and what follows them all.
+func nextBatch(
+	ctx context.Context, client *flywheel.Client, tx flywheel.Executor, resizeJobs []flywheel.BatchItem, gallery nextReport,
+) (flywheel.BatchResult, error) {
+	// snippet:insert-batch
+	batch, err := flywheel.InsertBatch(ctx, client, flywheel.BatchSpec{
+		Exec:  tx, // your transaction, wrapped: pgxexec.Wrap(tx) or flywheel.WrapSQL(tx)
+		Items: resizeJobs,
+		OnEnd: []flywheel.Continuation{
+			{On: flywheel.EndSuccess, Kind: "publish_gallery", Args: gallery},
+			{On: flywheel.EndFailure, Kind: "alert_gallery", Args: gallery},
+		},
+	}) // batch.BatchID works with Progress, CancelByParent and ChildOutputs
+	// end snippet
+	return batch, err
 }
 
 // nextSplit is what a worker returns to run a job after its children.

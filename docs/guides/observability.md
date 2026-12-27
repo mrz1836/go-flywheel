@@ -156,7 +156,8 @@ for _, q := range res.Kinds {
 
 `Enqueued` reads the insert time a job's UUIDv7 id carries, not `created_at`, so a job a fixed clock
 stamped with another time counts where its id says, and a job inserted with an id of your own counts in
-the hour its leading 48 bits name. An hour the rollup closed before it counted inserts reads zero until
+the hour its leading 48 bits name. The row that stands for a [batch](what-runs-next.md#start-a-batch-from-anywhere) is not
+counted, only its items. An hour the rollup closed before it counted inserts reads zero until
 `RebuildStats` re-rolls it. `flywheel stats --by queue` prints the same table.
 
 **A queue's depth over time.** `QueueDepths` is this instant. Set `SchedulerConfig.QueueSampleInterval`

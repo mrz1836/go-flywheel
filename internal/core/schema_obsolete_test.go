@@ -3,10 +3,12 @@ package core
 import (
 	"context"
 	"encoding/json"
+	"net/url"
 	"os"
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -24,6 +26,39 @@ import (
 func TestMigrateRepairsAfterAnOlderRelease(t *testing.T) {
 	t.Parallel()
 	repairSuite(t, sqliteOpener)
+}
+
+// TestProcessesThatRepairAtOnceAllSucceed starts several processes on one SQLite file that an
+// older release has migrated. Each of them migrates at its start, and none has a lock that
+// another would wait for.
+func TestProcessesThatRepairAtOnceAllSucceed(t *testing.T) {
+	t.Parallel()
+	const processes = 8
+	path := url.URL{Path: filepath.Join(t.TempDir(), "flywheel.db")}
+	dsn := "file:" + path.EscapedPath() + "?_pragma=journal_mode(WAL)&_pragma=busy_timeout(5000)&_pragma=foreign_keys(1)&_txlock=immediate"
+	db := openTestDB(t, "sqlite", dsn)
+	require.NoError(t, Migrate(t.Context(), db))
+	migrateWithOlderRelease(t, db)
+	waiting, _, _ := writeWithOlderRelease(t, db)
+
+	errs := make([]error, processes)
+	var wg sync.WaitGroup
+	start := make(chan struct{})
+	for i := range errs {
+		own := openTestDB(t, "sqlite", dsn)
+		require.NoError(t, own.sql.PingContext(t.Context()))
+		wg.Go(func() {
+			<-start
+			errs[i] = Migrate(t.Context(), own)
+		})
+	}
+	close(start)
+	wg.Wait()
+	for i, err := range errs {
+		assert.NoError(t, err, "process %d", i)
+	}
+	assertGroupOpen(t, db, waiting)
+	assertNoSchemaOrIndexDrift(t, db)
 }
 
 // migrateWithOlderRelease does to db what the Migrate of v0.50.0 does to a database that
@@ -198,33 +233,49 @@ func repairSuite(t *testing.T, open dbOpener) {
 
 	t.Run("the runbook finds the jobs that nothing followed", func(t *testing.T) {
 		t.Parallel()
+		runbookQuerySuite(t, open)
+	})
+
+	t.Run("one of the two columns alone", func(t *testing.T) {
+		t.Parallel()
 		db := open(t)
-		next := after(EndAny)
-		end := func(id string) {
-			mustExec(t, db, `UPDATE jobs SET state = 'succeeded', finalized_at = updated_at WHERE id = $1`, id)
-		}
-		// The older release changes the state, and nothing else happens.
-		job := insertFollowed(t, db, "job", next)
-		end(job)
-		group := declaredGroup(t, db, 1, next)
-		end(liveChildren(t, db, group)[0])
+		ctx := t.Context()
+		migrateWithOlderRelease(t, db)
+		waiting, _, _ := writeWithOlderRelease(t, db)
+		mustExec(t, db, `ALTER TABLE jobs DROP COLUMN barrier_spec`)
+		err := rwRunner(t, db, NewRegistry()).RunUntilIdle(ctx)
+		require.ErrorIs(t, err, ErrSchemaOutdated)
+		assert.Contains(t, err.Error(), "and put back jobs.barrier_kind: ")
+		require.NoError(t, Migrate(ctx, db))
+		assertGroupOpen(t, db, waiting)
+		assertNoSchemaOrIndexDrift(t, db)
 
-		// Nothing is missing after these: a job that nothing follows, a group that is still
-		// under way, and a job that this release ended.
-		end(insertFollowed(t, db, "plain"))
-		declaredGroup(t, db, 1, next)
-		insertFollowed(t, db, "followed", next)
-		endFollowed(t, db, Result{}, nil)
+		mustExec(t, db, `ALTER TABLE jobs ADD COLUMN barrier_spec `+map[Dialect]string{DialectPostgres: "jsonb", DialectSQLite: "JSON"}[dialectOf(db)])
+		require.NoError(t, Migrate(ctx, db))
+		gaps, err := InspectSchema(ctx, db)
+		require.NoError(t, err)
+		assert.Empty(t, gaps, "the other one holds nothing by itself, and stops nobody")
+	})
 
-		var found []string
-		require.NoError(t, queryEach(t.Context(), db, notFollowedSQL(t), nil, func(rows Rows) error {
-			var id, kind, state string
-			var finalized any
-			err := rows.Scan(&id, &kind, &state, &finalized)
-			found = append(found, id)
-			return err
-		}))
-		assert.ElementsMatch(t, []string{job, group}, found)
+	t.Run("another process repairs it first", func(t *testing.T) {
+		t.Parallel()
+		db := open(t)
+		ctx := t.Context()
+		migrateWithOlderRelease(t, db)
+		waiting, _, _ := writeWithOlderRelease(t, db)
+		// It has seen the columns, and has not begun to convert them.
+		slower := db.session()
+		var other atomic.Bool
+		hookStatements(t, slower, stmtHook{before: func(ctx context.Context, query string, _ []any) error {
+			if query != "BEGIN" || other.Swap(true) {
+				return nil
+			}
+			return repairAlone(ctx, db)
+		}})
+		require.NoError(t, Migrate(ctx, slower))
+		require.True(t, other.Load())
+		assertGroupOpen(t, db, waiting)
+		assertNoSchemaOrIndexDrift(t, db)
 	})
 
 	t.Run("a column dropped by hand is added back first", func(t *testing.T) {
@@ -243,6 +294,43 @@ func repairSuite(t *testing.T, open dbOpener) {
 		assertGroupOpen(t, db, waiting)
 		assertNoSchemaOrIndexDrift(t, db)
 	})
+}
+
+// repairAlone is the repair of Migrate, without the lock that has PostgreSQL's take turns.
+func repairAlone(ctx context.Context, db Executor) error {
+	return repairSchema(ctx, db, txEach(db), 0)
+}
+
+// runbookQuerySuite has an older release end jobs, and looks for them with the runbook's query.
+func runbookQuerySuite(t *testing.T, open dbOpener) {
+	t.Helper()
+	db := open(t)
+	next := after(EndAny)
+	end := func(id string) {
+		mustExec(t, db, `UPDATE jobs SET state = 'succeeded', finalized_at = updated_at WHERE id = $1`, id)
+	}
+	// The older release changes the state, and nothing else happens.
+	job := insertFollowed(t, db, "job", next)
+	end(job)
+	group := declaredGroup(t, db, 1, next)
+	end(liveChildren(t, db, group)[0])
+
+	// Nothing is missing after these: a job that nothing follows, a group that is still
+	// under way, and a job that this release ended.
+	end(insertFollowed(t, db, "plain"))
+	declaredGroup(t, db, 1, next)
+	insertFollowed(t, db, "followed", next)
+	endFollowed(t, db, Result{}, nil)
+
+	var found []string
+	require.NoError(t, queryEach(t.Context(), db, notFollowedSQL(t), nil, func(rows Rows) error {
+		var id, kind, state string
+		var finalized any
+		err := rows.Scan(&id, &kind, &state, &finalized)
+		found = append(found, id)
+		return err
+	}))
+	assert.ElementsMatch(t, []string{job, group}, found)
 }
 
 // notFollowedSQL is the query of docs/RUNBOOK.md for the jobs that an older release ended

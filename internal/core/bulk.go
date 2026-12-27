@@ -47,7 +47,8 @@ const (
 	BulkSkipRunning BulkSkipReason = "running"
 	// BulkSkipTerminal is a succeeded, cancelled, or discarded job an action that
 	// needs a live job left alone: a retry without Retry.Force, a cancel, a
-	// reschedule, a pause, or a resume.
+	// reschedule, a pause, or a resume. A forced retry leaves the row that stands for a
+	// batch (BatchKind) too.
 	BulkSkipTerminal BulkSkipReason = "terminal"
 	// BulkSkipNotTerminal is a job a delete left alone because it has not
 	// finished: available, retryable, scheduled, or paused.
@@ -136,10 +137,15 @@ type BulkSpec struct {
 	// IncludeFollowers has a BulkCancel take the waiting jobs that follow a cancel too,
 	// which it otherwise leaves alone (BulkSkipFollowsCancel): for whoever cancelled by
 	// mistake, and wants to stop the undos as well. It takes the ones that are there when
-	// the run begins, never one that the run itself enqueues: without a MaxID the run is
-	// held to the newest job the selection has then, which BulkResult.MaxID reports. To
-	// resume such a run, pass that MaxID with After; without it, After is refused with a
-	// *ValidationError naming max_id. Refused on every other action.
+	// the run begins, never one that the run itself enqueues: it leaves out every
+	// continuation created since, and without a MaxID it is held to the newest job the
+	// selection has then, which BulkResult.MaxID reports. To resume such a run, pass that
+	// MaxID with After; without it, After is refused with a *ValidationError naming max_id.
+	//
+	// A resumed run has only the MaxID to know by what the first part enqueued, and so has a
+	// run in a transaction of the caller's, whose rows all have one time. An id holds the time
+	// of the process that inserted the job, so there it works as well as the clocks of the
+	// processes agree. Refused on every other action.
 	IncludeFollowers bool
 }
 
@@ -306,7 +312,8 @@ type bulkRun struct {
 	sources []string
 	// needed is, for a delete, the condition that a job is still needed (stillNeededSQL).
 	needed string
-	// now is the call's clock reading, which a retry's due times count from: the
+	// now is the call's clock reading, which a retry's due times count from, and after which
+	// a continuation may be one that the run itself enqueued (selectionConds): the
 	// database's when it decides, read once for the whole run.
 	now time.Time
 
@@ -365,14 +372,19 @@ func bulkFlaggedDest(c *bulkCandidate) []any {
 	return append(bulkCandidateDest(c), &c.Held, &c.AttemptRuns)
 }
 
+// waitingStatesSQL is the waiting states as a list of literals, which an index condition can
+// be matched with, as liveStatesSQL is the live ones.
+func waitingStatesSQL() string {
+	return "('" + strings.Join(stateStrings(waitingStates()), "', '") + "')"
+}
+
 // waitingFollowerSQL is the condition, on dialect d, that a jobs row waits and follows a
 // cancel, by what its metadata holds of the end it follows (metadataKeyEnded): the job was
 // cancelled, or a child of the group was. The CASE keeps the metadata of every other job
 // unread. It binds nothing and is never NULL.
 func waitingFollowerSQL(d Dialect) string {
-	format := `CASE WHEN jobs.source_job_id IS NULL OR jobs.state NOT IN ('` +
-		strings.Join(stateStrings(waitingStates()), "', '") +
-		`') THEN false ELSE %s = 'cancelled' OR COALESCE(%s, 0) > 0 END`
+	format := `CASE WHEN jobs.source_job_id IS NULL OR jobs.state NOT IN ` + waitingStatesSQL() +
+		` THEN false ELSE %s = 'cancelled' OR COALESCE(%s, 0) > 0 END`
 	if d == DialectPostgres {
 		const ended = `jobs.metadata -> '` + metadataKeyEnded + `'`
 		return fmt.Sprintf(format, `COALESCE(`+ended+` ->> 'reason', '')`, `(`+ended+` -> 'children' ->> 'cancelled')::bigint`)
@@ -607,6 +619,10 @@ func (r *bulkRun) readBatch(ctx context.Context, ex Executor, limit int, flags b
 
 // countFollowers counts, by state and kind, the jobs the spec selects that the run leaves
 // alone because they follow a cancel (sparesFollowers), and that no batch of the walk reads.
+//
+// waitingFollowerSQL is a CASE, which no index serves, so two of its conditions stand beside
+// it too. With them the count reads the waiting jobs, through jobs_state, or the ones that
+// follow something, through jobs_source, and none of the many that have finished.
 func (r *bulkRun) countFollowers(ctx context.Context, ex Executor) error {
 	if !r.sparesFollowers() {
 		return nil
@@ -617,7 +633,8 @@ func (r *bulkRun) countFollowers(ctx context.Context, ex Executor) error {
 		n           int64
 	)
 	query := "SELECT jobs.state, jobs.kind, count(*) FROM jobs WHERE " +
-		strings.Join(append(r.specConds(&a, nil), waitingFollowerSQL(r.dialect)), " AND ") +
+		strings.Join(append(r.specConds(&a, nil), "jobs.source_job_id IS NOT NULL", "jobs.state IN "+waitingStatesSQL(),
+			waitingFollowerSQL(r.dialect)), " AND ") +
 		" AND jobs.deleted_at IS NULL GROUP BY jobs.state, jobs.kind"
 	if err := scanEach(ctx, ex, []any{&state, &kind, &n}, func() {
 		r.result.ByState[JobState(state)] += n
@@ -630,9 +647,11 @@ func (r *bulkRun) countFollowers(ctx context.Context, ex Executor) error {
 }
 
 // holdToNewest gives a run that takes what follows a cancel (IncludeFollowers) a MaxID when
-// its caller gave none: the newest job it selects now. Ids are in insert order, so what the
-// run itself enqueues is past it, however many jobs a batch holds. The result reports it,
-// for whoever resumes the run.
+// its caller gave none: the newest job it selects now. Ids are in insert order as far as the
+// clocks of the processes agree, so what the run itself enqueues is past it, however many
+// jobs a batch holds. When the newest is from a process whose clock runs ahead, it is not,
+// and selectionConds leaves it out by its created_at. The result reports the MaxID, for
+// whoever resumes the run.
 func (r *bulkRun) holdToNewest(ctx context.Context, ex Executor) error {
 	if r.spec.IncludeFollowers && r.ids == nil && r.spec.MaxID == "" {
 		var a sqlArgs
@@ -669,12 +688,16 @@ func (r *bulkRun) probe(ctx context.Context, ex Executor) (bool, error) {
 // selectionConds writes the conditions that narrow a statement on jobs to the
 // jobs the run goes through, binding each value on a: the ones the spec selects
 // (specConds), without those that follow a cancel when the run leaves them alone
-// (sparesFollowers). Every statement of the walk selects through it, and adds the
-// soft-delete scope itself.
+// (sparesFollowers), or without the continuations enqueued since the run began when it takes
+// the ones that were there (IncludeFollowers). Every statement of the walk selects through
+// it, and adds the soft-delete scope itself.
 func (r *bulkRun) selectionConds(a *sqlArgs, chunk []string) []string {
 	conds := r.specConds(a, chunk)
 	if r.sparesFollowers() {
 		conds = append(conds, "NOT "+waitingFollowerSQL(r.dialect))
+	}
+	if r.spec.IncludeFollowers && r.ids == nil {
+		conds = append(conds, "(jobs.source_job_id IS NULL OR jobs.created_at <= "+a.bind(r.now)+")")
 	}
 	return conds
 }
@@ -1136,12 +1159,16 @@ func (r *bulkRun) take(changed []bulkCandidate) {
 }
 
 // skipReason is why the action leaves c as it is, or "" when it changes it,
-// by c's state: a source state changes, except a cancelled job under a forced
+// by c's state: the row of a batch is never retried, since there is nothing to run; a source
+// state changes, except a cancelled job under a forced
 // retry whose attempt still runs, which counts as running, and one that a
 // continuation still needs under a delete (markNeeded); a running job is never changed; a terminal job is terminal, a live
 // one a delete needs finished is not_terminal, and any other is already in the action's
 // target state.
 func (r *bulkRun) skipReason(c bulkCandidate) BulkSkipReason {
+	if r.spec.Action == BulkRetry && c.Kind == BatchKind {
+		return BulkSkipTerminal
+	}
 	if slices.Contains(r.sources, c.State) {
 		if r.forced() && c.State == string(StateCancelled) && c.AttemptRuns {
 			return BulkSkipRunning

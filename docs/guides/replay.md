@@ -59,7 +59,9 @@ can end the group once per batch, when one batch has finished before the next on
 
 **A replay must be bounded.** Empty `States` replays discarded jobs only. Naming `StateSucceeded` requires
 `Force`, and is refused with `ErrJobTerminal` without it. A `Replay` with neither `Kinds` nor `FailedSince` is
-refused with `ErrReplayUnbounded`, so no call replays every discarded job in the database by accident.
+refused with `ErrReplayUnbounded`, so no call replays every discarded job in the database by accident. The row of a
+[batch](what-runs-next.md#start-a-batch-from-anywhere) has succeeded too, but there is nothing in it to run: a replay leaves
+it, counted in `SkippedTerminal`. Replay its items, with `ReplayByParent`.
 
 **A replay never touches a job whose attempt still runs.** A `States` that names `running` is refused before any
 write with a `*ValidationError` on `states`, whatever `AllowRunning` says. So is a set `IfState`, on `if_state`:

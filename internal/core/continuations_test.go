@@ -811,6 +811,60 @@ func bulkContinuationSuite(t *testing.T, open dbOpener) {
 		})
 	}
 
+	// An id carries the time of the process that inserted the job, so a job from one whose clock
+	// runs ahead sorts after everything the run enqueues.
+	for _, size := range []int{1, 2, 3, 500} {
+		t.Run(fmt.Sprintf("the ones that were there, beside a job from a clock that runs ahead, %d at a time", size), func(t *testing.T) {
+			t.Parallel()
+			db := mistaken(t)
+			ahead := mintIDAt(time.Now().Add(time.Hour))
+			insertJob(t, db, jobRow{ID: ahead, Kind: "charge", Queue: "work", CreatedAt: time.Now().Add(-time.Minute)})
+			res, err := BulkJobs(t.Context(), db, BulkSpec{Action: BulkCancel, Query: waiting, BatchSize: size, IncludeFollowers: true})
+			require.NoError(t, err)
+			assert.Equal(t, ahead, res.MaxID)
+			assert.EqualValues(t, 6, res.Matched)
+			assert.EqualValues(t, 6, res.Changed, "two undos and four charges")
+			assert.EqualValues(t, 3, live(t, db, "undo"), "the undos of what it cancelled run")
+		})
+	}
+
+	// On PostgreSQL every row of a transaction has its one time, the run's own too.
+	t.Run("the ones that were there, in one transaction with the caller's own", func(t *testing.T) {
+		t.Parallel()
+		db := open(t)
+		tx := beginTx(t, db)
+		require.NoError(t, CancelJob(t.Context(), tx, charge(t, t.Context(), tx, 1)[0]))
+		charge(t, t.Context(), tx, 1)
+		res, err := BulkJobs(t.Context(), tx, BulkSpec{Action: BulkCancel, Query: waiting, IncludeFollowers: true})
+		require.NoError(t, err)
+		assert.EqualValues(t, 2, res.Changed, "an undo and a charge")
+		assert.EqualValues(t, 1, live(t, tx, "undo"), "the undo of what it cancelled runs")
+	})
+
+	// Most of a large table has finished, and the count must not read it.
+	t.Run("counting the ones it leaves by an index", func(t *testing.T) {
+		t.Parallel()
+		db := mistaken(t)
+		seedPlainJobs(t, db, 3000, "succeeded", "NULL")
+		mustExec(t, db, `UPDATE jobs SET queue = 'work' WHERE state = 'succeeded'`)
+		mustExec(t, db, `ANALYZE`)
+		log := logBinds(t, db)
+		res, err := BulkJobs(t.Context(), db, work(BulkSpec{DryRun: true}))
+		require.NoError(t, err)
+		assert.EqualValues(t, 2, res.Skipped[BulkSkipFollowsCancel])
+		counts := slices.DeleteFunc(log.take(), func(s boundStatement) bool { return !strings.Contains(s.query, "GROUP BY jobs.state, jobs.kind") })
+		require.Len(t, counts, 1)
+		if dialectOf(db) == DialectSQLite {
+			assert.Regexp(t, `SEARCH jobs USING INDEX jobs_(state|source) `, sqlitePlan(t, db, counts[0].query, counts[0].args...))
+			return
+		}
+		lines, err := queryStrings(t.Context(), db, "EXPLAIN "+counts[0].query, counts[0].args...)
+		require.NoError(t, err)
+		plan := strings.Join(lines, "\n")
+		assert.Regexp(t, `Scan (using|on) jobs_(state|source)`, plan)
+		assert.NotContains(t, plan, "Seq Scan", plan)
+	})
+
 	t.Run("none, when it is told to and there is none", func(t *testing.T) {
 		t.Parallel()
 		db := open(t)

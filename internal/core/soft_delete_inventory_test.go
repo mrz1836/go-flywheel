@@ -42,6 +42,7 @@ func softDeleteInventory() map[string]softDeleteHandling {
 		"bulk.go bulkRun.readSample":     {filters: true},
 		"bulk.go bulkRun.write":          {filters: true},
 		"client.go insertJobsSQL":        {unscoped: "an insert: there is no row yet to have been deleted"},
+		"insert_batch.go insertBatchSQL": {unscoped: "an insert: there is no row yet to have been deleted"},
 		"client.go keyHoldersSQL": {
 			unscoped: "the unique indexes have no deleted_at condition, so a soft-deleted job still holds its key",
 		},

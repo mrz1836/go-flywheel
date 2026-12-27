@@ -138,8 +138,15 @@ or SERIALIZABLE, a collision with a holder that committed after your transaction
 PostgreSQL's serialization failure (SQLSTATE 40001), which such a caller already has to retry; the retried
 transaction sees the holder and gets the `*AlreadyEnqueuedError`. See [`COOKBOOK.md`](COOKBOOK.md).
 
+**A batch is inserted whole, or not at all.** `InsertBatch` writes the jobs, the row that stands for them and what follows
+them in one transaction, or in a savepoint of yours. When a job holds any of its keys, nothing is written, and the
+`*AlreadyEnqueuedError` comes with the holder for every item, also when the holder was inserted at the same moment. No runner
+sees a part of a batch, so no item ends before what follows the batch is known. In your own transaction the terms are those
+of an insert, above ([Start a batch from anywhere](guides/what-runs-next.md#start-a-batch-from-anywhere)).
+
 **What follows a job is enqueued in the transaction that ends it.** `InsertOpts.OnEnd` names the jobs to enqueue when a
-job succeeds or fails, and `Result.OnChildrenEnd` those to enqueue when all of its children have ended. Whatever ends the
+job succeeds or fails, and `Result.OnChildrenEnd` those to enqueue when all of its children have ended, as
+`BatchSpec.OnEnd` does for the items of a batch. Whatever ends the
 job inserts them, with the state it writes: a finalize, `CompleteTx`, the lease sweep that gives up on a job whose process
 died, or a cancel. So each is enqueued once for each end, and never without it. The children of one parent take turns on
 its row, so when several end at once exactly one of them is the last. A retry, a snooze and a reclaim are no ends. A
@@ -150,7 +157,8 @@ finished job that somebody retries by hand can end again, and what follows it is
 while the group is open and something follows its end, and none that an unfinished job follows, nor that job's children. So
 the end of a group counts every child it had, and the job that follows finds each one. A removal that meets the last end of
 a group is refused, or comes first, and is then not counted. `DeleteJob` and `PurgeJob` return `ErrStillNeeded`, a bulk
-delete skips the job, and retention passes it over. What this does not cover: a child that finished before its parent
+delete skips the job, and retention passes it over. The row of a batch is kept in the same way while one of its items has
+not finished, whether something follows the batch or not, so its `UniqueKey` holds for as long. What this does not cover: a child that finished before its parent
 declared what follows can be removed until it does, and a statement of your own that deletes from `jobs` asks nobody.
 
 **Each wall-clock time a cron names is one fire, even when the clocks change.** In the cron's zone, a time the

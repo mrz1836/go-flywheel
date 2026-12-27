@@ -125,6 +125,9 @@ type BatchOpts struct {
 
 // BatchResult reports what a bulk enqueue did.
 type BatchResult struct {
+	// BatchID is the id of the batch InsertBatch wrote, the parent of its items. It is
+	// empty from InsertMany, whose jobs belong to nothing, and when InsertBatch refused.
+	BatchID string
 	// IDs are the created job ids in input order. A skipped row's entry is empty,
 	// and so is every entry from a failed chunk on: those rows did not land.
 	IDs []string
@@ -133,13 +136,15 @@ type BatchResult struct {
 	// or a sibling earlier in this batch that carried the same key. It is empty at
 	// every row that landed, at a skipped row whose holder could not be identified
 	// (see AlreadyEnqueuedError), and everywhere when BatchOpts.SkipDuplicates is
-	// set, which skips the read along with the report.
+	// set, which skips the read along with the report. After an InsertBatch that a held
+	// key refused, it holds the holder of each item's key, for every item that has one.
 	ExistingIDs []string
 	// Inserted and Skipped partition the input: Inserted counts rows that landed,
 	// Skipped counts rows dropped by a unique-key collision (and only when
-	// BatchOpts.SkipDuplicates is false).
+	// BatchOpts.SkipDuplicates is false). InsertBatch skips none: it inserts all of them,
+	// or none and leaves both at zero.
 	Inserted, Skipped int
-	// Chunks is the number of INSERT statements that landed rows. On a mid-batch
+	// Chunks is the number of INSERT statements that landed rows, the items' alone. On a mid-batch
 	// failure it is the count of chunks committed before the failing one, whose
 	// index the returned error names.
 	Chunks int
@@ -173,7 +178,8 @@ type BatchResult struct {
 // connection, or on a pool opts.Exec can begin one on — so a mid-batch failure
 // leaves the chunks before it committed; the returned BatchResult reports exactly
 // how many rows landed and the error wraps the failing chunk's index. A caller
-// that needs all-or-nothing supplies its own transaction.
+// that needs all-or-nothing supplies its own transaction, or calls InsertBatch, which also
+// makes the jobs one group.
 func InsertMany(ctx context.Context, c *Client, items []BatchItem, opts BatchOpts) (BatchResult, error) {
 	if len(items) == 0 {
 		return BatchResult{}, nil

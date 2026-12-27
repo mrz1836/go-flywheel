@@ -233,3 +233,32 @@ func TestCLIJobsTreePrintsTheTreeIndented(t *testing.T) {
 	_, err = runRoot(ctx, "--config", cfg, "jobs", "tree", "no-such-job")
 	require.ErrorIs(t, err, flywheel.ErrJobNotFound)
 }
+
+// TestCLIShowsABatch lists a batch by the kind of its own row, shows all of it as a tree, and
+// refuses to retry that row, which there is nothing to run in.
+func TestCLIShowsABatch(t *testing.T) {
+	t.Parallel()
+	cfg := writeCLIConfig(t, t.TempDir(), "")
+	ctx := t.Context()
+	_, err := runRoot(ctx, "--config", cfg, "migrate")
+	require.NoError(t, err)
+	var batch flywheel.BatchResult
+	withDB(t, cfg, func(db *database) {
+		batch, err = flywheel.InsertBatch(ctx, flywheel.NewClient(db.ex), flywheel.BatchSpec{
+			Items: []flywheel.BatchItem{{Kind: "resize", Args: []byte(`{}`)}, {Kind: "resize", Args: []byte(`{}`)}},
+		})
+		require.NoError(t, err)
+	})
+
+	out, err := runRoot(ctx, "--config", cfg, "jobs", "ls", "--kind", "flywheel:batch")
+	require.NoError(t, err)
+	assert.Contains(t, out, batch.BatchID)
+	assert.NotContains(t, out, "resize")
+	out, err = runRoot(ctx, "--config", cfg, "jobs", "tree", batch.BatchID)
+	require.NoError(t, err)
+	assert.Contains(t, out, "flywheel:batch")
+	assert.Contains(t, out, batch.IDs[0])
+	assert.Contains(t, out, batch.IDs[1])
+	_, err = runRoot(ctx, "--config", cfg, "jobs", "retry", batch.BatchID, "--force")
+	require.ErrorIs(t, err, flywheel.ErrJobTerminal)
+}

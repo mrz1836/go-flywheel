@@ -405,7 +405,8 @@ type RetryOpts struct {
 	// including a succeeded one. Without it a terminal job is refused with
 	// ErrJobTerminal, so an operator "retry now" can never silently re-run finished
 	// work. Re-running a completed job is a legitimate action; it just has to be
-	// deliberate.
+	// deliberate. The row that stands for a batch, of the kind flywheel:batch, is refused
+	// with it too: it has no work of its own. Replay the batch's items instead (ReplayByParent).
 	//
 	// Force never retries a running job, nor a cancelled one whose attempt is still
 	// running: a cancel fences a running attempt without awaiting it, so the
@@ -536,6 +537,9 @@ func RetryJobWithOptions(ctx context.Context, db Executor, id string, opts Retry
 		}
 		if !slices.Contains(retryStateStrings(opts), job.State) {
 			return controlMiss(from)
+		}
+		if job.Kind == BatchKind { // no worker has the kind, so there is nothing to run again
+			return ErrJobTerminal
 		}
 		if from == StateCancelled && opts.Force && !opts.AllowRunning {
 			// A cancelled job is terminal by state while its attempt may still be

@@ -14,6 +14,7 @@ cancel those children, and how to keep one large batch from starving another.
 
 - [When a job ends](#when-a-job-ends)
 - [When all children have ended](#when-all-children-have-ended)
+- [Start a batch from anywhere](#start-a-batch-from-anywhere)
 - [What to remember](#what-to-remember)
 - [A kind's own list](#a-kinds-own-list)
 - [What a continuation takes over](#what-a-continuation-takes-over)
@@ -78,7 +79,12 @@ return flywheel.InsertOpts{OnEnd: []flywheel.Continuation{
 ```go
 func (w Alert) Work(ctx context.Context, job *flywheel.Job[struct{}]) (flywheel.Result, error) {
     ended, _ := job.Ended()
-    return flywheel.Result{}, w.Post(ctx, ended.Kind+" "+ended.JobID+": "+ended.Error)
+    text := fmt.Sprintf("%s %s %s: %s", ended.Kind, ended.JobID, ended.Reason, ended.Error)
+    if ended.Children != nil { // the end of a parent's children, or of a batch: the parent itself may have succeeded
+        text = fmt.Sprintf("%s %s: %d of its jobs failed, %d cancelled", ended.Kind, ended.JobID,
+            ended.Children[flywheel.StateDiscarded], ended.Children[flywheel.StateCancelled])
+    }
+    return flywheel.Result{}, w.Post(ctx, text)
 }
 ```
 
@@ -112,7 +118,10 @@ ended, _ := job.Ended()
 outputs, err := flywheel.ChildOutputs(ctx, w.DB, ended.JobID, flywheel.ListRunsParams{})
 ```
 
-`ChildOutputs` returns one entry per finished child: its final state, and what its last attempt recorded as output.
+**Only `ended.Children` says how the children did.** `ended.State`, `ended.Reason` and `ended.Error` are the parent's, which
+has usually succeeded: it did its part when it split the work up. A continuation with `EndFailure` therefore often reads
+`succeeded` there, and no error. `ChildOutputs` returns one entry per finished child: its final state, and what its last
+attempt recorded as output.
 
 ```mermaid
 flowchart LR
@@ -124,6 +133,57 @@ flowchart LR
     C3 -->|succeeded| B
     B -->|EndFailure, EndAny| F[Continuation]
 ```
+
+<br>
+
+## Start a batch from anywhere
+
+**`InsertBatch` inserts jobs and what follows them all,** in one call and one transaction, or in yours. No job of your own
+has to split the work up first:
+
+<!-- snippet:insert-batch -->
+```go
+batch, err := flywheel.InsertBatch(ctx, client, flywheel.BatchSpec{
+    Exec:  tx, // your transaction, wrapped: pgxexec.Wrap(tx) or flywheel.WrapSQL(tx)
+    Items: resizeJobs,
+    OnEnd: []flywheel.Continuation{
+        {On: flywheel.EndSuccess, Kind: "publish_gallery", Args: gallery},
+        {On: flywheel.EndFailure, Kind: "alert_gallery", Args: gallery},
+    },
+}) // batch.BatchID works with Progress, CancelByParent and ChildOutputs
+```
+
+- **It is all or nothing.** If another job holds the batch's `UniqueKey`, or a key of any item, nothing is inserted: a
+  batch with an item missing could not say that all of it succeeded, or that nothing failed. The error is an
+  `*AlreadyEnqueuedError`, and `batch.ExistingIDs` names the holder for every item. Your transaction stays usable. Two items
+  with the same key are a mistake, and are refused with a `*ValidationError`.
+- **It takes 1 to 10,000 items** (`MaxBatchItems`), the same `BatchItem`s as [`InsertMany`](enqueueing.md#bulk-enqueue-and-the-follow-up-ceiling).
+  Each gets its kind's `Defaults` and its kind's own list. To go over the limit, insert the rest with `InsertMany` in the
+  same transaction, with `Opts.Parent` set to `batch.BatchID`. It leaves out a job whose key is held.
+- **Give every entry of `OnEnd` its `Args`,** `struct{}{}` for a worker that takes none. A batch has none to pass on.
+- **`OnEnd` may be empty.** The id alone lets you follow the batch with `Progress`, and cancel or pause it as a whole.
+- **`Queue` is for what follows,** not for the items: it takes an entry that names no queue and whose kind names none.
+
+**The batch is a job itself,** of the kind `flywheel:batch` (`BatchKind`), and the items are its children. It is there as
+`succeeded` from the start, and nothing ever runs it:
+
+- **`WaitForJob` on its id returns at once.** To wait for the batch, poll `Progress` until `Pending` is zero, or let `OnEnd`
+  enqueue what comes next.
+- **Lists and counts of jobs have it,** as one succeeded job with the batch's tags and metadata:
+  `flywheel jobs ls --kind flywheel:batch` lists your batches, and `flywheel jobs tree <id>` shows all of one. Nothing that
+  measures work has it. It is in no queue's depth, not in the finish feed, and `Stats` doesn't count it as enqueued.
+- **It can't be retried,** with `Force` either: `RetryJob` returns `ErrJobTerminal`, and a bulk retry or a `Replay` skips it as
+  finished. To run what failed again, replay the items with [`ReplayByParent`](replay.md). When they have ended, `OnEnd` is
+  judged again.
+- **It stays while one of its items is unfinished,** or [a continuation needs it](#what-is-kept): no delete and no retention
+  removes it. After that its age counts from the insert, so [retention](scheduler-and-retention.md#retention) can remove it
+  before the items that took longer. A replay of those is then followed by nothing.
+- **Items of one priority that are due at once run in no order you can rely on.** On PostgreSQL those with a unique key are
+  inserted in the order of their keys, so that two batches with the same keys never wait for each other in a circle. Give
+  them priorities if the order matters.
+
+In the worker of a continuation, `ended.JobID` is the batch's id, `ended.Children` counts the items by state, and
+`ended.EndedAt` is the time of the insert. `ended.State` is always `succeeded`, whatever became of the items.
 
 <br>
 
@@ -184,7 +244,7 @@ that of a job, where `FromKind` marks its kind's entries.
 | Field | Where it comes from |
 |---|---|
 | `Args` | the entry; nil passes on the args of the job it follows. For a worker that takes none, pass `struct{}{}` |
-| `Queue`, `Priority`, `ExecutorClass` | the entry, then its kind's `Defaults`, then the job it follows |
+| `Queue`, `Priority`, `ExecutorClass` | the entry, then its kind's `Defaults`, then the job it follows. For a batch that is `BatchSpec.Queue` (or `default`), priority 100 and any executor class |
 | `Tags` | the entry, then its kind's `Defaults` |
 | Max attempts, timeout | its kind's `Defaults`, then the runtime's |
 | Request id, trace context | the job it follows |
@@ -231,8 +291,10 @@ does not cost more as its group grows.
 parent's row, and judges by the children that are there. A continuation then reads what they made. So a finished job can't
 be removed while
 
-- it is in a group that has not ended and whose end something follows, as the parent or as a child; or
-- a job that has not finished follows it, or follows its parent.
+- it is in a group that has not ended and whose end something follows, as the parent or as a child;
+- a job that has not finished follows it, or follows its parent; or
+- it is the row of an [`InsertBatch`](#start-a-batch-from-anywhere) of which an item has not finished, whether something
+  follows the batch or not.
 
 `DeleteJob` and `PurgeJob` refuse such a job with `ErrStillNeeded`, a bulk delete skips it as `still_needed`, and
 [retention](scheduler-and-retention.md#retention) passes it over, whatever its age. A child or a continuation left paused
@@ -250,8 +312,9 @@ use `READ COMMITTED`.** In a stricter one, two children that end together confli
 
 ## Batch progress and controls
 
-A worker spawns children by returning `FollowUp{Parent: true}`, and the enqueuing caller sets a child's
-parent with `InsertOpts.Parent`. The batch reads and controls below work from that parent id.
+A worker spawns children by returning `FollowUp{Parent: true}`, `InsertBatch` inserts them under a batch, and any other
+insert sets a child's parent with `InsertOpts.Parent`. The batch reads and controls below work from that parent id, which
+for an `InsertBatch` is `BatchResult.BatchID`.
 
 **`Progress` reports how a batch is doing.** It returns a `BatchProgress`: the per-state child counts, the
 totals, the parent's own state, and the age of the oldest pending child. An index serves the counts

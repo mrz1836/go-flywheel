@@ -469,8 +469,10 @@ if _, err := stock.Release(t.Context(), job); err != nil {
 }
 ```
 
-`StillEnded` says yes here: no job has that id in this database, and a job that is gone wasn't retried. Set `Logger` on the
-job if the worker logs.
+`StillEnded` says yes here: no job has that id in this database, and a job that is gone wasn't retried. Don't give it the id
+of a real job: `StillEnded` would compare that job with the `Attempt` and `EndedAt` you left out and say no, and the worker
+would skip its undo without a word. For a real job, find the one that follows it with `RequireJob`, as above, and run that, or
+pass its `Ended` to `WithEnded`. Set `Logger` on the job if the worker logs.
 
 **To prove that nothing followed,** count: `flywheel.CountJobs` with the same `JobQuery` returns an `N` of 0.
 

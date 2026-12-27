@@ -7,8 +7,8 @@ import (
 	"slices"
 )
 
-// A finished job is still needed while something may yet read it on a continuation's
-// behalf. That is the case in two situations:
+// A finished job is still needed while something may yet read it, on a continuation's behalf
+// or a batch's. That is the case in three situations:
 //
 //   - The job is in a group that has not ended and whose end something follows, as the
 //     parent or as a child. The end reads the list off the parent's row, and counts the
@@ -16,6 +16,9 @@ import (
 //   - A job that has not finished follows it, or follows its parent. That job may ask
 //     whether what it follows is still as it ended (EndedJob.StillEnded), and what the
 //     children made (ChildOutputs).
+//   - It is the row of a batch (BatchKind) of which an item has not finished, whether or not
+//     something follows the batch. The row holds the batch's key, without which the same batch
+//     could be inserted again beside its own items.
 //
 // Retention, RetentionStatus, DeleteJob, PurgeJob and the bulk delete all go by the one
 // condition stillNeededSQL writes, and leave such a job alone.
@@ -70,7 +73,7 @@ const (
 // In a database that uses no continuation it costs one look at the empty jobs_source for the
 // whole statement, and for a child its parent's row. In another, each job costs a search of
 // jobs_source, and a child two. Only a job with a list for the end of its children, or whose
-// parent has one, costs the searches for a live child.
+// parent has one, and the row of a batch, cost the searches for a live child.
 //
 // A soft-deleted child is not part of its group, and is needed only by what follows it
 // itself. A soft-deleted parent is still judged, and is needed as any other is.
@@ -106,7 +109,7 @@ func stillNeededSQL(ctx context.Context, db Executor) (string, error) {
 		return finds(fmt.Sprintf(followerSQL, as(id, "source_job_id"), liveStatesSQL()))
 	}
 	return `((` + finds(anyFollowerSQL) + ` AND (` + followed(id) + ` OR (` + isChild + ` AND ` + followed(parent) + `)))` +
-		` OR (jobs.on_children_end IS NOT NULL AND ` + finds(liveChildInStatesSQL(as(id, "parent_job_id"))) + `)` +
+		` OR ((jobs.on_children_end IS NOT NULL OR jobs.kind = '` + BatchKind + `') AND ` + finds(liveChildInStatesSQL(as(id, "parent_job_id"))) + `)` +
 		` OR (` + isChild + ` AND ` +
 		finds(fmt.Sprintf(openParentSQL, as(parent, "id"), liveStatesSQL(), liveChildInStatesSQL(parent))) + `))`, nil
 }

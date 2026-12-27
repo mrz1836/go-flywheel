@@ -17,6 +17,19 @@ func TestMigrateRepairsAfterAnOlderReleasePostgres(t *testing.T) {
 	onBothIDTypes(t, repairSuite)
 }
 
+// TestRunbookFindsWhatNothingFollowedPostgres runs the runbook's query where the ids are not
+// all of one type, as on a database with uuid ids that Migrate has upgraded: the column that
+// 0004_continuations.sql adds is text.
+func TestRunbookFindsWhatNothingFollowedPostgres(t *testing.T) {
+	t.Parallel()
+	for name, open := range mixedIDSchemas() {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			runbookQuerySuite(t, open)
+		})
+	}
+}
+
 // waitsOnALock waits until a backend waits for a lock that the backend pid holds, and
 // reports true, or until done has a result, which it puts back, and reports false.
 func waitsOnALock(t *testing.T, db Executor, pid int64, done chan error) bool {

@@ -719,7 +719,7 @@ func repairSchema(ctx context.Context, ex Executor, inTx func(context.Context, f
 	if len(ofKinds(drift, SchemaDriftObsolete)) == 0 {
 		return nil
 	}
-	return convertObsolete(ctx, d, inTx, lockTimeout)
+	return convertObsolete(ctx, d, inTx, want, lockTimeout)
 }
 
 // schemaExecutor returns the executor schema inspection reads db through,

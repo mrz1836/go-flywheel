@@ -287,6 +287,32 @@ func TestGuideTestingUndoAlone(t *testing.T) {
 	}
 }
 
+// TestGuideTestingUndoOfARealJob calls the undo's worker itself for a job that is there. With
+// the job's id alone the worker takes the reservation for retried, as the guide warns, and with
+// the Ended of the job that follows it, it does its work.
+func TestGuideTestingUndoOfARealJob(t *testing.T) {
+	t.Parallel()
+	db := flywheeltest.NewDB(t)
+	stock := &Stock{DB: db, Refuse: flywheel.Permanent(errors.New("out of stock"))}
+	env := flywheeltest.New(t, flywheeltest.Config{Runner: stock.RunnerConfig()})
+	reserve := flywheeltest.Work(env, ReserveStock{OrderID: 42}, flywheel.InsertOpts{
+		OnEnd: []flywheel.Continuation{{On: flywheel.EndFailure, Kind: "release_stock"}},
+	})
+	release := flywheeltest.RequireJob[ReserveStock](t, db, flywheel.JobQuery{SourceJobID: reserve.Job.ID})
+	for _, tc := range []struct {
+		ended flywheel.EndedJob
+		want  int
+	}{{flywheel.EndedJob{JobID: reserve.Job.ID, Reason: flywheel.ReasonFailed}, 0}, {*release.Ended, 1}} {
+		job := flywheeltest.WithEnded(&flywheel.Job[ReserveStock]{Args: release.Args}, tc.ended)
+		if _, err := stock.Release(env.Context(), job); err != nil {
+			t.Fatal(err)
+		}
+		if len(stock.Released) != tc.want {
+			t.Errorf("stock was released for the orders %v, want %d of them", stock.Released, tc.want)
+		}
+	}
+}
+
 // TestGuideTestingRunsAtATime runs the guide's snippet that sets an Env's clock.
 func TestGuideTestingRunsAtATime(t *testing.T) {
 	t.Parallel()

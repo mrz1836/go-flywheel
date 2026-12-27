@@ -644,7 +644,7 @@
                         "type": "array"
                     },
                     "include_followers": {
-                        "description": "IncludeFollowers has a BulkCancel take the waiting jobs that follow a cancel too, which it otherwise leaves alone (BulkSkipFollowsCancel): for whoever cancelled by mistake, and wants to stop the undos as well. It takes the ones that are there when the run begins, never one that the run itself enqueues: without a MaxID the run is held to the newest job the selection has then, which BulkResult.MaxID reports. To resume such a run, pass that MaxID with After; without it, After is refused with a *ValidationError naming max_id. Refused on every other action.",
+                        "description": "IncludeFollowers has a BulkCancel take the waiting jobs that follow a cancel too, which it otherwise leaves alone (BulkSkipFollowsCancel): for whoever cancelled by mistake, and wants to stop the undos as well. It takes the ones that are there when the run begins, never one that the run itself enqueues: it leaves out every continuation created since, and without a MaxID it is held to the newest job the selection has then, which BulkResult.MaxID reports. To resume such a run, pass that MaxID with After; without it, After is refused with a *ValidationError naming max_id.\n\nA resumed run has only the MaxID to know by what the first part enqueued, and so has a run in a transaction of the caller's, whose rows all have one time. An id holds the time of the process that inserted the job, so there it works as well as the clocks of the processes agree. Refused on every other action.",
                         "type": "boolean"
                     },
                     "max_id": {
@@ -889,7 +889,7 @@
                 "type": "object"
             },
             "EndedJob": {
-                "description": "What a continuation follows, as it was when it ended (Job.Ended). For the end of a group it is the parent, and Children counts its children.",
+                "description": "What a continuation follows, as it was when it ended (Job.Ended). For the end of a group it is the parent, and Children counts its children. For a batch it is the batch's own row, of the kind flywheel:batch.",
                 "properties": {
                     "attempt": {
                         "type": "integer"
@@ -906,7 +906,7 @@
                         "type": "object"
                     },
                     "ended_at": {
-                        "description": "EndedAt is the job's finalized_at.",
+                        "description": "EndedAt is the job's finalized_at. A batch's is the time it was inserted.",
                         "format": "date-time",
                         "type": "string"
                     },
@@ -1866,7 +1866,7 @@
                         "description": "Duration is successful attempts' run time only, so a burst of fast failures cannot read as a speed-up."
                     },
                     "enqueued": {
-                        "description": "Enqueued counts the jobs inserted in the window, the arrivals to set against the attempts that finished. A job counts by the insert time its UUIDv7 id carries, not created_at, soft-deleted jobs included; a job a host inserted with an id of its own counts where its id's leading 48 bits put it. Hours the rollup closed before it counted inserts read zero until RebuildStats re-rolls them.",
+                        "description": "Enqueued counts the jobs inserted in the window, the arrivals to set against the attempts that finished. A job counts by the insert time its UUIDv7 id carries, not created_at, soft-deleted jobs included; a job a host inserted with an id of its own counts where its id's leading 48 bits put it. The row that stands for a batch, of the kind flywheel:batch, is no arrival, and is left out. Hours the rollup closed before it counted inserts read zero until RebuildStats re-rolls them.",
                         "format": "int64",
                         "type": "integer"
                     },
@@ -2541,7 +2541,7 @@
                         "type": "string"
                     },
                     "force": {
-                        "description": "Force also retries a job that has already reached a terminal state — including a succeeded one. Without it a terminal job is refused with ErrJobTerminal, so an operator \"retry now\" can never silently re-run finished work. Re-running a completed job is a legitimate action; it just has to be deliberate.\n\nForce never retries a running job, nor a cancelled one whose attempt is still running: a cancel fences a running attempt without awaiting it, so the attempt's run stays started until its worker returns, and re-queueing the job would start a second attempt beside the first. Both are refused with ErrJobRunning unless AllowRunning is set too.",
+                        "description": "Force also retries a job that has already reached a terminal state — including a succeeded one. Without it a terminal job is refused with ErrJobTerminal, so an operator \"retry now\" can never silently re-run finished work. Re-running a completed job is a legitimate action; it just has to be deliberate. The row that stands for a batch, of the kind flywheel:batch, is refused with it too: it has no work of its own. Replay the batch's items instead (ReplayByParent).\n\nForce never retries a running job, nor a cancelled one whose attempt is still running: a cancel fences a running attempt without awaiting it, so the attempt's run stays started until its worker returns, and re-queueing the job would start a second attempt beside the first. Both are refused with ErrJobRunning unless AllowRunning is set too.",
                         "type": "boolean"
                     },
                     "kinds": {
@@ -2564,7 +2564,7 @@
                         "type": "string"
                     },
                     "states": {
-                        "description": "States filters which jobs are replayed. Empty replays discarded jobs only — the overwhelmingly common intent, and the safe default: a bulk replay must never re-run work that succeeded by accident. Naming StateSucceeded here additionally requires RetryOpts.Force, or the call returns ErrJobTerminal. Naming StateRunning is refused, before any write, with a *ValidationError on \"states\". Naming StateCancelled replays the cancelled jobs whose attempt has returned and leaves a cancelled job whose attempt is still running as it is, counted in ScopeResult.SkippedRunning.\n\nThe states named here should be terminal ones — a replay reasons about finished work. The accounting in ScopeResult is stated over the terminal jobs a replay targets and the running ones it never interrupts.",
+                        "description": "States filters which jobs are replayed. Empty replays discarded jobs only — the overwhelmingly common intent, and the safe default: a bulk replay must never re-run work that succeeded by accident. Naming StateSucceeded here additionally requires RetryOpts.Force, or the call returns ErrJobTerminal. It never replays the row that stands for a batch, of the kind flywheel:batch, which counts in ScopeResult.SkippedTerminal: replay the batch's items (ReplayByParent). Naming StateRunning is refused, before any write, with a *ValidationError on \"states\". Naming StateCancelled replays the cancelled jobs whose attempt has returned and leaves a cancelled job whose attempt is still running as it is, counted in ScopeResult.SkippedRunning.\n\nThe states named here should be terminal ones — a replay reasons about finished work. The accounting in ScopeResult is stated over the terminal jobs a replay targets and the running ones it never interrupts.",
                         "items": {
                             "enum": [
                                 "available",
@@ -2663,7 +2663,7 @@
                         "type": "string"
                     },
                     "force": {
-                        "description": "Force also retries a job that has already reached a terminal state — including a succeeded one. Without it a terminal job is refused with ErrJobTerminal, so an operator \"retry now\" can never silently re-run finished work. Re-running a completed job is a legitimate action; it just has to be deliberate.\n\nForce never retries a running job, nor a cancelled one whose attempt is still running: a cancel fences a running attempt without awaiting it, so the attempt's run stays started until its worker returns, and re-queueing the job would start a second attempt beside the first. Both are refused with ErrJobRunning unless AllowRunning is set too.",
+                        "description": "Force also retries a job that has already reached a terminal state — including a succeeded one. Without it a terminal job is refused with ErrJobTerminal, so an operator \"retry now\" can never silently re-run finished work. Re-running a completed job is a legitimate action; it just has to be deliberate. The row that stands for a batch, of the kind flywheel:batch, is refused with it too: it has no work of its own. Replay the batch's items instead (ReplayByParent).\n\nForce never retries a running job, nor a cancelled one whose attempt is still running: a cancel fences a running attempt without awaiting it, so the attempt's run stays started until its worker returns, and re-queueing the job would start a second attempt beside the first. Both are refused with ErrJobRunning unless AllowRunning is set too.",
                         "type": "boolean"
                     },
                     "reset_attempts": {
@@ -2686,7 +2686,7 @@
                         "type": "string"
                     },
                     "force": {
-                        "description": "Force also retries a job that has already reached a terminal state — including a succeeded one. Without it a terminal job is refused with ErrJobTerminal, so an operator \"retry now\" can never silently re-run finished work. Re-running a completed job is a legitimate action; it just has to be deliberate.\n\nForce never retries a running job, nor a cancelled one whose attempt is still running: a cancel fences a running attempt without awaiting it, so the attempt's run stays started until its worker returns, and re-queueing the job would start a second attempt beside the first. Both are refused with ErrJobRunning unless AllowRunning is set too.",
+                        "description": "Force also retries a job that has already reached a terminal state — including a succeeded one. Without it a terminal job is refused with ErrJobTerminal, so an operator \"retry now\" can never silently re-run finished work. Re-running a completed job is a legitimate action; it just has to be deliberate. The row that stands for a batch, of the kind flywheel:batch, is refused with it too: it has no work of its own. Replay the batch's items instead (ReplayByParent).\n\nForce never retries a running job, nor a cancelled one whose attempt is still running: a cancel fences a running attempt without awaiting it, so the attempt's run stays started until its worker returns, and re-queueing the job would start a second attempt beside the first. Both are refused with ErrJobRunning unless AllowRunning is set too.",
                         "type": "boolean"
                     },
                     "reason": {

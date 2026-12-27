@@ -125,6 +125,7 @@ type (
 	BatchOpts             = core.BatchOpts
 	BatchProgress         = core.BatchProgress
 	BatchResult           = core.BatchResult
+	BatchSpec             = core.BatchSpec
 	BulkAction            = core.BulkAction
 	BulkResult            = core.BulkResult
 	BulkSkipReason        = core.BulkSkipReason
@@ -322,6 +323,7 @@ const (
 	AuditTargetPeriodic      = core.AuditTargetPeriodic
 	AuditTargetQueue         = core.AuditTargetQueue
 	AuditTriggered           = core.AuditTriggered
+	BatchKind                = core.BatchKind
 	BulkCancel               = core.BulkCancel
 	BulkDelete               = core.BulkDelete
 	BulkPause                = core.BulkPause
@@ -369,6 +371,7 @@ const (
 	JobSortOldest            = core.JobSortOldest
 	JobSortScheduled         = core.JobSortScheduled
 	MaxActorSourceBytes      = core.MaxActorSourceBytes
+	MaxBatchItems            = core.MaxBatchItems
 	MaxBulkJobs              = core.MaxBulkJobs
 	MaxContainmentWindow     = core.MaxContainmentWindow
 	MaxContinuations         = core.MaxContinuations
@@ -594,6 +597,12 @@ func IndexSet(dialect string) ([]Index, error) {
 
 func Indexes(dialect string) ([]string, error) {
 	return core.Indexes(dialect)
+}
+
+// InsertBatch inserts jobs and what follows them all, or nothing: in one transaction, or
+// on the caller's when BatchSpec.Exec is one.
+func InsertBatch(ctx context.Context, c *Client, spec BatchSpec) (BatchResult, error) {
+	return core.InsertBatch(ctx, c, spec)
 }
 
 // InsertMany enqueues many jobs in bounded chunks, on BatchOpts.Exec when set,

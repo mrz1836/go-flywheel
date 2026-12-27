@@ -56,7 +56,7 @@ type InsertSource string
 // The insert paths an InsertHook is called on.
 const (
 	// InsertSourceClient is an insert through a Client: Insert, Enqueue,
-	// InsertMany, or InsertManyTyped.
+	// InsertMany, InsertManyTyped, or InsertBatch, whose own row has the kind BatchKind.
 	InsertSourceClient InsertSource = "client"
 	// InsertSourcePeriodic is a Scheduler's periodic fire.
 	InsertSourcePeriodic InsertSource = "periodic"

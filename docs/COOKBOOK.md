@@ -26,6 +26,7 @@ who enqueued a job. Most name the anti-pattern they replace. For the guarantees 
 - [8. Stop retrying, snooze or cancel from deep inside a helper](#8-stop-retrying-snooze-or-cancel-from-deep-inside-a-helper)
 - [9. Enqueue inside your own transaction](#9-enqueue-inside-your-own-transaction--pgx-databasesql-or-an-orm)
 - [10. Undo a job that failed for good](#10-undo-a-job-that-failed-for-good--insertoptsonend)
+- [11. Insert many jobs, and one that runs after them all](#11-insert-many-jobs-and-one-that-runs-after-them-all--insertbatch)
 
 <br>
 
@@ -435,6 +436,7 @@ before writing, kept only because the write and the job's completion commit apar
 | Correlate an effect to an attempt | *(not a unique key)*: use `Job.RunID` | — | — | — |
 | Make an external call happen once across attempts | *(not a job key)*: use `Job.EffectKey(name)` as the provider's idempotency key or a ledger's unique key | — | — | a new job has new keys |
 | Commit a write to the runtime's database and the job's completion together | *(not a job key)*: `CompleteTx` on the write's transaction | — | — | the job completes iff your transaction commits |
+| Insert many jobs together, once, and run another after them all | `BatchSpec.UniqueKey`, and any key on the items | any job that bears one of the keys; nothing of the batch is then inserted | the batch's own row is deleted, purged, or removed by retention; per the key type above for an item's | per the key type above |
 | Enqueue atomically with your own write | *(any key)* + `InsertOpts.Exec` (pgx, `database/sql`, or the `*sql.Tx` under an ORM's transaction) | per the key | per the key | the job exists iff your transaction commits; a collision leaves the transaction usable |
 
 **`UniqueKey` collides with a finished job on purpose:** that is what "at most once" means. If the key should
@@ -608,7 +610,8 @@ return tx.Commit()
 With an ORM over `database/sql`, take the `*sql.Tx` under its transaction and wrap that the same way
 ([Using an ORM](DATABASE.md#using-an-orm)).
 
-A batch and a seeded run join it the same way, through `BatchOpts` and `SeedRun`'s `db`:
+Many jobs and a seeded run join it the same way, through `BatchOpts` and `SeedRun`'s `db`, and so does an `InsertBatch`
+([recipe 11](#11-insert-many-jobs-and-one-that-runs-after-them-all--insertbatch)), through `BatchSpec.Exec`:
 
 ```go
 ex := pgxexec.Wrap(tx) // or flywheel.WrapSQL(tx)
@@ -617,7 +620,7 @@ runID, err := flywheel.SeedRun(ctx, ex, flywheel.RunSeed{JobID: jobID, Attempt: 
 ```
 
 A unique-key collision comes back as an `*AlreadyEnqueuedError` and leaves your transaction usable, so your
-other writes still commit; in a batch it is a skipped row, never an error. [`DATABASE.md`](DATABASE.md) has
+other writes still commit; for `InsertMany` it is a skipped row, never an error. [`DATABASE.md`](DATABASE.md) has
 the adapters and the dialect rules.
 
 **Wake the runners after you commit.** With a hub wired ([`TUNING.md`](TUNING.md#wake-ups)), go-flywheel wakes
@@ -676,3 +679,37 @@ The runtime enqueues the refund in the transaction that ends the charge, whoever
   over.
 
 [What runs next](guides/what-runs-next.md) has the worker, and the rules.
+
+<br>
+
+## 11. Insert many jobs, and one that runs after them all — `InsertBatch`
+
+A customer uploads a gallery: resize each image, publish the gallery when all of them are done, and tell somebody when one
+can't be. The request may come twice, so the batch has a key:
+
+<!-- snippet:insert-batch -->
+```go
+key := "gallery:" + gallery.ID
+batch, err := flywheel.InsertBatch(ctx, client, flywheel.BatchSpec{
+    Items: images, UniqueKey: key,
+    OnEnd: []flywheel.Continuation{
+        {On: flywheel.EndSuccess, Kind: "publish_gallery", Args: gallery},
+        {On: flywheel.EndFailure, Kind: "alert_gallery", Args: gallery},
+    },
+})
+var held *flywheel.AlreadyEnqueuedError
+if errors.As(err, &held) && held.Key == key && held.ExistingID != "" {
+    return held.ExistingID, nil // the first request's batch: follow that one
+}
+return batch.BatchID, err // with an error: a key of an image is held, or the first batch has just been removed
+```
+
+- **Show how far it is** with `Progress(ctx, db, batchID)`, and give up on it with `CancelByParent`. A cancelled item counts
+  as a failure, so `alert_gallery` then runs.
+- **When an image fails for good,** repair the cause and call `ReplayByParent(ctx, db, batchID, …)`. It runs the failed items
+  again, and `publish_gallery` follows once all of them have succeeded.
+- **Don't wait for the id with `WaitForJob`.** The batch's own row has finished from the start.
+- **The key holds until the batch's row is removed,** also while a failed batch is there. Replay that one rather than insert
+  it again.
+
+[Start a batch from anywhere](guides/what-runs-next.md#start-a-batch-from-anywhere) has the rules.

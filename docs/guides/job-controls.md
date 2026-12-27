@@ -85,6 +85,7 @@ finished job with `ErrStillNeeded` until what needs it has finished:
 | that something follows: an undo, an alert | that has finished |
 | that is a parent, when something follows the end of its children | the children have ended, and what follows them has finished |
 | that is a child of such a parent, or of any job that something follows | the same |
+| that is the row of a [batch](what-runs-next.md#start-a-batch-from-anywhere) | the items have ended, and what follows them has finished |
 
 A cancelled job has finished too. So to remove a batch now, cancel its live children, then what follows them, and delete it
 then. [The runbook](../RUNBOOK.md#symptom-a-job-cant-be-deleted) shows how to find what holds a job.
@@ -143,7 +144,8 @@ res, err := flywheel.BulkJobs(ctx, db, spec)
 **A dry run changes nothing and counts what an apply would.** It walks the selection in the apply's
 batches, read-only, and classifies every job. `Changed` is how many the action would change, and `Skipped`
 counts the rest by reason: `running` (no action touches a running job), `terminal` (a finished job, which
-only a forced retry or a delete acts on), `not_terminal` (a waiting job a delete leaves alone), `still_needed` (a
+only a forced retry or a delete acts on, or the row of a [batch](what-runs-next.md#start-a-batch-from-anywhere), which not
+even a forced retry runs), `not_terminal` (a waiting job a delete leaves alone), `still_needed` (a
 finished job a delete leaves alone because a continuation [still needs it](#a-job-that-is-still-needed)), `state`
 (already in the action's target state: a pause of a paused job, a resume of one that isn't paused),
 `active_key` (a finished job a forced retry leaves finished because another live job holds its
@@ -215,12 +217,17 @@ There are three ways to cancel them as well:
 - by `IDs`;
 - by the job they follow, `SourceJobID` in the query; or
 - with `IncludeFollowers`, which takes every one that the rest of the spec selects. It is for a cancel that was a mistake,
-  when the undos should stop too. It never takes one that the run itself enqueues: without a `MaxID` of yours, the run goes
-  no further than the newest job it matched when it began, and returns that id as `MaxID`. A resumed run needs it.
+  when the undos should stop too. It never takes one that the run itself enqueues: it leaves out what was enqueued since it
+  began, and without a `MaxID` of yours it goes no further than the newest job it matched then, and returns that id as
+  `MaxID`. A resumed run needs it, and has nothing else to know the first part's undos by. That works as well as the clocks
+  of your processes agree, since an id holds the time of the process that inserted the job. If the newest match came from
+  one that runs a second ahead, the resumed run can take the undos of the last second.
 
 **A preview walks its whole selection.** A dry run reads every match up to `MaxJobs`, so its cost grows with the
-selection. A filter rare along the id order walks far without its explorer index: a dry run over 1% of a million
-jobs takes 1.2 s without `jobs_explore_kind` and 0.25 s with it, and an apply of 100,000 takes 7–8 s either way
+selection. That of a cancel also counts the waiting jobs it leaves alone, however many there are. It looks for those among
+the waiting jobs, or among the ones that follow another, and reads none that has finished. A filter rare along the id order
+walks far without its explorer index: a dry run over 1% of a million jobs takes 1.2 s without `jobs_explore_kind` and 0.25 s
+with it, and an apply of 100,000 takes 7–8 s either way
 ([measured](../BENCHMARKS.md#bulk-controls-by-filter-a-dry-run-and-an-apply-at-1000000-jobs)). `ErrorContains`
 is PostgreSQL only, as it is for `QueryJobs`.
 

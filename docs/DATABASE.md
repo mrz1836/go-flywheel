@@ -72,10 +72,10 @@ sequenceDiagram
 That is PostgreSQL. On SQLite the first claim gets no answer until your transaction ends, since both need [the file's
 write lock](#writers-on-sqlite).
 
-| Your transaction | Single insert | Bulk (`InsertMany`) | Seeded run (`SeedRun`) | Adapter |
-|---|---|---|---|---|
-| `pgx.Tx`, `*pgx.Conn`, `*pgxpool.Pool` | `InsertOpts.Exec` | `BatchOpts.Exec` | its `db` argument | `pgxexec.Wrap(tx)` |
-| `*sql.Tx`, `*sql.DB`, `*sql.Conn` | `InsertOpts.Exec` | `BatchOpts.Exec` | its `db` argument | `flywheel.WrapSQL(tx)` |
+| Your transaction | Single insert | Bulk (`InsertMany`) | Batch (`InsertBatch`) | Seeded run (`SeedRun`) | Adapter |
+|---|---|---|---|---|---|
+| `pgx.Tx`, `*pgx.Conn`, `*pgxpool.Pool` | `InsertOpts.Exec` | `BatchOpts.Exec` | `BatchSpec.Exec` | its `db` argument | `pgxexec.Wrap(tx)` |
+| `*sql.Tx`, `*sql.DB`, `*sql.Conn` | `InsertOpts.Exec` | `BatchOpts.Exec` | `BatchSpec.Exec` | its `db` argument | `flywheel.WrapSQL(tx)` |
 
 An ORM over `database/sql` has a `*sql.Tx` under its own transaction type: take that and wrap it with
 `WrapSQL` ([Using an ORM](#using-an-orm)).
@@ -84,7 +84,7 @@ An ORM over `database/sql` has a `*sql.Tx` under its own transaction type: take 
 a transaction (a pool), the run and its finish entry are written in a transaction of their own; when `db` is
 your transaction, they are two statements on it.
 
-In a batch, where the rows go is chosen once, by `BatchOpts`: an item whose own `InsertOpts.Exec` is set is
+In a batch, where the rows go is chosen once, by `BatchOpts` or `BatchSpec`: an item whose own `InsertOpts.Exec` is set is
 refused with a `*ValidationError` rather than written outside your transaction.
 
 A test can prove that your code enqueues on its transaction: [look for the job through the transaction, and through the
@@ -132,19 +132,19 @@ on its own. Over a `*sql.DB` or a `*pgxpool.Pool` they are also `ConnPinner`s, w
 connection to hold its lock on ([Writing an adapter](#writing-an-adapter)). What each write opens, by what it
 is handed (its `Exec` option, or `SeedRun`'s `db`):
 
-| Handed | Single insert | `InsertMany` | `SeedRun` |
-|---|---|---|---|
-| Your transaction | nothing: one statement on it | nothing: every chunk on it | nothing: the run and its finish entry on it |
-| A pool that is a `Beginner` | nothing: one statement | one transaction per chunk, committed before the next | one transaction for the run and its finish entry |
-| Any other executor | nothing: one statement | nothing: each chunk directly | nothing: two statements directly |
-| No `Exec`: the client's executor | nothing: one statement on it | on a pool, one transaction per chunk; on a transaction, one savepoint per chunk | not an option: `db` is required |
+| Handed | Single insert | `InsertMany` | `InsertBatch` | `SeedRun` |
+|---|---|---|---|---|
+| Your transaction | nothing: one statement on it | nothing: every chunk on it | one savepoint for the batch | nothing: the run and its finish entry on it |
+| A pool that is a `Beginner` | nothing: one statement | one transaction per chunk, committed before the next | one transaction for the batch | one transaction for the run and its finish entry |
+| Any other executor | nothing: one statement | nothing: each chunk directly | one savepoint, so it must be in a transaction | nothing: two statements directly |
+| No `Exec`: the client's executor | nothing: one statement on it | on a pool, one transaction per chunk; on a transaction, one savepoint per chunk | on a pool, one transaction; on a transaction, one savepoint | not an option: `db` is required |
 
 Whichever row of that table applies, a chunk lands whole or not at all: in a transaction or savepoint of its
 own, on yours, or, with nothing opened, because a chunk is one statement. On your transaction your commit is
 the only durability boundary for all of it; on a pool a mid-batch failure leaves the chunks before it
 committed, and the error names the failing chunk. Roll your transaction back after an `InsertMany` or
-`SeedRun` that failed on it: on PostgreSQL the failed statement has aborted it already. Only a batch written
-through savepoints, on a client built on your transaction, leaves it usable.
+`SeedRun` that failed on it: on PostgreSQL the failed statement has aborted it already. Two leave it usable: an
+`InsertMany` written through savepoints, on a client built on your transaction, and an `InsertBatch`, always.
 
 **Transactions the core opens.** A call that needs a transaction of its own (a chunk, a control, a fire's
 history, a retention batch, a schema file) opens it on the executor it was handed:
@@ -362,6 +362,15 @@ earlier in the same statement — is skipped and returns nothing, so a chunk cos
 read naming the holders only when a row collided and `BatchOpts.SkipDuplicates` is not set. Each row binds
 20 values, well inside the 24 the chunk maxima (2,730 rows on PostgreSQL, 1,365 on SQLite) are sized for.
 
+`InsertBatch` runs, in its one transaction or savepoint, the insert of the batch's own row, which lands finished, and then
+the chunks of its items, at the default chunk size. With `BEGIN` and `COMMIT` that is 13 statements for 10,000 items on
+PostgreSQL, and 23 on SQLite. The inserts are the check for a held key. When one row doesn't land, everything is rolled back,
+and one read per chunk of keys names the holders. A key that another transaction is inserting makes the batch wait for that
+transaction, as any insert would. On PostgreSQL the items are inserted in the order of their keys, first `UniqueKey`, then
+`UniqueActiveKey`, whatever order they came in, so batches that share keys take them in one order and don't deadlock. Two
+items with a key of each kind can still cross, and so can a batch and an `InsertMany` in a transaction of yours. A batch that
+is failed for a deadlock inserts again, and finds the keys held.
+
 On PostgreSQL a row's `created_at`, `updated_at` and `scheduled_at` are each written
 `COALESCE($n::timestamptz, now())`, and bound `NULL` unless the context carries a clock or
 `InsertOpts.ScheduleAt` gives the due time ([Time](#time)): the row is stamped with the `now()` of the
@@ -564,8 +573,8 @@ the call is handed your transaction:
   [continuation](guides/what-runs-next.md);
 - if so, what follows the job and hasn't finished, and for a child the same for its parent;
 - for a child, its parent's row; and
-- only where a list for the end of the children is found, on the job or on its parent, a live child of that job, in
-  `jobs_parent_state`.
+- only where a list for the end of the children is found, on the job or on its parent, or where the job is the row of a
+  batch, a live child of that job, in `jobs_parent_state`.
 
 On PostgreSQL the ids are cast to the type of the column they are compared with, so `id`, `parent_job_id` and `source_job_id`
 may be of different types. `TestNeededJobsAreFoundByIndex` holds each search to its index on both databases, with
@@ -675,7 +684,7 @@ leaves that transaction usable on PostgreSQL; a batched control opens one per ba
 | `CancelJob` | the locked `SELECT`; the guarded `UPDATE`; what follows the job, and for a child its group, as a finalize runs them ([What a runner runs](#what-a-runner-runs)), with one read more of the job's last run when an entry of its `OnEnd` matches; the `INSERT` | 3, or 4 and up |
 | `PauseByParent`, `ResumeByParent`, `CancelByParent` | before the first batch and outside any transaction, the running and the terminal children counted; then each batch: up to `BatchSize` source-state children's ids, `LIMIT` bound on PostgreSQL; their states, `ORDER BY id` (`FOR NO KEY UPDATE` on PostgreSQL); the `UPDATE` guarded on the source states, `RETURNING id`; for a cancel, what follows the jobs and their group; one `INSERT` of an entry per changed child. A batch that deadlocks or fails to serialize runs again, at most three times | 2, then 4 a batch, 5 a cancel's |
 | `ReplayByParent`, `Replay` | before the first batch, the running and the untargeted terminal jobs counted; with cancelled jobs targeted, those whose attempt still runs; with `Stagger`, the jobs it can change; then each batch: a read of the next batch past the cursor, cut to the batch in a derived table and read back with whether another live job holds each one's key; the replayable rows locked in id order; the `UPDATE` guarded on the states and the key, `RETURNING id`; for finished jobs that something follows, what a retry runs for them; the entries. A batch that loses a key race, deadlocks or fails to serialize runs again, at most three times | 2 to 4, then 4 a batch |
-| `BulkJobs` | the selection counted up to `MaxJobs + 1`; each batch read in id order past the cursor (a forced dry run's with its two flags over a derived table); in each apply batch's transaction, the batch re-read through the selection in id order, `FOR NO KEY UPDATE` on PostgreSQL; the `UPDATE` guarded through the selection again, `RETURNING id`; for a cancel, what follows the jobs and their groups, and for a retry, what a single one runs; the entries; for a delete, what a `DeleteJob` asks, once for every 500 jobs of a batch after its lock, with the types read once for the run; for a cancel, every one of these leaves the waiting jobs that follow a cancel out, and one more counts them by state and kind before the walk, or with `IncludeFollowers` and no `MaxID`, one finds the newest id the selection has; past `MaxJobs`, a probe for one more match; a dry run's sample. A dry run opens no transaction and takes no lock: it sends only `SELECT`s | 1, a cancel 2, then 1 a batch read and 3 an apply batch; a delete 1 more for every 500 jobs, and on PostgreSQL 1 more a run, and 1 or more a batch that holds children |
+| `BulkJobs` | the selection counted up to `MaxJobs + 1`; each batch read in id order past the cursor (a forced dry run's with its two flags over a derived table); in each apply batch's transaction, the batch re-read through the selection in id order, `FOR NO KEY UPDATE` on PostgreSQL; the `UPDATE` guarded through the selection again, `RETURNING id`; for a cancel, what follows the jobs and their groups, and for a retry, what a single one runs; the entries; for a delete, what a `DeleteJob` asks, once for every 500 jobs of a batch after its lock, with the types read once for the run; for a cancel, every one of these leaves the waiting jobs that follow a cancel out, and one more counts them by state and kind before the walk, among the waiting jobs that follow another; with `IncludeFollowers` they leave out what follows a job and was created since the run began, and without a `MaxID` one more finds the newest id the selection has; past `MaxJobs`, a probe for one more match; a dry run's sample. A dry run opens no transaction and takes no lock: it sends only `SELECT`s | 1, a cancel 2, then 1 a batch read and 3 an apply batch; a delete 1 more for every 500 jobs, and on PostgreSQL 1 more a run, and 1 or more a batch that holds children |
 | `PauseQueue` | the queue's row `INSERT … ON CONFLICT (queue) DO NOTHING`; the pause's `UPDATE`, guarded on `paused_at IS NULL`; the `INSERT` | 3, or 2 |
 | `ResumeQueue` | the `UPDATE`, guarded on `paused_at IS NOT NULL`; the `INSERT` | 2, or 1 |
 | `SetQueueConcurrency` | with a cap, the row's `INSERT … ON CONFLICT (queue) DO NOTHING`; the cap's `SELECT … LIMIT 1` (`FOR UPDATE` on PostgreSQL); the `UPDATE`; the `INSERT` | 4, or 3 to clear |

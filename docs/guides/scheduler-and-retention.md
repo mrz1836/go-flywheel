@@ -250,8 +250,9 @@ do their captured log lines, so a Scheduler with `RetentionMaxAge` set refuses t
 job frees its key, and an `Insert` with that key afterwards runs the work again. If a key must keep
 refusing duplicates for longer than the window, see [Replaying work](replay.md#retry-or-re-enqueue) for where to hold it.
 
-**Retention keeps what a continuation still needs.** Two kinds of finished jobs stay past their age: the jobs of a group
-that has not ended and whose end something follows, and a job that something unfinished follows, with its children. So a
+**Retention keeps what a continuation still needs.** Three kinds of finished jobs stay past their age: the jobs of a group
+that has not ended and whose end something follows; a job that something unfinished follows, with its children; and the row
+of a [batch](what-runs-next.md#start-a-batch-from-anywhere) while one of its items is unfinished. So a
 batch whose continuation is paused stays whole, whatever its age. `flywheel retention` leaves these jobs out of DUE, though
 one can be the OLDEST. The first pass after the continuation has finished removes them. A pass still reads each of them, a
 page at a time, so finish or cancel a large batch that is held up.

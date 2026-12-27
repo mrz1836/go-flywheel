@@ -93,6 +93,7 @@ periodic schedule.
 | Insert | `InsertSource` |
 |---|---|
 | `Insert`, `Enqueue`, `InsertMany`, `InsertManyTyped` through the Client | `client` |
+| `InsertBatch` | `client`, once for the batch itself, whose kind is `flywheel:batch`, and then for each item, whose parent is the batch |
 | A Scheduler's periodic fire, through `SchedulerConfig.Client`, and a `TriggerPeriodic` through its Client | `periodic` |
 | A worker's `Result.FollowUps`, with `RunnerConfig.Client` | `follow_up`, spawned by the finishing job |
 | A [continuation](what-runs-next.md) of a job a finalize ends, with `RunnerConfig.Client`, or the lease sweep, with `SchedulerConfig.Client` | `continuation`, spawned by the job it follows, which for a group is the parent |
@@ -194,12 +195,25 @@ a request above the dialect maximum is clamped down, not rejected.
 | PostgreSQL | 65,535 | 2,730 | **1,000** |
 | SQLite | 32,766 | 1,365 | **500** |
 
+**When the jobs belong together, use `InsertBatch`.** It writes the same items, and one job that stands for them all, so that
+they can be followed, cancelled and replayed as one, and another job can run once they have all ended
+([Start a batch from anywhere](what-runs-next.md#start-a-batch-from-anywhere)):
+
+| | `InsertMany` | `InsertBatch` |
+|---|---|---|
+| A key that another job holds | skips that row | refuses the whole batch |
+| On a pool | one transaction per chunk | one transaction for everything |
+| In your transaction, when it fails | roll your transaction back | your transaction stays usable |
+| How many | any number | 1 to 10,000 |
+| The jobs | have nothing to do with each other | are the children of `res.BatchID` |
+| What follows them | nothing | `OnEnd`, when the last one has ended |
+
 **The follow-up fan-out is bounded the same way.** A worker's `Result.FollowUps` is enqueued inside the
 finalize transaction, which holds the job's row lock, so its size is capped. The children are inserted in
 chunks of `DriverOpts.FollowUpChunkSize` (500 by default), and at most `DriverOpts.FollowUpLimit` (10,000 by
 default) are allowed. A larger fan-out enqueues nothing and discards the job with `ErrFollowUpLimit`;
 `CompleteTx` returns that error to the worker instead. For more children than that, have the worker enqueue
-them with `InsertMany`, or spawn coordinator jobs that each return a part. A `FollowUpChunkSize` over what one insert
+them with `InsertMany` or `InsertBatch`, or spawn coordinator jobs that each return a part. A `FollowUpChunkSize` over what one insert
 can bind (3,276 children on PostgreSQL, 1,638 on SQLite) reads as that maximum.
 
 <br>

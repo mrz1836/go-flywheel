@@ -332,3 +332,43 @@ func cookbookUndo(ctx context.Context, client *flywheel.Client, id int64) error 
 	// end snippet
 	return err
 }
+
+// Gallery is what a customer uploads.
+type Gallery struct {
+	ID string `json:"id"`
+}
+
+// TestCookbookBatchSnippetRuns inserts a gallery twice: the second request finds the first
+// one's batch.
+func TestCookbookBatchSnippetRuns(t *testing.T) {
+	t.Parallel()
+	ctx, db := t.Context(), flywheeltest.NewDB(t)
+	images := []flywheel.BatchItem{{Kind: "resize", Args: []byte(`{}`)}, {Kind: "resize", Args: []byte(`{}`)}}
+	first, err := cookbookBatch(ctx, flywheel.NewClient(db), Gallery{ID: "summer"}, images)
+	require.NoError(t, err)
+	second, err := cookbookBatch(ctx, flywheel.NewClient(db), Gallery{ID: "summer"}, images)
+	require.NoError(t, err)
+	require.Equal(t, first, second)
+	progress, err := flywheel.Progress(ctx, db, first)
+	require.NoError(t, err)
+	require.Equal(t, 2, progress.Pending)
+}
+
+// cookbookBatch inserts the images of a gallery once, and what follows them all.
+func cookbookBatch(ctx context.Context, client *flywheel.Client, gallery Gallery, images []flywheel.BatchItem) (string, error) {
+	// snippet:insert-batch
+	key := "gallery:" + gallery.ID
+	batch, err := flywheel.InsertBatch(ctx, client, flywheel.BatchSpec{
+		Items: images, UniqueKey: key,
+		OnEnd: []flywheel.Continuation{
+			{On: flywheel.EndSuccess, Kind: "publish_gallery", Args: gallery},
+			{On: flywheel.EndFailure, Kind: "alert_gallery", Args: gallery},
+		},
+	})
+	var held *flywheel.AlreadyEnqueuedError
+	if errors.As(err, &held) && held.Key == key && held.ExistingID != "" {
+		return held.ExistingID, nil // the first request's batch: follow that one
+	}
+	return batch.BatchID, err // with an error: a key of an image is held, or the first batch has just been removed
+	// end snippet
+}

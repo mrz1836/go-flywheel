@@ -413,7 +413,9 @@ building a Scheduler, calls `SweepWithOptions` with its runners' driver.
 `priority`, `executor_class`, `parent_job_id`, `created_at` (enqueue time), `scheduled_at` (claimable at;
 moves on retry and snooze), `finalized_at` (set once, on reaching a terminal state), `updated_at` (moves on
 every transition *and every lease renewal* — a liveness signal, not a start time), `deleted_at` (set
-while the job is deleted, `NULL` otherwise: say `deleted_at IS NULL` to read live jobs).
+while the job is deleted, `NULL` otherwise: say `deleted_at IS NULL` to read live jobs). A row of the kind
+`flywheel:batch` is no work: it stands for a batch of [`InsertBatch`](guides/what-runs-next.md#start-a-batch-from-anywhere),
+as the parent of its items, and is `succeeded` from its insert on, without a run. Leave it out where you count work done.
 
 **`job_runs`** — one row per attempt: inserted with `outcome = 'started'` when the attempt begins, updated
 once when it ends (by its finalize, or by the lease sweep if its process died).
@@ -940,7 +942,8 @@ something follows, each served by `jobs_parent_state` or `jobs_source`. A fan-ou
 bounds allow.
 
 **`Progress(ctx, db, parentJobID)`** — a batch's children counted by state; `ProgressMany` counts several batches
-in one read ([What runs next](guides/what-runs-next.md)).
+in one read ([What runs next](guides/what-runs-next.md)). Every read here takes the
+`BatchID` of an `InsertBatch` as it takes a parent's id.
 
 **`ChildOutputsWithOptions(ctx, db, parentJobID, ChildOutputsOpts{States, Before, Limit})`** —
 `ChildOutputs` for any states: each matching child with its latest recorded attempt's number and output,
@@ -962,7 +965,8 @@ throughput, failure rate, and wait need no summing on your side.
 
 `Enqueued` counts the jobs inserted in the window, by the insert time their UUIDv7 ids carry rather than
 `created_at` (which a fixed or simulated clock can stamp with another time), soft-deleted jobs included:
-the arrivals to set against the attempts that finished. A queue whose `Enqueued` outruns its `Attempts`,
+the arrivals to set against the attempts that finished. Of a batch, its items count, and its own row doesn't. A queue whose
+`Enqueued` outruns its `Attempts`,
 hour after hour, is falling behind. A job inserted with an id of your own counts in the hour its id's
 leading 48 bits name.
 

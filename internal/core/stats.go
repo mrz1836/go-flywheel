@@ -68,7 +68,9 @@ type KindStats struct {
 	// against the attempts that finished. A job counts by the insert time its
 	// UUIDv7 id carries, not created_at, soft-deleted jobs included; a job a
 	// host inserted with an id of its own counts where its id's leading 48 bits
-	// put it. Hours the rollup closed before it counted inserts read zero until
+	// put it. The row that stands for a batch, of the kind flywheel:batch, is no arrival, and
+	// is left out.
+	// Hours the rollup closed before it counted inserts read zero until
 	// RebuildStats re-rolls them.
 	Enqueued int64 `json:"enqueued"`
 	// SuccessRate is Succeeded / (Succeeded + Discarded): the share of jobs that

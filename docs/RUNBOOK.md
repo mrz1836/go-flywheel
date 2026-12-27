@@ -619,6 +619,7 @@ nothing and records nothing.
 `job_still_needed` from the operator API), a bulk delete counts the job as `still_needed`, or retention keeps passing a job
 that is long past its age. The job has finished, but something that hasn't
 [needs it](guides/what-runs-next.md#what-is-kept): an undo of it, a job that follows its batch, or a live job in that batch.
+A job of the kind `flywheel:batch` stands for a whole batch, and stays until every item of it has finished.
 
 **1. Find what holds it.** For a job of a batch, take the parent: `flywheel jobs inspect <job-id> --json` prints its
 `parent_job_id`. Then look at the whole family, down to what follows it:
@@ -764,7 +765,8 @@ Its committed batches stay, each with its entries; the batch in flight rolled ba
 
 - **Continue with the same spec, `After` set to `ResumeAfter`, and `MaxID` to the result's `MaxID`.** The run picks up past
   that id, and no job is repeated or skipped. The resumed run counts only the jobs past `After`. A cancel with
-  `IncludeFollowers` is refused without the `MaxID`, since it couldn't tell the undos that the first part enqueued.
+  `IncludeFollowers` is refused without the `MaxID`, since it couldn't tell the undos that the first part enqueued. The
+  `MaxID` tells them as well as [the clocks of your processes agree](guides/job-controls.md#bulk-controls-by-filter).
 - **Keep `ResumeAfter` where the next attempt can read it.** The call returns it only when it returns, so
   the process running the operation records it with the operation id before it exits.
 - **Any failure returns the same partial result.** A database error or an audit hook's error ends the run
@@ -1754,9 +1756,9 @@ comment that begins `From here on the file converts`.
 SELECT id, kind, state, finalized_at FROM jobs AS ended
 WHERE state IN ('succeeded', 'cancelled', 'discarded') AND deleted_at IS NULL
   AND (on_end IS NOT NULL OR (on_children_end IS NOT NULL AND NOT EXISTS (
-    SELECT 1 FROM jobs AS child WHERE child.parent_job_id = ended.id AND child.deleted_at IS NULL
+    SELECT 1 FROM jobs AS child WHERE CAST(child.parent_job_id AS text) = CAST(ended.id AS text) AND child.deleted_at IS NULL
       AND child.state NOT IN ('succeeded', 'cancelled', 'discarded'))))
-  AND NOT EXISTS (SELECT 1 FROM jobs AS follower WHERE follower.source_job_id = ended.id)
+  AND NOT EXISTS (SELECT 1 FROM jobs AS follower WHERE CAST(follower.source_job_id AS text) = CAST(ended.id AS text))
 ORDER BY finalized_at;
 ```
 
