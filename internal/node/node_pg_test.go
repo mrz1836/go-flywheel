@@ -82,7 +82,10 @@ func TestNodeShutdownDrainsAddedRunnersPostgres(t *testing.T) {
 	t.Parallel()
 	db := ft.NewPostgresIsolatedDB(t)
 	driver := core.NewPostgresDriver(db)
-	n, err := NewNode(NodeConfig{Runners: []core.RunnerConfig{baseRunner(db, driver)}, RegistryInterval: time.Hour})
+	n, err := NewNode(NodeConfig{
+		Runners: []core.RunnerConfig{baseRunner(db, driver)}, RegistryInterval: time.Hour,
+		DrainTimeout: longStop, // the job has longer to finish than this test runs for
+	})
 	require.NoError(t, err)
 	cancel, run := startNode(t, n)
 	node := onlyNode(t, db)

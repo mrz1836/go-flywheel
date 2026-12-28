@@ -95,7 +95,7 @@ func nodesAddRunner(
 	// snippet:add-runner
 	node, err := flywheel.NewNode(flywheel.NodeConfig{
 		Runners:          []flywheel.RunnerConfig{baseRunner}, // stays for the node's life
-		DrainTimeout:     30 * time.Second,
+		DrainTimeout:     25 * time.Second,                    // bounds Run's stop and, since it is set, RemoveRunner
 		RegistryInterval: 15 * time.Second,
 	})
 	if err != nil {

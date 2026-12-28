@@ -86,7 +86,9 @@ already produced, and `Run` waits for every attempt it started.
 given to `Run` or `RunUntilIdle` ends, by a cancel or by its deadline, each running worker's context ends with the cause
 `flywheel.ErrInterrupted`. A worker that then returns an error leaves its run `interrupted`, and its job `available`: any
 runner can claim it at once, its `scheduled_at` has not moved, and no attempt is spent. A job that was claimed as the
-context ended goes back in the same way, without its worker being called.
+context ended goes back in the same way, without its worker being called. A `Node` ends its runners' context itself: once
+the running jobs have had [their time to finish](guides/workers-and-concurrency.md#stopping-and-draining), and at once
+when a component fails or `Interrupt` is called.
 
 - **No second copy of it is running.** The job is handed back only after its worker has returned, in the transaction that
   records the attempt, and until that commits the heartbeat holds the lease. The update carries the fence above, so when a
@@ -96,7 +98,8 @@ context ended goes back in the same way, without its worker being called.
   attempt was its last, for the reason `interrupted`. So a job that is interrupted at its work every time ends. An attempt
   whose worker never started is always free, and doesn't count.
 
-Its limits: a worker that is still running when its process exits is recovered by the lease sweep, as after a crash, and
+Its limits: a worker that is still running when its process exits, or when a `Node` has waited out its `DrainTimeout`,
+keeps its lease, and its job is recovered by the lease sweep once the process is gone, as after a crash, and
 so is every job of a process that is killed without a warning, or that can't reach its database while it stops. Each
 spends an attempt. A goroutine that a worker started and did not wait for can still be running when the next attempt
 begins, as after any attempt. And a worker that returns no error is recorded as succeeded, whether it finished or not.

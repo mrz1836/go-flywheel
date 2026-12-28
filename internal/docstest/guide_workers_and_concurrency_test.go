@@ -4,8 +4,11 @@ import (
 	"context"
 	"errors"
 	"log/slog"
+	"os"
+	"os/signal"
 	"strings"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
@@ -194,6 +197,21 @@ func TestGuideWorkersDrain(t *testing.T) {
 	require.NoError(t, runner.Run(t.Context()))
 }
 
+// TestGuideWorkersNodeStop builds the guide's node, and runs it with a context that has
+// ended, as the first signal leaves it: it stops at once. A signal would reach the other
+// tests of this process too, so none is sent.
+func TestGuideWorkersNodeStop(t *testing.T) {
+	t.Parallel()
+	db := flywheeltest.NewDB(t)
+	node, err := workersDrainTimeout([]flywheel.RunnerConfig{{
+		DB: db, Registry: flywheel.NewRegistry(), Queues: []string{"default"},
+	}})
+	require.NoError(t, err)
+	ctx, drain := context.WithCancel(t.Context())
+	drain()
+	require.NoError(t, workersSecondSignal(ctx, drain, node))
+}
+
 // workersPoolConfig is the guide's pool and backoff settings.
 func workersPoolConfig() flywheel.RunnerConfig {
 	// snippet:pool-config
@@ -222,6 +240,35 @@ func workersPoolConfig() flywheel.RunnerConfig {
 	}
 	// end snippet
 	return cfg
+}
+
+// workersDrainTimeout builds a node for a platform that waits two minutes.
+func workersDrainTimeout(runners []flywheel.RunnerConfig) (*flywheel.Node, error) {
+	// snippet:drain-timeout
+	node, err := flywheel.NewNode(flywheel.NodeConfig{
+		Runners:      runners,
+		DrainTimeout: 110 * time.Second, // in all: the platform kills the process after 120
+		// InterruptGrace, the last part of it, is a third of DrainTimeout, and at most ten seconds.
+	})
+	// end snippet
+	return node, err
+}
+
+// workersSecondSignal runs node until a first signal, which drain answers, and interrupts
+// its jobs on a second.
+func workersSecondSignal(ctx context.Context, drain func(), node *flywheel.Node) error {
+	// snippet:second-signal
+	signals := make(chan os.Signal, 2)
+	signal.Notify(signals, syscall.SIGINT, syscall.SIGTERM)
+	defer signal.Stop(signals)
+	go func() {
+		<-signals
+		drain() // the first signal: ends ctx, and the running jobs may finish
+		<-signals
+		node.Interrupt() // the second: they are handed back now
+	}()
+	return node.Run(ctx)
+	// end snippet
 }
 
 // workersDrain stops runner, waits for its jobs, and returns how many were in

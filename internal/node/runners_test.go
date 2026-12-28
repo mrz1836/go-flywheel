@@ -31,13 +31,25 @@ type gateWorker struct {
 	// entered receives once per job, when its Work starts.
 	entered chan struct{}
 	// release ends every job, now and later, once closed.
-	release   chan struct{}
+	release chan struct{}
+	// stopped receives once per job whose context ended before its release.
+	stopped chan gateStop
+	// stubborn has a job go on until its release though its context has ended.
+	stubborn  bool
 	completed atomic.Int32
 	cancelled atomic.Int32
 }
 
+// gateStop is the end of a job's context, as its worker saw it.
+type gateStop struct {
+	cause error
+	at    time.Time
+}
+
 func newGateWorker() *gateWorker {
-	return &gateWorker{entered: make(chan struct{}, 64), release: make(chan struct{})}
+	return &gateWorker{
+		entered: make(chan struct{}, 64), release: make(chan struct{}), stopped: make(chan gateStop, 64),
+	}
 }
 
 func (*gateWorker) Kind() string { return "node.gate" }
@@ -48,12 +60,16 @@ func (w *gateWorker) Work(ctx context.Context, _ *core.Job[gateArgs]) (core.Resu
 	w.entered <- struct{}{}
 	select {
 	case <-w.release:
-		w.completed.Add(1)
-		return core.Result{}, nil
 	case <-ctx.Done():
-		w.cancelled.Add(1)
-		return core.Result{}, ctx.Err()
+		w.stopped <- gateStop{cause: context.Cause(ctx), at: time.Now()}
+		if !w.stubborn {
+			w.cancelled.Add(1)
+			return core.Result{}, ctx.Err()
+		}
+		<-w.release
 	}
+	w.completed.Add(1)
+	return core.Result{}, nil
 }
 
 // nodeHung is when a wait gives up on something that never happens. It proves
@@ -420,7 +436,10 @@ func TestARequestedDrainIncludesAddedRunners(t *testing.T) {
 func TestShutdownDrainsAddedRunners(t *testing.T) {
 	t.Parallel()
 	db := ft.NewDB(t)
-	n, err := NewNode(NodeConfig{Runners: []core.RunnerConfig{sqliteRunner(t, db, successRegistry())}})
+	n, err := NewNode(NodeConfig{
+		Runners:      []core.RunnerConfig{sqliteRunner(t, db, successRegistry())},
+		DrainTimeout: longStop, // the job has longer to finish than this test runs for
+	})
 	require.NoError(t, err)
 	cancel, run := startNode(t, n)
 
@@ -452,7 +471,8 @@ func TestShutdownDrainsAddedRunners(t *testing.T) {
 }
 
 // TestNodeDrainTimeoutCoversAddedRunners proves Run's DrainTimeout bounds an
-// added runner's drain too, and the warning names the runner.
+// added runner's drain too, and the warning names the runner. Its worker ignores its
+// context: one that honors it is interrupted, and hands its job back before then.
 func TestNodeDrainTimeoutCoversAddedRunners(t *testing.T) {
 	t.Parallel()
 	db := ft.NewDB(t)
@@ -465,7 +485,7 @@ func TestNodeDrainTimeoutCoversAddedRunners(t *testing.T) {
 	require.NoError(t, err)
 	cancel, run := startNode(t, n)
 
-	w := newGateWorker()
+	w := stubbornWorker()
 	_, err = n.AddRunner(gateRunner(t, db, gateRegistry(w), "gate"))
 	require.NoError(t, err)
 	_ = insertGate(t, db)
@@ -489,11 +509,11 @@ func TestNodeDrainTimeoutCoversAddedRunners(t *testing.T) {
 	}
 	assert.True(t, warned, "a drain that timed out logs a warning that names the added runner")
 
-	// Past the drain budget Run tears the node down, which ends the held job's
-	// context; let it unwind before the database goes away.
+	assert.Equal(t, core.ErrInterrupted, awaitStopped(t, w).cause, "the added runner's job was interrupted first")
+
+	// Let the held job unwind before the database goes away.
 	close(w.release)
-	require.Eventually(t, func() bool { return w.completed.Load()+w.cancelled.Load() == 1 }, 5*time.Second,
-		5*time.Millisecond)
+	require.Eventually(t, func() bool { return w.completed.Load() == 1 }, 5*time.Second, 5*time.Millisecond)
 }
 
 // TestAddAndRemoveRunnersConcurrentlyWithADrain adds and removes runners from

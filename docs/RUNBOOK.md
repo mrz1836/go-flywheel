@@ -123,6 +123,28 @@ returns the job to the pool. This is the runtime's only recovery path for work l
 process, and it is working as designed when it runs occasionally. It is a problem when it runs
 *constantly*.
 
+**When they expire at every deploy, check how your processes stop.** A process that its platform kills before it has
+stopped leaves its jobs on their leases. Each one waits up to two minutes, and has spent an attempt. A `Node` stops by
+itself within about 25 seconds of its context's end, and hands back what it can't finish, so one of these is missing:
+
+- **Time.** The platform allows less than the node takes: `docker stop` waits 10 seconds by default. Or
+  `NodeConfig.DrainTimeout` is longer than the platform's limit, or negative, which waits for as long as the jobs run.
+  `flywheel serve` waits like that too, unless [`runtime.drain_timeout`](../cmd/flywheel/README.md#stopping-serve) is set.
+  [Stopping and draining](guides/workers-and-concurrency.md#stopping-and-draining) has what common platforms allow, and
+  the value to set for each.
+- **The signal.** The context given to `Run` must end on SIGTERM. A shell that starts your program and doesn't pass
+  the signal on keeps it from ever hearing of the stop.
+- **A worker that listens.** One that ignores its context can't be handed back.
+- **The database.** An attempt that can't be recorded is not handed back.
+
+The node's own log tells them apart:
+
+| Log line | Level | Meaning |
+|---|---|---|
+| `flywheel: node interrupting the jobs still running` | info | their time to finish is over, or a component failed, or `Interrupt` was called. `in_flight` says how many there were. Some at a deploy are normal |
+| `flywheel: node drain timed out with jobs still in flight` | warn | `DrainTimeout` has passed. The runner `name` left `in_flight` jobs on their leases: their workers ignore their contexts, or are slow to return. Or the database didn't take the record of their attempts. With `in_flight` 0 no job was running: the runner was still at a claim that the database had not answered. Look at the database, not at the workers. If that claim took a job after all, the job is on its lease too |
+| `flywheel: node drained and stopped` | info | `Run` returned without an error. When neither this line nor `flywheel: node stopped with error` is there, the process was killed first |
+
 **How the sweep works.** The scheduler reclaims jobs in state `running` whose `leased_until` passed
 longer ago than the reclaim grace (`DriverOpts.ReclaimGrace`, 60 seconds by default), in bounded batches, on its
 sweep cadence (30 seconds by default). The stale run stub of each
@@ -998,7 +1020,8 @@ flywheel nodes                                          # STATE draining, then d
 
 In code it is `RequestDrain`, recorded in the history (`ListAudit` with `AuditTargetNode` and the node's
 id). Within one heartbeat the node stops every runner's claims and reports `draining`; once its jobs in
-flight finish it reports `drained`. It keeps running — its health server answers, its Scheduler keeps
+flight finish it reports `drained`. It interrupts none of them, and waits however long they take: `DrainTimeout` counts
+only once you stop the process. The node keeps running — its health server answers, its Scheduler keeps
 ticking, and it keeps heartbeating — until you stop it. A stopped runner cannot restart, so a drained node
 takes work again only after a restart; until then its `AddRunner` refuses with `ErrNodeDraining`, and the
 runners the host added before the drain are drained with the rest. A drain already requested changes
@@ -1527,8 +1550,9 @@ few minutes on a healthy fleet means renewals are slow: check the database's lat
 
 **How long a takeover takes** (the defaults: a 15 s lease, renewed and polled every 5 s):
 
-- **A clean stop** (SIGTERM, a deploy): the leader resigns as it stops, and a standby takes over at its
-  next poll, within 5 s.
+- **A clean stop** (SIGTERM, a deploy): the leader resigns as it stops, after its node's jobs, and a standby takes over
+  at its next poll, within 5 s. It has the time to resign also when a job has used all of the node's `DrainTimeout`. When a
+  component of the node has failed, the leader resigns at once and doesn't wait for the jobs.
 - **A crash** (SIGKILL, a lost host): the lease runs out, then the next poll takes it: within about 20 s.
   The new leader's first sweep follows on its own cadence (30 s by default), so a crashed worker's jobs are
   reclaimed up to that much later than with a scheduler that never moved.

@@ -54,9 +54,10 @@ runner's executor class — as far back as `NodeRetention` keeps rows.
 
 **Draining a node.** `RequestDrain(ctx, db, nodeID)` asks one node to stop taking work, and records the
 request, with its actor and reason, in the control history. Within one heartbeat the node stops every
-runner's claims and reports `Draining`, then `Drained` once its jobs in flight finish. It keeps running —
-its health server and its Scheduler — until its context ends, refuses `AddRunner` with `ErrNodeDraining`,
-and takes work again only after a restart.
+runner's claims and reports `Draining`, then `Drained` once its jobs in flight finish, however long they take: a
+requested drain interrupts nothing. It keeps running — its health server and its Scheduler — until its context
+ends, refuses `AddRunner` with `ErrNodeDraining`, and takes work again only after a restart. To stop the process as
+well, end its context: [Stopping and draining](workers-and-concurrency.md#stopping-and-draining).
 
 **Pausing a queue across the fleet.** `PauseQueue(ctx, db, queue)` holds a queue for every Runner: each
 reads the paused set once per `RunnerConfig.QueueStateRefresh` (five seconds by default), before it
@@ -99,7 +100,7 @@ on and off) adds runners to a running `Node` and removes them again, without a r
 ```go
 node, err := flywheel.NewNode(flywheel.NodeConfig{
     Runners:          []flywheel.RunnerConfig{baseRunner}, // stays for the node's life
-    DrainTimeout:     30 * time.Second,
+    DrainTimeout:     25 * time.Second,                    // bounds Run's stop and, since it is set, RemoveRunner
     RegistryInterval: 15 * time.Second,
 })
 if err != nil {
@@ -135,19 +136,22 @@ the node already has with `ErrDuplicateRunner`; `Name` is optional, and unnamed 
 node the runner starts claiming at once. Before `Run` it waits and starts with the others, so a host can build its
 first set this way. A registering node lists it on its row, with its name and its registry's kinds, before `AddRunner`
 returns, and drops it as soon as `RemoveRunner` has removed it, without waiting for the next heartbeat. A requested
-drain and `Run`'s own drain stop and drain it with the rest, under the one `DrainTimeout`, and an error its `Run`
-returns stops the node, as a configured runner's does. Once a drain has begun, or `Run` has returned, `AddRunner`
-refuses with `ErrNodeDraining`.
+drain covers it, and so does [`Run`'s own stop](workers-and-concurrency.md#stopping-and-draining): its jobs are drained
+with the rest, and interrupted with the rest, under the one `DrainTimeout`. An error its `Run` returns stops the node, as
+a configured runner's does. Once a drain has begun, `Interrupt` was called or `Run` has returned, `AddRunner` refuses
+with `ErrNodeDraining`.
 
-**What `RemoveRunner` waits for.** It stops the runner's claims and blocks until the jobs it has in flight finish,
-never cancelling one, bounded by its context and the node's `DrainTimeout`, whichever ends first. When the wait ends
-first it returns a `*DrainTimeoutError` naming the jobs still in flight, and the runner stays on the node, stopped: it
-keeps its name and its place on the row, is drained with the rest when the node drains, and leaves by itself once its
-last job finishes; calling `RemoveRunner` again waits for that again. A handle that names no runner on the node (the
-zero `RunnerHandle`, one from another node, or one whose runner has left) is refused with `ErrUnknownRunner`. Only
-`AddRunner` hands out handles, so the runners in `NodeConfig.Runners` stay for the node's life. The registry and the
-default readiness check use the database of the first of them, or the Scheduler's on a node configured with none. Both
-calls are safe from any goroutine, during `Run` and during a drain.
+**What `RemoveRunner` waits for.** It stops the runner's claims and blocks until the jobs it has in flight finish. It
+interrupts none of them, since the process isn't stopping. Its context bounds the wait, and so does a `DrainTimeout`
+that you set to a positive value, whichever ends first; the default of 25 seconds doesn't count here. When the wait
+ends first it returns a `*DrainTimeoutError` naming the jobs still in flight, and the runner stays on the node,
+stopped: it keeps its name and its place on the row, and leaves by itself once its last job finishes. Calling
+`RemoveRunner` again waits for that again. When the node stops meanwhile, the runner's jobs are interrupted with the
+rest. A handle that names no runner on the node (the zero `RunnerHandle`, one from another node, or one whose runner
+has left) is refused with `ErrUnknownRunner`. Only `AddRunner` hands out handles, so the runners in
+`NodeConfig.Runners` stay for the node's life. The registry and the default readiness check use the database of the
+first of them, or the Scheduler's on a node configured with none. Both calls are safe from any goroutine, during `Run`
+and during a drain.
 
 <br>
 

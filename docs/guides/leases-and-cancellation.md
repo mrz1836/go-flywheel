@@ -197,7 +197,7 @@ them meet, the first one counts.
 
 | Cause | What happened | An error the worker then returns |
 |---|---|---|
-| `flywheel.ErrInterrupted` | The run is over: the context you gave the runner was cancelled, because the process is stopping, or its deadline passed | is no failure. The attempt is `interrupted`, and the job is `available` again at once, in its old place, with its attempts intact |
+| `flywheel.ErrInterrupted` | The process is stopping, or its time is up. A `Node` ends the context when a job has had [its time to finish](workers-and-concurrency.md#stopping-and-draining), and a runner of your own as soon as the context you gave it ends | is no failure. The attempt is `interrupted`, and the job is `available` again at once, in its old place, with its attempts intact |
 | `flywheel.ErrJobCancelled` | Somebody cancelled the job, and the runner has `CooperativeCancel` | is no failure. The attempt is `cancelled`, and so is the job, already |
 | `flywheel.ErrClaimLost` | The claim is gone, and the runner has `CancelOnLostClaim` | is recorded on the run and changes nothing else: the job isn't this attempt's any more |
 | `context.DeadlineExceeded` | The attempt's own [timeout](workers-and-concurrency.md#what-an-error-does-to-a-job) passed | is a failure: a `timeout`, when it wraps the context's error. The job is retried while it has attempts left |
@@ -238,8 +238,9 @@ counts: a returned `Cancel`, `Snooze`, `Permanent` or `ErrValidation`, and a pan
 recorded as succeeded. The contract has [the whole order](../CONTRACT.md#the-order-of-verdicts).
 
 **Return soon.** A job is handed back only once its worker has returned, so that no second copy runs beside the first. A
-worker that is still running when its process exits is recovered as after a crash: its attempt is spent, and the job waits
-for its lease, the grace and the next sweep.
+`Node` waits for that for the last part of its `DrainTimeout`, about eight seconds by default. A worker that is still
+running when its process exits is recovered as after a crash: its attempt is spent, and the job waits for its lease, the
+grace and the next sweep.
 
 **Save what is done.** The next attempt starts from the beginning, unless the worker keeps its place as the one above
 does. An interrupted job is handed back for free up to `DriverOpts.MaxInterruptions` times, 10 by default. After that each

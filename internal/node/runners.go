@@ -10,9 +10,9 @@ import (
 )
 
 // ErrNodeDraining is returned by AddRunner once the node has begun to drain,
-// because a drain was requested (RequestDrain) or its Run's context ended, or
-// once its Run has returned. A draining node takes no new work, so it takes no
-// new runner.
+// because a drain was requested (RequestDrain), its Run is stopping, or Interrupt
+// was called, and once its Run has returned. A draining node takes no new work, so
+// it takes no new runner.
 var ErrNodeDraining = errors.New("flywheel: node is draining or has stopped; it takes no new runner")
 
 // ErrUnknownRunner is returned by RemoveRunner for a handle that names no
@@ -42,7 +42,8 @@ const (
 	// stateRunning is a Node whose Run has started its runners: AddRunner
 	// starts the runner at once.
 	stateRunning
-	// stateDraining is a Node whose drain has begun: AddRunner refuses.
+	// stateDraining is a Node whose drain has begun, or that Interrupt was called on:
+	// AddRunner refuses.
 	stateDraining
 	// stateStopped is a Node whose Run has returned: AddRunner refuses.
 	stateStopped
@@ -99,15 +100,16 @@ func checkName(runners []*hostedRunner, name string) error {
 
 // AddRunner builds a runner from cfg and adds it to the node, which then
 // covers it as it covers the runners in NodeConfig.Runners: its registry row
-// lists it, a requested drain and Run's drain stop and drain it with the rest
-// under the one DrainTimeout, and an error its Run returns stops the node.
+// lists it, a requested drain and Run's stop drain it with the rest, Run's under the
+// one DrainTimeout and with its jobs interrupted when theirs are, and an error its Run
+// returns stops the node.
 //
 // cfg is validated as NewNode validates a configured runner, through
 // NewRunner, and a non-empty cfg.Name another runner on the node has is
 // refused with ErrDuplicateRunner. A cfg with no Wakeups takes
 // NodeConfig.Wakeups, and one with no Observer NodeConfig.Observer, as a
-// configured runner does. Once the node has begun to drain, or its Run has
-// returned, AddRunner refuses with ErrNodeDraining.
+// configured runner does. Once the node has begun to drain, Interrupt was called, or
+// its Run has returned, AddRunner refuses with ErrNodeDraining.
 //
 // On a running node the runner starts claiming at once, and a registering node
 // writes its row before AddRunner returns rather than at the next heartbeat. A
@@ -149,14 +151,16 @@ func (n *Node) AddRunner(cfg core.RunnerConfig) (RunnerHandle, error) {
 
 // RemoveRunner stops the runner h names claiming, waits for the jobs it has in
 // flight to finish, and removes it from the node, writing a registering node's
-// row at once. It blocks until then, or until ctx ends or the node's
-// DrainTimeout (when one is set) passes, whichever comes first, and it never
-// cancels a running job.
+// row at once. It blocks until then, or until ctx ends or a DrainTimeout that the
+// host set to a positive value passes, whichever comes first; the default of
+// DrainTimeout doesn't bound it. It interrupts no job, since the process isn't
+// stopping. When the node does stop meanwhile, the runner's jobs are interrupted
+// with the rest.
 //
 // It returns nil once the runner has left. When the wait ends first it returns
 // a *DrainTimeoutError naming the jobs still in flight, and the runner stays
 // on the node, stopped: it claims nothing more, keeps its name, stays on the
-// row with its jobs in flight, is drained with the rest when the node drains,
+// row with its jobs in flight, is drained with the rest when the node stops,
 // and leaves by itself once its last job finishes. Calling RemoveRunner again
 // with the same handle waits for that again.
 //
@@ -191,7 +195,7 @@ func (n *Node) RemoveRunner(ctx context.Context, h RunnerHandle) error {
 	done := hr.done
 	n.mu.Unlock()
 
-	waitCtx, cancel := n.drainContext(ctx)
+	waitCtx, cancel := n.removalContext(ctx)
 	defer cancel()
 	select {
 	case <-done:
@@ -201,28 +205,29 @@ func (n *Node) RemoveRunner(ctx context.Context, h RunnerHandle) error {
 	}
 }
 
-// launch starts hr on runCtx, Run's run context. When the runner's Run
-// returns, fail receives its error, which stops the node unless it is nil or a
-// cancellation, and a runner being removed leaves the node, which writes a
+// launch starts hr on runnersCtx, whose end interrupts the jobs of every runner. When
+// the runner's Run returns, fail receives its error, which stops the node unless it is nil
+// or a cancellation, and a runner being removed leaves the node, which writes a
 // registering node's row. The caller holds mu.
-func (n *Node) launch(runCtx context.Context, fail func(error), hr *hostedRunner) {
+func (n *Node) launch(runnersCtx context.Context, fail func(error), hr *hostedRunner) {
 	done := make(chan struct{})
 	hr.done, hr.exited = done, false
 	go func() {
 		defer close(done)
-		fail(hr.runner.Run(runCtx))
+		fail(hr.runner.Run(runnersCtx))
 
 		n.mu.Lock()
 		hr.exited = true
 		left := hr.removing && n.forget(hr)
+		writeRow := n.writeRow // not on runnersCtx, which has ended when the node stops
 		n.mu.Unlock()
 		if !left {
 			return
 		}
-		if n.registry != nil {
-			n.registry.refresh(runCtx)
+		if writeRow != nil {
+			writeRow()
 		}
-		n.logger.InfoContext(runCtx, "flywheel: node runner removed", "name", hr.cfg.Name, "queues", hr.cfg.Queues)
+		n.logger.InfoContext(runnersCtx, "flywheel: node runner removed", "name", hr.cfg.Name, "queues", hr.cfg.Queues)
 	}()
 }
 
@@ -243,31 +248,4 @@ func (n *Node) hostedRunners() []*hostedRunner {
 	n.mu.Lock()
 	defer n.mu.Unlock()
 	return slices.Clone(n.runners)
-}
-
-// beginDrain moves the node to draining, so AddRunner refuses from now on, and
-// returns the runners it hosts and the channels that close as each started one
-// exits. With stop set it also stops each runner's claims.
-func (n *Node) beginDrain(stop bool) ([]*hostedRunner, []<-chan struct{}) {
-	n.mu.Lock()
-	defer n.mu.Unlock()
-	if n.state < stateDraining {
-		n.state = stateDraining
-	}
-	exits := make([]<-chan struct{}, 0, len(n.runners))
-	for _, hr := range n.runners {
-		if stop {
-			hr.runner.Stop()
-		}
-		if hr.done != nil {
-			exits = append(exits, hr.done)
-		}
-	}
-	return slices.Clone(n.runners), exits
-}
-
-// drainRequested answers a drain requested on the node's row: every runner
-// stops claiming and the node takes no new one.
-func (n *Node) drainRequested() {
-	_, _ = n.beginDrain(true)
 }

@@ -250,6 +250,9 @@ func newServeNode(
 		Scheduler: scheduler,
 		Health:    health,
 		Logger:    logger,
+		// No limit here: how long a stop waits, and what ends it, is for
+		// runUntilStopped, which knows the signals and runtime.drain_timeout.
+		DrainTimeout: -1,
 	})
 }
 

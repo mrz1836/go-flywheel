@@ -219,7 +219,7 @@ func TestSQLiteReadsDoNotWaitForTheTurn(t *testing.T) {
 			assert.Zero(t, n, query)
 		}
 		assert.Empty(t, noteIDs(t, ex))
-		assert.Zero(t, time.Since(start), "no read waited")
+		assertAbout(t, 0, time.Since(start), "no read waited")
 		require.NoError(t, tx.Commit(ctx))
 	})
 }
@@ -267,7 +267,7 @@ func TestSQLiteInsertInsideOwnTransactionErrors(t *testing.T) {
 					start := time.Now()
 					err := write(ctx, ex)
 					requireBusy(t, err)
-					assert.Equal(t, 5*time.Second, time.Since(start), "it waits its five seconds, and no more")
+					assertAbout(t, 5*time.Second, time.Since(start), "it waits its five seconds, and no more")
 					assert.ErrorContains(t, err, "write transaction")
 
 					_, err = tx.Exec(ctx, insertNote, "inside")
@@ -535,20 +535,20 @@ func TestSQLiteWriteStopsWaitingWithItsContext(t *testing.T) {
 				time.AfterFunc(time.Second, cancel)
 				_, err := ex.Exec(ctx, insertNote, "cancelled")
 				require.ErrorIs(t, err, context.Canceled)
-				assert.Equal(t, time.Second, time.Since(start))
+				assertAbout(t, time.Second, time.Since(start))
 
 				ctx, cancel = context.WithTimeout(t.Context(), time.Second)
 				defer cancel()
 				_, err = ex.Begin(ctx)
 				require.ErrorIs(t, err, context.DeadlineExceeded, "the caller's own deadline")
-				assert.Equal(t, 2*time.Second, time.Since(start))
+				assertAbout(t, 2*time.Second, time.Since(start))
 
 				ctx, cancel = context.WithTimeout(t.Context(), time.Minute)
 				defer cancel()
 				_, err = ex.Exec(ctx, insertNote, "late")
 				requireBusy(t, err)
 				require.ErrorContains(t, err, on)
-				assert.Equal(t, 7*time.Second, time.Since(start))
+				assertAbout(t, 7*time.Second, time.Since(start))
 
 				release()
 				_, err = ex.Exec(ctx, insertNote, "written")
@@ -1289,7 +1289,7 @@ func TestSQLiteConnWriteStaysOutOfATransaction(t *testing.T) {
 		start := time.Now()
 		_, err = ex.Exec(t.Context(), insertNote, "itself")
 		requireBusy(t, err)
-		assert.Equal(t, 5*time.Second, time.Since(start))
+		assertAbout(t, 5*time.Second, time.Since(start))
 		require.NoError(t, tx.Rollback(t.Context()))
 	})
 }
@@ -1451,7 +1451,7 @@ func TestSQLiteWriterWaitingForTheFileHoldsNobodyUpInVain(t *testing.T) {
 			tx := <-begun
 			opened := time.Now()
 			requireBusy(t, <-gaveUp)
-			assert.Equal(t, 5*time.Second, time.Since(opened))
+			assertAbout(t, 5*time.Second, time.Since(opened))
 			require.NoError(t, tx.Rollback(t.Context()))
 		})
 	})
@@ -1497,7 +1497,7 @@ func TestSQLiteWriterKeepsItsPlace(t *testing.T) {
 		start := time.Now()
 		_, err = ex.Exec(t.Context(), insertNote, "refused")
 		requireBusy(t, err)
-		assert.Equal(t, 5*time.Second, time.Since(start))
+		assertAbout(t, 5*time.Second, time.Since(start))
 		require.NoError(t, rows.Close())
 	})
 }

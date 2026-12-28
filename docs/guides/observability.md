@@ -37,6 +37,9 @@ The [`observers/`](../../observers) package has adapters for it:
   observer is passed to the scheduler. An attempt that a shutdown interrupted logs at info.
   `observers.NewMulti(...)` fans events out to several observers at once.
 
+A `Node` logs its own stop to `NodeConfig.Logger`: how many jobs it interrupts, at info, and how many it had to leave
+running, at warn ([the lines](../RUNBOOK.md#symptom-leases-keep-expiring)).
+
 The runner logs what no event covers to `RunnerConfig.Logger`. Six lines to know, each at warn:
 
 | Line | What it says |

@@ -230,6 +230,9 @@ func (g *registration) run(ctx context.Context) error {
 func (g *registration) beat(ctx context.Context) {
 	g.mu.Lock()
 	defer g.mu.Unlock()
+	if g.stopped {
+		return
+	}
 	now := core.ProcessNow(ctx).UTC()
 	if !g.inserted {
 		g.insert(ctx, now)
@@ -244,17 +247,19 @@ func (g *registration) beat(ctx context.Context) {
 	}
 }
 
-// refresh writes the row at once, for a change to the node's runners, on a
-// context of its own bounded by writeTimeout, so the row does not wait for the
-// next heartbeat to show it. It writes nothing before start or after stop,
-// which write the runners themselves. Like a beat, it reads the time once it
+// refresh writes the row at once, for a change to the node's runners, so the row does
+// not wait for the next heartbeat to show it. The write ends with ctx, or after
+// writeTimeout. ctx is the components' context, so a write that hangs is given up as
+// they are told to stop, and doesn't keep stop from its own. It writes nothing before
+// start, after stop or once ctx has ended: start and stop write the runners themselves.
+// Like a beat, it reads the time once it
 // holds mu, so the writes' heartbeats never go backwards.
 func (g *registration) refresh(ctx context.Context) {
-	writeCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), writeTimeout)
+	writeCtx, cancel := context.WithTimeout(ctx, writeTimeout)
 	defer cancel()
 	g.mu.Lock()
 	defer g.mu.Unlock()
-	if !g.started || g.stopped {
+	if !g.started || g.stopped || ctx.Err() != nil {
 		return
 	}
 	now := core.ProcessNow(ctx).UTC()
@@ -351,12 +356,34 @@ func (g *registration) prune(ctx context.Context) {
 	}
 }
 
-// stop stamps the node's stop time, with its runners' last in-flight counts, on
-// a context of its own bounded by writeTimeout: ctx has ended by now. A failure
-// is logged. No write follows it.
-func (g *registration) stop(ctx context.Context) {
-	writeCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), writeTimeout)
-	defer cancel()
+// stop begins to stamp the node's stop time, with its runners' last in-flight counts, and
+// returns what waits for that. The write is given up when ctx ends, or after writeTimeout.
+// So is the wait, also for a write that doesn't come back then, as one on a SQLite file that
+// another program holds. A failure is logged. No write follows it.
+func (g *registration) stop(ctx context.Context) (wait func()) {
+	ctx, cancel := context.WithTimeout(ctx, writeTimeout)
+	written := make(chan error, 1)
+	go func() { written <- g.writeStop(ctx) }()
+	return func() {
+		defer cancel()
+		var err error
+		select {
+		case err = <-written:
+		case <-ctx.Done():
+			select {
+			case err = <-written:
+			default:
+				err = ctx.Err()
+			}
+		}
+		if err != nil {
+			g.logger.WarnContext(ctx, "flywheel: node registry stop failed", "node_id", g.id, "error", err)
+		}
+	}
+}
+
+// writeStop writes the stop time once no other write is under way.
+func (g *registration) writeStop(ctx context.Context) error {
 	now := core.ProcessNow(ctx).UTC()
 	g.mu.Lock()
 	defer g.mu.Unlock()
@@ -364,11 +391,9 @@ func (g *registration) stop(ctx context.Context) {
 	runners, kinds := g.rowRunners()
 	beat, beatArg := core.NowSQL(ctx, g.db, "$2", now)
 	stopped, stoppedArg := core.NowSQL(ctx, g.db, "$5", now)
-	_, err := g.db.Exec(writeCtx, fmt.Sprintf(stopNodeSQL, beat, stopped), g.draining, beatArg, kinds, runners,
+	_, err := g.db.Exec(ctx, fmt.Sprintf(stopNodeSQL, beat, stopped), g.draining, beatArg, kinds, runners,
 		stoppedArg, g.id)
-	if err != nil {
-		g.logger.WarnContext(ctx, "flywheel: node registry stop failed", "node_id", g.id, "error", err)
-	}
+	return err
 }
 
 // rowRunners reports the node's runners as its row records them, in the order
