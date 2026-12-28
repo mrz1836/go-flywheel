@@ -231,7 +231,7 @@ stateDiagram-v2
     retryable --> running: claimed after a backoff
     running --> scheduled: Snooze
     scheduled --> running: claimed when due
-    running --> available: its process died
+    running --> available: its process stopped or died
     running --> discarded: no attempts left, or a permanent error
     running --> cancelled: Cancel
     succeeded --> [*]
@@ -322,10 +322,10 @@ keep their leases; if the process then exits, the lease sweep recovers them as i
 deploy that adds a job kind has one more thing to get right; see
 [Rolling deploys and new job kinds](deploys-and-kinds.md#rolling-deploys-and-new-job-kinds).
 
-**Cancelling a bare `Runner`'s context interrupts its workers.** The context you give `Run` or `RunUntilIdle`
-reaches every worker, so cancelling it, or its deadline, cancels the jobs in flight too. A worker that returns
-that error has failed an attempt: its job is retried, or discarded if the attempt was its last. To stop without
-interrupting work, call `Drain`.
+**Cancelling a bare `Runner`'s context interrupts its workers.** When the context you give `Run` or `RunUntilIdle` ends,
+by a cancel or by its deadline, so does every worker's. A worker that returns an error then has not failed: its job goes
+back to the queue at once, with its attempts intact ([When a worker's context
+ends](leases-and-cancellation.md#when-a-workers-context-ends)). To stop without interrupting work, call `Drain`.
 
 **A `Node` drains for you.** Cancelling a `Node`'s context asks it to drain, not to abort. Every runner,
 those added with `AddRunner` included, stops claiming, and all of them drain under one

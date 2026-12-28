@@ -64,7 +64,9 @@ type Attempt struct {
 	// QueueWait is how long this attempt waited for a worker after it became
 	// claimable, clamped at zero: the value its run row records in
 	// queue_wait_ms, and FinishEvent.QueueWait reports. It is zero when the
-	// claimed job carries no ScheduledAt (a custom Driver's RawJob).
+	// claimed job carries no ScheduledAt (a custom Driver's RawJob). A job that a
+	// shutdown handed back, or the lease sweep, keeps its due time, so the wait of its
+	// next attempt includes the time the stopped one ran.
 	QueueWait time.Duration
 
 	// in, dispatch and classifier are what the end of the chain runs and what
@@ -87,12 +89,19 @@ func (a Attempt) MetadataValue(key string) (any, bool) {
 // say, before the finalize writes them. A middleware reads it to set a span's
 // status or a log line's level, rather than re-deriving the verdict, which the
 // worker's Classifier, its returned Permanent, Snooze or Cancel, ErrValidation,
-// the execution timeout, a cooperative cancel and a conflict in CompleteTx all
-// steer.
+// the execution timeout, a cooperative cancel, the end of the Runner's own context
+// and a conflict in CompleteTx all steer.
 //
-// ctx is the context the attempt ran on: the one the middleware received, or
-// one derived from it, so a cancel under the attempt is seen. The class is empty
-// unless the outcome is OutcomeError or OutcomeTimeout. Outcome calls the
+// Pass the context the middleware received, which tells of a cancel under the attempt, a
+// timeout and an interruption. One with a limit of the middleware's own can end first, and
+// then it tells of that instead.
+//
+// The Runner takes its verdict once the whole chain has returned. When its context ends
+// between the question and that, the run says interrupted, whatever the answer was.
+//
+// The class is empty unless the outcome is OutcomeError or OutcomeTimeout. Outcome does not
+// say whether an interruption is one of the free ones (DriverOpts.MaxInterruptions):
+// only the finalize counts them, and FinishEvent.State tells. Outcome calls the
 // worker's Classifier, as the Runner does, but not its Retryable: a retry delay
 // changes neither value. A Classifier that panics counts as one with no answer
 // here too, and the Runner, which asks it again, logs the panic.

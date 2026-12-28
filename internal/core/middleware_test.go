@@ -338,6 +338,15 @@ func TestAttemptOutcomeMatchesTheRecordedVerdict(t *testing.T) {
 	raw := RawJob{ID: "job-1", Kind: "outcome.kind", Attempt: 1, MaxAttempts: 3}
 	cancelled, cancel := context.WithCancelCause(context.Background())
 	cancel(ErrJobCancelled)
+	interrupted, interrupt := context.WithCancelCause(context.Background())
+	interrupt(ErrInterrupted)
+	timedOut, expire := context.WithCancelCause(context.Background())
+	expire(context.DeadlineExceeded)
+	// The run has ended, and the interrupt has not reached the attempt yet.
+	over, end := context.WithCancel(context.Background())
+	end()
+	late := newWorkerContext(passedDeadline{context.Background()})
+	unheard, running := newWorkerContext(over), newWorkerContext(context.Background())
 	snooze := time.Minute
 	errBoom := errors.New("boom")
 
@@ -349,22 +358,33 @@ func TestAttemptOutcomeMatchesTheRecordedVerdict(t *testing.T) {
 		outcome    RunOutcome
 		class      ErrorClass
 	}{
-		"success":                    {outcome: OutcomeSuccess},
-		"an_error":                   {err: errBoom, outcome: OutcomeError, class: ErrorTransient},
-		"a_validation_error":         {err: fmt.Errorf("bad: %w", ErrValidation), outcome: OutcomeError, class: ErrorValidation},
-		"a_classifier":               {classifier: fixedClassifier{ErrorPermanent}, err: errBoom, outcome: OutcomeError, class: ErrorPermanent},
-		"permanent":                  {err: Permanent(errBoom), outcome: OutcomeError, class: ErrorPermanent},
-		"permanent_over_classifier":  {classifier: fixedClassifier{ErrorTransient}, err: Permanent(errBoom), outcome: OutcomeError, class: ErrorPermanent},
-		"a_returned_snooze":          {err: Snooze(time.Minute), outcome: OutcomeSnooze},
-		"a_returned_cancel":          {err: Cancel(errBoom), outcome: OutcomeCancelled},
-		"result_snooze_over_error":   {res: Result{Snooze: &snooze}, err: errBoom, outcome: OutcomeSnooze},
-		"result_cancel":              {res: Result{Cancel: true}, outcome: OutcomeCancelled},
-		"a_timeout_over_classifier":  {classifier: fixedClassifier{ErrorPermanent}, err: fmt.Errorf("slow: %w", context.DeadlineExceeded), outcome: OutcomeTimeout, class: ErrorTimeout},
-		"args_that_do_not_decode":    {classifier: fixedClassifier{ErrorTransient}, err: &decodeArgsError{kind: "outcome.kind", err: errBoom}, outcome: OutcomeError, class: ErrorValidation},
-		"a_cooperative_cancel":       {ctx: cancelled, err: errBoom, outcome: OutcomeCancelled},
-		"cooperative_cancel_snoozed": {ctx: cancelled, res: Result{Snooze: &snooze}, err: errBoom, outcome: OutcomeCancelled},
-		"a_cancel_the_worker_beat":   {ctx: cancelled, outcome: OutcomeSuccess},
-		"a_panic":                    {err: &panicError{value: "boom"}, outcome: OutcomeError, class: ErrorTransient},
+		"success":                     {outcome: OutcomeSuccess},
+		"an_error":                    {err: errBoom, outcome: OutcomeError, class: ErrorTransient},
+		"a_validation_error":          {err: fmt.Errorf("bad: %w", ErrValidation), outcome: OutcomeError, class: ErrorValidation},
+		"a_classifier":                {classifier: fixedClassifier{ErrorPermanent}, err: errBoom, outcome: OutcomeError, class: ErrorPermanent},
+		"permanent":                   {err: Permanent(errBoom), outcome: OutcomeError, class: ErrorPermanent},
+		"permanent_over_classifier":   {classifier: fixedClassifier{ErrorTransient}, err: Permanent(errBoom), outcome: OutcomeError, class: ErrorPermanent},
+		"a_returned_snooze":           {err: Snooze(time.Minute), outcome: OutcomeSnooze},
+		"a_returned_cancel":           {err: Cancel(errBoom), outcome: OutcomeCancelled},
+		"result_snooze_over_error":    {res: Result{Snooze: &snooze}, err: errBoom, outcome: OutcomeSnooze},
+		"result_cancel":               {res: Result{Cancel: true}, outcome: OutcomeCancelled},
+		"a_timeout_over_classifier":   {classifier: fixedClassifier{ErrorPermanent}, err: fmt.Errorf("slow: %w", context.DeadlineExceeded), outcome: OutcomeTimeout, class: ErrorTimeout},
+		"args_that_do_not_decode":     {classifier: fixedClassifier{ErrorTransient}, err: &decodeArgsError{kind: "outcome.kind", err: errBoom}, outcome: OutcomeError, class: ErrorValidation},
+		"a_cooperative_cancel":        {ctx: cancelled, err: errBoom, outcome: OutcomeCancelled},
+		"cooperative_cancel_snoozed":  {ctx: cancelled, res: Result{Snooze: &snooze}, err: errBoom, outcome: OutcomeCancelled},
+		"a_cancel_the_worker_beat":    {ctx: cancelled, outcome: OutcomeSuccess},
+		"a_panic":                     {err: &panicError{value: "boom"}, outcome: OutcomeError, class: ErrorTransient},
+		"an_interruption":             {ctx: interrupted, classifier: fixedClassifier{ErrorPermanent}, err: errBoom, outcome: OutcomeInterrupted},
+		"interrupted_and_out_of_time": {ctx: interrupted, err: context.DeadlineExceeded, outcome: OutcomeInterrupted},
+		"interrupted_and_snoozed":     {ctx: interrupted, err: Snooze(time.Minute), outcome: OutcomeSnooze},
+		"interrupted_and_permanent":   {ctx: interrupted, err: Permanent(errBoom), outcome: OutcomeError, class: ErrorPermanent},
+		"interrupted_and_panicked":    {ctx: interrupted, err: &panicError{value: "boom"}, outcome: OutcomeError, class: ErrorTransient},
+		"interrupted_and_done":        {ctx: interrupted, outcome: OutcomeSuccess},
+		"interrupted_unheard":         {ctx: context.WithoutCancel(unheard), err: errBoom, outcome: OutcomeInterrupted},
+		"a_run_past_its_deadline":     {ctx: late, err: errBoom, outcome: OutcomeError, class: ErrorTransient},
+		"a_run_that_goes_on":          {ctx: running, err: context.Canceled, outcome: OutcomeError, class: ErrorTransient},
+		"a_timeout_first":             {ctx: timedOut, err: context.DeadlineExceeded, outcome: OutcomeTimeout, class: ErrorTimeout},
+		"the_cause_without_the_end":   {err: ErrInterrupted, outcome: OutcomeError, class: ErrorTransient},
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()

@@ -272,7 +272,7 @@ func claimKindListSuite(t *testing.T, open dbOpener) {
 		r := rwRunner(t, db, workerRegistry(charging(nil), refunding()))
 		raw := claimOneFrom(t, driverForTest(t, db), t.Context(), "followed")
 		require.NoError(t, RetryJobWithOptions(t.Context(), db, id, RetryOpts{AllowRunning: true}))
-		require.NoError(t, r.dispatch(t.Context(), raw, func() {}, 0))
+		require.NoError(t, dispatchAlone(t.Context(), r, raw, 0))
 		assert.Empty(t, jobRowByID(t, db, id).OnEnd)
 		assert.Empty(t, runsOf(t, db, id))
 	})
@@ -287,7 +287,7 @@ func claimKindListSuite(t *testing.T, open dbOpener) {
 		raw := claimOneFrom(t, driverForTest(t, db), t.Context(), "followed")
 		raw.hasKindList = false
 		deployed := listWorker{kind: "charge", defaults: InsertOpts{OnEnd: []Continuation{on(EndAny, "audit")}}}
-		require.NoError(t, rwRunner(t, db, workerRegistry(deployed)).dispatch(t.Context(), raw, func() {}, 0))
+		require.NoError(t, dispatchAlone(t.Context(), rwRunner(t, db, workerRegistry(deployed)), raw, 0))
 		assert.Equal(t, onEndList{Kind: []storedContinuation{storedRefund}}, onEndOfJob(t, db, id), "it is not replaced")
 		assert.Empty(t, followerKinds(t, db, id))
 	})
@@ -303,7 +303,7 @@ func claimKindListSuite(t *testing.T, open dbOpener) {
 			return Result{}, nil
 		}), refunding()))
 		raw := claimOneFrom(t, driverForTest(t, db), t.Context(), "followed")
-		require.ErrorIs(t, r.dispatch(t.Context(), raw, func() {}, 0), broken)
+		require.ErrorIs(t, dispatchAlone(t.Context(), r, raw, 0), broken)
 		assert.Empty(t, runsOf(t, db, id))
 	})
 }

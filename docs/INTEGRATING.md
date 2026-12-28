@@ -343,7 +343,7 @@ later release starts.
 On a library-owned install:
 
 ```bash
-flywheel doctor # schema: up to date · version: 4 · differences: none · indexes: in sync · …
+flywheel doctor # schema: up to date · version: 5 · differences: none · indexes: in sync · …
 ```
 
 On a host-owned one, the parity check of step 4 above: empty gaps, index drift and storage drift, and no
@@ -436,14 +436,14 @@ once when it ends (by its finalize, or by the lease sweep if its process died).
 |---|---|
 | `id`, `job_id`, `attempt` | the attempt; `(job_id, attempt)` is unique |
 | `kind`, `queue` | the job's, recorded on the attempt; `''` on a row an older release wrote |
-| `outcome` | `started`, `success`, `error`, `timeout`, `snooze`, `cancelled`, `crashed`, `interrupted`. An `interrupted` attempt is one that its process's shutdown stopped before it finished. It is no failure: its job goes back to the queue at once, up to `DriverOpts.MaxInterruptions` times (10 by default), after which an interruption spends an attempt |
+| `outcome` | `started`, `success`, `error`, `timeout`, `snooze`, `cancelled`, `crashed`, `interrupted`. An `interrupted` attempt is one that its process's shutdown stopped before it finished. It is no failure: its job goes back to the queue at once, up to `DriverOpts.MaxInterruptions` times (10 by default), after which an interruption spends an attempt. One whose worker never started is always free, and has a `duration_ms` of 0 |
 | `executor_class`, `executor_id` | which pool and which process ran it |
 | `started_at`, `finished_at` | in UTC; `finished_at` is NULL while running and written once |
 | `duration_ms` | start to finalize; NULL while running and for `crashed` |
-| `queue_wait_ms` | claimable to started; NULL on older rows |
+| `queue_wait_ms` | claimable to started; NULL on older rows. A job that a shutdown handed back, or the lease sweep, keeps its due time, so its next attempt's wait includes the time the stopped one ran |
 | `job_state` | the state the finalize applied (`succeeded`, `retryable`, `discarded`, `scheduled`, `cancelled`, or `available` when an interruption gave the job back), or, for a crash the lease sweep reclaimed, the state the sweep applied: `available`, or `discarded` when the crashed attempt was the job's last or its `DriverOpts.MaxCrashes`-th crash; NULL while running, when superseded, and on a row an older release or `SeedRun` wrote. The sweep writes it only on the run of the attempt it reclaimed: an older attempt that a retry with `RetryOpts.AllowRunning` left running keeps its run `started`, with no `job_state`, until it returns |
 | `superseded` | true when the attempt finished after its claim was gone — its outcome was recorded but never applied, so the work may have run twice. An attempt the lease sweep crashed that then finished late keeps the `job_state` the sweep recorded and its sweep-time `finished_at` beside the late outcome. An older attempt the sweep left `started` records its own finish when it returns, superseded, with no `job_state` |
-| `error_class`, `error_message` | for a failed attempt. A `snooze` may carry an `error_message` with no `error_class`: a worker that returned an error alongside its snooze, or a job deferred because the runner that claimed it does not register its kind (`jobs: unknown job kind`). So may a superseded `cancelled` run: a worker that returned an error after its runner's cooperative cancel (`RunnerConfig.CooperativeCancel`) stopped it, recorded as `jobs: job cancelled while running: <its error>`. An `interrupted` run always does: `jobs: attempt interrupted by a shutdown: <its error>` |
+| `error_class`, `error_message` | for a failed attempt. A `snooze` may carry an `error_message` with no `error_class`: a worker that returned an error alongside its snooze, or a job deferred because the runner that claimed it does not register its kind (`jobs: unknown job kind`). So may a superseded `cancelled` run: a worker that returned an error after its runner's cooperative cancel (`RunnerConfig.CooperativeCancel`) stopped it, recorded as `jobs: job cancelled while running: <its error>`. An `interrupted` run always has one: `jobs: attempt interrupted by a shutdown: <its error>`, or only the first part when its worker never started |
 | `cost_micros`, `enqueued_children`, `output` | what the worker reported. An `output` whose JSON was larger than `DriverOpts.MaxOutputBytes` (64 KiB by default) holds the marker `{"$truncated": true, "$bytes": <its marshaled size>, "$head": "<its first 1,024 bytes>"}` instead — exactly those three keys — and `JobRunView.OutputTruncated` is true |
 | `error_fingerprint` | for an attempt whose outcome is `error` or `timeout`: its error group, 16 lowercase hex characters (see [error groups](#error-groups-what-is-failing)); NULL for every other outcome, and on a run written before the column existed, for which `JobRunView.ErrorFingerprint` computes it on read |
 | `error_payload` | for a failed attempt, `{"message": …}`, the stored message; plus `"truncated": true` and `"message_bytes"` (its length before the cut) when the message was cut at 4,096 bytes (`JobRunView.ErrorTruncated`); plus `"stack"`, at most 16 KiB, when the worker panicked (`JobRunView.ErrorStack`). `JobRunView.ErrorPayload` returns it as stored, nil when the run has none |

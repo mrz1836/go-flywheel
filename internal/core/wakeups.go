@@ -20,7 +20,7 @@ import (
 // The runtime wakes only after the commit that made the work visible, and only
 // for work due now:
 //   - an insert, a batch, a finalize's follow-ups, a continuation, the
-//     jobs a sweep returns to available, a retry, a replay, a resume, a
+//     jobs a sweep returns to available, a job a shutdown handed back, a retry, a replay, a resume, a
 //     reschedule to now, a queue resume, a manual periodic run, and a periodic
 //     fire, each after the transaction it opened commits, or at once for a
 //     statement that commits on its own;

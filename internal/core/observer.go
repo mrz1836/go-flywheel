@@ -12,8 +12,10 @@ import (
 //
 // Every method is called synchronously on the dispatch path and must not block; an
 // implementation that needs to do I/O should buffer and return immediately. All
-// methods receive the worker ctx, so a tracing implementation can pull the active
-// span and ctxutil.RequestIDFrom(ctx) without extra plumbing.
+// methods receive the worker ctx's values, so a tracing implementation can pull the
+// active span and ctxutil.RequestIDFrom(ctx) without extra plumbing. The ctx of OnFinish,
+// OnSupersede and OnRetry does not end with the Runner's own, so what an implementation
+// sends with it about an attempt that a shutdown stopped is not cut off.
 //
 // An Observer watches and cannot steer: to give the worker a context of its own
 // (a span the worker's spans nest under, a tenant) or to replace what an attempt
@@ -23,7 +25,9 @@ import (
 // register never starts: it goes straight to OnFinish carrying ErrUnknownKind,
 // as a snooze with no error class while RunnerConfig.UnknownKindGrace defers it
 // for a runner that registers the kind, and as a permanent error once the job is
-// discarded.
+// discarded. Nor does a job start that was claimed as the Runner's context ended: it
+// goes to OnFinish with OutcomeInterrupted, carrying ErrInterrupted, and back to the
+// queue. So an OnFinish may come without an OnStart.
 //
 // # What follows an OnStart
 //
@@ -42,7 +46,8 @@ import (
 // # What is and is not ordered
 //
 // Per job the order is fixed: OnClaim for its batch, then OnStart, then OnFinish
-// or OnSupersede, then OnRetry if it will run again.
+// or OnSupersede, then OnRetry if it is retried. A snooze and an interruption that
+// spends nothing are no retry.
 //
 // Across batches at Concurrency greater than 1 there is no order at all. The
 // Runner claims to fill its free slots rather than waiting for a whole batch, so
@@ -122,7 +127,8 @@ type FinishEvent struct {
 	// Err is the attempt's error, or nil on success. A snooze carries one when
 	// the attempt reported both: a worker that returned an error alongside its
 	// Result.Snooze, or a job of a kind the Runner does not register, deferred
-	// with ErrUnknownKind.
+	// with ErrUnknownKind. An interruption's wraps ErrInterrupted and the worker's
+	// own error.
 	Err error
 	// State is the job's state as this attempt's finalize left it: succeeded,
 	// retryable (a failed attempt the job will retry), discarded (a failure
@@ -145,7 +151,9 @@ type FinishEvent struct {
 	FinalizeDuration time.Duration
 	// QueueWait is how long the attempt waited for a worker after it became
 	// claimable, clamped at zero: the value job_runs.queue_wait_ms records. Zero
-	// when the claimed job carries no ScheduledAt (a custom Driver's RawJob).
+	// when the claimed job carries no ScheduledAt (a custom Driver's RawJob). A job
+	// that a shutdown handed back, or the lease sweep, keeps its due time, so the wait
+	// of its next attempt includes the time the stopped one ran.
 	QueueWait time.Duration
 }
 

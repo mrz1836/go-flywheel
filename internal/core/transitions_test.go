@@ -165,6 +165,19 @@ func finalizePath(name string, maxAttempts int, result Result, workErr error, to
 	}}
 }
 
+// interruptedPath is the path of an attempt that a shutdown stopped, on a job of which limit
+// interruptions are free (DriverOpts.MaxInterruptions) and which has one attempt.
+func interruptedPath(name string, limit int, to JobState) transitionPath {
+	reason := reasonOf(to)
+	if reason != "" {
+		reason = ReasonInterrupted
+	}
+	return transitionPath{name: name, reason: reason, act: func(t *testing.T, ctx context.Context, e *moveEnv) (int, []jobMove) {
+		e.d = driverWith(t, e.db, DriverOpts{MaxInterruptions: limit})
+		return finalizePath(name, 1, Result{}, &interruptedError{cause: errRetry}, to).act(t, ctx, e)
+	}}
+}
+
 // unknownKindPath is the path of a claimed job no worker is registered for, age
 // old, which moves it to to.
 func unknownKindPath(name string, age time.Duration, to JobState) transitionPath {
@@ -261,6 +274,8 @@ func transitionPaths() []transitionPath {
 		finalizePath("a finalize of a last failure", 5, Result{}, permanentErr(), StateDiscarded),
 		finalizePath("a finalize that retries", 5, Result{}, errRetry, StateRetryable),
 		finalizePath("a finalize that snoozes", 5, Result{Snooze: &snooze}, nil, StateScheduled),
+		interruptedPath("an interruption that hands the job back", 0, StateAvailable),
+		interruptedPath("an interruption that spends the last attempt", -1, StateDiscarded),
 		workerPath("a result the finalize refuses",
 			func(context.Context, *ledgerEnv, *Job[ledgerArgs]) (Result, error) {
 				return Result{FollowUps: make([]FollowUp, defaultFollowUpLimit+1)}, nil

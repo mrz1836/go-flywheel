@@ -159,7 +159,9 @@ for _, q := range res.Kinds {
 stamped with another time counts where its id says, and a job inserted with an id of your own counts in
 the hour its leading 48 bits name. Of a [batch](what-runs-next.md#batches) only the items are counted, not the row that
 stands for it. An hour the rollup closed before it counted inserts reads zero until
-`RebuildStats` re-rolls it. `flywheel stats --by queue` prints the same table.
+`RebuildStats` re-rolls it. So does `Outcomes.Interrupted` in an hour that a scheduler of an older release rolled up while
+it still led during an upgrade: it counted such attempts in `Attempts` alone. `flywheel stats --by queue` prints the same
+table.
 
 **A deploy doesn't look like an incident.** An attempt that its process's shutdown stopped before it finished counts in
 `Attempts` and `Outcomes.Interrupted`. It is in no retry count and no error group, and raises no anomaly, since the job

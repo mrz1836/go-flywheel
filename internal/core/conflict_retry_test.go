@@ -120,7 +120,7 @@ func finalizeConflictSuite(t *testing.T, open dbOpener) {
 			sent := loseStatements(t, db, finalizeSQL, 2, sqlStateError(state))
 
 			raw := claimOne(t, driverForTest(t, db), ctx)
-			require.NoError(t, r.dispatch(ctx, raw, func() {}, time.Minute))
+			require.NoError(t, dispatchAlone(ctx, r, raw, time.Minute))
 
 			assert.EqualValues(t, 3, sent.Load(), "two tries lost, and the third")
 			assert.EqualValues(t, 1, calls.Load(), "the worker is not called again")
@@ -438,7 +438,7 @@ func stubConflictSuite(t *testing.T, open dbOpener) {
 			return Result{}, nil
 		}}), func(c *RunnerConfig) { c.Logger = slog.New(logs) })
 		raw := claimOneFrom(t, driverForTest(t, db), t.Context(), "followed")
-		return db, func(patience time.Duration) error { return r.dispatch(t.Context(), raw, func() {}, patience) }, calls, logs
+		return db, func(patience time.Duration) error { return dispatchAlone(t.Context(), r, raw, patience) }, calls, logs
 	}
 	for _, state := range []string{"40P01", "40001"} {
 		t.Run(state, func(t *testing.T) {

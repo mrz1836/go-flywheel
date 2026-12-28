@@ -157,8 +157,9 @@ type Anomaly struct {
 //     breach.
 //
 // Durations are successful runs only, so failures cannot muddy the regression
-// signal, and an attempt that a shutdown interrupted is no failure, so a deploy
-// raises neither. Every threshold is an AnomalyThresholds field.
+// signal. An attempt that a shutdown interrupted is no failure while its job is handed
+// back, so a deploy raises neither. One that spent its job's last attempt is a discard,
+// and counts as any. Every threshold is an AnomalyThresholds field.
 func Anomalies(ctx context.Context, db Executor, p AnomalyParams) ([]Anomaly, error) {
 	if db == nil {
 		return nil, fmt.Errorf("flywheel: Anomalies: db is nil")

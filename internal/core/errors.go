@@ -169,6 +169,18 @@ var ErrJobCancelled = errors.New("jobs: job cancelled while running")
 // result will be discarded.
 var ErrClaimLost = errors.New("jobs: claim lost while running")
 
+// ErrInterrupted is the cause of a running attempt's cancelled context when the context
+// given to Run or RunUntilIdle has ended, by a cancel or by its deadline: the process is
+// stopping, or its time is up. Read it with context.Cause(ctx). A worker that sees it
+// should stop and return an error, the context's own or any other. The attempt is then
+// recorded with OutcomeInterrupted, and its job goes back to the queue at once with no
+// attempt spent, up to DriverOpts.MaxInterruptions times. A worker that returns no error is
+// recorded as having succeeded, whether it finished or not.
+//
+// The error an interrupted attempt is recorded with wraps it, beside the worker's own. That
+// is FinishEvent.Err, and what Driver.Finalize is given.
+var ErrInterrupted = errors.New("jobs: attempt interrupted by a shutdown")
+
 // decodeArgsError is the error a registered worker's dispatch returns when the
 // job's args do not decode. Its text is the one the runtime has always written to
 // the run row, and it is a type rather than a chain of %w because fmt.Errorf

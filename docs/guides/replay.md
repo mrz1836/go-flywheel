@@ -44,9 +44,10 @@ select it with any other filter, use a [bulk retry](job-controls.md#bulk-control
 `attempt == max_attempts` has no budget left, so a plain retry gives it exactly one more attempt before it is
 discarded again. `ResetAttempts` raises `max_attempts`: to `attempt + Budget`, or to `attempt + max_attempts`
 when `Budget` is zero. With `Budget` zero the grant is the job's current `max_attempts`, which is its original
-budget only if it never snoozed: every snooze raised it by one. Set `Budget` to grant an exact number. `attempt`
-is never lowered: it is the `job_runs(job_id, attempt)` audit key, so the replay's runs continue the sequence
-rather than colliding with the recorded failures.
+budget only if it never snoozed and no shutdown interrupted it: each of those raised it by one. Set `Budget` to
+grant an exact number. `attempt` is never lowered: it is the `job_runs(job_id, attempt)` audit key, so the replay's
+runs continue the sequence rather than colliding with the recorded failures. No retry or replay renews the times a
+shutdown may interrupt the job for free, which are counted over its life (`DriverOpts.MaxInterruptions`).
 
 **Replaying children ends their group again.** When the last of them has ended, [what follows them](what-runs-next.md) is
 enqueued once more, and it sees how all the children stand then. A replay in several batches can end the group once per

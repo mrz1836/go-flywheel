@@ -55,7 +55,7 @@ func (t *transition) lastRun() lastRun {
 	run := lastRun{ID: t.RunID, Class: t.ErrorClass, Message: t.Error}
 	switch t.Reason { //nolint:exhaustive // no reader tells the other outcomes apart
 	case ReasonCrashed:
-		run.Outcome = OutcomeCrashed
+		run.Outcome, run.Crashed = OutcomeCrashed, true
 	case ReasonInterrupted:
 		run.Outcome = OutcomeInterrupted
 	}

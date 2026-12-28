@@ -103,7 +103,7 @@ func TestFinalizeRerunsAfterADeadlockPostgres(t *testing.T) {
 		raw := claimOneFrom(t, d, ctx, "deadlock")
 
 		lost, err := losesADeadlock(t, db, parentID, raw.ID, func() error {
-			return r.dispatch(ctx, raw, func() {}, time.Minute)
+			return dispatchAlone(ctx, r, raw, time.Minute)
 		})
 		if !lost {
 			return false
@@ -193,7 +193,7 @@ func TestFinalizesThatEndTogetherUnderRepeatableReadPostgres(t *testing.T) {
 	errs := make([]error, children)
 	var wg sync.WaitGroup
 	for i, raw := range claimed {
-		wg.Go(func() { errs[i] = r.dispatch(ctx, raw, func() {}, time.Minute) })
+		wg.Go(func() { errs[i] = dispatchAlone(ctx, r, raw, time.Minute) })
 	}
 	wg.Wait()
 
@@ -323,7 +323,7 @@ func TestCompleteTxDeadlockSpendsNoAttemptPostgres(t *testing.T) {
 		// The attempt is at work before the transaction takes the job's row, which its run
 		// stub would wait for.
 		done := make(chan error, 1)
-		go func() { done <- e.runner.dispatch(context.Background(), raw, func() {}, time.Minute) }()
+		go func() { done <- dispatchAlone(context.Background(), e.runner, raw, time.Minute) }()
 		<-working
 		lost, err := losesADeadlock(t, db, e.jobID, child.ID, func() error {
 			close(let)

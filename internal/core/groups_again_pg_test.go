@@ -9,6 +9,11 @@ func TestRetriedParentFiresOncePostgres(t *testing.T) {
 	onBothIDTypes(t, retriedParentSuite)
 }
 
+func TestAChildHandedBackKeepsItsGroupOpenPostgres(t *testing.T) {
+	t.Parallel()
+	onBothIDTypes(t, childHandedBackSuite)
+}
+
 func TestRevivedParentsForgetOnlyTheGroupsThatEndedPostgres(t *testing.T) {
 	t.Parallel()
 	onBothIDTypes(t, revivedParentsSuite)

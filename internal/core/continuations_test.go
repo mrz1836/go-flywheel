@@ -96,7 +96,7 @@ func followsEveryEndSuite(t *testing.T, open dbOpener) {
 				assert.Equal(t, last.ID, got.RunID)
 				assert.Equal(t, deref(last.ErrorClass), string(got.ErrorClass))
 				assert.Equal(t, truncate(deref(last.ErrorMessage), maxEndedError), got.Error)
-				if path.reason == ReasonFailed {
+				if path.reason == ReasonFailed || path.reason == ReasonInterrupted {
 					assert.NotEmpty(t, got.Error)
 				}
 			}
@@ -999,6 +999,7 @@ func finalizeStatementSuite(t *testing.T, open dbOpener, plain []string, head in
 		result Result
 		err    error
 		want   []string
+		limit  int // DriverOpts.MaxInterruptions
 	}{
 		{name: "a success", want: plain},
 		{name: "a failure", err: permanentErr(), want: plain},
@@ -1007,9 +1008,14 @@ func finalizeStatementSuite(t *testing.T, open dbOpener, plain []string, head in
 		{name: "four of them", onEnd: []Continuation{next(EndAny), next(EndAny), next(EndAny), next(EndAny)}, want: with("SELECT", "INSERT")},
 		{name: "an entry that doesn't", onEnd: []Continuation{next(EndFailure)}, want: with("SELECT")},
 		{name: "a retry of a job that is followed", onEnd: []Continuation{next(EndAny)}, err: errRetry, want: plain},
+		{name: "an interruption, when none is free", err: &interruptedError{cause: errRetry}, want: plain, limit: -1},
+		{
+			name: "an interruption, which reads the job's earlier ones", err: &interruptedError{cause: errRetry},
+			want: slices.Insert(slices.Clone(plain), 1, "SELECT"),
+		},
 	} {
 		insertFollowed(t, db, "job", tc.onEnd...)
-		d := driverForTest(t, db)
+		d := driverWith(t, db, DriverOpts{MaxInterruptions: tc.limit})
 		raw := claimOneFrom(t, d, t.Context(), "followed")
 		runID := raw.ID
 		require.NoError(t, d.InsertRunStub(t.Context(), runID, raw, time.Now(), "", "exec"))
@@ -1017,5 +1023,7 @@ func finalizeStatementSuite(t *testing.T, open dbOpener, plain []string, head in
 		_, err := d.Finalize(t.Context(), raw, runID, tc.result, tc.err, time.Now())
 		require.NoError(t, err)
 		assert.Equal(t, tc.want, log.take(), tc.name)
+		// One that is to run again is not the next case's to claim, however late that is.
+		mustExec(t, db, `UPDATE jobs SET queue = 'done' WHERE id = $1`, raw.ID)
 	}
 }

@@ -110,11 +110,18 @@ this runner does not register is not an error: it keeps the loop going until `Un
 the job's enqueue, and is then discarded (see
 [Rolling deploys and new job kinds](deploys-and-kinds.md#rolling-deploys-and-new-job-kinds)).
 
-**The deadline interrupts the jobs in flight.** It cancels their workers' contexts, and a worker that returns on it
-has spent an attempt, recorded as a `timeout`: its job is retried, or discarded if the attempt was its last. A
-worker that ignores its context holds `RunUntilIdle` past the deadline. To let running jobs finish instead, call
-`runner.Stop()` while there is still time for them: the runner claims nothing more, and `RunUntilIdle` returns
-`ErrRunnerStopped` once they are done.
+**The deadline interrupts the jobs in flight, and a cancel of the context does the same.** Their workers' contexts end,
+for the cause `flywheel.ErrInterrupted`. The deadline is the invocation's and not the job's, so a worker that returns an
+error then has not failed: its attempt is recorded as `interrupted`, not as a `timeout`, and its job goes back to the
+queue at once, in its old place and with its attempts intact. `RunUntilIdle` returns once that is recorded, and the next
+invocation takes the job.
+
+- **A job longer than every invocation still ends.** It is handed back for free up to `DriverOpts.MaxInterruptions`
+  times, 10 by default. After that each interruption spends an attempt.
+- **A worker that ignores its context holds `RunUntilIdle` past the deadline.** One that sees it end should
+  [return an error, never `nil`](leases-and-cancellation.md#what-a-worker-should-return).
+- **To let running jobs finish instead,** call `runner.Stop()` while there is still time for them: the runner claims
+  nothing more, and `RunUntilIdle` returns `ErrRunnerStopped` once they are done.
 
 **Routing rules:**
 
@@ -166,9 +173,9 @@ cfg := flywheel.RunnerConfig{
 
 - **Outermost first.** The first middleware runs first and returns last; the last one calls the worker.
   `NewRunner` builds the chain once, and refuses a nil entry.
-- **It runs where the worker runs.** After `OnStart` and the lease heartbeat's start, inside the
-  cooperative-cancel and timeout contexts, so a timeout covers the middleware too, and inside the panic
-  recovery, so a middleware's panic is recorded like a worker's. A worker's own panic, one in its `Timeout`
+- **It runs where the worker runs.** After `OnStart` and the lease heartbeat's start, on the worker's context, so
+  a timeout, a cancel or [the end of the run](leases-and-cancellation.md#when-a-workers-context-ends) reaches the
+  middleware too, and inside the panic recovery, so a middleware's panic is recorded like a worker's. A worker's own panic, one in its `Timeout`
   included, reaches each middleware as an error returned from `next`.
 - **It can steer.** The context it passes to `next` is the worker's; one derived from the context it
   received keeps the request id. The result and error it returns are what the Runner records, and
@@ -176,8 +183,9 @@ cfg := flywheel.RunnerConfig{
   [`Observer`](observability.md#observers-health-and-metrics) only watches.
 - **`Attempt`** is the attempt's identity: id, kind, queue, attempt and budget, run id, parent, tags, metadata,
   enqueue time, and how long it waited. Changing its fields changes nothing the worker sees.
-- Only registered kinds run through it, and a Runner without middleware calls the worker directly, at no
-  cost per attempt.
+- Only an attempt that starts runs through it: not one of a kind the Runner doesn't register, nor one whose run
+  ended before its worker could start. A Runner without middleware calls the worker directly, at no cost per
+  attempt.
 
 [`docs/CONTRACT.md`](../CONTRACT.md#what-is-guaranteed) says where the chain sits among the runtime's
 guarantees.

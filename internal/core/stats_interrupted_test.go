@@ -2,6 +2,7 @@ package core
 
 import (
 	"context"
+	"strings"
 	"testing"
 	"time"
 
@@ -163,4 +164,52 @@ func interruptedRunsSuite(t *testing.T, open dbOpener) {
 		assert.Equal(t, "failing", got[0].Kind)
 		assert.Equal(t, SignalFailureSpike, got[0].Signal)
 	})
+}
+
+// beforeInterruptions is how many schema files the release before the count of interrupted
+// attempts carried.
+const beforeInterruptions = 4
+
+func TestUpgradeCountsNoInterruptionsBefore(t *testing.T) {
+	t.Parallel()
+	interruptedUpgradeSuite(t, newBareSQLite(t), MigrateOpts{})
+}
+
+// interruptedUpgradeSuite migrates a database the Migrate of the release before the count
+// built, holding an hour that release rolled up, and has that release roll up another one
+// after it. Neither hour counts any.
+func interruptedUpgradeSuite(t *testing.T, db Executor, opts MigrateOpts) {
+	t.Helper()
+	installReleaseByMigrate(t, db, beforeInterruptions)
+	version, err := SchemaVersion(t.Context(), db)
+	require.NoError(t, err)
+	require.Equal(t, beforeInterruptions, version, "that release's schema version")
+	// roll writes a row as that release does: it names no column for them.
+	roll := func(bucket int64) jobStatsHourlyRow {
+		row := statsRowOf(bucket, bucket, nil)
+		args := statsHourlyArgs([]jobStatsHourlyRow{row})
+		mustExec(t, withSQLiteTimes(db), `INSERT INTO job_stats_hourly (`+strings.TrimSuffix(statsHourlyColumns, ", interrupted")+
+			`) VALUES (`+placeholderList(len(args)-1)+`)`, args[:len(args)-1]...)
+		row.Interrupted, row.RolledAt = 0, time.Time{}
+		return row
+	}
+	want := []jobStatsHourlyRow{roll(3600)}
+
+	require.NoError(t, MigrateWithOptions(t.Context(), db, opts), "the upgrade")
+	version, err = SchemaVersion(t.Context(), db)
+	require.NoError(t, err)
+	files, err := schemaFiles(dialectOf(db))
+	require.NoError(t, err)
+	assert.Equal(t, len(files), version)
+	assertNoSchemaOrIndexDrift(t, db)
+
+	want = append(want, roll(7200))
+	got := statsRows(t, db)
+	require.Len(t, got, 2)
+	for i := range want {
+		assert.JSONEq(t, string(want[i].DurHist), string(got[i].DurHist))
+		assert.JSONEq(t, string(want[i].WaitHist), string(got[i].WaitHist))
+		got[i].DurHist, got[i].WaitHist = want[i].DurHist, want[i].WaitHist
+	}
+	assert.Equal(t, want, got, "what was counted stays, and the new count is zero")
 }

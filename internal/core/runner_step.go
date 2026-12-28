@@ -33,20 +33,25 @@ func StepRunner(ctx context.Context, r *Runner) (jobID string, ran bool, err err
 	if err != nil || len(queues) == 0 {
 		return "", false, err
 	}
+	ctxs, release, err := r.stepContexts(ctx)
+	if err != nil {
+		return "", false, err
+	}
+	defer release()
 	start := processNow(ctx)
 	batch, err := r.cfg.Driver.Dequeue(
-		ctx, queues, r.cfg.ExecutorClass, r.cfg.ClaimAnyClass, 1, r.cfg.LeaseDuration,
+		ctxs.claim, queues, r.cfg.ExecutorClass, r.cfg.ClaimAnyClass, 1, r.cfg.LeaseDuration,
 	)
 	took := processNow(ctx).Sub(start)
 	switch {
 	case err != nil:
-		return "", false, err
+		return "", false, ctxs.claimFailed(err)
 	case len(batch) == 0:
 		return "", false, nil
 	case len(batch) > 1:
 		return "", false, fmt.Errorf("jobs: the driver returned %d jobs to a claim of one", len(batch))
 	}
-	return batch[0].ID, true, r.runClaimed(ctx, batch[0], took)
+	return batch[0].ID, true, r.runClaimed(ctxs, batch[0], took)
 }
 
 // StepRunnerJob is StepRunner for one job, whatever else is due and however
@@ -65,19 +70,24 @@ func StepRunnerJob(ctx context.Context, r *Runner, jobID string) (ran bool, err 
 	if err != nil {
 		return false, err
 	}
+	ctxs, release, err := r.stepContexts(ctx)
+	if err != nil {
+		return false, err
+	}
+	defer release()
 	start := processNow(ctx)
-	raw, claimed, err := r.claimByID(ctx, jobID, queues)
+	raw, claimed, err := r.claimByID(ctxs.claim, jobID, queues)
 	took := processNow(ctx).Sub(start)
 	switch {
 	case err != nil:
-		return false, fmt.Errorf("jobs: claim job %s: %w", jobID, err)
+		return false, fmt.Errorf("jobs: claim job %s: %w", jobID, ctxs.claimFailed(err))
 	case !claimed:
 		if err := r.whyNotClaimed(ctx, jobID, queues); err != nil {
 			return false, err
 		}
 		return false, r.unexplainedRefusal(jobID)
 	}
-	return true, r.runClaimed(ctx, raw, took)
+	return true, r.runClaimed(ctxs, raw, took)
 }
 
 // WhyNotClaimed returns why r can't claim the job now, in StepRunnerJob's words,
@@ -176,16 +186,26 @@ func (r *Runner) beforeClaim(ctx context.Context) ([]string, error) {
 	return r.claimable(ctx), nil
 }
 
+// stepContexts is splitContext for a step, whose caller releases them once its attempt is
+// over. It refuses a ctx that has ended: nothing is claimed for one.
+func (r *Runner) stepContexts(ctx context.Context) (runContexts, func(), error) {
+	if err := ctx.Err(); err != nil {
+		return runContexts{}, nil, fmt.Errorf("jobs: claim: %w", err)
+	}
+	ctxs, release := r.splitContext(ctx)
+	return ctxs, release, nil
+}
+
 // runClaimed reports a claim of one job that took took to the Observer, as
 // claimAndDispatch does for a batch, then runs the job's attempt.
-func (r *Runner) runClaimed(ctx context.Context, raw RawJob, took time.Duration) error {
-	r.cfg.Observer.OnClaim(ctx, ClaimEvent{
+func (r *Runner) runClaimed(ctxs runContexts, raw RawJob, took time.Duration) error {
+	r.cfg.Observer.OnClaim(ctxs.caller, ClaimEvent{
 		ExecutorClass: r.cfg.ExecutorClass,
 		Queues:        r.cfg.Queues,
 		Claimed:       1,
 		Duration:      took,
 	})
-	return r.dispatch(ctx, raw, func() {}, 0)
+	return r.dispatch(ctxs, raw, func() {}, 0)
 }
 
 // claimDB is the database r's claims go to: the built-in driver's, or

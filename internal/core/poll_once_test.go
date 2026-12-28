@@ -1,6 +1,9 @@
 package core
 
-import "context"
+import (
+	"context"
+	"time"
+)
 
 // pollOnce claims one batch into the pool and dispatches it *to completion*,
 // returning the batch size and the errors its attempts produced, joined.
@@ -18,7 +21,9 @@ func (r *Runner) pollOnce(ctx context.Context) (int, error) {
 	// pollOnce is limiter-agnostic: it is a test seam for one claim-to-completion,
 	// and a Grant would need its own accounting here for no gain. It passes a zero
 	// grant, so no permit is attached and releasePermits is a no-op throughout.
-	claimed, claimErr := r.claimAndDispatch(ctx, r.claimable(ctx), reserved, Grant{})
+	ctxs, release := r.splitContext(ctx)
+	defer release()
+	claimed, claimErr := r.claimAndDispatch(ctxs, r.claimable(ctx), reserved, Grant{})
 	if waitErr := r.pool.waitIdle(ctx); waitErr != nil {
 		return claimed, waitErr
 	}
@@ -26,4 +31,11 @@ func (r *Runner) pollOnce(ctx context.Context) (int, error) {
 		return claimed, claimErr
 	}
 	return claimed, r.pool.takeErr()
+}
+
+// dispatchAlone runs the attempt of one job a test claimed, on contexts of its own.
+func dispatchAlone(ctx context.Context, r *Runner, raw RawJob, patience time.Duration) error {
+	ctxs, release := r.splitContext(ctx)
+	defer release()
+	return r.dispatch(ctxs, raw, func() {}, patience)
 }

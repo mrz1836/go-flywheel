@@ -1,6 +1,7 @@
 package core
 
 import (
+	"errors"
 	"slices"
 	"testing"
 	"time"
@@ -77,26 +78,14 @@ func (e *groupEnv) addChild(t *testing.T) string {
 // interruptedText is the error a run records when a shutdown stopped its worker.
 const interruptedText = "jobs: attempt interrupted by a shutdown: signal: killed"
 
-// interruptForGood ends the parent's attempt raw as the finalize of an interruption that
-// spends the last attempt does, in its order: the job, what follows it, then the run.
+// interruptForGood finalizes the parent's attempt raw, its last, as one that a shutdown
+// interrupted, on a driver that hands no job back for free.
 func (e *groupEnv) interruptForGood(t *testing.T, raw RawJob, runID string) {
 	t.Helper()
-	now := time.Now().UTC()
-	require.NoError(t, inTx(t.Context(), withSQLiteTimes(e.db), func(tx Executor) error {
-		if _, err := tx.Exec(t.Context(), `UPDATE jobs SET state = 'discarded', finalized_at = $1, leased_until = NULL, `+
-			`lease_token = NULL WHERE id = $2`, now, raw.ID); err != nil {
-			return err
-		}
-		if err := afterTransitions(t.Context(), tx, []transition{{
-			JobID: raw.ID, From: StateRunning, To: StateDiscarded, Reason: ReasonInterrupted, HasNext: true, RunID: runID,
-			Error: interruptedText, ByAttempt: true,
-		}}); err != nil {
-			return err
-		}
-		_, err := tx.Exec(t.Context(), `UPDATE job_runs SET outcome = 'interrupted', job_state = 'discarded', finished_at = $1, `+
-			`error_message = $2 WHERE id = $3`, now, interruptedText, runID)
-		return err
-	}))
+	d := driverWith(t, e.db, DriverOpts{MaxInterruptions: -1})
+	out, err := d.Finalize(t.Context(), raw, runID, Result{}, &interruptedError{cause: errors.New("signal: killed")}, time.Now())
+	require.NoError(t, err)
+	require.Equal(t, StateDiscarded, out.State)
 }
 
 // retry retries the parent by force.
@@ -238,6 +227,68 @@ func retriedParentSuite(t *testing.T, open dbOpener) {
 	}
 
 	for name, childFirst := range map[string]bool{
+		"with a run that died before its worker started, found after the child has ended":  true,
+		"with a run that died before its worker started, found while the child is waiting": false,
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			e := newGroupEnv(t, open)
+			e.runParent(t, children(1, first), nil)
+			e.retry(t)
+			mustExec(t, e.db, `UPDATE jobs SET max_attempts = 1, on_end = $1 WHERE id = $2`,
+				`{"own":[{"on":"any","kind":"alone","queue":"after"}]}`, e.parent)
+			claimOneFrom(t, e.d, t.Context(), "parent") // and nothing more: there is no run
+			ends := []func(){
+				func() { e.runChild(t, nil) },
+				func() { sweepPastTheLease(t, crashScheduler(t, e.db, e.d)) },
+			}
+			if !childFirst {
+				slices.Reverse(ends)
+			}
+			ends[0]()
+			ends[1]()
+			require.ElementsMatch(t, []string{"alone", "first"}, e.followers(t))
+			for _, row := range followersOf(t, e.db, e.parent) {
+				ended := mustEnded(t, row)
+				assert.Equal(t, StateDiscarded, ended.State, row.Kind)
+				assert.Equal(t, ReasonCrashed, ended.Reason, "%s: one end has one reason", row.Kind)
+				assert.True(t, ended.AttemptMayRun, "%s: nobody saw the parent's process end", row.Kind)
+				assert.Empty(t, ended.RunID, row.Kind)
+				assert.Empty(t, ended.Error, row.Kind)
+			}
+		})
+	}
+
+	for name, late := range map[string]error{
+		"with a run that is swept, and whose worker succeeds after that":       nil,
+		"with a run that is swept, and whose worker fails after that":          permanentErr(),
+		"with a run that is swept, and whose worker is interrupted after that": &interruptedError{cause: errRetry},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			e := newGroupEnv(t, open)
+			e.runParent(t, children(1, first), nil)
+			e.retry(t)
+			mustExec(t, e.db, `UPDATE jobs SET max_attempts = 1 WHERE id = $1`, e.parent)
+			raw, runID := crashAttempt(t, t.Context(), e.d, "parent")
+			sweepPastTheLease(t, crashScheduler(t, e.db, e.d))
+			out, err := e.d.Finalize(t.Context(), raw, runID, Result{}, late, time.Now())
+			require.NoError(t, err)
+			require.True(t, out.Superseded)
+			require.Equal(t, StateDiscarded, out.State)
+			e.runChild(t, nil)
+			require.Equal(t, []string{"first"}, e.followers(t))
+			ended := mustEnded(t, followersOf(t, e.db, e.parent)[0])
+			assert.Equal(t, StateDiscarded, ended.State)
+			assert.Equal(t, ReasonCrashed, ended.Reason, "the sweep ended it, whatever its worker returned later")
+			assert.Equal(t, runID, ended.RunID)
+			assert.Empty(t, ended.Error, "a crash records no error")
+			assert.Empty(t, ended.ErrorClass)
+			assert.False(t, ended.AttemptMayRun, "the parent's worker has returned")
+		})
+	}
+
+	for name, childFirst := range map[string]bool{
 		"with a run whose interruption spends the last attempt, before the child has ended": false,
 		"with a run whose interruption spends the last attempt, after the child has ended":  true,
 	} {
@@ -246,6 +297,7 @@ func retriedParentSuite(t *testing.T, open dbOpener) {
 			e := newGroupEnv(t, open)
 			e.runParent(t, children(1, first), nil)
 			e.retry(t)
+			mustExec(t, e.db, `UPDATE jobs SET max_attempts = 1 WHERE id = $1`, e.parent)
 			raw, runID := crashAttempt(t, t.Context(), e.d, "parent")
 			ends := []func(){func() { e.interruptForGood(t, raw, runID) }, func() { e.runChild(t, nil) }}
 			if childFirst {
@@ -276,6 +328,34 @@ func retriedParentSuite(t *testing.T, open dbOpener) {
 		require.Equal(t, []string{"first"}, e.followers(t))
 		assert.Equal(t, ReasonCancelled, mustEnded(t, followersOf(t, e.db, e.parent)[0]).Reason)
 	})
+}
+
+func TestAChildHandedBackKeepsItsGroupOpen(t *testing.T) {
+	t.Parallel()
+	childHandedBackSuite(t, sqliteOpener)
+}
+
+// childHandedBackSuite interrupts a group's last child: the group waits for the attempt that
+// ends it, and ends once.
+func childHandedBackSuite(t *testing.T, open dbOpener) {
+	t.Helper()
+	e := newGroupEnv(t, open)
+	e.runParent(t, children(2, followedBy(map[EndCondition]string{EndSuccess: "good", EndFailure: "bad"})), nil)
+	e.runChild(t, nil)
+	raw := claimOneFrom(t, e.d, t.Context(), "children")
+	out := finalizeJob(t, e.d, t.Context(), raw, Result{}, &interruptedError{cause: errRetry})
+	require.Equal(t, StateAvailable, out.State)
+	assert.Empty(t, e.followers(t), "a child is still to run")
+	progress, err := Progress(t.Context(), e.db, e.parent)
+	require.NoError(t, err)
+	assert.EqualValues(t, 1, progress.Pending)
+
+	e.runChild(t, nil)
+	require.Equal(t, []string{"good"}, e.followers(t))
+	list, err := childrenEndOf(loadJob(t, e.db, e.parent).OnChildrenEnd)
+	require.NoError(t, err)
+	assert.Equal(t, 1, list.Ends)
+	assert.Equal(t, map[JobState]int{StateSucceeded: 2}, mustEnded(t, followersOf(t, e.db, e.parent)[0]).Children)
 }
 
 func TestRevivedParentsForgetOnlyTheGroupsThatEnded(t *testing.T) {

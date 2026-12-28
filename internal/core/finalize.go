@@ -64,10 +64,12 @@ type FinalizeOutcome struct {
 	// discards its effect on the job, not the record of the work.
 	RunOutcome RunOutcome
 	// ErrorClass is the classification written to the audit row, empty when the
-	// attempt carried no error.
+	// attempt did not fail: a snooze, a cancel and an interruption have none, though
+	// each may carry an error.
 	ErrorClass ErrorClass
 	// ScheduledAt is when the job next becomes claimable, as stored — set only
-	// for a retry or a snooze, nil for a terminal state and when Superseded.
+	// for a retry or a snooze. It is nil for a terminal state, when Superseded, and
+	// for an interrupted job that was handed back, whose due time did not move.
 	ScheduledAt *time.Time
 	// EnqueuedChildren is the number of follow-ups enqueued; always zero when
 	// Superseded.
@@ -87,6 +89,25 @@ type finalizePlan struct {
 	followUps        bool
 }
 
+// outcome is what a finalize that applies p reports.
+func (p *finalizePlan) outcome() FinalizeOutcome {
+	return FinalizeOutcome{
+		State: p.jobState, RunOutcome: p.runOutcome, ErrorClass: deref(p.errorClass), ScheduledAt: p.scheduledAt,
+	}
+}
+
+// spend makes p the plan of an attempt that counts against the job's budget: the job ends
+// when the attempt was its last, or when final says that no other could do better, and is
+// otherwise due again after delay.
+func (p *finalizePlan) spend(raw RawJob, final bool, delay time.Duration, finishedAt time.Time) {
+	if final || raw.Attempt >= raw.MaxAttempts {
+		p.jobState, p.finalizedAt = StateDiscarded, &finishedAt
+		return
+	}
+	when := finishedAt.Add(delay)
+	p.jobState, p.scheduledAt, p.delay = StateRetryable, &when, delay
+}
+
 // planFinalize maps an attempt's result and error onto the job state machine.
 // Cancellation and snooze take precedence over an error.
 //
@@ -97,6 +118,12 @@ type finalizePlan struct {
 // unique index), so it must stay strictly monotonic. Raising max_attempts
 // preserves the retry headroom (max_attempts - attempt) exactly, which is the
 // observable guarantee.
+//
+// An interruption (interruptedError) is free in the same way. The job is available
+// again at once and keeps its due time, so it is claimed in its old place. That is the
+// plan while the job has free interruptions left, which only its earlier runs say:
+// Finalize counts them, and plans again when there are none (planAttempt).
+// It has no error class, since it is no failure.
 //
 // The Runner leans on the snooze's precedence over an error when it defers a job
 // of a kind it does not register: it finalizes a snooze carrying ErrUnknownKind,
@@ -117,12 +144,15 @@ func planFinalize(raw RawJob, result Result, workErr error, finishedAt time.Time
 	case workErr != nil:
 		class := ErrorTransient
 		delay := defaultBackoff(raw.Attempt)
-		if ce, ok := errors.AsType[*classifiedError](workErr); ok {
-			if ce.class != "" {
-				class = ce.class
+		switch v := verdictOf(workErr).(type) {
+		case *interruptedError:
+			return finalizePlan{jobState: StateAvailable, runOutcome: OutcomeInterrupted, maxAttemptsDelta: 1}
+		case *classifiedError:
+			if v.class != "" {
+				class = v.class
 			}
-			if ce.retryDelay > 0 {
-				delay = ce.retryDelay
+			if v.retryDelay > 0 {
+				delay = v.retryDelay
 			}
 		}
 		outcome := OutcomeError
@@ -130,15 +160,7 @@ func planFinalize(raw RawJob, result Result, workErr error, finishedAt time.Time
 			outcome = OutcomeTimeout
 		}
 		out := finalizePlan{runOutcome: outcome, errorClass: &class}
-		permanent := class == ErrorPermanent || class == ErrorValidation
-		if permanent || raw.Attempt >= raw.MaxAttempts {
-			out.jobState = StateDiscarded
-			out.finalizedAt = &finishedAt
-		} else {
-			when := finishedAt.Add(delay)
-			out.jobState = StateRetryable
-			out.scheduledAt, out.delay = &when, delay
-		}
+		out.spend(raw, class == ErrorPermanent || class == ErrorValidation, delay, finishedAt)
 		return out
 	default:
 		return finalizePlan{
@@ -146,6 +168,56 @@ func planFinalize(raw RawJob, result Result, workErr error, finishedAt time.Time
 			finalizedAt: &finishedAt, followUps: true,
 		}
 	}
+}
+
+// planSpentInterruption is the plan for an interrupted attempt of a job that has been
+// handed back for free as often as it may be. It spends the attempt as a failure would,
+// with the delay the Runner chose, and it is an interruption all the same: the outcome
+// stays, and there is no error class.
+func planSpentInterruption(raw RawJob, stopped *interruptedError, finishedAt time.Time) finalizePlan {
+	delay := stopped.retryDelay
+	if delay <= 0 {
+		delay = defaultBackoff(raw.Attempt)
+	}
+	out := finalizePlan{runOutcome: OutcomeInterrupted}
+	out.spend(raw, false, delay, finishedAt)
+	return out
+}
+
+// interruptionsSQL counts the attempts of one job that a shutdown interrupted, whether each
+// was free or not. It reads the job's own runs, by job_runs_job_attempt. Two kinds are left
+// out:
+//
+//   - A superseded one, whose outcome was never applied to the job.
+//   - One that ran for no time. Its worker never started (handBack), so it says nothing
+//     about the job. A worker that was stopped within its first millisecond records the same
+//     duration and isn't counted either. That does no harm: it cost next to nothing, and it
+//     took another shutdown, so no job can go round and round that way by itself.
+const interruptionsSQL = `SELECT count(*) FROM job_runs WHERE job_id = $1 AND outcome = 'interrupted' ` +
+	`AND duration_ms > 0 AND NOT superseded`
+
+// planAttempt is planFinalize for a finalize on ex, its transaction. It reads the job's
+// earlier interruptions for an attempt that was interrupted while its worker ran, and sends
+// nothing for any other. The attempt's own run still reads started, so the count leaves it
+// out.
+func (d *baseDriver) planAttempt(
+	ctx context.Context, ex Executor, raw RawJob, result Result, workErr error, finishedAt time.Time,
+) (finalizePlan, error) {
+	plan := planFinalize(raw, result, workErr, finishedAt)
+	stopped, ok := verdictOf(workErr).(*interruptedError)
+	if !ok || plan.runOutcome != OutcomeInterrupted || stopped.unstarted {
+		return plan, nil
+	}
+	earlier, free := 0, d.opts.maxInterruptions()
+	if free > 0 {
+		if err := ex.QueryRow(ctx, interruptionsSQL, raw.ID).Scan(&earlier); err != nil {
+			return finalizePlan{}, fmt.Errorf("jobs: count the job's interruptions: %w", err)
+		}
+	}
+	if earlier >= free {
+		return planSpentInterruption(raw, stopped, finishedAt), nil
+	}
+	return plan, nil
 }
 
 // truncate caps s at n bytes, cutting on a rune boundary so a multi-byte rune is
@@ -167,8 +239,8 @@ func truncate(s string, n int) string {
 //
 // The lease token is cleared alongside leased_until on every transition, because
 // every transition a finalization can make leaves the running state — even a
-// snooze or a retry, which return the job to the pool for a fresh claim to take
-// under a fresh token.
+// snooze, a retry or an interruption, which return the job to the pool for a fresh
+// claim to take under a fresh token.
 //
 // Its times are c's: the finish instant, and the next due time that instant
 // plus the plan's delay.
@@ -214,7 +286,7 @@ func jobFinalizeUpdate(plan finalizePlan, c dbClock) map[string]any {
 // superseded or not — the failure is real either way — over kind, the job's, and
 // the message as stored, or the value an ErrorFingerprinter in workErr's chain
 // supplies (see fingerprintOf). Every other outcome leaves it NULL, a snooze
-// that carries an error included.
+// that carries an error and an interruption included.
 func runFinalizeUpdate(
 	plan finalizePlan, result Result, workErr error, kind string, finished dbClock,
 	durationMs, enqueued int, superseded bool, maxOutputBytes int,
@@ -353,7 +425,8 @@ func marshalRunOutput(output any, maxBytes int) (jsonText, error) {
 // the fenced state advance), the state a superseding claim left
 // (liveJobStateSQL), and recordAttempt's (the follow-up inserts, what the job's
 // move sets off, and the run row with its finish entry). CompleteTx runs the
-// same two halves on a worker's own transaction.
+// same two halves on a worker's own transaction. An interrupted attempt sends one
+// more, first, for its plan (planAttempt).
 //
 // When the Runner made the call (callClock), on PostgreSQL the database's now()
 // is the finish in place of finishedAt: the job's updated_at and finalized_at,
@@ -372,18 +445,10 @@ func marshalRunOutput(output any, maxBytes int) (jsonText, error) {
 func (d *baseDriver) Finalize(
 	ctx context.Context, raw RawJob, runID string, result Result, workErr error, finishedAt time.Time,
 ) (FinalizeOutcome, error) {
-	plan := planFinalize(raw, result, workErr, finishedAt)
 	call := runtimeCallFrom(ctx)
 	c := callClock(ctx, d.db, finishedAt)
 	var stamped *time.Time // the finish the database's clock stamped, when it decided
-	out := FinalizeOutcome{
-		State:       plan.jobState,
-		RunOutcome:  plan.runOutcome,
-		ScheduledAt: plan.scheduledAt,
-	}
-	if plan.errorClass != nil {
-		out.ErrorClass = *plan.errorClass
-	}
+	var out FinalizeOutcome
 
 	// A recorded outcome must survive shutdown: a drain or cancel that cancels ctx
 	// mid-finalize would otherwise roll back the worker's result. WithoutCancel
@@ -394,9 +459,12 @@ func (d *baseDriver) Finalize(
 	err := inTx(txCtx, d.db, func(ex Executor) error {
 		if call != nil && !c.postgres {
 			c.at = processNow(txCtx)
-			plan = planFinalize(raw, result, workErr, c.at)
-			out.ScheduledAt = plan.scheduledAt
 		}
+		plan, err := d.planAttempt(txCtx, ex, raw, result, workErr, c.at)
+		if err != nil {
+			return err
+		}
+		out = plan.outcome()
 		var startedAt time.Time
 		if err := ex.QueryRow(txCtx, runStartedSQL, runID).Scan(&startedAt); err != nil {
 			if errors.Is(err, sql.ErrNoRows) {
@@ -558,9 +626,9 @@ func advanceAttempt(
 // The finishing job's metadata goes to every follow-up it inserts, so each inherits
 // its trace context; it is decoded only when one is built.
 //
-// The move is reported for every outcome, a retry's and a snooze's too, whichever way
-// the job ended. A superseded finalize moved nothing: a cancel or a sweep discard that
-// took the claim reported the move itself, in the transaction that made it.
+// The move is reported for every outcome, a retry's, a snooze's and an interruption's too,
+// whichever way the job ended. A superseded finalize moved nothing: a cancel or a sweep
+// discard that took the claim reported the move itself, in the transaction that made it.
 //
 // Follow-ups whose unique keys other jobs hold are in the job's group only when their
 // holders are. A finalize that asks for something to follow the group therefore stores
@@ -593,6 +661,11 @@ func recordAttempt(
 		followed := adv.hasNext || kindRegistryFrom(ctx).follows(raw.Kind)
 		if err := afterTransitions(ctx, ex, []transition{finalizedMove(raw, runID, plan, followed, workErr)}); err != nil {
 			return 0, err
+		}
+		if plan.jobState == StateAvailable {
+			// An interrupted job can be claimed as soon as this commits. The process that
+			// stops may not get to send the wake, and then a poll finds the job.
+			noteRunnable(ctx, ex, raw.Queue)
 		}
 	}
 
@@ -628,6 +701,9 @@ func finalizedMove(raw RawJob, runID string, plan finalizePlan, hasNext bool, wo
 		m.Reason = ReasonCancelled
 	case StateDiscarded:
 		m.Reason = ReasonFailed
+		if plan.runOutcome == OutcomeInterrupted {
+			m.Reason = ReasonInterrupted
+		}
 	}
 	if hasNext {
 		m.ErrorClass = deref(plan.errorClass)

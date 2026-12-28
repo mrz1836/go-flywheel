@@ -43,6 +43,30 @@ func TestInspectSchemaReportsWhatThePreviousReleaseLacks(t *testing.T) {
 	previousReleaseGapSuite(t, newBareSQLite(t))
 }
 
+// olderReleaseGapSuite is previousReleaseGapSuite against the release before the
+// continuations, which lacks an index as well as columns: both are named.
+func olderReleaseGapSuite(t *testing.T, db Executor) {
+	t.Helper()
+	installReleaseByMigrate(t, db, beforeContinuations)
+	drift, err := InspectSchema(t.Context(), db)
+	require.NoError(t, err)
+	assert.Equal(t, []string{
+		"jobs.on_end", "jobs.on_children_end", "jobs.source_job_id", "job_stats_hourly.interrupted", "job_kinds.on_end",
+	}, schemaDriftNames(drift))
+	missing, err := InspectIndexes(t.Context(), db)
+	require.NoError(t, err)
+	require.Len(t, missing, 1)
+	assert.Equal(t, "jobs_source", missing[0].Name)
+	assert.Empty(t, missing[0].Installed, "it is absent")
+	assert.NotEmpty(t, missing[0].Expected)
+}
+
+// TestInspectNamesTheIndexAnOlderReleaseLacks runs the check on SQLite.
+func TestInspectNamesTheIndexAnOlderReleaseLacks(t *testing.T) {
+	t.Parallel()
+	olderReleaseGapSuite(t, newBareSQLite(t))
+}
+
 // schedulerRefusesWithoutPausedAtSuite is the deploy-order guard for the
 // column: a Scheduler's tick filters on paused_at, so against a schema without
 // it Run stops before starting any activity, naming the column and the fix,

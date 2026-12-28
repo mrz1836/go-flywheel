@@ -90,6 +90,9 @@ lever is capacity:
   see the multi-queue note below. On SQLite, raise `Concurrency` instead: each runner's polls take a turn at the file,
   so another runner adds load where a slot adds none.
 
+**A short spike of the lag right after a deploy is not that.** A job that a stopping process handed back keeps its due
+time, so until it is claimed again its age includes the time it had already run.
+
 **Rising claim p99 (`flywheel_claim_duration_seconds`) with lag flat → contention.** The runners are
 keeping up, but each claim is getting slower — executors are contending for the same rows, or the
 database is loaded. Adding workers here makes it *worse*. The lever is to reduce contention:

@@ -5,8 +5,8 @@
 
 # Leases and cancellation
 
-How a running job's lease is held and renewed, what happens when a process dies or loses its claim, and what
-cancelling a job does to an attempt that is already running.
+How a running job's lease is held and renewed, what happens when a process dies or loses its claim, what
+cancelling a job does to an attempt that is already running, and what a worker should do when its context ends.
 
 <br>
 
@@ -14,13 +14,14 @@ cancelling a job does to an attempt that is already running.
 
 - [Leases, the heartbeat, and the fence](#leases-the-heartbeat-and-the-fence)
 - [Cancelling a running job](#cancelling-a-running-job)
+- [When a worker's context ends](#when-a-workers-context-ends)
 
 <br>
 
 ## Leases, the heartbeat, and the fence
 
 A claimed job carries a **lease**. If its executor dies, the lease expires and the scheduler's sweep
-returns the job to the queue for another runner. A crash spends the attempt it interrupted, so when that
+returns the job to the queue for another runner. A crash spends its attempt, so when that
 attempt was the job's last (`attempt >= max_attempts`) the sweep discards the job instead: a job whose worker
 takes its process down on every attempt ends after `max_attempts` crashes rather than looping. To bound
 crashes on their own, set `DriverOpts.MaxCrashes`: the sweep then also discards a job on its `MaxCrashes`-th
@@ -143,25 +144,10 @@ cfg := flywheel.RunnerConfig{
 }
 ```
 
-```go
-func (w ExportWorker) Work(ctx context.Context, job *flywheel.Job[ExportArgs]) (flywheel.Result, error) {
-    for page := range w.pages(job.Args) {
-        if err := ctx.Err(); err != nil {
-            if errors.Is(context.Cause(ctx), flywheel.ErrJobCancelled) {
-                w.discardPartialExport(ctx, job.Args) // the job was cancelled: clean up and stop
-            }
-            return flywheel.Result{}, err
-        }
-        if err := w.write(ctx, page); err != nil {
-            return flywheel.Result{}, err
-        }
-    }
-    return flywheel.Result{}, nil
-}
-```
+The worker sees it as it sees [any end of its context](#when-a-workers-context-ends).
 
-Only a cancel stops a worker. A claim lost any other way (the lease sweep's reclaim or crash discard, a claim
-under another token, a retry with `RetryOpts.AllowRunning`) leaves it running, as it does without the
+A lost claim stops a worker only when it was lost to a cancel. One lost any other way (the lease sweep's reclaim or crash
+discard, a claim under another token, a retry with `RetryOpts.AllowRunning`) leaves it running, as it does without the
 setting, unless `RunnerConfig.CancelOnLostClaim` is also set: then a claim lost any other way cancels the
 worker's context with the cause `flywheel.ErrClaimLost`, for workers written to stop safely mid-step. A state
 read that fails is retried at the next heartbeat; renewal never resumes. The read goes through
@@ -201,6 +187,64 @@ Once the attempt returns, its run is finished and `superseded`. A run that stays
 cancel belongs to a worker that ignores its context, or to a process that died before its attempt returned:
 the sweep reclaims only running jobs, so nothing will finish that run. The
 [runbook](../RUNBOOK.md#symptom-a-cancelled-job-is-still-running) covers both.
+
+<br>
+
+## When a worker's context ends
+
+The runner can end a running worker's context for four reasons. `context.Cause(ctx)` says which it was, and when two of
+them meet, the first one counts.
+
+| Cause | What happened | An error the worker then returns |
+|---|---|---|
+| `flywheel.ErrInterrupted` | The run is over: the context you gave the runner was cancelled, because the process is stopping, or its deadline passed | is no failure. The attempt is `interrupted`, and the job is `available` again at once, in its old place, with its attempts intact |
+| `flywheel.ErrJobCancelled` | Somebody cancelled the job, and the runner has `CooperativeCancel` | is no failure. The attempt is `cancelled`, and so is the job, already |
+| `flywheel.ErrClaimLost` | The claim is gone, and the runner has `CancelOnLostClaim` | is recorded on the run and changes nothing else: the job isn't this attempt's any more |
+| `context.DeadlineExceeded` | The attempt's own [timeout](workers-and-concurrency.md#what-an-error-does-to-a-job) passed | is a failure: a `timeout`, when it wraps the context's error. The job is retried while it has attempts left |
+
+The context also ends once `Run` returns, and in the [test helpers](testing.md) after each attempt. That matters only to a
+goroutine that a worker started and left behind.
+
+### What a worker should return
+
+**An error, and never `nil`, when it stops early.** `ctx.Err()` will do. A worker that sees its context end and returns
+`nil` is recorded as having succeeded, whatever the cause was, and the rest of its work is never done: the runner can't
+tell that it stopped halfway.
+
+<!-- snippet:export-worker -->
+```go
+func (w ExportWorker) Work(ctx context.Context, job *flywheel.Job[ExportArgs]) (flywheel.Result, error) {
+    for page := w.savedPage(job.ID); page < job.Args.Pages; page++ {
+        if err := ctx.Err(); err != nil {
+            if errors.Is(context.Cause(ctx), flywheel.ErrJobCancelled) {
+                w.discard(job.ID) // nobody wants the export any more
+            }
+            return flywheel.Result{}, err // the export isn't finished, so never nil
+        }
+        if err := w.writeAndSave(ctx, job.ID, page); err != nil {
+            return flywheel.Result{}, err
+        }
+    }
+    return flywheel.Result{}, nil
+}
+```
+
+Most workers don't need to ask for the cause. A worker that passes its context to what it calls, and returns the error
+it gets back, is right in all four cases.
+
+**After an interruption, any error counts as one.** A command that was killed says `signal: killed`, and a connection
+that was cut has a text of its own, so the error needn't wrap the context's. What a worker says about the job itself still
+counts: a returned `Cancel`, `Snooze`, `Permanent` or `ErrValidation`, and a panic. A worker that finishes all the same is
+recorded as succeeded. The contract has [the whole order](../CONTRACT.md#the-order-of-verdicts).
+
+**Return soon.** A job is handed back only once its worker has returned, so that no second copy runs beside the first. A
+worker that is still running when its process exits is recovered as after a crash: its attempt is spent, and the job waits
+for its lease, the grace and the next sweep.
+
+**Save what is done.** The next attempt starts from the beginning, unless the worker keeps its place as the one above
+does. An interrupted job is handed back for free up to `DriverOpts.MaxInterruptions` times, 10 by default. After that each
+interruption spends an attempt, so a job that takes longer than your processes live ends as `discarded`, for the reason
+`interrupted`.
 
 <br>
 

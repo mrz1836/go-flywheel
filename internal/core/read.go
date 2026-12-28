@@ -41,7 +41,8 @@ type JobView struct {
 	// AnyClass wildcard.
 	ExecutorClass string `json:"executor_class"`
 	// ScheduledAt is when the job is (or was last) claimable. A retry or a snooze
-	// moves it forward, so it is not the enqueue time.
+	// moves it forward, so it is not the enqueue time. A job that a shutdown handed
+	// back, or the lease sweep, keeps it.
 	ScheduledAt time.Time `json:"scheduled_at"`
 	// FinalizedAt is when the job reached a terminal state; nil while it is still
 	// in flight.
@@ -79,7 +80,9 @@ type JobRunView struct {
 	// which never reported a finish of its own.
 	DurationMs *int `json:"duration_ms,omitempty"`
 	// QueueWaitMs is how long the attempt waited for a worker after it became
-	// claimable. It is nil on a row written before the column existed.
+	// claimable. It is nil on a row written before the column existed. After an attempt
+	// that a shutdown interrupted, or that crashed, it counts from the job's old due
+	// time, so it includes the time that attempt ran.
 	QueueWaitMs *int `json:"queue_wait_ms,omitempty"`
 	// ErrorClass classifies a failed attempt's error (transient, permanent,
 	// validation, timeout); empty when the attempt carried none.

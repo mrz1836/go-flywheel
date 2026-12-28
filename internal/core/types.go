@@ -107,6 +107,8 @@ const (
 	// OutcomeInterrupted is an attempt that its process's shutdown stopped before it
 	// finished. It is no failure: its job goes back to the queue at once, and no attempt is
 	// spent, up to DriverOpts.MaxInterruptions times. After that an interruption spends one.
+	// An attempt that was stopped before its worker started has this outcome too, and is
+	// always free.
 	OutcomeInterrupted RunOutcome = "interrupted"
 )
 
@@ -134,20 +136,29 @@ type Worker[A Args] interface {
 	// whose effect is a write to the runtime's own database can instead
 	// complete the job in its own transaction, with CompleteTx, so the write and
 	// the completion commit together.
+	//
+	// ctx ends when the attempt should stop, and context.Cause(ctx) says why:
+	// ErrInterrupted when the process is stopping or the Runner's own deadline has
+	// passed, context.DeadlineExceeded when the attempt's timeout has (Timeouter),
+	// ErrJobCancelled and ErrClaimLost where the RunnerConfig asks for them. A worker
+	// that stops for it returns an error, ctx.Err() or any other. One that returns nil
+	// is recorded as having succeeded, and the rest of its work is never done.
 	Work(ctx context.Context, job *Job[A]) (Result, error)
 }
 
 // Retryable is an optional worker interface. When implemented, the Runner uses
 // NextRetry to compute the backoff delay instead of the default schedule. When
 // NextRetry panics, the attempt takes the default schedule's delay, and the Runner
-// logs a warning.
+// logs a warning. It is asked about an interrupted attempt too, with the worker's error,
+// and the delay applies only if the interruption spends an attempt.
 type Retryable interface {
 	NextRetry(err error, attempt int) time.Duration
 }
 
 // Classifier is an optional worker interface. When implemented, the Runner uses
 // Classify to decide whether an error is retried. When Classify panics, the error
-// has the class it would have without a Classifier, and the Runner logs a warning.
+// has the class it would have without a Classifier, and the Runner logs a warning. It
+// is not asked about an interrupted attempt, which is no failure.
 type Classifier interface {
 	Classify(err error) ErrorClass
 }
@@ -224,10 +235,11 @@ type Job[A Args] struct {
 	// Attempt is this run's attempt number: 1 on the job's first claim and one
 	// more on every claim after it. Every claim counts, including one that ended
 	// in a snooze, which raises MaxAttempts by one so it spends none of the retry
-	// budget, and a deferral by a runner that does not register the kind (see
-	// RunnerConfig.UnknownKindGrace), which is a snooze too. So a worker's first
+	// budget, a deferral by a runner that does not register the kind (see
+	// RunnerConfig.UnknownKindGrace), which is a snooze too, and an attempt that a
+	// shutdown interrupted, which raises it as well. So a worker's first
 	// run of a job can see an Attempt above 1, and a retry backoff keyed on it
-	// (the Runner's, or a Retryable's) starts from that rung. What a snooze
+	// (the Runner's, or a Retryable's) starts from that rung. What each of them
 	// preserves is the headroom, MaxAttempts - Attempt.
 	Attempt     int
 	MaxAttempts int
@@ -259,8 +271,8 @@ type Job[A Args] struct {
 	// beside the runtime's own lines for the same attempt.
 	Logger *slog.Logger
 	// RunID is the pre-allocated job_runs.id for this attempt, and it is new for
-	// every attempt: a retry, a snooze, a reclaim after a crash, a forced retry
-	// and a replay each get another. Use it to link a record to the attempt that
+	// every attempt: a retry, a snooze, one after a shutdown or a crash, a forced
+	// retry and a replay each get another. Use it to link a record to the attempt that
 	// made it, as a foreign key (the run row already exists) or in logs. Do not
 	// use it as an idempotency key: a retry would carry a different one and the
 	// effect would repeat. Use EffectKey for that.
@@ -318,7 +330,9 @@ type RawJob struct {
 	// Driver that leaves it zero opts every job out of that grace.
 	CreatedAt time.Time
 	// ScheduledAt is when this attempt became claimable. A retry or a snooze
-	// moves it forward, so it is not the enqueue time.
+	// moves it forward, so it is not the enqueue time. A job that a shutdown handed
+	// back, or the lease sweep, keeps it, so it can lie before the attempt that was
+	// stopped.
 	ScheduledAt time.Time
 	// Metadata is the raw jobs.metadata JSON blob. The Runner threads its request_id
 	// through to the worker's ctx and slog attrs, hands the whole object to the worker

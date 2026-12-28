@@ -447,6 +447,7 @@ var (
 	ErrDuplicateRunner    = node.ErrDuplicateRunner
 	ErrFollowUpLimit      = core.ErrFollowUpLimit
 	ErrIndexDrift         = core.ErrIndexDrift
+	ErrInterrupted        = core.ErrInterrupted
 	ErrJobCancelled       = core.ErrJobCancelled
 	ErrJobNotFound        = core.ErrJobNotFound
 	ErrJobNotTerminal     = core.ErrJobNotTerminal
