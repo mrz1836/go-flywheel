@@ -27,11 +27,12 @@ Two changes ask something of a few programs:
   objects. An insert returns a `*ValidationError` that names `on_end`, `Register` panics for a kind's `Defaults`, and a worker's
   result that holds one discards its job. This is about data you pass on without a look at it, such as the body of a request:
   store it and pass its id, or pass it as a string. SQLite can't read args nested much deeper, and a job that had such a
-  continuation stopped its whole queue. If v0.51.0 stored one in your SQLite file, it still does. Free it, so that it runs and
-  nothing follows its end:
+  continuation stopped its whole queue, or, in a batch, the lease sweep. If v0.51.0 stored one in your SQLite file, it still
+  does. These statements free it. The job runs, or the batch ends, and what you named to follow it is not enqueued:
 
   ```sql
   UPDATE jobs SET on_end = NULL WHERE json_valid(on_end) = 0;
+  UPDATE jobs SET on_children_end = NULL WHERE json_valid(on_children_end) = 0;
   ```
 
 - **With `sslmode=verify-ca` and no root certificate, the PostgreSQL server's host name is checked too,** as `verify-full`

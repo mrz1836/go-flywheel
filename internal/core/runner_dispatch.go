@@ -150,8 +150,10 @@ func (r *Runner) dispatch(ctx context.Context, raw RawJob, releasePermit func(),
 	var timeout time.Duration
 	if panicked := recovering(func() { timeout = r.resolveTimeout(entry, raw) }); panicked != nil {
 		// The worker isn't run without the bound it asked for. The attempt fails as one
-		// whose worker panicked, inside the middleware as any other.
+		// whose worker panicked, inside the middleware as any other, which is bounded as
+		// around a worker without a Timeout.
 		r.warnPanicked(ctx, raw, "Timeout", panicked)
+		timeout = r.cfg.DefaultTimeout
 		entry.dispatch = func(context.Context, dispatchInput) (Result, error) { return Result{}, panicked }
 	}
 	if timeout > 0 {
@@ -387,6 +389,9 @@ func (r *Runner) resolveTimeout(entry registryEntry, raw RawJob) time.Duration {
 // recovery covers a middleware's panic too. The end of the chain recovers the
 // worker's own panic first (runAttempt), so each middleware sees it as an error.
 // Without middleware the worker is called directly, and nothing is built.
+//
+// An error that can't be read counts as a panic too. A nil pointer to an error type isn't
+// a nil error, and its Error panics, which in the finalize would end the process.
 func (r *Runner) runWork(
 	ctx context.Context, entry registryEntry, in dispatchInput,
 ) (result Result, err error) {
@@ -396,9 +401,14 @@ func (r *Runner) runWork(
 		}
 	}()
 	if r.chain != nil {
-		return r.runChain(ctx, entry, in)
+		result, err = r.runChain(ctx, entry, in)
+	} else {
+		result, err = entry.dispatch(ctx, in)
 	}
-	return entry.dispatch(ctx, in)
+	if err != nil {
+		_ = err.Error()
+	}
+	return result, err
 }
 
 // settle turns what an attempt returned into the result and error its finalize

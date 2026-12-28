@@ -45,7 +45,7 @@ The runner logs what no event covers to `RunnerConfig.Logger`. Six lines to know
 | `jobs: write lost to another transaction; trying it again` | On PostgreSQL, a deadlock or a serialization failure undid such a write |
 | `jobs: a continuation was enqueued without part of what was asked for` | An `InsertHook` or a kind's `Defaults` failed while a job ended. What [runs next](what-runs-next.md) was enqueued all the same. Fields `kind` and `reason` |
 | `jobs: a continuation was left out, since its kind is already in the chain that led to it` | The lists of some kinds [name each other in a circle](what-runs-next.md#a-kinds-own-list). Fields `kind`, `job_id` and `chain` |
-| `jobs: a follow-up was enqueued without part of what was asked for` | An `InsertHook` panicked on a follow-up, which lacks only what the hook adds. Fields `kind`, the follow-up's; `job_id`, the job that returned it; and `reason`, with the panic. Logged once for a finalize, however many follow-ups it concerns |
+| `jobs: a follow-up was enqueued without part of what was asked for` | An `InsertHook` panicked on a follow-up, which lacks only what the hook adds. Fields `kind`, the follow-up's; `job_id`, the job that returned it; and `reason`, with the panic. Logged once for each try of a finalize, however many follow-ups it concerns |
 | `jobs: a worker's method panicked` | The worker's `Timeout`, `Classify` or `NextRetry` [panicked](workers-and-concurrency.md#what-an-error-does-to-a-job), which cost the attempt or less. Fields `method`, `job_id`, `kind`, `attempt` and `panic` |
 
 The first two have the fields `write`, `job_id`, `run_id`, `kind`, `attempt` and `error`, and are logged once for each write

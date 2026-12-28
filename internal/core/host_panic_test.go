@@ -217,3 +217,57 @@ func followUpHookSuite(t *testing.T, open dbOpener) {
 		assert.Contains(t, *e.onlyRun(t).Error, "on_end entry 0")
 	})
 }
+
+// declinedError is an error of a worker's own, whose Error reads its fields.
+type declinedError struct{ code string }
+
+func (e *declinedError) Error() string { return "declined: " + e.code }
+
+// TestAnErrorThatCannotBeReadCostsTheAttempt covers a common mistake: a nil pointer to an
+// error type, returned as an error. It isn't nil, and its Error panics.
+func TestAnErrorThatCannotBeReadCostsTheAttempt(t *testing.T) {
+	t.Parallel()
+	db := newDB(t)
+	reg := NewRegistry()
+	RegisterFunc(reg, func(context.Context, *Job[peakArgs]) (Result, error) {
+		var declined *declinedError
+		return Result{}, declined
+	})
+	id, err := Insert(t.Context(), NewClient(db), peakArgs{}, InsertOpts{})
+	require.NoError(t, err)
+	_, ran, err := StepRunner(t.Context(), rwRunner(t, db, reg))
+	require.NoError(t, err)
+	require.True(t, ran)
+	assert.Equal(t, string(StateRetryable), jobState(t, db, id))
+	run := onlyRun(t, db, id)
+	assert.Contains(t, deref(run.ErrorMessage), "jobs: worker panicked: runtime error: invalid memory address")
+	assert.Contains(t, decodeObject(t, run.ErrorPayload)["stack"], "declinedError")
+}
+
+// TestMiddlewareKeepsTheDefaultTimeoutAfterAPanicInTimeout proves the middleware around a
+// worker whose Timeout panicked is still bounded, by what bounds a worker without one.
+func TestMiddlewareKeepsTheDefaultTimeoutAfterAPanicInTimeout(t *testing.T) {
+	t.Parallel()
+	db := newDB(t)
+	w := panickyWorker{method: "Timeout", ran: &atomic.Int32{}, armed: &atomic.Bool{}}
+	reg := NewRegistry()
+	Register(reg, w)
+	w.armed.Store(true)
+	var left time.Duration
+	r := rwRunner(t, db, reg, func(c *RunnerConfig) {
+		c.DefaultTimeout = time.Hour
+		c.Middleware = []Middleware{func(next AttemptFunc) AttemptFunc {
+			return func(ctx context.Context, a Attempt) (Result, error) {
+				if deadline, ok := ctx.Deadline(); ok {
+					left = time.Until(deadline)
+				}
+				return next(ctx, a)
+			}
+		}}
+	})
+	_, err := Enqueue(t.Context(), NewClient(db), "panicky", nil, InsertOpts{})
+	require.NoError(t, err)
+	_, _, err = StepRunner(t.Context(), r)
+	require.NoError(t, err)
+	assert.InDelta(t, time.Hour, left, float64(time.Minute))
+}
