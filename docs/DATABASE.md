@@ -367,6 +367,22 @@ earlier in the same statement — is skipped and returns nothing, so a chunk cos
 read naming the holders only when a row collided and `BatchOpts.SkipDuplicates` is not set. Each row binds
 20 values, well inside the 24 the chunk maxima (2,730 rows on PostgreSQL, 1,365 on SQLite) are sized for.
 
+**On PostgreSQL a call writes its rows in the order of their keys,** whatever order the items came in: first the items
+without a key, then those that have only a `UniqueActiveKey`, by it, and then the rest, by their `UniqueKey`. A transaction
+holds each key it inserts until it ends. Two that insert the same keys in different orders each wait for a key of the
+other's, and PostgreSQL ends one of them for the deadlock, after a second. In one order, calls that share keys take turns.
+
+- **The first of the items that share a key still lands.** Such items stay together, in the order they came.
+- **Chunks are counted in the order of writing.** When a call with keys fails part-way on a pool, `BatchResult.IDs` says which
+  items landed. The number of the chunk in the error doesn't.
+- **Some inserts take keys in an order of their own,** and can still deadlock, with each other or with an `InsertMany`:
+  several inserts in one transaction of yours; an `InsertBatch` with a `UniqueKey` for the batch, which is written before its
+  items; the follow-ups of a finalize, which are written in the worker's order; and a replay, which takes active keys back.
+  So can calls with items that have a key of each kind, since no one order suits both kinds in every case. That is rare when
+  the calls insert the same items.
+- **Then a chunk on a pool is written again,** up to three times, also after a serialization failure, before the call fails. In
+  your transaction the call fails at once, with SQLSTATE 40P01 for a deadlock: roll your transaction back, and run it again.
+
 `InsertBatch` runs, in its one transaction or savepoint, the insert of the batch's own row, which lands finished, and then
 the chunks of its items, at the default chunk size. With `BEGIN` and `COMMIT` that is 13 statements for 10,000 items on
 PostgreSQL, and 23 on SQLite.
@@ -374,10 +390,9 @@ PostgreSQL, and 23 on SQLite.
 - **The inserts are the check for a held key.** When one row doesn't land, everything is rolled back, and one read per chunk
   of keys names the holders. A key that another transaction is inserting makes the batch wait for that transaction, as any
   insert would.
-- **On PostgreSQL the items are inserted in the order of their keys,** first `UniqueKey`, then `UniqueActiveKey`, whatever
-  order they came in. So batches that share keys take them in one order, and don't deadlock.
-- **Two items with a key of each kind can still cross,** and so can a batch and an `InsertMany` in a transaction of yours. A
-  batch that is failed for a deadlock inserts again, and finds the keys held.
+- **On PostgreSQL the items are written in the order of their keys,** as those of an `InsertMany` are, after the batch's own
+  row. A batch that still deadlocks is inserted again, up to three times, before the call fails. In your transaction that helps
+  only when the transaction held none of the keys before.
 
 On PostgreSQL a row's `created_at`, `updated_at` and `scheduled_at` are each written
 `COALESCE($n::timestamptz, now())`, and bound `NULL` unless the context carries a clock or

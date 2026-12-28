@@ -101,6 +101,10 @@ type BatchOpts struct {
 	// runs on it directly, and still lands whole or not at all, because a chunk is
 	// one statement.
 	//
+	// On PostgreSQL the transaction holds the keys it inserts until it ends. One call writes
+	// its items in the order of their keys. Make several calls in one order too, or two such
+	// transactions can deadlock.
+	//
 	// Roll the caller's transaction back after a failed InsertMany. On PostgreSQL
 	// the failed statement has aborted it already; on SQLite a chunk whose
 	// returned ids could not be read may have left its rows in it, while
@@ -128,12 +132,14 @@ type BatchResult struct {
 	// BatchID is the id of the batch InsertBatch wrote, the parent of its items. It is
 	// empty from InsertMany, whose jobs belong to nothing, and when InsertBatch refused.
 	BatchID string
-	// IDs are the created job ids in input order. A skipped row's entry is empty,
-	// and so is every entry from a failed chunk on: those rows did not land.
+	// IDs are the created job ids in input order. A skipped row's entry is empty, and
+	// so is that of each row in a failed chunk or one after it: those rows did not land.
+	// On PostgreSQL rows with unique keys are written in the order of their keys, so
+	// these need not be the last entries.
 	IDs []string
 	// ExistingIDs is aligned with IDs. At each row a unique-key collision skipped,
 	// it holds the id of the job holding that row's key — a job enqueued earlier,
-	// or a sibling earlier in this batch that carried the same key. It is empty at
+	// or a sibling in this batch that carried the same key. It is empty at
 	// every row that landed, at a skipped row whose holder could not be identified
 	// (see AlreadyEnqueuedError), and everywhere when BatchOpts.SkipDuplicates is
 	// set, which skips the read along with the report. After an InsertBatch that a held
@@ -160,6 +166,12 @@ type BatchResult struct {
 // or metadata are refused fails the whole call, naming the item, and writes no
 // row.
 //
+// Runners claim jobs of one priority that are due at one time, as those of one call are, in
+// no order to rely on. On PostgreSQL those with a unique key are inserted in the order of
+// their keys, after those without one, so that calls that share keys don't deadlock, unless
+// items have a key of each kind, and then rarely. Give jobs priorities where the order
+// matters.
+//
 // Each chunk is one INSERT … ON CONFLICT DO NOTHING RETURNING id: the ids it
 // returns are the rows that landed, so a chunk costs one statement. A unique-key
 // collision is never fatal. The colliding row is skipped, its entry in IDs is
@@ -177,7 +189,10 @@ type BatchResult struct {
 // commits independently — in a transaction of its own on the client's
 // connection, or on a pool opts.Exec can begin one on — so a mid-batch failure
 // leaves the chunks before it committed; the returned BatchResult reports exactly
-// how many rows landed and the error wraps the failing chunk's index. A caller
+// how many rows landed and the error wraps the failing chunk's index, counted in the
+// order of writing. A chunk in a transaction of its own that PostgreSQL failed for a
+// deadlock with another one, or a serialization failure, is written again, up to three
+// times. A caller
 // that needs all-or-nothing supplies its own transaction, or calls InsertBatch, which also
 // makes the jobs one group.
 func InsertMany(ctx context.Context, c *Client, items []BatchItem, opts BatchOpts) (BatchResult, error) {
@@ -218,14 +233,15 @@ func InsertMany(ctx context.Context, c *Client, items []BatchItem, opts BatchOpt
 		ids[i] = rows[i].ID
 	}
 
+	// ordered[n] is the row of items[at[n]], and rows stay in the items' order.
+	ordered, at := inKeyOrder(rows, dialectOf(target.ex))
 	res := BatchResult{IDs: ids, ExistingIDs: make([]string, len(items))}
-	chunkIdx := 0
-	for start := 0; start < len(rows); start += chunkSize {
-		end := min(start+chunkSize, len(rows))
+	for start := 0; start < len(ordered); start += chunkSize {
+		end := min(start+chunkSize, len(ordered))
 		var landed map[string]struct{}
-		err := target.run(ctx, func(ex Executor) error {
+		err := target.rerun(ctx, func(ex Executor) error {
 			var chunkErr error
-			landed, chunkErr = conflictInsertChunk(ctx, ex, rows[start:end])
+			landed, chunkErr = conflictInsertChunk(ctx, ex, ordered[start:end])
 			return chunkErr
 		})
 		if err != nil {
@@ -233,12 +249,14 @@ func InsertMany(ctx context.Context, c *Client, items []BatchItem, opts BatchOpt
 			// caller's transaction, stand or fall with its commit). Report what
 			// landed and name the failing chunk. The ids minted for this chunk and
 			// every later one name no job, so they are cleared.
-			clear(ids[start:])
-			return res, fmt.Errorf("jobs: insert many: chunk %d: %w", chunkIdx, err)
+			for _, i := range at[start:] {
+				ids[i] = ""
+			}
+			return res, fmt.Errorf("jobs: insert many: chunk %d: %w", res.Chunks, err)
 		}
 		res.Chunks++
 		var skipped []int
-		for i := start; i < end; i++ {
+		for _, i := range at[start:end] {
 			if _, ok := landed[ids[i]]; ok {
 				res.Inserted++
 				continue
@@ -254,7 +272,6 @@ func InsertMany(ctx context.Context, c *Client, items []BatchItem, opts BatchOpt
 		if len(skipped) > 0 {
 			nameHolders(ctx, target.ex, rows, skipped, res.ExistingIDs)
 		}
-		chunkIdx++
 	}
 	return res, nil
 }
@@ -275,6 +292,17 @@ func (w writeTarget) run(ctx context.Context, fn func(Executor) error) error {
 		return fn(w.ex)
 	}
 	return w.inTx(ctx, fn)
+}
+
+// rerun is run for a write that can be made again. In a transaction of its own, one that
+// PostgreSQL failed for the sake of another transaction is rolled back whole, and made again.
+// In the caller's, a savepoint of it included, the failure is returned: the transaction may
+// hold a key from before that the other one waits for, and only its end lets go of it.
+func (w writeTarget) rerun(ctx context.Context, fn func(Executor) error) error {
+	if _, own := w.ex.(Beginner); !own {
+		return w.run(ctx, fn)
+	}
+	return rerunBatch(isTxConflict, func() error { return w.run(ctx, fn) })
 }
 
 // writeTargetFor resolves where a batch or a seed writes. exec wins: a Beginner
