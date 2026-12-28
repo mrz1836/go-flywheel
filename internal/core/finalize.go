@@ -10,7 +10,6 @@ import (
 	"time"
 	"unicode/utf8"
 
-	"github.com/mrz1836/go-foundation/backoff"
 	"github.com/mrz1836/go-foundation/ctxutil"
 )
 
@@ -147,18 +146,6 @@ func planFinalize(raw RawJob, result Result, workErr error, finishedAt time.Time
 			finalizedAt: &finishedAt, followUps: true,
 		}
 	}
-}
-
-// expBackoff is the exponential retry ladder shared by the Runner's
-// configurable backoff and the driver's fallback: base, doubling once per
-// attempt past the first, capped at maxDelay.
-func expBackoff(base, maxDelay time.Duration, attempt int) time.Duration {
-	return backoff.Exponential(base, maxDelay, attempt)
-}
-
-// defaultBackoff is the fallback retry delay when the Runner supplied none.
-func defaultBackoff(attempt int) time.Duration {
-	return expBackoff(time.Second, time.Minute, attempt)
 }
 
 // truncate caps s at n bytes, cutting on a rune boundary so a multi-byte rune is

@@ -128,16 +128,16 @@ func softDeleteInventory() map[string]softDeleteHandling {
 		"inspect.go finishedPage":       {filters: true},
 		"inspect.go heldCountsSQL":      {filters: true},
 		"inspect.go listRunning":        {filters: true},
-		"job_audit.go lockJobSQL":       {filters: true},
-		"job_audit.go lockAnyJobSQL": {
+		"job_locks.go lockJobSQL":       {filters: true},
+		"job_locks.go lockAnyJobSQL": {
 			unscoped: "RestoreJob and PurgeJob act on soft-deleted jobs",
 		},
 		"job_controls.go restoreJobSQL": {
 			unscoped: "it changes only a soft-deleted job: it spells deleted_at IS NOT NULL",
 		},
-		"job_audit.go lockJobStatesSQL":     {filters: true},
-		"job_audit.go updateJobs":           {filters: true},
-		"job_audit.go updateLockedJob":      {filters: true},
+		"job_locks.go lockJobStatesSQL":     {filters: true},
+		"job_locks.go updateJobs":           {filters: true},
+		"job_locks.go updateLockedJob":      {filters: true},
 		"job_detail.go GetJobWithOptions":   {filters: true},
 		"job_count.go CountJobsWithOptions": {filters: true}, // or, for JobQuery.Deleted, deleted jobs alone
 		"job_query.go listPageSQL":          {filters: true},
@@ -185,9 +185,9 @@ func softDeleteInventory() map[string]softDeleteHandling {
 		"runner_step.go Runner.claimByID #2":  {filters: true},
 		"runner_step.go Runner.whyNotClaimed": {filters: true},
 		"job_controls.go retryActiveKeySQL":   {filters: true},
-		"job_controls.go scopeBatch":          {filters: true},
-		"job_controls.go scopeByParent #1":    {filters: true},
-		"job_controls.go scopeByParent #2":    {filters: true},
+		"scope.go scopeBatch":                 {filters: true},
+		"scope.go scopeByParent #1":           {filters: true},
+		"scope.go scopeByParent #2":           {filters: true},
 		"seed.go seedJobSQL": {
 			unscoped: "a soft-deleted job's history can still be seeded, as before the executor path",
 		},
