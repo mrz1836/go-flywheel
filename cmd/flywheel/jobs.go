@@ -603,7 +603,7 @@ func newJobsRetryCmd(configPath *string) *cobra.Command {
 		Long: `A waiting, failed, or paused job returns to available. A terminal job
 (succeeded, cancelled, discarded) needs --force. A cancelled job whose attempt
 still runs is refused until that attempt returns. A running job is refused:
-cancel it first, or pass --allow-running to re-queue it while its current
+wait for it to finish, or pass --allow-running to re-queue it while its current
 attempt keeps running; that attempt's result is then discarded, and the work
 runs twice.`,
 		Args: cobra.ExactArgs(1),
