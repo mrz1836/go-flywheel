@@ -145,6 +145,9 @@ The node's own log tells them apart:
 | `flywheel: node drain timed out with jobs still in flight` | warn | `DrainTimeout` has passed. The runner `name` left `in_flight` jobs on their leases: their workers ignore their contexts, or are slow to return. Or the database didn't take the record of their attempts. With `in_flight` 0 no job was running: the runner was still at a claim that the database had not answered. Look at the database, not at the workers. If that claim took a job after all, the job is on its lease too |
 | `flywheel: node drained and stopped` | info | `Run` returned without an error. When neither this line nor `flywheel: node stopped with error` is there, the process was killed first |
 
+`flywheel serve` keeps the time by itself, so it never logs the second line. When a job is still running ten seconds after
+it was interrupted, or can't be recorded, `serve` exits 1 with `jobs were still running after they were interrupted`.
+
 **How the sweep works.** The scheduler reclaims jobs in state `running` whose `leased_until` passed
 longer ago than the reclaim grace (`DriverOpts.ReclaimGrace`, 60 seconds by default), in bounded batches, on its
 sweep cadence (30 seconds by default). The stale run stub of each
@@ -1096,10 +1099,9 @@ In code it is `RequestDrain`; over HTTP, `POST /v1/nodes/{node}/drain`. The node
 heartbeat (`NodeConfig.RegistryInterval`) and reads `drained` when its last attempt returns. Only a node that
 sets `RegistryInterval` can be drained this way. `flywheel serve` registers no node: stop it with SIGTERM,
 which finishes the running jobs before the process exits. It waits for them without a limit unless
-`runtime.drain_timeout` sets one, after which it cancels them; a second SIGTERM does so at once. A cancelled job
-retries, or is discarded if that was its last attempt. Set the limit below
-the supervisor's own kill timeout, because a killed `serve` can leave its commands running
-([Stopping `serve`](../cmd/flywheel/README.md#stopping-serve)).
+`runtime.drain_timeout` sets one, after which it interrupts them; a second SIGTERM does so at once. An interrupted
+job goes back to the queue with its attempts intact. Set the limit below the supervisor's own kill timeout, because a
+killed `serve` can leave its commands running ([Stopping `serve`](../cmd/flywheel/README.md#stopping-serve)).
 
 A drained node's scheduler keeps ticking, on the bad build, until the process stops. If the fault is in a
 declared schedule, stop the process rather than leave it drained.
