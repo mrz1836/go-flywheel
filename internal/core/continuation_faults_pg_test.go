@@ -24,6 +24,11 @@ func TestArgsTheDatabaseRefusesAreTheWorkersMistakePostgres(t *testing.T) {
 	refusedArgsSuite(t, postgresOpener)
 }
 
+func TestArgsNestedTooDeepAreRefusedPostgres(t *testing.T) {
+	t.Parallel()
+	nestedArgsSuite(t, postgresOpener)
+}
+
 func TestAnUnknownKindsEndIsFollowedAsAnyOtherPostgres(t *testing.T) {
 	t.Parallel()
 	unknownKindSuite(t, postgresOpener)

@@ -179,7 +179,8 @@ func fitsNumeric(number []byte) bool {
 	if at := bytes.IndexAny(number, "eE"); at >= 0 {
 		var err error
 		mantissa = number[:at]
-		if exponent, err = strconv.Atoi(string(number[at+1:])); err != nil || exponent > math.MaxInt32/2 {
+		if exponent, err = strconv.Atoi(string(number[at+1:])); err != nil || exponent > math.MaxInt32/2 ||
+			exponent < -maxNumericFraction {
 			return false // more than PostgreSQL reads, of zero too
 		}
 	} else if len(number) <= maxNumericFraction {
@@ -194,4 +195,26 @@ func fitsNumeric(number []byte) bool {
 	}
 	significant := bytes.TrimLeft(fraction, "0")
 	return len(significant) == 0 || len(significant)-len(fraction)+exponent <= maxNumericWhole
+}
+
+// jsonDepth returns how deep arrays and objects are nested in b, valid JSON: 0 for a value
+// that is neither.
+func jsonDepth(b []byte) int {
+	depth, deepest := 0, 0
+	for i := 0; i < len(b); i++ {
+		switch b[i] {
+		case '"':
+			for i++; b[i] != '"'; i++ {
+				if b[i] == '\\' {
+					i++
+				}
+			}
+		case '[', '{':
+			depth++
+			deepest = max(deepest, depth)
+		case ']', '}':
+			depth--
+		}
+	}
+	return deepest
 }

@@ -63,6 +63,10 @@ func refusedResultSuite(t *testing.T, open dbOpener) {
 			result: Result{FollowUps: []FollowUp{child}, OnChildrenEnd: []Continuation{{On: EndAny, Kind: "finalize", Args: []byte("page 7")}}},
 			is:     ErrValidation, message: "entry 0 has Args that can't be encoded: they are a []byte, which is taken as JSON, and isn't valid",
 		},
+		"continuation args nested too deep": {
+			result: Result{FollowUps: []FollowUp{child}, OnChildrenEnd: []Continuation{{On: EndAny, Kind: "finalize", Args: nestedArgs(901)}}},
+			is:     ErrValidation, message: "on_children_end entry 0 has Args nested more than 900 deep",
+		},
 		"follow-up args that are bytes of no JSON": {
 			result:  Result{FollowUps: []FollowUp{{Kind: "child", Args: []byte("page 7")}}},
 			message: "marshal child args: they are a []byte, which is taken as JSON, and isn't valid",

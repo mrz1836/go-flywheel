@@ -100,6 +100,8 @@ type Continuation struct {
 	// A []byte is taken as JSON that is encoded already, as BatchItem.Args and Enqueue take it,
 	// and refused when it isn't valid. An empty one is {}, as there: a nil []byte is no args,
 	// and passes nothing on.
+	//
+	// Args in which arrays and objects are nested more than 900 deep are refused.
 	Args any
 	// Queue and ExecutorClass route it, and Priority orders it. An empty one takes
 	// its kind's Defaults, then the followed job's. Neither they nor Kind may be longer
@@ -357,6 +359,13 @@ func (e *storedContinuation) fill(d *kindDefaults) {
 // would fail the end of the job it follows, at every try.
 const maxRoutingBytes = 512
 
+// maxArgsDepth is how deep arrays and objects may be nested in a Continuation's args. SQLite's
+// JSON functions read 1,000 levels, and a stored list puts a few around the args. The claim
+// of a queue and the end of a job read the list with them, so one that is deeper would fail
+// both, at every try. It is the same on PostgreSQL, which reads more, so that args that can
+// be stored on one database can be on the other.
+const maxArgsDepth = 900
+
 // refusal is why a job can't be enqueued from e as it is, or "" when it can.
 func (e *storedContinuation) refusal() string {
 	if e.Kind == "" {
@@ -401,6 +410,17 @@ func encodeArgs(args any) ([]byte, error) {
 	return json.Marshal(json.RawMessage(raw))
 }
 
+// StoredArgs returns the Args of a Continuation as a job stores them: encoded, with what
+// PostgreSQL can't store in a text replaced (storableJSON). It is exported for
+// flywheeltest, which holds what a test wants against what is stored.
+func StoredArgs(args any) ([]byte, error) {
+	encoded, err := encodeArgs(args)
+	if err != nil {
+		return nil, err
+	}
+	return storableJSON(encoded), nil
+}
+
 // errBytesNoJSON is why a []byte given as Args is refused.
 var errBytesNoJSON = errors.New("they are a []byte, which is taken as JSON, and isn't valid")
 
@@ -424,14 +444,17 @@ func storeContinuations(field string, list []Continuation, regs ...*Registry) ([
 			Tags: slices.Clone(c.Tags),
 		}
 		if c.Args != nil {
-			args, err := encodeArgs(c.Args)
+			args, err := StoredArgs(c.Args)
 			if err != nil {
 				return nil, newValidationError(field, fmt.Sprintf("entry %d has Args that can't be encoded: %v", i, err))
 			}
 			if err := checkJSONNumbers(args); err != nil {
 				return nil, newValidationError(field, fmt.Sprintf("entry %d has Args that can't be stored: they hold %v", i, err))
 			}
-			e.Args = storableJSON(args)
+			if jsonDepth(args) > maxArgsDepth {
+				return nil, newValidationError(field, fmt.Sprintf("entry %d has Args nested more than %d deep", i, maxArgsDepth))
+			}
+			e.Args = args
 		}
 		for _, reg := range regs {
 			e.fill(reg.defaultsFor(c.Kind))
