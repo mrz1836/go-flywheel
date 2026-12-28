@@ -529,8 +529,6 @@ func sweepChildrenSuite(t *testing.T, open dbOpener) {
 // claim and finalize sends, by their leading word, transactions included: the
 // sweep, a finalize's follow-ups and the end of a group, the single-row child
 // insert, the database limiter, and the run-log flush.
-//
-//nolint:maintidx // one block per call, each short
 func sweepChildrenStatementSuite(t *testing.T, open dbOpener) {
 	t.Helper()
 	db := open(t)

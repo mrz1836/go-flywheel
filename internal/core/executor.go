@@ -357,7 +357,7 @@ func (e *sqlExecutor) Dialect() Dialect { return e.dialect }
 
 // Exec implements Executor.
 func (e *sqlExecutor) Exec(ctx context.Context, query string, args ...any) (int64, error) {
-	q, err := prepareSQL(ctx, e, e.dialect, query)
+	q, err := prepareSQL(ctx, e, query)
 	if err != nil {
 		return 0, err
 	}
@@ -370,7 +370,7 @@ func (e *sqlExecutor) Exec(ctx context.Context, query string, args ...any) (int6
 
 // Query implements Executor.
 func (e *sqlExecutor) Query(ctx context.Context, query string, args ...any) (Rows, error) {
-	q, err := prepareSQL(ctx, e, e.dialect, query)
+	q, err := prepareSQL(ctx, e, query)
 	if err != nil {
 		return nil, err
 	}
@@ -383,7 +383,7 @@ func (e *sqlExecutor) Query(ctx context.Context, query string, args ...any) (Row
 
 // QueryRow implements Executor.
 func (e *sqlExecutor) QueryRow(ctx context.Context, query string, args ...any) Row {
-	q, err := prepareSQL(ctx, e, e.dialect, query)
+	q, err := prepareSQL(ctx, e, query)
 	if err != nil {
 		return errRow{err}
 	}
@@ -412,8 +412,8 @@ var ErrSQLiteTooOld = errors.New("flywheel: SQLite 3.35.5 or later is required (
 
 // prepareSQL readies a statement for e's dialect: it rebinds the placeholders
 // for SQLite, after checking once per process that the library is new enough.
-func prepareSQL(ctx context.Context, e *sqlExecutor, d Dialect, query string) (string, error) {
-	if d != DialectSQLite {
+func prepareSQL(ctx context.Context, e *sqlExecutor, query string) (string, error) {
+	if e.dialect != DialectSQLite {
 		return query, nil
 	}
 	if err := checkSQLiteVersion(ctx, e.conn); err != nil {

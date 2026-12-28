@@ -225,8 +225,6 @@ func discardRun(kind string, finishedAt time.Time) histRun {
 // Every error and timeout carries a class and a message of one of four shapes,
 // and one in five stores a fingerprint of the worker's own; a legacy row stores
 // none.
-//
-//nolint:gocognit // one random draw per column, with the combinations each outcome allows
 func randomHistory(rng *rand.Rand, n int, from time.Time, span time.Duration) []histRun {
 	kinds := []string{"alpha", "beta", "gamma", "delta"}
 	queues := []string{"default", "bulk"}

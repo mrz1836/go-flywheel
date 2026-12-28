@@ -61,7 +61,7 @@ func SweepWithOptions(ctx context.Context, db Executor, opts SweepOpts) (int, er
 	if db == nil {
 		return 0, errSweepNeedsDB
 	}
-	if err := requireBeginner("DB", db); err != nil {
+	if err := requireBeginner(db); err != nil {
 		return 0, err
 	}
 	driver := opts.Driver

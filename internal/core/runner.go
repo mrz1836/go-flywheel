@@ -461,14 +461,12 @@ type Runner struct {
 // on a transaction is refused with a *ValidationError naming DB, or Driver. A
 // Driver of your own is not checked, unless it has an Unwrap method that leads to
 // a built-in one (see Driver).
-//
-//nolint:gocognit,gocyclo // straight-line config validation and zero-value defaulting
 func NewRunner(cfg RunnerConfig) (*Runner, error) {
 	if cfg.DB == nil {
 		return nil, errRunnerNeedsDB
 	}
 	cfg.DB = withSQLiteTimes(cfg.DB)
-	if err := requireBeginner("DB", cfg.DB); err != nil {
+	if err := requireBeginner(cfg.DB); err != nil {
 		return nil, err
 	}
 	if cfg.Driver == nil {
@@ -1545,11 +1543,6 @@ func (r *Runner) releasePermits(ctx context.Context, grant Grant, n int) {
 // dispatched job when it finishes. A job dispatched past grant.N (a Driver that
 // over-served the reservation, holding no permit) gets a no-op releaser.
 func (r *Runner) claimAndDispatch(ctx context.Context, queues []string, reserved int, grant Grant) (int, error) {
-	if len(queues) == 0 {
-		r.pool.release(reserved)
-		r.releasePermits(ctx, grant, grant.N)
-		return 0, nil
-	}
 	claimStart := processNow(ctx)
 	batch, err := r.cfg.Driver.Dequeue(
 		ctx, queues, r.cfg.ExecutorClass, r.cfg.ClaimAnyClass, reserved, r.cfg.LeaseDuration,

@@ -1287,15 +1287,11 @@ type bulkHooks struct {
 	afterBatch func(res BulkResult)
 }
 
-// bulkHooksKey is the context key withBulkHooks stores the hooks under.
+// bulkHooksKey is the context key the hooks travel under. Only a test sets it,
+// through an unexported helper in a _test.go file.
 type bulkHooksKey struct{}
 
-// withBulkHooks returns a copy of ctx carrying h.
-func withBulkHooks(ctx context.Context, h bulkHooks) context.Context {
-	return context.WithValue(ctx, bulkHooksKey{}, h)
-}
-
-// bulkHooksFrom returns the hooks withBulkHooks put on ctx, or none.
+// bulkHooksFrom returns the hooks a test put on ctx, or none.
 func bulkHooksFrom(ctx context.Context) bulkHooks {
 	h, _ := ctx.Value(bulkHooksKey{}).(bulkHooks)
 	return h

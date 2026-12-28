@@ -53,8 +53,6 @@ func claimForWritePath(t *testing.T, db Executor, d Driver, maxAttempts int) (Ra
 }
 
 // writePathSuite is every outcome's column stamping, run against one dialect.
-//
-//nolint:gocognit,maintidx // one table plus the three cases a table cannot express
 func writePathSuite(t *testing.T, open writePathOpener) {
 	finish := writePathT0.Add(5 * time.Second)
 	snooze := time.Minute

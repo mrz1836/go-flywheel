@@ -70,7 +70,7 @@ func NewSQLiteDriverWithOptions(db Executor, opts SQLiteOpts) (Driver, error) {
 		return nil, newValidationError("DB", "is a PostgreSQL executor: use NewPostgresDriver")
 	}
 	db = withSQLiteTimes(db)
-	if err := requireBeginner("DB", db); err != nil {
+	if err := requireBeginner(db); err != nil {
 		return nil, err
 	}
 	if !opts.SkipPragmaCheck {

@@ -177,12 +177,12 @@ func (s *txScope) QueryRow(ctx context.Context, sql string, args ...any) Row {
 
 // requireBeginner refuses ex, the executor a component begins transactions of
 // its own on, when it cannot begin one: a caller's transaction, say, rather than
-// a pool. field names the field or parameter that holds it.
-func requireBeginner(field string, ex Executor) error {
+// a pool. The error names it DB, as every caller does.
+func requireBeginner(ex Executor) error {
 	if _, ok := ex.(Beginner); ok {
 		return nil
 	}
-	return newValidationError(field, "cannot begin a transaction: pass a pool, such as WrapSQL over a *sql.DB "+
+	return newValidationError("DB", "cannot begin a transaction: pass a pool, such as WrapSQL over a *sql.DB "+
 		"or pgxexec.Wrap over a *pgxpool.Pool, not a transaction")
 }
 

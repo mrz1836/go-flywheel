@@ -26,6 +26,11 @@ var bulkDay = time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
 // bulkID is the id of the bulk fixtures' job number i.
 func bulkID(i int) string { return idAt(bulkDay.Add(time.Duration(i)*time.Millisecond), i) }
 
+// withBulkHooks returns a copy of ctx carrying h.
+func withBulkHooks(ctx context.Context, h bulkHooks) context.Context {
+	return context.WithValue(ctx, bulkHooksKey{}, h)
+}
+
 // bulkJob is one job a bulk test seeds, at index i of its fixture.
 type bulkJob struct {
 	i      int

@@ -1,7 +1,6 @@
 package core
 
 import (
-	"encoding/json"
 	"fmt"
 	"strings"
 	"testing"
@@ -41,13 +40,6 @@ func TestJSONTextBindsAndScansAsTheColumnsExpect(t *testing.T) {
 	assert.Equal(t, at.String(), j.String(), "a value with a String method is read as its text")
 
 	require.Error(t, j.Scan(42), "a value with no text is refused")
-
-	out, err := json.Marshal(struct{ Args jsonText }{Args: jsonText(`{"a":1}`)})
-	require.NoError(t, err)
-	assert.JSONEq(t, `{"Args":{"a":1}}`, string(out), "marshals as the JSON it holds")
-	var back struct{ Args jsonText }
-	require.NoError(t, json.Unmarshal(out, &back))
-	assert.JSONEq(t, `{"a":1}`, back.Args.String())
 }
 
 // jsonNumber is a number as JSON writes it, and whether jsonb refuses it.

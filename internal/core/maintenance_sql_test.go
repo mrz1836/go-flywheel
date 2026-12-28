@@ -162,7 +162,7 @@ func failedRun(kind string, finishedAt time.Time) histRun {
 
 // maintenanceSQLSuite pins the maintenance statements on open's database.
 //
-//nolint:gocognit,gocyclo,maintidx // one subtest per statement family, each self-contained
+//nolint:maintidx // one subtest per statement family, each self-contained
 func maintenanceSQLSuite(t *testing.T, open dbOpener) {
 	t.Helper()
 
@@ -694,8 +694,6 @@ func rollupColumns(t *testing.T, db Executor, table string, bucket int64) map[st
 // table's primary key and then every other column, binds one value for each,
 // and on a key stored already overwrites every column but the key, exactly as
 // an upsert of every column of the row does (upsertRowStructs).
-//
-//nolint:gocognit // two subtests, each over both rollup tables
 func rollupUpsertSuite(t *testing.T, open dbOpener) {
 	t.Helper()
 

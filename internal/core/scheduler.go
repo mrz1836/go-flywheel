@@ -419,7 +419,7 @@ func NewScheduler(cfg SchedulerConfig) (*Scheduler, error) {
 		return nil, errSchedulerNeedsClient
 	}
 	cfg.DB = withSQLiteTimes(cfg.DB)
-	if err := requireBeginner("DB", cfg.DB); err != nil {
+	if err := requireBeginner(cfg.DB); err != nil {
 		return nil, err
 	}
 	if cfg.Driver == nil {
@@ -1093,8 +1093,6 @@ func (s *Scheduler) prunedOnItsCeiling(n int64) bool {
 //
 // A row naming a policy this release does not know fails its fire with
 // errPeriodicUnknownPolicy and keeps its cursor, as one with no schedule does.
-//
-//nolint:gocognit,gocyclo // schedule selection plus a single enqueue loop
 func (s *Scheduler) fire(ctx context.Context, def jobPeriodicRow, now time.Time) (int, error) {
 	policy, err := policyOf(def)
 	if err != nil {

@@ -64,8 +64,6 @@ func newDoctorCmd(configPath *string) *cobra.Command {
 // or reload, and an inactive declared schedule may be an operator's deliberate
 // `schedule disable`. A fresh install, where doctor runs before serve, shows every
 // schedule missing. The secrets' notes fail nothing either (describeSecrets).
-//
-//nolint:gocyclo // a flat sequence of independent checks and report lines
 func runDoctor(
 	ctx context.Context, out io.Writer, configPath string, cfg *Config, db flywheel.Executor, driver flywheel.Driver,
 ) error {

@@ -156,8 +156,6 @@ func insertColumnList(t *testing.T, stmt string) []string {
 }
 
 // registrySQLSuite pins the registry's statements on open's database.
-//
-//nolint:maintidx // one subtest per statement, each self-contained
 func registrySQLSuite(t *testing.T, open registryOpener) {
 	t.Helper()
 

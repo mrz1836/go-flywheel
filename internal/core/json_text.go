@@ -3,7 +3,6 @@ package core
 import (
 	"bytes"
 	"database/sql/driver"
-	"encoding/json"
 	"fmt"
 	"math"
 	"slices"
@@ -59,21 +58,8 @@ func (j *jsonText) Scan(value any) error {
 	return nil
 }
 
-// MarshalJSON implements json.Marshaler: the stored JSON as it is, or null when
-// empty.
-func (j jsonText) MarshalJSON() ([]byte, error) {
-	return json.RawMessage(j).MarshalJSON()
-}
-
-// UnmarshalJSON implements json.Unmarshaler: it keeps a copy of the JSON given.
-func (j *jsonText) UnmarshalJSON(b []byte) error {
-	var raw json.RawMessage
-	err := raw.UnmarshalJSON(b)
-	*j = jsonText(raw)
-	return err
-}
-
-// String returns the stored JSON as text.
+// String returns the stored JSON as text. Without it, a row printed with %v, as a
+// failed assertion prints one, would show the column as a list of numbers.
 func (j jsonText) String() string { return string(j) }
 
 // storableText returns s with each NUL, and each run of bytes that is not UTF-8,

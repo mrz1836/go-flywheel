@@ -84,7 +84,7 @@ func NewDBLimiter(db Executor, cfg DBLimiterConfig) (*DBLimiter, error) {
 		return nil, errors.New("flywheel: NewDBLimiter: db is nil")
 	}
 	db = withSQLiteTimes(db)
-	if err := requireBeginner("DB", db); err != nil {
+	if err := requireBeginner(db); err != nil {
 		return nil, err
 	}
 	switch {
@@ -142,7 +142,7 @@ var _ Limiter = (*DBLimiter)(nil)
 // carries one, else on PostgreSQL the database's now(), which lockBucket reads
 // with the bucket, and on SQLite the process's.
 //
-//nolint:gocognit,gocyclo // one transaction with the cohesive refill/reclaim/grant steps
+//nolint:gocognit // one transaction with the cohesive refill/reclaim/grant steps
 func (l *DBLimiter) Acquire(ctx context.Context, resource string, n int) (Grant, error) {
 	if n <= 0 {
 		return Grant{Resource: resource}, nil

@@ -101,7 +101,7 @@ type statsRead struct {
 // It provisions and drops its own schema, like ExplainClaim. The clock the reads
 // see is fixed at the end of the seeded range, so every window is deterministic.
 //
-//nolint:gocognit,gocyclo,funlen // one linear characterization: seed, roll, vacuum, measure
+//nolint:funlen // one linear characterization: seed, roll, vacuum, measure
 func ExplainStats(ctx context.Context, cfg ExplainConfig) (StatsExplainReport, error) {
 	cfg, err := cfg.validate()
 	if err != nil {
