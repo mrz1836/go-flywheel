@@ -94,7 +94,8 @@ func (a Attempt) MetadataValue(key string) (any, bool) {
 // one derived from it, so a cancel under the attempt is seen. The class is empty
 // unless the outcome is OutcomeError or OutcomeTimeout. Outcome calls the
 // worker's Classifier, as the Runner does, but not its Retryable: a retry delay
-// changes neither value.
+// changes neither value. A Classifier that panics counts as one with no answer
+// here too, and the Runner, which asks it again, logs the panic.
 //
 // A finalize whose claim was lost records the same outcome on the run, marked
 // superseded, and reports OnSupersede rather than OnFinish.
@@ -110,7 +111,8 @@ func (a Attempt) Outcome(ctx context.Context, res Result, err error) (RunOutcome
 		completion = a.in.Completion
 	}
 	res, err = settle(ctx, res, err, completion, func(workErr error) error {
-		return &classifiedError{cause: workErr, class: errorClassOf(a.classifier, workErr)}
+		class, _ := errorClassOf(a.classifier, workErr) // the Runner asks again, and logs a panic
+		return &classifiedError{cause: workErr, class: class}
 	})
 	plan := planFinalize(RawJob{Attempt: a.Attempt, MaxAttempts: a.MaxAttempts}, res, err, time.Time{})
 	if plan.errorClass == nil {

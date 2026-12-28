@@ -168,8 +168,8 @@ cfg := flywheel.RunnerConfig{
   `NewRunner` builds the chain once, and refuses a nil entry.
 - **It runs where the worker runs.** After `OnStart` and the lease heartbeat's start, inside the
   cooperative-cancel and timeout contexts, so a timeout covers the middleware too, and inside the panic
-  recovery, so a middleware's panic is recorded like a worker's. A worker's own panic reaches each middleware
-  as an error returned from `next`.
+  recovery, so a middleware's panic is recorded like a worker's. A worker's own panic, one in its `Timeout`
+  included, reaches each middleware as an error returned from `next`.
 - **It can steer.** The context it passes to `next` is the worker's; one derived from the context it
   received keeps the request id. The result and error it returns are what the Runner records, and
   `Attempt.Outcome` says what that record will be. One that does not call `next` skips the worker. An

@@ -334,6 +334,12 @@ slog observer passed to the scheduler as well as the runner: `NodeConfig.Observe
 `GetRun(ctx, db, runID)` reads the run a line names, with its error, output and timings. To see what has
 just finished, whatever the outcome, page `RecentRunFinishes`, newest first, by kind or queue.
 
+**A worker's own `Timeout`, `Classify` or `NextRetry` can panic.** The runner recovers it, and logs
+`jobs: a worker's method panicked` (warn, with `method`, `job_id`, `kind`, `attempt` and `panic`). After one in `Timeout` the
+worker didn't run: the attempt failed with `jobs: worker panicked: <value>`, and its run has the stack. After one in
+`Classify` the error has the class it would have without that method, so one that the worker calls permanent is retried.
+After one in `NextRetry` the retry waits for the runner's own backoff. Fix the method: every attempt asks it again.
+
 **A result the runtime can't store discards the job.** A worker that returns success with more follow-ups than
 `DriverOpts.FollowUpLimit` (`ErrFollowUpLimit`), an `OnChildrenEnd` with no child to follow (`ErrNoChildren`) or an
 entry it can't store, or an output that can't be stored as JSON is recorded as a `permanent` error
@@ -643,6 +649,10 @@ of `Ended`, and do by hand what needs the first job's id.
 waits for either. Fix the hook or the `Defaults`, and look at the jobs of that `kind` if they needed the metadata, the queue
 or the attempts that were left out. The line is logged once for a finalize, a sweep batch or a control, however many jobs it
 concerns.
+
+A follow-up has a line of its own: `jobs: a follow-up was enqueued without part of what was asked for` (warn, with `kind`,
+`reason`, and in `job_id` the job that returned it), once for a finalize. The `InsertHook` panicked on it, and `reason` has the
+panic.
 
 <br>
 

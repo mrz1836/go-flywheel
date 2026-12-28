@@ -749,7 +749,7 @@ func (b *continuationBuilder) row(ctx context.Context, e storedContinuation, j f
 	}
 	id := ids.NewID()
 	if b.hook != nil {
-		if hooked, err := b.hookedStamp(ctx, in, e.Tags, requestID, trace); err != nil {
+		if hooked, err := hookedStamp(ctx, b.hook, in, e.Tags, nil, requestID, trace); err != nil {
 			b.warnHook(ctx, e.Kind, err)
 		} else {
 			if b.unhooked == nil {
@@ -785,19 +785,27 @@ func (b *continuationBuilder) row(ctx context.Context, e storedContinuation, j f
 	return row
 }
 
-// hookedStamp is stampRow with b's hook, for the row of a continuation. A panic of the
-// hook's is returned as an error: the job that is followed has ended, and nothing its
-// host's code does may undo that, or stop the sweep that ended it.
-func (b *continuationBuilder) hookedStamp(
-	ctx context.Context, in InsertInfo, tags []string, requestID string, trace traceContext,
+// hookedStamp is stampRow for the row of a continuation or a follow-up. A panic of hook's,
+// or of a value that encodes itself, is returned as a *hookPanicError: the job behind the row
+// has ended, or its work is done, and nothing its host's code does may undo that, or stop the
+// finalize or the sweep that records it.
+func hookedStamp(
+	ctx context.Context, hook InsertHook, in InsertInfo, tags []string, meta map[string]any, requestID string,
+	inherited traceContext,
 ) (st stamp, err error) {
 	defer func() {
 		if value := recover(); value != nil {
-			st, err = stamp{}, fmt.Errorf("it panicked: %v", value)
+			st, err = stamp{}, &hookPanicError{value: value}
 		}
 	}()
-	return stampRow(ctx, b.hook, in, tags, nil, requestID, trace)
+	return stampRow(ctx, hook, in, tags, meta, requestID, inherited)
 }
+
+// hookPanicError is a panic that hookedStamp recovered.
+type hookPanicError struct{ value any }
+
+// Error says what the InsertHook did, for the warning that names the hook.
+func (e *hookPanicError) Error() string { return fmt.Sprintf("it panicked: %v", e.value) }
 
 // onEndOf is on_end of a continuation of kind: what the kind declares, as for any other
 // insert that knows the worker. A Continuation names nothing to follow it.

@@ -134,13 +134,16 @@ type Worker[A Args] interface {
 }
 
 // Retryable is an optional worker interface. When implemented, the Runner uses
-// NextRetry to compute the backoff delay instead of the default schedule.
+// NextRetry to compute the backoff delay instead of the default schedule. When
+// NextRetry panics, the attempt takes the default schedule's delay, and the Runner
+// logs a warning.
 type Retryable interface {
 	NextRetry(err error, attempt int) time.Duration
 }
 
 // Classifier is an optional worker interface. When implemented, the Runner uses
-// Classify to decide whether an error is retried.
+// Classify to decide whether an error is retried. When Classify panics, the error
+// has the class it would have without a Classifier, and the Runner logs a warning.
 type Classifier interface {
 	Classify(err error) ErrorClass
 }
@@ -197,6 +200,10 @@ type Defaults interface {
 // timeout outcome. A zero or negative duration means no per-kind timeout; an
 // InsertOpts.Timeout overrides it. A worker that ignores ctx cancellation still
 // runs to completion — the lease sweep remains the ultimate backstop.
+//
+// Register calls Timeout too, and the Runner before each attempt whose job has no
+// timeout of its own. When it panics there, the worker isn't run without the bound:
+// the attempt fails as one whose worker panicked does, and the Runner logs a warning.
 type Timeouter interface {
 	Timeout() time.Duration
 }
@@ -402,7 +409,8 @@ type FollowUp struct {
 	// InsertOpts.Metadata are, under the same limits; the child's request id is
 	// the finishing job's. A refused one discards the job that returns it, with the
 	// reason on its run. Metadata only an InsertHook makes too large fails the
-	// finalize instead, and the lease sweep recovers the job.
+	// finalize instead, and the lease sweep recovers the job. When the hook panics,
+	// the child is enqueued without what it adds, with a warning.
 	//
 	// The child also inherits the finishing job's trace context, its
 	// MetadataKeyTraceParent and MetadataKeyTraceState, unless Metadata or the

@@ -122,6 +122,14 @@ after the whole chain has returned, and report what it returned. A middleware th
 skips the worker, and its result is recorded all the same. The context a middleware passes on reaches the
 worker only: the finalize, and the follow-ups it inserts, run on the Runner's own context.
 
+**A panic in a worker costs its attempt at most, never the process.** One in `Work`, in a middleware, or in the
+worker's `Timeout` fails the attempt as an error does, and the run keeps its stack. After one in `Timeout` the worker
+is not called, since it would run without its bound. One in `Classify` or `NextRetry` decides nothing: the attempt has
+the class, or the job the wait, that it would have without that method. One in an `InsertHook`, while a finalize inserts
+a follow-up or a continuation, leaves that job without what the hook adds, and the finished work stands. A panic in one of
+the worker's three methods, or in the hook, is logged at warn. Other code of yours is not covered: a panic on a goroutine
+that you start, in an `Observer`, or in the `MarshalJSON` of an output or of args ends the process.
+
 **Enqueue is idempotent under a unique key, and enqueue-in-transaction is atomic with your state.** An insert
 carrying `UniqueKey` collides with any job that bears that key, terminal or not, and returns
 `ErrAlreadyEnqueued` instead of creating a duplicate; `UniqueActiveKey` does the same only while a job is still

@@ -255,6 +255,12 @@ with a due time in the future, not `scheduled`.
 A failure on the last attempt discards the job whatever its class. A worker that implements `Classifier`
 chooses the class itself.
 
+**A panic costs one attempt, not the process.** One in `Work` fails the attempt as an error does, and [its stack is
+kept](run-output-and-logs.md). One in the worker's `Timeout` does the same, and `Work` isn't called without its bound. One in
+`Classify` or `NextRetry` changes less: the attempt has the class, or the wait, that it would have without that method. The
+runner [logs a warning](observability.md#observers-health-and-metrics) for a panic in any of these three methods. It can't
+recover a panic on a goroutine that a worker starts, which ends the process.
+
 **A timeout bounds one attempt.** It comes from the first of these that is set: the job's `InsertOpts.Timeout`
 (or its kind's `Defaults`), the worker's `Timeouter`, and `RunnerConfig.DefaultTimeout`. None is set by default,
 and `workers.HTTPWorker` then bounds its request at five minutes. The runner cancels the worker's context when

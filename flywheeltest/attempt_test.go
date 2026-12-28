@@ -365,6 +365,38 @@ func attemptRequireMessage(t *testing.T, db flywheel.Executor) {
 			"        …/flywheeltest/env_test.go:N",
 		)
 	})
+
+	t.Run("a Timeout that panics", func(t *testing.T) {
+		cfg := runnerConfig(db, succeed)
+		cfg.Registry = flywheel.NewRegistry()
+		flywheel.Register(cfg.Registry, &noDeadline{receiptWorker: receiptWorker{work: readNoLines}})
+		env := flywheeltest.New(t, flywheeltest.Config{Runner: cfg, Start: testStart()})
+		got := flywheeltest.Work(env, sendReceipt{OrderID: 42}, flywheel.InsertOpts{})
+		require.EqualError(t, got.Err, "jobs: worker panicked: no deadline")
+		requireExplains(t, got, flywheel.StateSucceeded,
+			"job JOB (send_receipt) is retryable, want succeeded",
+			"  attempt 1 of 25 failed: transient: jobs: worker panicked: no deadline",
+			"  next due 2026-03-02 09:00:01.08 UTC, in 1.08s",
+			"  the panic's stack:",
+			"    github.com/mrz1836/go-flywheel/flywheeltest_test.(*noDeadline).Timeout(…)",
+			"        …/flywheeltest/attempt_test.go:N",
+		)
+	})
+}
+
+// noDeadline is a receiptWorker whose Timeout panics, but for the call that Register makes.
+type noDeadline struct {
+	receiptWorker
+
+	registered bool
+}
+
+func (w *noDeadline) Timeout() time.Duration {
+	if w.registered {
+		panic("no deadline")
+	}
+	w.registered = true
+	return time.Minute
 }
 
 // completeAndCommit is a worker that completes its job in a transaction of its own,

@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"time"
 	"unicode/utf8"
 
@@ -754,9 +755,9 @@ const attemptJobStateSQL = `SELECT state FROM jobs WHERE id = $1 LIMIT 1`
 // Its tags are fu's, else d's. Its metadata is fu's, merged over inherited (the
 // finishing job's trace context) and under the context's request id, and stamped by
 // the InsertHook of the Client ctx carries, the Runner's. A refused one fails the
-// finalize; an inherited key never does. What follows its end is fu.OnEnd and what fu's
-// kind declares in the Registry ctx carries, each entry filled from its own kind's
-// defaults there.
+// finalize; an inherited key never does. When the hook panics, the error wraps a
+// *hookPanicError. What follows its end is fu.OnEnd and what fu's kind declares in the
+// Registry ctx carries, each entry filled from its own kind's defaults there.
 //
 // A NUL or invalid UTF-8 in its args or metadata is replaced (storableJSON): the
 // row is written in the transaction that records finished work, which PostgreSQL
@@ -787,7 +788,7 @@ func buildChildRow(
 	if fu.Parent {
 		recordedParent = parentID
 	}
-	st, err := stampRow(ctx, insertHookFrom(ctx), InsertInfo{
+	st, err := hookedStamp(ctx, insertHookFrom(ctx), InsertInfo{
 		Kind: fu.Kind, Queue: queue, Source: InsertSourceFollowUp, SpawnedBy: parentID, ParentJobID: recordedParent,
 	}, routed.Tags, fu.Metadata, ctxutil.RequestIDFrom(ctx), inherited)
 	if err == nil {
@@ -880,7 +881,9 @@ func finalizeRunRow(ctx context.Context, ex Executor, runID string, upd map[stri
 // Registry ctx carries, which is the Runner's when a Runner finalizes, and is
 // stamped as spawned by parentID, the finishing job, by the InsertHook of the
 // Client ctx carries, if any. A child whose tags or metadata are refused fails
-// the call before anything is written.
+// the call before anything is written. One on which the hook panics is inserted
+// without what the hook adds, since the finishing job's work is done, and the call
+// logs one warning, however many there are.
 //
 // The fan-out is bounded on both axes. A count over the configured limit fails
 // with ErrFollowUpLimit before anything is written, so the finalize transaction
@@ -909,19 +912,32 @@ func insertFollowUps(
 	inherited := traceContextOf(parentMetadata)
 	now := clockOf(ctx, ex)
 	rows := make([]jobRow, len(followUps))
+	warned := false
 	for i, fu := range followUps {
 		if err := validateRouting(fu.Kind, fu.Queue, fu.ExecutorClass); err != nil {
 			return 0, nil, &refusedResultError{cause: err}
 		}
 		row, err := buildChildRow(ctx, now, fu, parentID, kindDefaultsFrom(ctx, fu.Kind), inherited)
 		if err != nil {
-			// The insert hook's metadata may be what was refused. Only a follow-up
-			// that cannot be built without the hook is the worker's own mistake.
-			if _, own := buildChildRow(withoutInsertClient(ctx), now, fu, parentID,
-				kindDefaultsFrom(ctx, fu.Kind), inherited); own != nil {
+			// The insert hook's metadata may be what was refused, or the hook panicked.
+			// Only a follow-up that cannot be built without the hook is the worker's own
+			// mistake.
+			unhooked, own := buildChildRow(withoutInsertClient(ctx), now, fu, parentID,
+				kindDefaultsFrom(ctx, fu.Kind), inherited)
+			if own != nil {
 				return 0, nil, &refusedResultError{cause: own}
 			}
-			return 0, nil, err
+			panicked, ok := errors.AsType[*hookPanicError](err)
+			if !ok {
+				return 0, nil, err
+			}
+			if !warned {
+				warned = true
+				stepLoggerFrom(ctx).WarnContext(ctx, "jobs: a follow-up was enqueued without part of what was asked for",
+					slog.String("kind", fu.Kind), slog.String("job_id", parentID),
+					slog.String("reason", "what the InsertHook returned was left out: "+panicked.Error()))
+			}
+			row = unhooked
 		}
 		if now.postgres && storableText(fu.UniqueKey) != fu.UniqueKey {
 			// Replacing bytes could make two keys one and silently drop a child.

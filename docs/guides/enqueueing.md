@@ -73,6 +73,8 @@ id, err := flywheel.Insert(ctx, client, Invoice{ID: invoiceID}, flywheel.InsertO
   and names the item; a follow-up's refusal discards the job that returned it, with the reason on
   its run. If only the insert hook's metadata is at fault, the finalize fails instead and the lease sweep
   recovers the job. A continuation is never refused for its hook: it is enqueued without what the hook added.
+- **A hook that panics costs no finished work.** A follow-up or a continuation it panics on is enqueued without what it adds,
+  and the runtime logs a warning. On any other insert, a periodic fire included, nothing recovers the panic.
 
 **One hook stamps every insert.** Passing the same metadata at every call site misses the jobs no call
 site creates: follow-ups, periodic fires, continuations. An `InsertHook` on the Client covers them:

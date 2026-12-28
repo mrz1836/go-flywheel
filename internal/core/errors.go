@@ -444,6 +444,19 @@ func recoveredPanic(rec any) *panicError {
 	return &panicError{value: rec, stack: truncate(string(debug.Stack()), maxPanicStack)}
 }
 
+// recovering calls fn, code of the host's that the Runner runs outside Work, and returns
+// its panic, or nil when it didn't: one that nothing recovers ends the process, with every
+// other job on it.
+func recovering(fn func()) (panicked *panicError) {
+	defer func() {
+		if rec := recover(); rec != nil {
+			panicked = recoveredPanic(rec)
+		}
+	}()
+	fn()
+	return nil
+}
+
 // SchedulerConfig validation errors returned by NewScheduler.
 //
 // They are unexported for the same reason errRunnerNeedsDB is: a

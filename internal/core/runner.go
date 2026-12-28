@@ -1732,9 +1732,16 @@ func (r *Runner) dispatch(ctx context.Context, raw RawJob, releasePermit func(),
 	// and execution timeout alike.
 	defer r.startHeartbeat(ctx, raw, runID, hooks)()
 
-	if d := r.resolveTimeout(entry, raw); d > 0 {
+	var timeout time.Duration
+	if panicked := recovering(func() { timeout = r.resolveTimeout(entry, raw) }); panicked != nil {
+		// The worker isn't run without the bound it asked for. The attempt fails as one
+		// whose worker panicked, inside the middleware as any other.
+		r.warnPanicked(ctx, raw, "Timeout", panicked)
+		entry.dispatch = func(context.Context, dispatchInput) (Result, error) { return Result{}, panicked }
+	}
+	if timeout > 0 {
 		var cancel context.CancelFunc
-		workCtx, cancel = context.WithTimeout(workCtx, d)
+		workCtx, cancel = context.WithTimeout(workCtx, timeout)
 		defer cancel()
 	}
 
@@ -2088,7 +2095,9 @@ func (r *Runner) runWork(
 func (r *Runner) settle(
 	workCtx context.Context, entry registryEntry, raw RawJob, result Result, workErr error, completion *txCompletion,
 ) (Result, error) {
-	return settle(workCtx, result, workErr, completion, func(err error) error { return r.classify(entry, err, raw) })
+	return settle(workCtx, result, workErr, completion, func(err error) error {
+		return r.classify(workCtx, entry, err, raw)
+	})
 }
 
 // conflictSnooze is the longest an attempt whose CompleteTx lost to another
@@ -2170,17 +2179,31 @@ func judgesTheJob(workErr error) bool {
 
 // classify wraps a worker error with the Runner's verdict — the error class
 // (errorClassOf) and the retry delay (worker Retryable or the exponential
-// backoff) — for the Driver to apply.
-func (r *Runner) classify(entry registryEntry, workErr error, raw RawJob) error {
-	class := errorClassOf(entry.classifier, workErr)
+// backoff) — for the Driver to apply. A Classify or a NextRetry that panics is
+// logged and gives no answer, so the attempt takes what it would without the
+// method.
+func (r *Runner) classify(ctx context.Context, entry registryEntry, workErr error, raw RawJob) error {
+	class, panicked := errorClassOf(entry.classifier, workErr)
+	if panicked != nil {
+		r.warnPanicked(ctx, raw, "Classify", panicked)
+	}
 	var delay time.Duration
 	if entry.retryable != nil {
-		delay = entry.retryable.NextRetry(workErr, raw.Attempt)
+		if panicked := recovering(func() { delay = entry.retryable.NextRetry(workErr, raw.Attempt) }); panicked != nil {
+			r.warnPanicked(ctx, raw, "NextRetry", panicked)
+		}
 	}
 	if delay <= 0 {
 		delay = r.backoff(raw.Attempt)
 	}
 	return &classifiedError{cause: workErr, class: class, retryDelay: delay}
+}
+
+// warnPanicked logs that method, an optional one of raw's worker, panicked.
+func (r *Runner) warnPanicked(ctx context.Context, raw RawJob, method string, panicked *panicError) {
+	r.cfg.Logger.WarnContext(ctx, "jobs: a worker's method panicked",
+		slog.String("method", method), slog.String("job_id", raw.ID), slog.String("kind", raw.Kind),
+		slog.Int("attempt", raw.Attempt), slog.String("panic", fmt.Sprint(panicked.value)))
 }
 
 // errorClassOf is the class a failed attempt's error is recorded under, given
@@ -2195,11 +2218,14 @@ func (r *Runner) classify(entry registryEntry, workErr error, raw RawJob) error 
 // Otherwise a worker error wrapping ErrValidation defaults to validation, the
 // Classifier's class replaces that default, and an execution-timeout deadline
 // overrides both.
-func errorClassOf(classifier Classifier, workErr error) ErrorClass {
+//
+// A Classifier that panics names no class. panicked is its panic, for the Runner to
+// log, and nil when it didn't.
+func errorClassOf(classifier Classifier, workErr error) (class ErrorClass, panicked *panicError) {
 	if errors.Is(workErr, ErrDecodeArgs) {
-		return ErrorValidation
+		return ErrorValidation, nil
 	}
-	class := ErrorTransient
+	class = ErrorTransient
 	// A worker's own ErrValidation is a validation failure, which retrying
 	// cannot fix. It is the default in place of transient, so a Classifier that
 	// returns a class still wins.
@@ -2207,16 +2233,18 @@ func errorClassOf(classifier Classifier, workErr error) ErrorClass {
 		class = ErrorValidation
 	}
 	if classifier != nil {
-		if c := classifier.Classify(workErr); c != "" {
-			class = c
-		}
+		panicked = recovering(func() {
+			if c := classifier.Classify(workErr); c != "" {
+				class = c
+			}
+		})
 	}
 	// An execution-timeout deadline always classifies as timeout, overriding any
 	// worker classifier, so a hung attempt is distinguishable in the audit trail.
 	if errors.Is(workErr, context.DeadlineExceeded) {
 		class = ErrorTimeout
 	}
-	return class
+	return class, panicked
 }
 
 // backoff is the exponential retry delay with ±25% jitter.
