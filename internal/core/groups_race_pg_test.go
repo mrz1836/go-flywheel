@@ -395,12 +395,7 @@ func declares() Result {
 // the continuation, whichever commits first; and the two must not deadlock.
 func TestDeclareRacesAnExistingChildPostgres(t *testing.T) {
 	t.Parallel()
-	for _, schema := range postgresIDSchemas() {
-		t.Run(schema.name, func(t *testing.T) {
-			t.Parallel()
-			declareRaceSuite(t, schema.open)
-		})
-	}
+	onBothIDTypes(t, declareRaceSuite)
 }
 
 // declareRaceSuite runs each race on a database of its own from open.

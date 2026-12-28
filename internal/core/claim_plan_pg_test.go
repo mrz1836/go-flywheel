@@ -12,18 +12,16 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// The claim is the runtime's hottest query, and for most of this package's life
-// it could not reach its own index: every claim scanned the whole ready set and
-// sorted it. That was fixed by changing jobs_ready's key, and nothing about the
-// change is visible to a test that checks index *names* — which is what every
-// other index assertion in this repository does. A stale definition passes all
-// of them.
+// The claim is the runtime's hottest query, and a claim that can't reach its index
+// scans the whole ready set and sorts it. Whether it can depends on jobs_ready's key
+// and on how the claim is written, and nothing about either is visible to a test
+// that checks which indexes exist.
 //
 // So this file asserts the plan instead. It seeds a set large enough that the
 // planner has a real choice, asks the driver for the statement it would emit,
 // and requires an index scan with no sort above it. A regression here means the
-// claim silently went back to O(table), which is exactly the failure the name
-// checks cannot see.
+// claim silently went back to O(table), which is exactly the failure such a test
+// cannot see.
 
 // planProbeJobs is how many claimable rows the plan probes seed.
 //
@@ -147,7 +145,7 @@ func seedPlanProbeJobs(ctx context.Context, t *testing.T, db Executor, queues []
 // For each shape the index is keyed to serve, it requires the plan to use
 // jobs_ready and to carry no Sort above the scan. A Sort there means the claim
 // is ordering the whole ready set to return LIMIT rows, which is the O(table)
-// behavior the key change exists to remove.
+// behavior the key exists to avoid.
 func TestClaimReachesItsIndexPostgres(t *testing.T) {
 	ctx := context.Background()
 	db := NewPostgresIsolatedDB(t)
@@ -164,9 +162,9 @@ func TestClaimReachesItsIndexPostgres(t *testing.T) {
 			name: "a routed claim on one queue", queues: []string{"q0"}, class: "probe",
 		},
 		{
-			// ClaimAnyClass omits the class predicate entirely. Under the previous
-			// key that left a gap in the leading columns and the index was
-			// unreachable; the current key has no column for it to skip.
+			// ClaimAnyClass omits the class predicate entirely. With executor_class in
+			// the key that would leave a gap in the leading columns and put the index
+			// out of reach; the key has no such column for it to skip.
 			name: "a ClaimAnyClass claim on one queue", queues: []string{"q0"}, claimAny: true,
 		},
 		{

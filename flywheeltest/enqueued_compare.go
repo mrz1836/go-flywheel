@@ -79,7 +79,7 @@ func storedNext(c core.Continuation) (core.ContinuationView, error) {
 		return view, nil
 	}
 	var err error
-	view.Args, err = json.Marshal(c.Args)
+	view.Args, err = core.StoredArgs(c.Args)
 	return view, err
 }
 

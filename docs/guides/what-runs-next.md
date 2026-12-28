@@ -345,12 +345,15 @@ result, which discards the job. That is one
 - without `On` or `Kind`;
 - with args that don't encode as JSON, or that hold a number PostgreSQL can't store (over 131,072 digits before the point or
   16,383 after it);
+- with args in which arrays and objects are nested more than 900 deep, on PostgreSQL too: SQLite reads no more than 1,000
+  levels;
 - with tags past [their limits](enqueueing.md#tags-metadata-and-who-enqueued-a-job); or
 - with a kind, queue or executor class longer than 512 bytes.
 
 **An `InsertHook` can't stop a job from ending.** [It](enqueueing.md#tags-metadata-and-who-enqueued-a-job) sees a
 continuation as `InsertSourceContinuation`, spawned by the job it follows. When it panics, or returns metadata that can't be
-stored, the continuation is enqueued without what the hook adds, and the runtime logs a warning.
+stored, the continuation is enqueued without what the hook adds, and the runtime logs a warning. A panic costs a follow-up
+no more than that either.
 
 <br>
 

@@ -31,8 +31,9 @@ type NodeStartsParams struct {
 	// Since lists the starts at or after it; zero reads from the oldest row
 	// kept.
 	Since time.Time
-	// Until lists the starts before it; zero reads to now, by the context's
-	// clock.
+	// Until lists the starts before it; zero reads to now: the database's now on
+	// PostgreSQL, unless the context carries a clock (clock.WithClock), and the
+	// process's on SQLite.
 	Until time.Time
 	// After is the NextCursor of the previous page; empty reads from Since.
 	After string

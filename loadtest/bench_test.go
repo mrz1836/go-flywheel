@@ -345,7 +345,7 @@ func heartbeatBenchConfig(dsn string) Config {
 // Read the result as write amplification, not as a slowdown. A workload whose
 // jobs are shorter than the lease pays roughly nothing; one whose jobs are
 // longer pays one UPDATE per job per third-of-lease and buys a correctness
-// guarantee it did not previously have. See docs/BENCHMARKS.md.
+// guarantee it does not have without. See docs/BENCHMARKS.md.
 func BenchmarkDrainWithHeartbeatOff(b *testing.B) {
 	cfg := heartbeatBenchConfig(benchDSN(b))
 	cfg.Heartbeat = -1 // renewal disabled: the pre-v0.7.0 fixed-lease behavior

@@ -264,7 +264,7 @@ type FairnessReport struct {
 // budget was spent against an outage the runner rode out on its own backoff
 // ladder. It is present only on a run with the downstream-outage fault.
 //
-// The headline is Attempts per cohort — the A2 number. The exponential ladder
+// The number to read first is Attempts per cohort. The exponential ladder
 // means the count barely moves with the cap (a job that fails through the outage
 // spends the same handful of attempts either way); what the cap changes is how
 // far apart those attempts fall, which is SimSpanCovered. A one-minute cap and a
@@ -283,7 +283,7 @@ type BackoffReport struct {
 	Cohort int `json:"cohort"`
 	// MaxAttempts is the per-job retry budget the cohort was seeded with.
 	MaxAttempts int `json:"max_attempts"`
-	// Attempts is the total job_runs the cohort produced — the A2 number.
+	// Attempts is the total job_runs the cohort produced.
 	Attempts int64 `json:"attempts"`
 	// AttemptsPerJob is Attempts over Cohort.
 	AttemptsPerJob float64 `json:"attempts_per_job"`

@@ -70,7 +70,7 @@ func NewSQLiteDriverWithOptions(db Executor, opts SQLiteOpts) (Driver, error) {
 		return nil, newValidationError("DB", "is a PostgreSQL executor: use NewPostgresDriver")
 	}
 	db = withSQLiteTimes(db)
-	if err := requireBeginner("DB", db); err != nil {
+	if err := requireBeginner(db); err != nil {
 		return nil, err
 	}
 	if !opts.SkipPragmaCheck {
@@ -307,13 +307,15 @@ func (d *sqliteDriver) Dequeue(
 // on the same transaction:
 //
 //	SELECT <claimedColumns> FROM jobs
-//	WHERE state IN ($1,$2,$3) AND scheduled_at <= $4 AND queue IN ($5,…)
+//	WHERE state IN ('available', 'retryable', 'scheduled') AND scheduled_at <= $1 AND queue IN ($2,…)
 //	  [AND executor_class IN ($n,$m)] AND deleted_at IS NULL
 //	ORDER BY priority, scheduled_at LIMIT <limit>
 //
-// The claimable states and the class pair (the runner's class, and the empty
-// class a job any class may run carries) are bound, and the limit, the
-// runtime's own number, is written into the text.
+// The class pair (the runner's class, and the empty class a job any class may run
+// carries) is bound. The limit, the runtime's own number, is written into the text,
+// and so are the claimable states: SQLite uses a partial index only for a query that
+// spells the index's own condition, and without jobs_ready a claim would read and sort
+// every job that waits, while it holds the file's write lock.
 //
 // A change to what it claims is a change to postgresDriver.Dequeue and
 // canClaimSQL too.
@@ -321,7 +323,7 @@ func selectClaimable(
 	ctx context.Context, ex Executor, queues []string, class ExecutorClass, claimAny bool, limit int, now time.Time,
 ) ([]claimedRow, error) {
 	var a sqlArgs
-	where := "state IN " + a.bindList(claimableStates) +
+	where := "state IN " + statesSQL(claimableStates) +
 		" AND scheduled_at <= " + a.bind(now) +
 		" AND queue IN " + a.bindList(queues)
 	if !claimAny {

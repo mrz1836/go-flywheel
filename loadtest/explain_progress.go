@@ -15,9 +15,8 @@ import (
 const progressParentID = "progress-explain-parent"
 
 // progressChildren is how many children the explain gives its one measured parent.
-// A hundred thousand is the rollup's own acceptance scale — a 100k-child parent in
-// a 1M table — and the selectivity at which an index-only scan on jobs_parent_state
-// is the plan that matters.
+// A 100k-child parent in a 1M table is the selectivity at which an index-only scan
+// on jobs_parent_state is the plan that matters.
 const progressChildren = 100_000
 
 // ProgressExplainReport is one progress-rollup characterization: the statements the

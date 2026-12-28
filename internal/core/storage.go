@@ -280,7 +280,7 @@ func normalizeStorageValue(v string) string {
 // SHARE UPDATE EXCLUSIVE lock even when it changes nothing, which waits on a
 // running vacuum, and Migrate runs on every `flywheel serve` start: re-applying
 // current values there would queue the start behind autovacuum for no effect.
-// Skipping is still convergent — a drifted value is set, as before.
+// Skipping is still convergent — a drifted value is set.
 func applyStorageParameters(ctx context.Context, ex Executor, lockTimeout time.Duration) error {
 	set, err := StorageParameterSet(string(dialectOf(ex)))
 	if err != nil {

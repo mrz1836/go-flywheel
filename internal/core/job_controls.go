@@ -113,8 +113,7 @@ func PauseJob(ctx context.Context, db Executor, id string) error {
 			if JobState(job.State) == StatePaused {
 				return nil, false, nil
 			}
-			upd := map[string]any{"state": string(StatePaused), "updated_at": now.value()}
-			if _, err := updateLockedJob(ctx, ex, job, upd, false); err != nil {
+			if _, err := updateLockedJob(ctx, ex, job, stateUpdates(StatePaused, now), false); err != nil {
 				return nil, false, err
 			}
 			return map[string]any{"from_state": job.State}, true, nil
@@ -147,8 +146,7 @@ func ResumeJob(ctx context.Context, db Executor, id string) error {
 			// The job keeps its scheduled_at: one paused while deferred stays
 			// deferred, and polling finds it when it is due.
 			wakes := wakeupsFrom(ctx) != nil && !job.ScheduledAt.After(processNow(ctx))
-			upd := map[string]any{"state": string(StateAvailable), "updated_at": now.value()}
-			changed, err := updateLockedJob(ctx, ex, job, upd, wakes)
+			changed, err := updateLockedJob(ctx, ex, job, stateUpdates(StateAvailable, now), wakes)
 			if err != nil {
 				return nil, false, err
 			}
@@ -213,6 +211,23 @@ func DeleteJob(ctx context.Context, db Executor, id string) error {
 func softDeleteUpdates(now dbClock) map[string]any {
 	return map[string]any{
 		"deleted_at": now.value(), "unique_key": nil, "unique_active_key": nil, "updated_at": now.value(),
+	}
+}
+
+// stateUpdates is the column map that moves a job to the state to at now and leaves the
+// rest of it as it is: a pause's, to paused, and a resume's, to available.
+func stateUpdates(to JobState, now dbClock) map[string]any {
+	return map[string]any{"state": string(to), "updated_at": now.value()}
+}
+
+// cancelUpdates is the column map a cancel writes at now. A running attempt is not
+// interrupted by it, but its claim is: clearing the token is what keeps the attempt's
+// finalize from overwriting the cancel, and what a cooperative Runner's heartbeat
+// notices.
+func cancelUpdates(now dbClock) map[string]any {
+	return map[string]any{
+		"state": string(StateCancelled), "leased_until": nil, "lease_token": nil,
+		"finalized_at": now.value(), "updated_at": now.value(),
 	}
 }
 
@@ -291,6 +306,13 @@ func RestoreJob(ctx context.Context, db Executor, id string) error {
 // DeleteAuditEntries removes old entries. The hourly rollups keep their counts,
 // and an error group rolled up from the job's runs keeps its sample message.
 //
+// A job that followed this one (a Continuation) stays too, with what it copied: the
+// first 512 bytes of this job's error (EndedJob.Error), and this job's args when it
+// was given none of its own. What followed that job in turn may have those args
+// from it. To erase the data, purge them as well: JobQuery.SourceJobID finds the
+// jobs that followed one, before its purge and after, and with JobQuery.Deleted
+// those among them that were deleted.
+//
 // A cancelled job's attempt may still run: a cancel does not wait for it. A purge
 // then leaves it nothing to write to. Its log lines, its result and its finish
 // are dropped, and it ends as an attempt that lost its claim does
@@ -326,12 +348,6 @@ func PurgeJob(ctx context.Context, db Executor, id string) error {
 			}
 			return deleteDetails(job.State, job.Kind, nil, nil), true, nil
 		})
-}
-
-// waitingStates are the states a job waits to be claimed in, the ones
-// RescheduleJob, SetJobPriority, PauseJob, and ResumeJob act on.
-func waitingStates() []JobState {
-	return []JobState{StateAvailable, StateRetryable, StateScheduled, StatePaused}
 }
 
 // jobChange makes a single-job control's change to job, on ex, at now, the
@@ -470,9 +486,6 @@ type RetryOpts struct {
 // deliberately, and with AllowRunning to re-queue a running one anyway. It returns
 // ErrJobNotFound when no live job has the id.
 //
-// This is a change from the earlier unguarded behavior, which returned any job —
-// including a succeeded one — to available. The guard is the point.
-//
 // It records one AuditRetried entry under the context's actor (WithActor), as
 // RetryJobWithOptions does.
 func RetryJob(ctx context.Context, db Executor, id string) error {
@@ -593,7 +606,8 @@ func refuseIfState(opts RetryOpts) error {
 	return newValidationError("if_state", "is read by a retry of one job alone")
 }
 
-// retryUpdates is the column map a retry with opts writes at now.
+// retryUpdates is the column map a retry with opts writes at now. A bulk retry and a
+// replay write it too, with a scheduled_at of their own.
 func retryUpdates(now dbClock, opts RetryOpts) map[string]any {
 	upd := map[string]any{
 		"state":        string(StateAvailable),
@@ -651,7 +665,7 @@ func attemptStillRuns(ctx context.Context, ex Executor, job jobRow) (bool, error
 // the waiting states (available, retryable, scheduled, paused) always, the
 // terminal states with Force, and running with AllowRunning.
 func retryStateStrings(opts RetryOpts) []string {
-	states := []JobState{StateAvailable, StateRetryable, StateScheduled, StatePaused}
+	states := waitingStates()
 	if opts.Force {
 		states = append(states, TerminalStates()...)
 	}
@@ -763,16 +777,7 @@ func CancelJob(ctx context.Context, db Executor, id string) error {
 			return controlMiss(from)
 		}
 		now := clockOf(ctx, ex)
-		changed, err := updateLockedJob(ctx, ex, job, map[string]any{
-			"state":        string(StateCancelled),
-			"leased_until": nil,
-			// The running attempt is not interrupted here, but its claim is:
-			// clearing the token is what keeps its finalize from overwriting the
-			// cancel, and what a cooperative Runner's heartbeat notices.
-			"lease_token":  nil,
-			"finalized_at": now.value(),
-			"updated_at":   now.value(),
-		}, false)
+		changed, err := updateLockedJob(ctx, ex, job, cancelUpdates(now), false)
 		if err != nil {
 			return err
 		}
@@ -797,319 +802,17 @@ func CancelJob(ctx context.Context, db Executor, id string) error {
 	}
 }
 
-// defaultScopeBatchSize bounds a parent-scoped operation's per-transaction batch
-// when ScopeOpts leaves BatchSize zero. Like defaultSweepBatchSize it is a bound,
-// not a knob to switch off: no value of BatchSize, zero or negative, produces an
-// unbounded transaction.
-const defaultScopeBatchSize = 1000
-
-// ScopeResult reports what a parent-scoped operation did. The skipped counts are
-// broken out by reason so a caller distinguishes "nothing to do" from "refused".
-//
-// For a replay, Changed + SkippedTerminal + SkippedRunning + SkippedActiveKey is
-// every in-scope job that was terminal or running when the replay began, unless a
-// concurrent operation moved one mid-replay. A FailedSince window leaves the
-// targeted jobs finalized before it out of the sum.
-//
-// Each changed job has one entry in the control history, written in its batch's
-// transaction, so Changed is also the number of entries the call wrote.
-type ScopeResult struct {
-	// Changed is the number of children whose state the operation advanced.
-	Changed int64 `json:"changed"`
-	// SkippedTerminal is the number of children left alone because they had already
-	// reached a terminal state — a succeeded child is never clobbered by a batch
-	// cancel. It is counted before the operation runs, so a cancel's own
-	// freshly-cancelled rows are never miscounted as pre-existing terminal ones.
-	SkippedTerminal int64 `json:"skipped_terminal"`
-	// SkippedRunning is the number of children left in flight. None of the three
-	// operations interrupts a running attempt: it finalizes normally, and the pause
-	// or cancel applies to its next claim. A replay that targets cancelled jobs
-	// also counts here each one whose attempt is still running, which it leaves
-	// cancelled.
-	SkippedRunning int64 `json:"skipped_running"`
-	// SkippedActiveKey is set by a replay alone; the batch controls leave it zero. It
-	// is the number of targeted jobs left terminal because another job held their
-	// UniqueActiveKey live when their batch ran: a job outside the cohort, or one the
-	// replay itself returned to available, earlier in the same batch or in an
-	// earlier one. The index allows one live job per key at a time, so of the
-	// targeted jobs in a batch that share a key, the first in id order is the one
-	// replayed.
-	SkippedActiveKey int64 `json:"skipped_active_key"`
-	// Batches is the number of transactions that changed rows. A batch that changed
-	// none is not counted: one whose rows a concurrent operation moved first, or a
-	// replay batch whose jobs were all left terminal for their key.
-	Batches int `json:"batches"`
-}
-
-// ScopeOpts bounds a parent-scoped operation.
-type ScopeOpts struct {
-	// BatchSize is the number of children updated per transaction: zero or
-	// negative selects 1,000, and above 5,000 reads 5,000. On PostgreSQL a batch
-	// holds its children's row locks until it commits.
-	BatchSize int
-}
-
-// batchSize resolves the configured batch size, applying the default for a
-// non-positive value and the maximum above it.
-func (o ScopeOpts) batchSize() int {
-	return boundedBatchSize(o.BatchSize, defaultScopeBatchSize)
-}
-
-// scopeTransition is one parent-scoped operation's state machine: the states it
-// moves children out of and the columns it writes. The three operations differ
-// only in these and share scopeByParent's batched, guarded loop.
-type scopeTransition struct {
-	op      string
-	action  AuditAction
-	source  []string
-	updates func(now dbClock) map[string]any
-	// wakes wakes the queues of the children each batch changed, once it
-	// commits, when the context carries a hub: the resume. The batch reads no
-	// scheduled_at, so a child paused while deferred costs a woken runner one
-	// empty claim.
-	wakes bool
-}
-
-// PauseByParent holds every claimable child of a parent — available, retryable,
-// or scheduled — in the paused state, so no further child is claimed. It is
-// state-guarded: a terminal child is never touched (counted in SkippedTerminal),
-// and a running child is left to finalize (counted in SkippedRunning). A running
-// attempt is not interrupted; the pause takes effect on its next claim.
-//
-// The work is bounded — one transaction per batch, BatchSize children each —
-// exactly like the lease sweep. A held child leaves the claimable scope, so the
-// loop terminates on a short batch with no cursor. Cancellation is checked between
-// batches and committed batches are kept, so a cancelled pause is partial progress,
-// returned alongside the wrapped context error. A batch that deadlocks with another
-// transaction, or fails to serialize, rolls back and runs again, at most three times.
-//
-// Each batch locks the children it selected, in id order (FOR NO KEY UPDATE on
-// PostgreSQL), and writes one AuditPaused entry per child it changed, in its own
-// transaction: attributed to the context's actor (WithActor; the system when
-// there is none), with the state the child changed from, via "parent", and the
-// parent's id. A batch reads back the ids its update changed with RETURNING id,
-// which its statement carries on every executor, so a child it skipped gets no
-// entry. An actor the history can't record is refused with a *ValidationError
-// before anything is read.
-func PauseByParent(ctx context.Context, db Executor, parentJobID string, opts ScopeOpts) (ScopeResult, error) {
-	return scopeByParent(ctx, db, parentJobID, opts, scopeTransition{
-		op:     "pause",
-		action: AuditPaused,
-		source: []string{string(StateAvailable), string(StateRetryable), string(StateScheduled)},
-		updates: func(now dbClock) map[string]any {
-			return map[string]any{"state": string(StatePaused), "updated_at": now.value()}
-		},
-	})
-}
-
-// ResumeByParent returns every paused child of a parent to available. It resumes
-// only jobs paused by PauseByParent — its source state is paused alone — so a child
-// deferred to a future time by its own backoff is not disturbed. A resumed child
-// keeps its scheduled_at, so one paused while deferred stays deferred rather than
-// becoming claimable early.
-//
-// It is bounded and cancellable on the same terms as PauseByParent, and records
-// one AuditResumed entry per child it changed the way PauseByParent records its
-// pauses.
-func ResumeByParent(ctx context.Context, db Executor, parentJobID string, opts ScopeOpts) (ScopeResult, error) {
-	return scopeByParent(ctx, db, parentJobID, opts, scopeTransition{
-		op:     "resume",
-		action: AuditResumed,
-		source: []string{string(StatePaused)},
-		updates: func(now dbClock) map[string]any {
-			return map[string]any{"state": string(StateAvailable), "updated_at": now.value()}
-		},
-		wakes: true,
-	})
-}
-
-// CancelByParent moves every non-running, non-terminal child of a parent — paused,
-// available, retryable, or scheduled — to the terminal cancelled state, stamping
-// finalized_at and releasing any lease. A running child is left to finalize
-// (SkippedRunning) and a terminal child is left exactly as it is (SkippedTerminal),
-// so a succeeded child's state and finalized_at are never overwritten.
-//
-// What follows the end of each child, and of the group when a batch leaves none
-// pending, is enqueued in that batch's transaction, as CancelJob does. With a child
-// still running, the group ends when that child finishes. A continuation is not a child
-// of the parent, so the call never cancels one: cancel it by its own id.
-//
-// It is bounded and cancellable on the same terms as PauseByParent. Each batch
-// locks the children it selected, in id order (FOR NO KEY UPDATE on PostgreSQL), and
-// writes one AuditCancelled entry per child it cancelled, in its own transaction:
-// attributed to the context's actor (WithActor; the system when there is none),
-// with the state the child changed from as it read it under the lock,
-// was_running false, via "parent", and the parent's id. A batch reads back the
-// ids its update changed with RETURNING id, which its statement carries on every
-// executor, so a child it skipped gets no entry. An actor the history can't
-// record is refused with a *ValidationError before anything is read.
-func CancelByParent(ctx context.Context, db Executor, parentJobID string, opts ScopeOpts) (ScopeResult, error) {
-	return scopeByParent(ctx, db, parentJobID, opts, scopeTransition{
-		op:     "cancel",
-		action: AuditCancelled,
-		source: []string{
-			string(StatePaused), string(StateAvailable), string(StateRetryable), string(StateScheduled),
-		},
-		updates: func(now dbClock) map[string]any {
-			return map[string]any{
-				"state": string(StateCancelled), "finalized_at": now.value(),
-				"leased_until": nil, "lease_token": nil, "updated_at": now.value(),
-			}
-		},
-	})
-}
-
-// scopeByParent runs one parent-scoped transition: it counts what the operation
-// leaves alone, then moves the source-state children to the target in bounded,
-// per-transaction batches. It is the shared engine behind Pause/Resume/CancelByParent.
-func scopeByParent(
-	ctx context.Context, db Executor, parentJobID string, opts ScopeOpts, t scopeTransition,
-) (ScopeResult, error) {
-	if db == nil {
-		return ScopeResult{}, fmt.Errorf("flywheel: %s by parent: db is nil", t.op)
+// controlMiss is the error a control returns for a job in a state it can't act
+// on: ErrJobRunning for a running job, ErrJobTerminal for a terminal one, and
+// ErrJobNotTerminal otherwise, for a job still waiting, which only DeleteJob
+// and PurgeJob refuse.
+func controlMiss(state JobState) error {
+	switch {
+	case state == StateRunning:
+		return ErrJobRunning
+	case slices.Contains(TerminalStates(), state):
+		return ErrJobTerminal
+	default:
+		return ErrJobNotTerminal
 	}
-	actor, err := resolveActor(ctx)
-	if err != nil {
-		return ScopeResult{}, err
-	}
-	batchSize := opts.batchSize()
-	var result ScopeResult
-
-	// A dead context on entry does no work at all — not even the counting reads —
-	// and reports the progress made in the loop's own vocabulary, matching the sweep.
-	if err := ctx.Err(); err != nil {
-		return ScopeResult{}, fmt.Errorf("flywheel: %s by parent cancelled after 0 changed: %w", t.op, err)
-	}
-
-	ex := withSQLiteTimes(db)
-
-	// Count what the operation deliberately leaves alone, before it runs. Counting
-	// terminal children first is what keeps a cancel's own freshly-cancelled rows out
-	// of SkippedTerminal: after the loop those rows are terminal too, and a post-hoc
-	// count could not tell them from ones that were terminal all along. The states
-	// are bound, as they always were.
-	if err := ex.QueryRow(ctx,
-		`SELECT count(*) FROM jobs WHERE parent_job_id = $1 AND state = $2 AND deleted_at IS NULL`,
-		parentJobID, string(StateRunning),
-	).Scan(&result.SkippedRunning); err != nil {
-		return ScopeResult{}, fmt.Errorf("flywheel: %s by parent: count running: %w", t.op, err)
-	}
-	var a sqlArgs
-	terminal := "SELECT count(*) FROM jobs WHERE parent_job_id = " + a.bind(parentJobID) +
-		" AND state IN " + a.bindList(terminalStateStrings()) + " AND deleted_at IS NULL"
-	if err := ex.QueryRow(ctx, terminal, a.vals...).Scan(&result.SkippedTerminal); err != nil {
-		return ScopeResult{}, fmt.Errorf("flywheel: %s by parent: count terminal: %w", t.op, err)
-	}
-
-	// Move the source-state children to the target in bounded batches, one
-	// transaction each — the sweep's shape. A moved child leaves the source scope, so
-	// termination is a short SELECT, no cursor. Cancellation is checked between
-	// batches; the batch in flight when a cancel arrives rolls back whole and the
-	// committed ones are kept, so a cancelled operation is partial progress.
-	for {
-		if err := ctx.Err(); err != nil {
-			return result, fmt.Errorf(
-				"flywheel: %s by parent cancelled after %d changed: %w", t.op, result.Changed, err,
-			)
-		}
-		var (
-			selected int
-			changed  int64
-		)
-		if err := rerunBatch(isTxConflict, func() (err error) {
-			selected, changed, err = scopeBatch(ctx, db, parentJobID, t, batchSize, actor)
-			return err
-		}); err != nil {
-			return result, fmt.Errorf("flywheel: %s by parent: %w", t.op, err)
-		}
-		result.Changed += changed
-		if changed > 0 {
-			result.Batches++
-		}
-		if selected < batchSize {
-			return result, nil
-		}
-	}
-}
-
-// scopeBatch moves one bounded batch of a parent's source-state children to the
-// target inside a single transaction, and records one entry per child it changed,
-// attributed to actor. It returns how many rows it selected (which drives the
-// loop's termination) and how many it actually changed.
-//
-// The UPDATE re-guards on the source states — WHERE id IN ? AND state IN ? — rather
-// than trusting the ids the SELECT found: without SKIP LOCKED a concurrent operation
-// could move one of them between the SELECT and the UPDATE, and an unguarded UPDATE
-// would resurrect it out of the state that concurrent operation left it in. The
-// re-guard makes the batch move only children still eligible, so Changed counts real
-// transitions and no terminal row is ever revived.
-//
-// Before the UPDATE the batch reads the selected rows' states under a lock, in id
-// order (FOR NO KEY UPDATE on PostgreSQL), so an entry names the state its child changed
-// from; the UPDATE returns the jobs it changed, so a child the re-guard skipped gets
-// no entry.
-func scopeBatch(
-	ctx context.Context, db Executor, parentJobID string, t scopeTransition, batchSize int, actor Actor,
-) (selected int, changed int64, err error) {
-	err = inTx(ctx, db, func(ex Executor) error {
-		// The batch is any batchSize of the source-state children, in no order:
-		// the lock below takes them in id order.
-		// The parent's id is read from the children too: the caller may have written it
-		// another way (controlLockedJob).
-		var (
-			a          sqlArgs
-			id, parent string
-			ids        []string
-		)
-		q := "SELECT id, parent_job_id FROM jobs WHERE parent_job_id = " + a.bind(parentJobID) + " AND state IN " +
-			a.bindList(t.source) + " AND deleted_at IS NULL " + limitSQL(&a, dialectOf(ex), batchSize)
-		if e := scanEach(ctx, ex, []any{&id, &parent}, func() { ids = append(ids, id) }, q, a.vals...); e != nil {
-			return e
-		}
-		selected = len(ids)
-		if selected == 0 {
-			return nil
-		}
-		states, e := lockJobStates(ctx, ex, ids)
-		if e != nil {
-			return e
-		}
-		now := clockOf(ctx, ex)
-		wakes := t.wakes && wakeupsFrom(ctx) != nil
-		moved, e := updateJobs(ctx, ex, t.updates(now), func(a *sqlArgs) string {
-			return "id IN " + a.bindList(ids) + " AND state IN " + a.bindList(t.source)
-		}, wakes)
-		if e != nil {
-			return e
-		}
-		changed = int64(len(moved))
-		if changed == 0 {
-			return nil
-		}
-		if wakes {
-			noteRunnable(ctx, ex, queuesOf(moved)...)
-		}
-		if t.action == AuditCancelled {
-			moves := make([]transition, len(moved))
-			for i, m := range moved {
-				moves[i] = transition{
-					JobID: m.ID, ParentJobID: &parent, From: states[m.ID], To: StateCancelled, Reason: ReasonCancelled,
-					HasNext: m.HasNext,
-				}
-			}
-			if e := afterTransitions(ctx, ex, moves); e != nil {
-				return e
-			}
-		}
-		changes := make([]auditChange, len(moved))
-		for i, m := range moved {
-			details := map[string]any{"from_state": string(states[m.ID]), "via": "parent", "parent_job_id": parent}
-			if t.action == AuditCancelled {
-				details["was_running"] = false
-			}
-			changes[i] = auditChange{target: AuditTargetJob, targetID: m.ID, action: t.action, details: details}
-		}
-		return recordAudit(ctx, ex, actor, now, changes)
-	})
-	return selected, changed, err
 }

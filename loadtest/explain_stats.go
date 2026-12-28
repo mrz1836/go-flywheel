@@ -15,9 +15,9 @@ import (
 	"github.com/mrz1836/go-foundation/clock"
 )
 
-// Stats-explain fixture shape. The defaults are the plan's acceptance scale: a
-// million runs over thirty days across twenty kinds, plus one dense hour of a
-// hundred thousand runs for the rollup's per-hour bound.
+// Stats-explain fixture shape. By default it is a million runs over thirty days
+// across twenty kinds, plus one dense hour of a hundred thousand runs for the
+// rollup's per-hour bound.
 const (
 	statsExplainKinds     = 20
 	statsExplainDays      = 30
@@ -101,7 +101,7 @@ type statsRead struct {
 // It provisions and drops its own schema, like ExplainClaim. The clock the reads
 // see is fixed at the end of the seeded range, so every window is deterministic.
 //
-//nolint:gocognit,gocyclo,funlen // one linear characterization: seed, roll, vacuum, measure
+//nolint:funlen // one linear characterization: seed, roll, vacuum, measure
 func ExplainStats(ctx context.Context, cfg ExplainConfig) (StatsExplainReport, error) {
 	cfg, err := cfg.validate()
 	if err != nil {

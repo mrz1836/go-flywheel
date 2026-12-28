@@ -38,8 +38,8 @@ func seedTerminalChildrenBulk(
 	insertJobsInOneTx(t, db, rows)
 }
 
-// TestReplayGuardsSucceededWithoutForce is A3: naming StateSucceeded without Force
-// returns ErrJobTerminal and changes nothing — a bulk replay must never re-run
+// TestReplayGuardsSucceededWithoutForce proves that naming StateSucceeded without
+// Force returns ErrJobTerminal and changes nothing — a bulk replay must never re-run
 // succeeded work by accident.
 func TestReplayGuardsSucceededWithoutForce(t *testing.T) {
 	t.Parallel()
@@ -73,7 +73,7 @@ func TestReplayGuardsSucceededWithForce(t *testing.T) {
 	assert.EqualValues(t, 5, countChildrenInState(t, db, "P", StateAvailable), "Force replays succeeded work")
 }
 
-// TestReplayUnboundedIsRefused is A3: an unscoped Replay with neither Kinds nor
+// TestReplayUnboundedIsRefused proves that an unscoped Replay with neither Kinds nor
 // FailedSince returns ErrReplayUnbounded and changes nothing.
 func TestReplayUnboundedIsRefused(t *testing.T) {
 	t.Parallel()
@@ -87,9 +87,9 @@ func TestReplayUnboundedIsRefused(t *testing.T) {
 	assert.EqualValues(t, 5, countChildrenInState(t, db, "P", StateDiscarded), "the refused replay changed nothing")
 }
 
-// TestReplayByParentAccountsForEveryFinishedOrRunningChild is A4: over a mixed
-// cohort, ScopeResult accounts for every finished-or-finishing child. It also pins
-// the default (discarded only) and the budget reset.
+// TestReplayByParentAccountsForEveryFinishedOrRunningChild proves that over a mixed
+// cohort ScopeResult accounts for every child that had finished or was running. It
+// also pins the default (discarded only) and the budget reset.
 func TestReplayByParentAccountsForEveryFinishedOrRunningChild(t *testing.T) {
 	t.Parallel()
 	db := newDB(t)
@@ -111,7 +111,7 @@ func TestReplayByParentAccountsForEveryFinishedOrRunningChild(t *testing.T) {
 	assert.EqualValues(t, 70, res.SkippedTerminal, "succeeded + cancelled are terminal but untargeted")
 	assert.EqualValues(t, 10, res.SkippedRunning, "a running attempt is never interrupted")
 
-	// A4: the buckets account for every child that was terminal or running.
+	// The buckets account for every child that was terminal or running.
 	universe := int64(300 + 50 + 20 + 10)
 	assert.EqualValues(t, universe, res.Changed+res.SkippedTerminal+res.SkippedRunning,
 		"Changed + SkippedTerminal + SkippedRunning == the finished-or-running universe")
@@ -309,7 +309,8 @@ func assertStaggerDeciles(t *testing.T, db Executor) {
 	}
 }
 
-// TestStaggerDistributesUniformly is A5 on SQLite.
+// TestStaggerDistributesUniformly proves on SQLite that a staggered replay spreads
+// its jobs evenly over the window.
 func TestStaggerDistributesUniformly(t *testing.T) {
 	t.Parallel()
 	assertStaggerDeciles(t, newDB(t))

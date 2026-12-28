@@ -141,6 +141,9 @@ func checkEachOption(t *testing.T, db flywheel.Executor) {
 	sameMicrosecond, nextMicrosecond := at.Truncate(time.Microsecond).UTC(), at.Add(time.Microsecond)
 	type opts = flywheel.InsertOpts
 	onEnd := func(list ...flywheel.Continuation) opts { return opts{OnEnd: list} }
+	alertWith := func(args any) opts {
+		return onEnd(flywheel.Continuation{On: flywheel.EndAny, Kind: "alert", Args: args})
+	}
 	refund := flywheel.Continuation{On: flywheel.EndFailure, Kind: "refund", Queue: "money", Priority: 5, Tags: []string{"eu", "vip"}}
 	alert := flywheel.Continuation{On: flywheel.EndAny, Kind: "alert", Args: map[string]any{"n": 1, "to": "ops"}}
 	for _, tc := range []optionCase{
@@ -178,6 +181,14 @@ func checkEachOption(t *testing.T, db flywheel.Executor) {
 			`on_end: got [{"on":"any","kind":"alert","args":{"n":1,"to":"ops"}}], missing [{"on":"any","kind":"alert"}]`,
 		},
 		{
+			"args of what follows it that are JSON already", alertWith([]byte(`{"n":1}`)), alertWith([]byte(`{"n":1}`)), alertWith([]byte(`{"n":2}`)),
+			`on_end: got [{"on":"any","kind":"alert","args":{"n":1}}], missing [{"on":"any","kind":"alert","args":{"n":2}}]`,
+		},
+		{
+			"no args for what follows it", alertWith([]byte(nil)), alertWith([]byte{}), alertWith(nil),
+			`on_end: got [{"on":"any","kind":"alert","args":{}}], missing [{"on":"any","kind":"alert"}]`,
+		},
+		{
 			"the routing of what follows it", onEnd(refund), onEnd(refund), onEnd(flywheel.Continuation{On: flywheel.EndFailure, Kind: "refund", ExecutorClass: "gpu"}),
 			`on_end: got [{"on":"failure","kind":"refund","queue":"money","priority":5,"tags":["eu","vip"]}], ` +
 				`missing [{"on":"failure","kind":"refund","executor_class":"gpu"}]`,
@@ -194,6 +205,14 @@ func checkEachOption(t *testing.T, db flywheel.Executor) {
 			assert.Equal(t, []string{tc.difference}, differencesIn(message))
 		})
 	}
+
+	// Not in the table: PostgreSQL gives the character back as itself, and SQLite its escape.
+	t.Run("a NUL in the args of what follows it", func(t *testing.T) {
+		args := anyJSON{kind: "option.nul", text: `{}`}
+		id := insert(t, db, args, alertWith("a\x00b"))
+		assert.Equal(t, id, flywheeltest.RequireEnqueued(t, db, args, alertWith("a\x00b")).ID)
+		failure(t, func(tb testing.TB) { flywheeltest.RequireEnqueued(tb, db, args, alertWith("a\x00c")) })
+	})
 }
 
 // differencesIn returns the differences a failure message lists.
@@ -749,6 +768,13 @@ func TestChecksRefuseWhatNoJobCanHave(t *testing.T) {
 			"a continuation's args JSON can't hold", "the args of want.OnEnd[0] can't be stored as JSON, so no job has them: json: unsupported type: chan int",
 			func(tb testing.TB) {
 				flywheeltest.RequireEnqueued(tb, db, sendReceipt{}, flywheel.InsertOpts{OnEnd: []flywheel.Continuation{{Args: unencodable{}}}})
+			},
+		},
+		{
+			"a continuation's args that are bytes of no JSON", "the args of want.OnEnd[1] can't be stored as JSON, so no job has them: " +
+				"they are a []byte, which is taken as JSON, and isn't valid",
+			func(tb testing.TB) {
+				flywheeltest.RequireEnqueued(tb, db, sendReceipt{}, flywheel.InsertOpts{OnEnd: []flywheel.Continuation{{}, {Args: []byte("order 42")}}})
 			},
 		},
 	} {

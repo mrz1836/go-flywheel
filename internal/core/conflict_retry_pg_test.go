@@ -39,12 +39,7 @@ func TestSweepRerunsAfterAConflictPostgres(t *testing.T) {
 
 func TestCompleteTxConflictIsASnoozePostgres(t *testing.T) {
 	t.Parallel()
-	for _, schema := range postgresIDSchemas() {
-		t.Run(schema.name, func(t *testing.T) {
-			t.Parallel()
-			completeTxConflictSuite(t, schema.open)
-		})
-	}
+	onBothIDTypes(t, completeTxConflictSuite)
 }
 
 // losesADeadlock runs call into a deadlock with a transaction that holds job held

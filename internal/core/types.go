@@ -120,8 +120,8 @@ func (o RunOutcome) Valid() bool {
 // Args is any JSON-serializable struct passed to a worker.
 type Args any
 
-// Worker is the interface domain authors implement. The runtime ships the
-// interface; implementations arrive in later phases.
+// Worker runs the jobs of one kind. A host implements it, and registers it with
+// Register.
 type Worker[A Args] interface {
 	// Kind is the stable worker name, persisted as jobs.kind.
 	Kind() string
@@ -134,13 +134,16 @@ type Worker[A Args] interface {
 }
 
 // Retryable is an optional worker interface. When implemented, the Runner uses
-// NextRetry to compute the backoff delay instead of the default schedule.
+// NextRetry to compute the backoff delay instead of the default schedule. When
+// NextRetry panics, the attempt takes the default schedule's delay, and the Runner
+// logs a warning.
 type Retryable interface {
 	NextRetry(err error, attempt int) time.Duration
 }
 
 // Classifier is an optional worker interface. When implemented, the Runner uses
-// Classify to decide whether an error is retried.
+// Classify to decide whether an error is retried. When Classify panics, the error
+// has the class it would have without a Classifier, and the Runner logs a warning.
 type Classifier interface {
 	Classify(err error) ErrorClass
 }
@@ -155,8 +158,8 @@ type Classifier interface {
 // zero from them, so a field the call sets always wins. These inserts know it:
 //   - Registry.Enqueue, through any Client;
 //   - every insert through a Client built with ClientOpts.Registry: Insert,
-//     Enqueue, InsertMany, InsertManyTyped, and the periodic fires of a
-//     Scheduler whose SchedulerConfig.Client it is;
+//     Enqueue, InsertMany, InsertManyTyped, InsertBatch, TriggerPeriodic, and the
+//     periodic fires of a Scheduler whose SchedulerConfig.Client it is;
 //   - a Runner's finalize, through RunnerConfig.Registry: the follow-ups and the
 //     continuations it inserts.
 //
@@ -196,7 +199,12 @@ type Defaults interface {
 // context.DeadlineExceeded that retries via the normal backoff and records a
 // timeout outcome. A zero or negative duration means no per-kind timeout; an
 // InsertOpts.Timeout overrides it. A worker that ignores ctx cancellation still
-// runs to completion — the lease sweep remains the ultimate backstop.
+// runs to completion, and the heartbeat renews its lease for as long as it does:
+// nothing else ends it.
+//
+// Register calls Timeout too, and the Runner before each attempt whose job has no
+// timeout of its own. When it panics there, the worker isn't run without the bound:
+// the attempt fails as one whose worker panicked does, and the Runner logs a warning.
 type Timeouter interface {
 	Timeout() time.Duration
 }
@@ -347,7 +355,8 @@ type Result struct {
 	Snooze *time.Duration
 	// Cancel, when true, moves the job to a terminal cancelled state.
 	Cancel bool
-	// FollowUps are child jobs enqueued atomically with finalization.
+	// FollowUps are jobs to enqueue atomically with the finalize. One with Parent set
+	// is a child of this job.
 	FollowUps []FollowUp
 	// OnChildrenEnd lists what to enqueue when the job and all of its children have
 	// ended, at most MaxContinuations of them. It takes at least one FollowUp with Parent
@@ -374,44 +383,47 @@ type Result struct {
 	CostMicros int64
 }
 
-// FollowUp describes a child job a worker requests be enqueued.
+// FollowUp describes a job a worker asks to be enqueued with its own result. It is a
+// child of the worker's job when Parent is set, and a job by itself otherwise.
 //
 // A field it leaves zero (Queue, Priority, ExecutorClass, Tags) takes its kind's
 // Defaults in the Runner's Registry, then the runtime's default. It names no max
-// attempts or timeout, so the child takes those from the same Defaults, or the
+// attempts or timeout, so the follow-up takes those from the same Defaults, or the
 // runtime's. A kind the Runner's Registry does not register takes the runtime's
 // defaults alone.
 type FollowUp struct {
 	Kind string
-	// Args is the child's payload, encoded as JSON. A []byte is taken as JSON that is encoded
+	// Args is the follow-up's payload, encoded as JSON. A []byte is taken as JSON that is encoded
 	// already, as BatchItem.Args and Enqueue take it, and empty for {}. One that isn't valid
 	// JSON discards the job that returns it, as any args that can't be encoded do.
 	Args      any
 	Queue     string
 	UniqueKey string
-	// ScheduleAt, when set, is when the child becomes claimable, as
+	// ScheduleAt, when set, is when the follow-up becomes claimable, as
 	// InsertOpts.ScheduleAt is for an insert. Nil makes it claimable at once.
 	ScheduleAt *time.Time
-	// Parent, when true, sets the child's parent_job_id to the spawning job.
+	// Parent, when true, makes the follow-up a child of the spawning job: it sets its
+	// parent_job_id.
 	Parent   bool
 	Priority int
-	// ExecutorClass routes the child job to a specific executor pool. Empty
-	// (AnyClass) leaves the child claimable by any runner.
+	// ExecutorClass routes the follow-up to a specific executor pool. Empty
+	// (AnyClass) leaves it claimable by any runner.
 	ExecutorClass ExecutorClass
-	// Tags and Metadata are stored on the child as InsertOpts.Tags and
-	// InsertOpts.Metadata are, under the same limits; the child's request id is
+	// Tags and Metadata are stored on the follow-up as InsertOpts.Tags and
+	// InsertOpts.Metadata are, under the same limits; the follow-up's request id is
 	// the finishing job's. A refused one discards the job that returns it, with the
 	// reason on its run. Metadata only an InsertHook makes too large fails the
-	// finalize instead, and the lease sweep recovers the job.
+	// finalize instead, and the lease sweep recovers the job. When the hook panics,
+	// the follow-up is enqueued without what it adds, with a warning.
 	//
-	// The child also inherits the finishing job's trace context, its
+	// The follow-up also inherits the finishing job's trace context, its
 	// MetadataKeyTraceParent and MetadataKeyTraceState, unless Metadata or the
 	// Runner's InsertHook sets either key; the two are inherited together or not
 	// at all. An inherited key never fails the finalize: one that would push the
 	// merged object past MaxMetadataBytes is left out.
 	Tags     []string
 	Metadata map[string]any
-	// OnEnd lists what to enqueue when the child ends, as InsertOpts.OnEnd does. A refused
+	// OnEnd lists what to enqueue when the follow-up ends, as InsertOpts.OnEnd does. A refused
 	// entry discards the job that returns it, as a refused tag does.
 	OnEnd []Continuation
 }

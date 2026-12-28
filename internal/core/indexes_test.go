@@ -193,7 +193,7 @@ func TestInstallIndexesRequiresTheTables(t *testing.T) {
 }
 
 // TestCorrectnessIndexesAreWhatEnforceIdempotency is the honesty check on the
-// classification (A1, SQLite half). A host-owned schema — tables from the
+// classification of the indexes. A host-owned schema — tables from the
 // schema files, indexes from IndexSet — must reject a duplicate UniqueKey with
 // ErrAlreadyEnqueued; the *same* schema built from only the IndexPerformance
 // entries must accept it. Without the negative half the classification is

@@ -25,11 +25,11 @@ func newSeedPostgresDB(t *testing.T) *testDB {
 	return db
 }
 
-// TestSeedRunIsAStableForeignKeyTargetPostgres is A4: a host provenance row with
+// TestSeedRunIsAStableForeignKeyTargetPostgres proves that a host's own row with
 // a real foreign key onto job_runs.id, inserted in a *separate* transaction from
-// the seed, resolves. That is the guarantee the correlation seam rests on — the
-// run row is committed before SeedRun returns, so a host does not need to
-// interleave its writes with the runtime's.
+// the seed, resolves. A host that ties its rows to runs relies on it: the run row is
+// committed before SeedRun returns, so the host does not need to interleave its
+// writes with the runtime's.
 func TestSeedRunIsAStableForeignKeyTargetPostgres(t *testing.T) {
 	ctx := context.Background()
 	db := newSeedPostgresDB(t)

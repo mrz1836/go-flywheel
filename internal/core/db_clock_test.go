@@ -149,8 +149,6 @@ func atClock(ctx context.Context, at time.Time) context.Context {
 // retention cutoff, the database limiter's refill, node staleness, and the
 // running list's expired lease. It must pass whichever clock the runtime
 // otherwise uses.
-//
-//nolint:gocognit,maintidx // one subtest per area, each short
 func injectedClockSuite(t *testing.T, open dbOpener, newDriver clockDriverFunc) {
 	t.Helper()
 	base := injectedClockBase

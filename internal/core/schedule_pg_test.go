@@ -46,9 +46,10 @@ func jobRunAttempts(t *testing.T, db Executor, jobID string) []int {
 	return attempts
 }
 
-// TestRetryResetAttemptsKeepsJobRunsContinuousPostgres is A1's core invariant under
-// the real SKIP LOCKED claim path and real concurrency. A job discarded
-// at attempt == max_attempts == 2, whose two failures are recorded in job_runs, is
+// TestRetryResetAttemptsKeepsJobRunsContinuousPostgres proves that a retry with
+// ResetAttempts keeps a job's run numbers continuous, under the real SKIP LOCKED
+// claim path and real concurrency. A job discarded at attempt == max_attempts == 2,
+// whose two failures are recorded in job_runs, is
 // retried with ResetAttempts and re-run. Because ResetAttempts raises max_attempts
 // rather than rewinding attempt, the re-run's claim lands at attempt 3 and its run
 // stub does not collide with the recorded attempts 1 and 2 on the

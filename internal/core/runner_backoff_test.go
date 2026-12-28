@@ -178,8 +178,8 @@ func TestBackoffCapShapesTheRetryLadder(t *testing.T) {
 }
 
 // TestNewRunnerDefaultsMaxRetryBackoff proves the zero value takes the
-// one-minute default (no behavior change) while an explicit cap is preserved,
-// and that RetryBackoffBase's one-second default is untouched by the new field.
+// one-minute default while an explicit cap is preserved, and that
+// RetryBackoffBase's one-second default is the same whatever the cap.
 func TestNewRunnerDefaultsMaxRetryBackoff(t *testing.T) {
 	t.Parallel()
 	tests := map[string]struct {
@@ -207,8 +207,8 @@ func TestNewRunnerDefaultsMaxRetryBackoff(t *testing.T) {
 
 // --- bounded logging during an outage ---------------------------------------
 
-// TestPollErrorLoggingFollowsTheBackoffCadence is A5's logging half, asserted as
-// a number rather than narrated.
+// TestPollErrorLoggingFollowsTheBackoffCadence proves that an outage logs one line
+// per attempt, spaced by the backoff, asserted as a number rather than narrated.
 //
 // The separation is what makes it meaningful: at a 1 ms poll interval a 500 ms
 // outage would produce roughly 500 attempts and 500 error lines. Under the ladder
@@ -243,9 +243,9 @@ func TestPollErrorLoggingFollowsTheBackoffCadence(t *testing.T) {
 	}
 }
 
-// TestRunKeepsPollingThroughAPersistentClaimFailure is the rest of A5: Run does
-// not give up, the attempts it makes are bounded, and the first success after
-// recovery puts it straight back on the normal interval.
+// TestRunKeepsPollingThroughAPersistentClaimFailure proves that Run does not give
+// up, that the attempts it makes are bounded, and that work goes on once the
+// database is back.
 func TestRunKeepsPollingThroughAPersistentClaimFailure(t *testing.T) {
 	t.Parallel()
 
@@ -289,8 +289,8 @@ func TestRunKeepsPollingThroughAPersistentClaimFailure(t *testing.T) {
 
 // --- RunUntilIdle's tolerance and its bound ---------------------------------
 
-// TestRunUntilIdleRetriesATransientPollFailureThenCompletes is A6's first half:
-// a blip inside the ladder's budget is absorbed rather than returned.
+// TestRunUntilIdleRetriesATransientPollFailureThenCompletes proves that a blip
+// inside the ladder's budget is absorbed rather than returned.
 func TestRunUntilIdleRetriesATransientPollFailureThenCompletes(t *testing.T) {
 	t.Parallel()
 	fd := &fakeDriver{
@@ -308,8 +308,9 @@ func TestRunUntilIdleRetriesATransientPollFailureThenCompletes(t *testing.T) {
 	assert.Equal(t, 1, fd.finalized, "the queue was actually drained")
 }
 
-// TestRunUntilIdleGivesUpWhenThePollBackoffLadderSaturates is the other half,
-// and it asserts the exact attempt count rather than "eventually".
+// TestRunUntilIdleGivesUpWhenThePollBackoffLadderSaturates proves that a failure
+// that lasts is returned in the end, and asserts the exact attempt count rather
+// than "eventually".
 //
 // The bound is the ladder, not the context: at 1 ms doubling to 4 ms the ladder
 // saturates on the third failure — ceil(log2(4)) + 1 — so a caller that passed no
@@ -329,8 +330,8 @@ func TestRunUntilIdleGivesUpWhenThePollBackoffLadderSaturates(t *testing.T) {
 		"exactly ceil(log2(MaxPollBackoff/PollInterval)) + 1 attempts were made")
 }
 
-// TestRunUntilIdleReturnsPromptlyOnContextCancelDuringBackoff is A6's liveness
-// half: a cancel landing mid-backoff is not held until the rung expires.
+// TestRunUntilIdleReturnsPromptlyOnContextCancelDuringBackoff proves that a cancel
+// landing mid-backoff is not held until the rung expires.
 func TestRunUntilIdleReturnsPromptlyOnContextCancelDuringBackoff(t *testing.T) {
 	t.Parallel()
 	fd := &fakeDriver{dequeueErr: errors.New("database is gone")}

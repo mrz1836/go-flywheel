@@ -34,12 +34,8 @@
 // # The facade
 //
 // This package is a thin, API-stable facade over the implementation in
-// internal/core. Every exported symbol below is a type alias, a re-exported
-// sentinel, or a forwarding function, so a consumer imports
-// "github.com/mrz1836/go-flywheel" and calls flywheel.NewNode, flywheel.Insert,
-// and the rest exactly as before, while the implementation lives behind an
-// enforced internal boundary. The exported surface here is identical to the flat
-// package it replaced.
+// internal/core and internal/node. Every exported symbol below is a type alias, a
+// re-exported sentinel, or a forwarding function.
 //
 // # Testing
 //
@@ -837,9 +833,9 @@ func PeriodicHistory(ctx context.Context, db Executor, slug string) ([]PeriodicF
 	return core.PeriodicHistory(ctx, db, slug)
 }
 
-// WrapSQL adapts a *sql.DB, *sql.Tx or *sql.Conn as an Executor for the Exec
-// option of an insert, a batch or a seed. Over a *sql.DB or *sql.Conn it is
-// also a Beginner.
+// WrapSQL adapts a *sql.DB, *sql.Tx or *sql.Conn as an Executor, which every call
+// and config here that reaches the database takes. Over a *sql.DB or *sql.Conn it
+// is also a Beginner.
 //
 // On SQLite any driver works, with any DSN: the runtime formats each time it
 // binds itself. A *sql.Conn or a *sql.Tx needs WithDialect(DialectSQLite): without
@@ -1147,8 +1143,9 @@ func Register[A Args](reg *Registry, w Worker[A]) {
 // ArgsExampler, ArgsValidator) is a type with those methods, registered with
 // Register; one the args type implements is not read.
 //
-// It panics when the kind is already registered, as Register does, and when fn is
-// nil, A is an interface type, or A's Kind is empty.
+// It panics when the kind is already registered or begins with "flywheel:", which
+// the runtime keeps for its own kinds, as Register does, and when fn is nil, A is an
+// interface type, or A's Kind is empty.
 func RegisterFunc[A interface{ Kind() string }](
 	reg *Registry, fn func(ctx context.Context, job *Job[A]) (Result, error),
 ) {

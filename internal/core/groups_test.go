@@ -114,26 +114,6 @@ func TestGroupEndsWithItsLastChild(t *testing.T) {
 	assert.Equal(t, 3, bp.Total, "the continuation is no child of the parent")
 }
 
-// TestGroupEndsHoweverItsChildrenEnd proves a half-failed group is followed too. The
-// three children end succeeded, discarded, and cancelled, and the group ends with the
-// last of them.
-func TestGroupEndsHoweverItsChildrenEnd(t *testing.T) {
-	t.Parallel()
-	db := newDB(t)
-	d := mustSQLiteDriver(t, db)
-	ctx := context.Background()
-
-	declareGroup(t, d, db, ctx, "child", "finalize", 3)
-
-	finalizeJob(t, d, ctx, claimOne(t, d, ctx), Result{}, nil)            // succeeded
-	finalizeJob(t, d, ctx, claimOne(t, d, ctx), Result{}, permanentErr()) // discarded
-	assert.EqualValues(t, 0, countJobsOfKind(t, db, "finalize"), "two of three have ended")
-	finalizeJob(t, d, ctx, claimOne(t, d, ctx), Result{Cancel: true}, nil) // cancelled
-
-	assert.EqualValues(t, 1, countJobsOfKind(t, db, "finalize"),
-		"the group ends when its last child ends in any way")
-}
-
 // TestGroupWaitsForARetryingChild proves a child that retries keeps the group open: it
 // is still pending, so the group ends only once that child does.
 func TestGroupWaitsForARetryingChild(t *testing.T) {
@@ -212,14 +192,15 @@ func TestContinuationInheritsTheParentsRouting(t *testing.T) {
 	assert.Equal(t, 5, cont.Priority, "and its priority")
 }
 
-// TestGroupEndsOnceInAnyOrder drives a whole group serially through
-// a mix of terminal outcomes, fifty times, asserting the continuation lands exactly
-// once each time. The concurrent form is
+// TestGroupEndsOnceInAnyOrder drives a whole group serially through a mix of terminal
+// outcomes, six times, each time starting one further into the mix, so that each of them
+// comes last once. It asserts that nothing follows the group before its last child has
+// ended, however that one ends, and exactly one continuation after. The concurrent form is
 // TestGroupEndsOnceUnderConcurrentChaos; the serial loop pins the state
 // machine by itself.
 func TestGroupEndsOnceInAnyOrder(t *testing.T) {
 	t.Parallel()
-	for rep := range 50 {
+	for rep := range 6 {
 		db := newDB(t)
 		d := mustSQLiteDriver(t, db)
 		ctx := context.Background()
@@ -234,7 +215,8 @@ func TestGroupEndsOnceInAnyOrder(t *testing.T) {
 			func(r RawJob) { finalizeJob(t, d, ctx, r, Result{Cancel: true}, nil) },
 			func(r RawJob) { finalizeJob(t, d, ctx, r, Result{}, nil) },
 		}
-		for i := range 6 {
+		for i := range outcomes {
+			require.Zero(t, countJobsOfKind(t, db, "finalize"), "rep %d: %d of the children have ended", rep, i)
 			outcomes[(i+rep)%len(outcomes)](claimOne(t, d, ctx))
 		}
 		require.EqualValues(t, 1, countJobsOfKind(t, db, "finalize"),

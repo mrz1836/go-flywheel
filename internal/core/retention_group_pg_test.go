@@ -15,12 +15,7 @@ import (
 
 func TestRetentionKeepsAParentWhoseChildrenAreAwaitedPostgres(t *testing.T) {
 	t.Parallel()
-	for _, schema := range postgresIDSchemas() {
-		t.Run(schema.name, func(t *testing.T) {
-			t.Parallel()
-			retentionGroupSuite(t, schema.open)
-		})
-	}
+	onBothIDTypes(t, retentionGroupSuite)
 }
 
 // TestRetentionReadsAParentIDOfAnotherTypePostgres proves retention works where

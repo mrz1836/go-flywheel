@@ -353,7 +353,7 @@ func seedReadsFixture(t testing.TB, db Executor, now time.Time) readsFixture {
 // the capped count, the trees, the progress rollups, a read inside a caller's
 // transaction, the not-found paths, and JSON as stored.
 //
-//nolint:gocognit,gocyclo,cyclop,funlen,maintidx // one fixture, every read
+//nolint:gocognit,cyclop,funlen,maintidx // one fixture, every read
 func jobReadsSQLSuite(t *testing.T, open dbOpener) {
 	t.Helper()
 	db := open(t)

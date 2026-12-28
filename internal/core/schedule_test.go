@@ -467,10 +467,9 @@ func TestRetryJobActiveJobReturnsToAvailable(t *testing.T) {
 	}
 }
 
-// TestRetryJobTerminalJobIsRefused is A4: a terminal job — a succeeded one above
-// all — is left exactly as it is and ErrJobTerminal is returned, so a "retry now"
-// can never silently re-run finished work. It fails against the earlier unguarded
-// RetryJob, which returned any job to available.
+// TestRetryJobTerminalJobIsRefused proves that a terminal job — a succeeded one
+// above all — is left exactly as it is and ErrJobTerminal is returned, so a "retry
+// now" can never silently re-run finished work.
 func TestRetryJobTerminalJobIsRefused(t *testing.T) {
 	t.Parallel()
 
@@ -515,9 +514,9 @@ func TestRetryJobForceRerunsTerminalJob(t *testing.T) {
 		"Force re-runs a succeeded job")
 }
 
-// TestRetryJobResetAttemptsRestoresBudgetAsHeadroom is A1: a job discarded at
-// attempt == max_attempts is retried with ResetAttempts, which restores a real
-// budget by raising max_attempts rather than rewinding attempt. Budget 0 (and a
+// TestRetryJobResetAttemptsRestoresBudgetAsHeadroom proves that a retry with
+// ResetAttempts gives a job discarded at attempt == max_attempts a real budget
+// again, by raising max_attempts rather than rewinding attempt. Budget 0 (and a
 // negative Budget) grants the current max_attempts — max_attempts becomes
 // attempt + old max_attempts, the original budget for this never-snoozed job —
 // and a positive Budget grants exactly that many attempts of headroom. attempt is
@@ -996,7 +995,8 @@ func TestNextFiresHonorCronTZ(t *testing.T) {
 func TestPeriodicViewReportsPauseZoneAndLastJob(t *testing.T) {
 	t.Parallel()
 	db := newDB(t)
-	t0 := time.Now().UTC().Truncate(time.Minute)
+	// A fixed time, so that only every fires a minute later: at 05:59 UTC, plain would fire too.
+	t0 := time.Date(2026, 3, 2, 12, 0, 0, 0, time.UTC)
 	ctx := clockCtx(context.Background(), clock.NewFixedClock(t0))
 	for _, spec := range []PeriodicSpec{
 		{Slug: "zoned", Kind: "test.zoned", Cron: "CRON_TZ=America/New_York 0 6 * * *", Active: true},

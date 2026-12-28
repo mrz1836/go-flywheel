@@ -66,8 +66,8 @@ type ReplayOpts struct {
 	// bound and the gaps are negligible unless much of the cohort shares keys.
 	//
 	// Stagger shapes arrival; it is not a rate ceiling. It does not cap how fast the
-	// cohort is claimed once each job is due, only when each becomes due. Admission
-	// control — an actual claim-rate ceiling — is a separate, later capability.
+	// cohort is claimed once each job is due, only when each becomes due. For a cap
+	// on the claim rate, give the runner a Limiter (RunnerConfig.Limiter).
 	Stagger time.Duration
 
 	// BatchSize is the number of jobs per transaction: zero or negative selects
@@ -397,9 +397,7 @@ func rerunBatch(again func(err error) bool, run func() error) error {
 // it committed and a rerun is safe; these are the failures a rerun gets past:
 //
 //   - a duplicate key: a concurrent write took one of the batch's keys while its
-//     UPDATE ran, after the NOT EXISTS guard had read the key as free. The batch's
-//     statements are the runtime's own SQL, so this is the driver's error, on a
-//     handle opened with TranslateError too.
+//     UPDATE ran, after the NOT EXISTS guard had read the key as free.
 //   - a deadlock (40P01): that write then waited on a key the UPDATE had already
 //     taken, and PostgreSQL broke the cycle by failing the UPDATE. Two replays
 //     whose cohorts share keys can meet the same way.
@@ -492,15 +490,9 @@ func replayBatch(
 		for k, r := range rows {
 			ids[k] = r.ID
 		}
-		upd := map[string]any{
-			"state":        string(StateAvailable),
-			"leased_until": nil,
-			"lease_token":  nil,
-			"finalized_at": nil,
-			"scheduled_at": scheduledAtValue(ids, base, opts.Stagger, total, placed),
-			"updated_at":   now,
-		}
-		applyRetryBudget(upd, opts.RetryOpts)
+		// Every batch stamps updated_at with the call's one reading, bound as it is.
+		upd := retryUpdates(dbClock{at: now}, opts.RetryOpts)
+		upd["scheduled_at"] = scheduledAtValue(ids, base, opts.Stagger, total, placed)
 
 		states, e := lockJobStates(ctx, ex, live)
 		if e != nil {

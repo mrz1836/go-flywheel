@@ -18,11 +18,9 @@ import (
 // *shape* against the query's, read back from the catalog rather than from the
 // DDL constant this package also owns.
 //
-// Reading pg_indexes.indexdef is the point: Migrate and InstallIndexes reconcile
-// by name, so CREATE INDEX IF NOT EXISTS on a database already carrying an index
-// of that name does nothing and reports success. An assertion that probes by
-// name passes against a stale definition — which has happened in this project
-// before, to a consumer's dev database, through a green suite.
+// Reading pg_indexes.indexdef is the point: CREATE INDEX IF NOT EXISTS on a
+// database already carrying an index of that name does nothing and reports
+// success, so an assertion that probes by name passes against a stale definition.
 func TestStateIndexCoversTheCountsPredicatePostgres(t *testing.T) {
 	t.Parallel()
 	db := NewPostgresIsolatedDB(t)
@@ -71,7 +69,7 @@ func TestQueueHealthCountsReachTheStateIndexPostgres(t *testing.T) {
 	seedStateMixPG(t, db, 5_000)
 
 	plan := forcedIndexPlan(t, db,
-		`SELECT state, count(*) AS n FROM jobs WHERE state IN `+queueHealthStatesSQL()+
+		`SELECT state, count(*) AS n FROM jobs WHERE state IN `+statesSQL(queueHealthStates())+
 			` AND jobs.deleted_at IS NULL GROUP BY state`)
 
 	assert.Contains(t, plan, "jobs_state",
@@ -160,15 +158,4 @@ func seedStateMixPG(t *testing.T, db Executor, n int) {
 	// about the real table.
 	_, err = db.Exec(ctx, `ANALYZE jobs`)
 	require.NoError(t, err)
-}
-
-// queueHealthStatesSQL renders the states SampleQueueHealth counts as a
-// parenthesized list of SQL literals, for a statement explained as written.
-func queueHealthStatesSQL() string {
-	states := queueHealthStates()
-	quoted := make([]string, len(states))
-	for i, s := range states {
-		quoted[i] = "'" + s + "'"
-	}
-	return "(" + strings.Join(quoted, ", ") + ")"
 }

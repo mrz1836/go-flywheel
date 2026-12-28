@@ -31,8 +31,8 @@ func fileDSN(t *testing.T, pragmas string) string {
 	return dsn
 }
 
-// TestSQLitePragmaCheckRejectsFileWithoutWAL is A5's core case: a file database
-// left on the default rollback journal is refused, and the error names the pragma
+// TestSQLitePragmaCheckRejectsFileWithoutWAL proves that a file database left on
+// the default rollback journal is refused, and that the error names the pragma
 // so the operator knows what to set.
 func TestSQLitePragmaCheckRejectsFileWithoutWAL(t *testing.T) {
 	db := openSQLiteRaw(t, fileDSN(t, ""), 0)

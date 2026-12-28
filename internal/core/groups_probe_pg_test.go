@@ -64,10 +64,5 @@ func assertScansOnly(t *testing.T, plan, index, msg string) {
 
 func TestProbeFindsAChildInEveryLiveStatePostgres(t *testing.T) {
 	t.Parallel()
-	for _, schema := range postgresIDSchemas() {
-		t.Run(schema.name, func(t *testing.T) {
-			t.Parallel()
-			probeStatesSuite(t, schema.open)
-		})
-	}
+	onBothIDTypes(t, probeStatesSuite)
 }

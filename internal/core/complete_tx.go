@@ -80,7 +80,8 @@ import (
 // renewal and retries; that is why CompleteTx comes last. On PostgreSQL the renewals
 // of two others can wait for the commit as well: those of the live children the job
 // already has, when result has an OnChildrenEnd, since tx then holds their rows, and
-// that of the job's parent while the parent runs. On SQLite every other
+// that of the job's parent, when the parent was retried and still has the list of
+// its run before, or when tx is stricter than READ COMMITTED. On SQLite every other
 // write to the file waits for the commit too: the claims, and the renewals and
 // finalizes of the other jobs. Begin tx there with the Runner's own executor (a
 // Beginner), so that it takes its turn among them. A *sql.Tx takes none, and needs

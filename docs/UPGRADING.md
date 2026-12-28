@@ -12,9 +12,40 @@ you run, or a later one.
 
 ## Contents
 
+- [From v0.51.0](#from-v0510)
 - [From v0.50.0](#from-v0500)
 - [From v0.49.0](#from-v0490)
 - [From v0.47.0 or earlier](#from-v0470-or-earlier)
+
+<br>
+
+## From v0.51.0
+
+Three changes ask something of a few programs:
+
+- **A [continuation](guides/what-runs-next.md) whose `Args` are nested more than 900 deep is refused,** counting arrays and
+  objects. An insert returns a `*ValidationError` that names `on_end`, `Register` panics for a kind's `Defaults`, and a worker's
+  result that holds one discards its job. This is about data you pass on without a look at it, such as the body of a request:
+  store it and pass its id, or pass it as a string. SQLite can't read args nested much deeper, and a job that had such a
+  continuation stopped its whole queue, or, when it followed a batch, the lease sweep. If v0.51.0 stored one in your SQLite
+  file, it still does. These statements free it, and what you named to follow is not enqueued. The job then runs. A batch ends
+  once its last job has, which runs again first, or is discarded when it has no attempts left:
+
+  ```sql
+  UPDATE jobs SET on_end = NULL WHERE json_valid(on_end) = 0;
+  UPDATE jobs SET on_children_end = NULL WHERE json_valid(on_children_end) = 0;
+  ```
+
+- **With `sslmode=verify-ca` and no root certificate, the PostgreSQL server's host name is checked too,** as `verify-full`
+  does. That comes with pgx v5.14.1, which this module now requires, for `db.postgres` in the command's config and for every
+  connection your program opens with pgx. A server that you reach under a name its certificate doesn't have is refused from now on. Name
+  the root certificate, with `sslrootcert=<file>` in the DSN or in `PGSSLROOTCERT`, and `verify-ca` checks what it did before.
+  If your program calls pgx itself, read [its changelog](https://github.com/jackc/pgx/blob/v5.14.1/CHANGELOG.md) as well:
+  `LoadTypes`, for one, is stricter about names.
+- **A panic in a worker's `Timeout`, `Classify` or `NextRetry` no longer ends the process,** nor does one in an `InsertHook` on
+  a follow-up, or an error that is a nil pointer. If a process that died was how you noticed, look for the attempts that failed
+  with `jobs: worker panicked`, and for two log lines at warn: `jobs: a worker's method panicked` and
+  `jobs: a follow-up was enqueued without part of what was asked for`.
 
 <br>
 

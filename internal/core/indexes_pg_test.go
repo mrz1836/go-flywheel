@@ -26,7 +26,7 @@ func TestInstallIndexesCreatesEveryIndexPostgres(t *testing.T) {
 }
 
 // TestCorrectnessIndexesAreWhatEnforceIdempotencyPostgres is the Postgres half
-// of the classification honesty check (A1): a host-owned schema with every index
+// of the classification honesty check: a host-owned schema with every index
 // rejects a duplicate UniqueKey, and the same schema built from only the
 // IndexPerformance entries accepts it.
 func TestCorrectnessIndexesAreWhatEnforceIdempotencyPostgres(t *testing.T) {

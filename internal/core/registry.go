@@ -239,9 +239,9 @@ func (w funcWorker[A]) Work(ctx context.Context, job *Job[A]) (Result, error) {
 // Describer, ArgsSchemer, ArgsExampler or ArgsValidator is a type with those
 // methods, registered with Register.
 //
-// It panics as Register does for a kind already registered, and also when fn is
-// nil, when A is an interface type, which no job's args decode into, and when A's
-// Kind is empty.
+// It panics as Register does for a kind that is already registered or begins with
+// "flywheel:", and also when fn is nil, when A is an interface type, which no job's
+// args decode into, and when A's Kind is empty.
 func RegisterFunc[A kindNamer](reg *Registry, fn func(ctx context.Context, job *Job[A]) (Result, error)) {
 	RegisterKindFunc(reg, argsKind[A](), fn)
 }

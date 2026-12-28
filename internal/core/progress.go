@@ -291,19 +291,6 @@ func foldStateCounts(bp *BatchProgress, counts map[string]int) {
 	bp.Pending = bp.Total - bp.Terminal
 }
 
-// isTerminalStateString reports whether a persisted state string is one of the
-// terminal states (succeeded, cancelled, discarded). It is the string-keyed twin
-// of TerminalStates, used to fold a grouped count without allocating a set per
-// call.
-func isTerminalStateString(s string) bool {
-	switch JobState(s) {
-	case StateSucceeded, StateCancelled, StateDiscarded:
-		return true
-	default:
-		return false
-	}
-}
-
 // ChildOutput is one child of a parent, paired with the recorded output of its
 // latest attempt. ChildOutputs reads the terminal children, which is how a continuation
 // that follows the end of a group (Result.OnChildrenEnd) sees what the group produced.

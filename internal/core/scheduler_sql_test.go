@@ -114,7 +114,7 @@ func registryOf(register ...func(*Registry)) *Registry {
 
 // schedulerSQLSuite pins the scheduler's statements on open's database.
 //
-//nolint:gocognit,gocyclo,maintidx // one subtest per statement family, each self-contained
+//nolint:gocognit,maintidx // one subtest per statement family, each self-contained
 func schedulerSQLSuite(t *testing.T, open dbOpener) {
 	t.Helper()
 

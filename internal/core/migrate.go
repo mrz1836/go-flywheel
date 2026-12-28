@@ -359,10 +359,8 @@ func acquireMigrationLock(ctx context.Context, conn Executor) error {
 		if got {
 			return nil
 		}
-		select {
-		case <-ctx.Done():
-			return fmt.Errorf("migration lock: acquire: %w", ctx.Err())
-		case <-time.After(migrationLockPoll):
+		if err := sleep(ctx, migrationLockPoll); err != nil {
+			return fmt.Errorf("migration lock: acquire: %w", err)
 		}
 	}
 }

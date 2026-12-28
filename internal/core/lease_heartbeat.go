@@ -327,8 +327,8 @@ func (r *Runner) renewLeaseBounded(
 	ctx context.Context, raw RawJob, expiresAt time.Time, interval time.Duration,
 ) (bool, error) {
 	_, isSQLiteDriver := builtinDriver(r.cfg.Driver).(*sqliteDriver)
-	isSQLite := isSQLiteDriver || (r.cfg.DB != nil && dialectOf(r.cfg.DB) == DialectSQLite)
-	if !isSQLite && interval > 0 {
+	isSQLite := isSQLiteDriver || dialectOf(r.cfg.DB) == DialectSQLite
+	if !isSQLite {
 		var cancel context.CancelFunc
 		ctx, cancel = context.WithTimeout(ctx, interval-interval/10)
 		defer cancel()
@@ -343,9 +343,6 @@ func (r *Runner) renewLeaseBounded(
 // held the claim. A failed write is logged and left for the next tick, which
 // writes whatever is latest then.
 func (r *Runner) writeProgress(ctx context.Context, raw RawJob, runID string, sink *progressSink, at time.Time) {
-	if sink == nil {
-		return
-	}
 	value, version, ok := sink.pending()
 	if !ok {
 		return

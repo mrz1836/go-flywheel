@@ -62,7 +62,7 @@ func (j *Job[A]) SetProgress(p RunProgress) {
 // the value last set, and enough bookkeeping to write it only when it changed.
 // version counts the sets; written is the version the last successful write
 // carried, and lastWritten its JSON, so a set that repeats the written value is
-// no change.
+// no change. The zero value has nothing set, and nothing to write.
 type progressSink struct {
 	mu          sync.Mutex
 	value       RunProgress
@@ -71,9 +71,6 @@ type progressSink struct {
 	lastWritten []byte
 }
 
-// newProgressSink returns an empty sink: nothing set, nothing to write.
-func newProgressSink() *progressSink { return &progressSink{} }
-
 // set normalizes p and keeps it as the value to write next.
 func (s *progressSink) set(p RunProgress) {
 	n := normalizeProgress(p)
@@ -81,13 +78,6 @@ func (s *progressSink) set(p RunProgress) {
 	s.value = n
 	s.version++
 	s.mu.Unlock()
-}
-
-// latest returns the value last set.
-func (s *progressSink) latest() RunProgress {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	return s.value
 }
 
 // pending returns the value to write, as JSON, and the version it carries. ok

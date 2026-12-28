@@ -139,11 +139,9 @@ the claim's shape.
   connections, as `serve` does. A claim that kept one runner and walked each queue's index in its place was measured
   and not adopted: it is fast when busy, but slower than today's claim when idle
   ([BENCHMARKS](BENCHMARKS.md#claims-across-many-queues-and-behind-a-future-dated-backlog)).
-- **A large future-dated backlog costs a poll nothing on PostgreSQL 18,** whose index skip scan seeks past it.
-  On PostgreSQL 17 (no longer supported) every poll of a queue with nothing due reads the claim index entry of every
-  job scheduled ahead in it, as does a claim whose due jobs sit at a higher priority number than the backlog:
-  21–24 ms per million scheduled jobs. There, keep a deep scheduled backlog on a queue of its own, with a
-  longer poll interval, or move to 18.
+- **A large future-dated backlog costs a poll nothing on PostgreSQL,** whose index skip scan seeks past it
+  ([BENCHMARKS](BENCHMARKS.md#a-future-dated-backlog)). On SQLite each poll reads the index entry of every job scheduled
+  ahead in its queue.
 - **On SQLite each poll takes a turn at the file's write lock,** an empty one too. It is held for a moment, so it is
   many runners on one file that add up, not many slots: give one runner more `Concurrency` before you add another, or
   poll less often.
@@ -318,7 +316,7 @@ fails at depth: it binds one parameter per row, and PostgreSQL rejects a stateme
   batch.** A larger `BatchSize`, `SweepBatchSize` or `RetentionBatchSize` reads as 5,000, which keeps every
   statement under both databases' bind limits. A retention pass capped by `RetentionMaxBatches` therefore
   deletes at most 5,000 jobs for each batch it is allowed.
-- **`DriverOpts.FollowUpChunkSize` defaults to 500** and stops at what one insert can bind: 3,276 children
+- **`DriverOpts.FollowUpChunkSize` defaults to 500** and stops at what one insert can bind: 3,276 jobs
   on PostgreSQL, 1,638 on SQLite. A larger value reads as that maximum.
 - **`DriverOpts.FollowUpLimit` caps the follow-ups of one result,** 10,000 by default, because they are inserted in the
   finalize's transaction. It doesn't cap a [group](guides/what-runs-next.md#groups), which may have any number of children.
@@ -421,7 +419,7 @@ them. No longer run, and none against a managed database, is recorded, so measur
 `jobs_explore_queue`, `jobs_explore_state`, and, on PostgreSQL, `jobs_explore_tags`. None is installed by
 default, because an index on `jobs` is paid on every write, not only on the reads it serves.
 
-- **Every transition writes every index.** `state` sits in the predicate or the key of six runtime
+- **Every transition writes every index.** `state` sits in the predicate or the key of seven runtime
   indexes, so no update of a `jobs` row is HOT (see above): each claim and each finalize writes a new
   tuple version and an entry in every index on the table. A B-tree explorer index adds an entry per
   transition; the GIN tags index adds entries only for the jobs that carry tags.

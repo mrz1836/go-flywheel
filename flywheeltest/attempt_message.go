@@ -161,18 +161,18 @@ func (a Attempt) noWorker() string {
 // indent keeps the later lines of a text that has several inside the message.
 func indent(text string) string { return strings.ReplaceAll(text, "\n", "\n    ") }
 
-// belowTheWorker matches the frame that called the worker, or the outermost
-// middleware. From there down a stack is the runtime's and the test's own.
+// belowTheWorker matches the frame that called the worker, its Timeout, or the
+// outermost middleware. From there down a stack is the runtime's and the test's own.
 //
 // Each of the first three is a closure, or calls one. The compiler names a closure
 // that it inlines after the function it puts it in, and Go's versions differ in what
 // they inline: captureReturn's is flywheeltest.captureReturn.func1 or
 // flywheeltest.newRunner.func1.captureReturn.1. runChain, a method that calls them,
-// is there for a name that nobody has seen yet.
+// is there for a name that nobody has seen yet. resolveTimeout calls a Timeout.
 var belowTheWorker = regexp.MustCompile(`^github\.com/mrz1836/go-flywheel/(` +
 	`internal/core\.(.*\.)?(funcWorker|Register)\[|` +
 	`flywheeltest\.(.*\.)?captureReturn\.|` +
-	`internal/core\.\(\*Runner\)\.runChain\()`)
+	`internal/core\.\(\*Runner\)\.(runChain|resolveTimeout)\()`)
 
 // usefulStack cuts the stack of a recovered panic down to the code that panicked:
 // it leaves out the recovery on top, and what called the worker below. A stack it

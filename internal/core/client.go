@@ -8,7 +8,6 @@ import (
 	"fmt"
 	"maps"
 	"slices"
-	"strconv"
 	"strings"
 	"time"
 
@@ -23,14 +22,13 @@ const (
 	defaultMaxAttempts = 25
 )
 
-// Client is the producer-side handle for enqueuing jobs. It is built lazily by
-// the service container from the write database connection.
+// Client is the producer-side handle for enqueuing jobs.
 //
 // A Client built with ClientOpts.Registry fills the fields an insert leaves zero
-// from its kind's Defaults, on Insert, Enqueue, InsertMany, InsertManyTyped, and
-// a Scheduler's periodic fires through it. A Client built with NewClient applies
-// no worker defaults: an insert takes the caller's options and the runtime's
-// defaults alone.
+// from its kind's Defaults, on Insert, Enqueue, InsertMany, InsertManyTyped,
+// InsertBatch, TriggerPeriodic, and a Scheduler's periodic fires through it. A
+// Client built with NewClient applies no worker defaults: an insert takes the
+// caller's options and the runtime's defaults alone.
 type Client struct {
 	writeDB  Executor
 	registry *Registry
@@ -163,9 +161,9 @@ func (c *Client) enqueue(ctx context.Context, kind string, payload []byte, opts 
 	return id, nil
 }
 
-// insert is the non-generic enqueue core shared by Insert, Enqueue, and the
-// Scheduler: insertOn on the executor opts selects. A unique-key collision is
-// reported as collided, never as an error.
+// insert is insertOn on the executor opts selects, for the fires of the Scheduler
+// and of TriggerPeriodic. A unique-key collision is reported as collided, never as
+// an error.
 func (c *Client) insert(
 	ctx context.Context, kind string, payload []byte, opts InsertOpts, origin insertOrigin,
 ) (id string, collided bool, err error) {
@@ -388,27 +386,22 @@ func readKeyHolders(ctx context.Context, ex Executor, keys, activeKeys []string)
 // partial index over them, can serve the active-key half.
 func keyHoldersSQL(keys, activeKeys []string) (query string, args []any, ok bool) {
 	ks, aks := slices.Sorted(maps.Keys(keySetOf(keys))), slices.Sorted(maps.Keys(keySetOf(activeKeys)))
-	placeholders := func(vals []string) string {
-		ph := make([]string, len(vals))
-		for i, v := range vals {
-			args = append(args, v)
-			ph[i] = "$" + strconv.Itoa(len(args))
-		}
-		return "(" + strings.Join(ph, ", ") + ")"
-	}
-	var where string
+	var (
+		a     sqlArgs
+		where string
+	)
 	switch {
 	case len(ks) > 0 && len(aks) > 0:
-		keyIn := placeholders(ks)
-		where = "unique_key IN " + keyIn + " OR (unique_active_key IN " + placeholders(aks) + " AND state IN " + liveStatesSQL() + ")"
+		keyIn := a.bindList(ks)
+		where = "unique_key IN " + keyIn + " OR (unique_active_key IN " + a.bindList(aks) + " AND state IN " + liveStatesSQL() + ")"
 	case len(ks) > 0:
-		where = "unique_key IN " + placeholders(ks)
+		where = "unique_key IN " + a.bindList(ks)
 	case len(aks) > 0:
-		where = "unique_active_key IN " + placeholders(aks) + " AND state IN " + liveStatesSQL()
+		where = "unique_active_key IN " + a.bindList(aks) + " AND state IN " + liveStatesSQL()
 	default:
 		return "", nil, false
 	}
-	return "SELECT id, unique_key, unique_active_key, state FROM jobs WHERE " + where, args, true
+	return "SELECT id, unique_key, unique_active_key, state FROM jobs WHERE " + where, a.vals, true
 }
 
 // alreadyEnqueuedOn builds the collision error for one insert, naming the holder
@@ -506,8 +499,8 @@ func (c *Client) stampFor(ctx context.Context, kind string, opts InsertOpts, ori
 // database's now() (insertArgsOn); otherwise they are now's reading.
 //
 // It is a free function and never reads opts.Exec — picking the executor is the
-// caller's job — so the single insert and the bulk InsertMany path share one row
-// builder and land byte-identical rows.
+// caller's job — so the single insert, the bulk paths and a finalize's follow-ups
+// (buildChildRow) share one row builder and land byte-identical rows.
 func buildRow(now dbClock, kind string, payload []byte, opts InsertOpts) jobRow {
 	row := jobRow{
 		ID:            ids.NewID(),

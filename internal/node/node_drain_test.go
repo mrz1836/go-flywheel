@@ -49,11 +49,11 @@ func (w *nodeDrainWorker) Work(ctx context.Context, _ *core.Job[nodeDrainArgs]) 
 // TestNodeAwaitDrainDrainsEachRunnerBeforeReturning proves a host cancel is a
 // drain request rather than an abort.
 //
-// It is the test the detached run context exists for. Previously runCtx was a
-// child of the caller's, so a cancel reached every worker's context: the job
-// above would observe the cancellation, fail its attempt, and be retried later —
-// while Run reported a clean drain. Now the runner is told to stop claiming, the
-// in-flight job runs to its own completion, and only then does the node tear down.
+// It is the test the detached run context exists for. Were runCtx a child of the
+// caller's, a cancel would reach every worker's context: the job below would observe
+// the cancellation, fail its attempt, and be retried later — while Run reported a
+// clean drain. Instead the runner is told to stop claiming, the in-flight job runs
+// to its own completion, and only then does the node tear down.
 func TestNodeAwaitDrainDrainsEachRunnerBeforeReturning(t *testing.T) {
 	t.Parallel()
 	db := ft.NewDB(t)
@@ -96,10 +96,9 @@ func TestNodeAwaitDrainDrainsEachRunnerBeforeReturning(t *testing.T) {
 }
 
 // TestNodeDrainTimeoutWarningNamesTheInFlightCount proves the timeout warning
-// carries the number. "Some in-flight jobs may not have finished" is what the
-// warning used to say, and it is the difference between a warning and a
-// diagnostic — a host with a 30-second drain timeout and two-minute jobs needs to
-// know how many it abandoned.
+// carries the number. It is the difference between a warning and a diagnostic — a
+// host with a 30-second drain timeout and two-minute jobs needs to know how many it
+// abandoned.
 func TestNodeDrainTimeoutWarningNamesTheInFlightCount(t *testing.T) {
 	t.Parallel()
 	db := ft.NewDB(t)

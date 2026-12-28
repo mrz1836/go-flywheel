@@ -787,9 +787,9 @@ returns an empty page and the same cursor. The cursor is opaque, prefixed `rf1.`
 nanosecond.
 
 A finalize stamps its finish before it commits, so a commit can land behind a reader that has already read
-past its time. A page therefore stops at the horizon, the context clock's now minus `Settle`
-(`DefaultFeedSettle`, 5 s, at zero), and reports it as `Horizon`: a finish younger than that waits for a
-later poll, so a finalize that commits within `Settle` of its finish is never passed by the cursor. A host
+past its time. A page therefore stops at the horizon, now minus `Settle` (`DefaultFeedSettle`, 5 s, at zero; now is
+the database's on PostgreSQL, unless the context carries a clock), and reports it as `Horizon`: a finish younger than
+that waits for a later poll, so a finalize that commits within `Settle` of its finish is never passed by the cursor. A host
 whose commits can lag longer raises `Settle`, and every finish reaches the feed that much later. The time a
 runner's finalize, or the sweep, waits for a busy SQLite file doesn't count: the finish is stamped once it
 has the file. A `CompleteTx` stamps the finish when it is called, so commit soon after it.
@@ -954,7 +954,7 @@ first: under each job, the jobs that [follow it](guides/what-runs-next.md) (`Con
   bounds allow.
 
 **`Progress(ctx, db, parentJobID)`** — a batch's children counted by state; `ProgressMany` counts several batches
-in one read ([Progress and controls](guides/what-runs-next.md#progress-and-controls)). Every read here takes the
+in two reads, however many ([Progress and controls](guides/what-runs-next.md#progress-and-controls)). Every read here takes the
 `BatchID` of an `InsertBatch` as it takes a parent's id.
 
 **`ChildOutputsWithOptions(ctx, db, parentJobID, ChildOutputsOpts{States, Before, Limit})`** —
@@ -1108,7 +1108,8 @@ Each `NodeInfo` carries the node's id (one per process lifetime), its executor i
 drain state, its runners (each one's name, queues, executor class, slots, and jobs in flight at the last
 write: a heartbeat, or an `AddRunner` or `RemoveRunner` since), and the kinds its runners' registries
 register. `Stale` flags a node that has not stopped and
-has not heartbeated within `StaleAfter` (a minute by default), by the context's clock. A node that died
+has not heartbeated within `StaleAfter` (a minute by default), by the database's clock on PostgreSQL unless the context
+carries one. A node that died
 wrote no stop time, so it stays listed, stale, until node retention (`SchedulerConfig.NodeRetention`, 7
 days by default) prunes its row. It is one read of `job_nodes`, which holds a row per registering process
 lifetime within the retention.

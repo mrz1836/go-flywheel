@@ -15,22 +15,19 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// realworld_bughunt_test.go holds targeted defect probes. Each probe is written
-// to FAIL if the hypothesized bug exists; once a bug is confirmed and fixed in
-// source, the probe stays on as its regression test.
+// realworld_bughunt_test.go holds targeted defect probes. Each is written to fail
+// if the defect it looks for exists:
 //
-// Confirmed and fixed:
-//   - B1: truncate split multi-byte runes (finalize.go) — now rune-aware.
-//   - B2: Scheduler.Tick starved later definitions after one fire error
-//     (scheduler.go) — now isolates per definition and aggregates with
-//     errors.Join.
-//
-// Probed and found safe-by-design:
-//   - B3: UpsertPeriodic already validates cron syntax up front.
-//   - B4: a snooze never advances a job toward discarded (max_attempts is raised).
-//   - B5: expBackoff is monotonic, capped, and never negative/overflowed.
+//   - an error message cut in the middle of a multi-byte rune (truncate);
+//   - one periodic definition whose fire fails keeping the ones after it from
+//     firing (Scheduler.Tick);
+//   - an invalid cron expression stored rather than refused (UpsertPeriodic);
+//   - snoozes that use up a job's attempts;
+//   - a retry backoff that shrinks, passes its cap, or overflows (expBackoff);
+//   - large args or output, or a deep chain of follow-ups, that don't come through
+//     whole.
 
-// --- B1: UTF-8-splitting error truncation -----------------------------------
+// --- UTF-8-splitting error truncation ---------------------------------------
 
 type b1Args struct{ V string }
 
@@ -50,9 +47,8 @@ func (w *b1Worker) Work(_ context.Context, _ *Job[b1Args]) (Result, error) {
 // maxErrorMessage with a multi-byte rune straddling the byte boundary. The
 // stored message must remain valid UTF-8 and its error_payload JSON consistent.
 //
-// Before the fix, truncate did a raw byte slice (s[:n]) that split the rune,
-// producing invalid UTF-8 in the audit trail (and, on a real Postgres deploy,
-// a failed text insert that wedges the job).
+// A raw byte slice (s[:n]) would split the rune, producing invalid UTF-8 in the
+// audit trail (and, on PostgreSQL, a failed text insert that wedges the job).
 func TestBugHuntB1TruncateIsRuneAware(t *testing.T) {
 	t.Parallel()
 	db := newDB(t)
@@ -116,16 +112,16 @@ func TestBugHuntB1TruncateUnitRuneBoundary(t *testing.T) {
 	assert.Equal(t, "h", truncate(s, 2), "a cut inside 'é' backs off to the previous rune boundary")
 }
 
-// --- B2: periodic tick starvation -------------------------------------------
+// --- periodic tick starvation -----------------------------------------------
 
 // TestBugHuntB2TickIsolatesBadDefinition installs one definition that errors on
 // fire (an invalid cron, written past validation via raw SQL) ordered BEFORE two
 // healthy interval definitions. A single Tick must still enqueue the healthy
 // definitions and report the bad one's error.
 //
-// Before the fix, Tick returned on the first fire error, so every definition
-// scanned after a broken one was starved on every tick — one bad schedule wedged
-// the whole periodic system.
+// A Tick that returned on the first fire error would starve every definition
+// scanned after a broken one on every tick — one bad schedule would wedge the whole
+// periodic system.
 func TestBugHuntB2TickIsolatesBadDefinition(t *testing.T) {
 	t.Parallel()
 	db := newDB(t)
@@ -150,12 +146,11 @@ func TestBugHuntB2TickIsolatesBadDefinition(t *testing.T) {
 	assert.Zero(t, jobCount(t, db, "rw.b2.bad"), "the broken definition enqueues nothing")
 }
 
-// --- B3: invalid cron rejected at write time (safe-by-design) ----------------
+// --- invalid cron rejected at write time --------------------------------------
 
 // TestBugHuntB3UpsertRejectsInvalidCron confirms UpsertPeriodic validates cron
-// syntax at write time, turning a latent fire-time failure into an enqueue-time
-// error. This hypothesis was found safe-by-design — PeriodicSpec.validate already
-// parses the cron — so this stays as a guard, not a fix.
+// syntax at write time (PeriodicSpec.validate), turning a latent fire-time failure
+// into an error for whoever writes the schedule.
 func TestBugHuntB3UpsertRejectsInvalidCron(t *testing.T) {
 	t.Parallel()
 	db := newDB(t)
@@ -182,7 +177,7 @@ func TestBugHuntB3UpsertRejectsInvalidCron(t *testing.T) {
 	}))
 }
 
-// --- B4: snooze is truly free ------------------------------------------------
+// --- snooze is truly free ----------------------------------------------------
 
 type b4Args struct{ V string }
 
@@ -206,7 +201,7 @@ func (w *b4Worker) Work(_ context.Context, _ *Job[b4Args]) (Result, error) {
 // TestBugHuntB4SnoozeNeverDiscards snoozes a job far more times than its
 // MaxAttempts and asserts it never lands in discarded and ultimately succeeds —
 // a snooze raises max_attempts rather than consuming an attempt, so retry
-// headroom is preserved exactly. Safe-by-design; this guards the guarantee.
+// headroom is preserved exactly.
 func TestBugHuntB4SnoozeNeverDiscards(t *testing.T) {
 	t.Parallel()
 	db := newDB(t)
@@ -237,11 +232,10 @@ func TestBugHuntB4SnoozeNeverDiscards(t *testing.T) {
 	assert.EqualValues(t, snoozes, snoozeRuns, "one snooze outcome per snooze")
 }
 
-// --- B5: backoff edges -------------------------------------------------------
+// --- backoff edges -----------------------------------------------------------
 
 // TestBugHuntB5ExpBackoffEdges tables expBackoff over attempt edge cases and
 // asserts it is monotonic, capped at the max, and never negative or overflowed.
-// Safe-by-design; this guards the ladder's contract.
 func TestBugHuntB5ExpBackoffEdges(t *testing.T) {
 	t.Parallel()
 
@@ -281,7 +275,7 @@ func TestBugHuntB5ExpBackoffEdges(t *testing.T) {
 	})
 }
 
-// --- B6: large args/output round-trip & deep DAG -----------------------------
+// --- large args/output round-trip & deep DAG ---------------------------------
 
 type b6Args struct {
 	Blob  string `json:"blob"`

@@ -1,6 +1,7 @@
 package core
 
 import (
+	"slices"
 	"testing"
 	"time"
 
@@ -180,6 +181,36 @@ func retriedParentSuite(t *testing.T, open dbOpener) {
 		assert.Equal(t, runsOf(t, e.db, e.parent)[1].ID, ended.RunID)
 		assert.False(t, ended.AttemptMayRun)
 	})
+
+	for name, childFirst := range map[string]bool{
+		"with a run that dies, found after the child has ended":  true,
+		"with a run that dies, found while the child is waiting": false,
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			e := newGroupEnv(t, open)
+			e.runParent(t, children(1, first), nil)
+			e.retry(t)
+			mustExec(t, e.db, `UPDATE jobs SET max_attempts = 1 WHERE id = $1`, e.parent)
+			_, runID := crashAttempt(t, t.Context(), e.d, "parent")
+			ends := []func(){
+				func() { e.runChild(t, nil) },
+				func() { sweepPastTheLease(t, crashScheduler(t, e.db, e.d)) },
+			}
+			if !childFirst {
+				slices.Reverse(ends)
+			}
+			ends[0]()
+			assert.Empty(t, e.followers(t), "one of the two has not ended")
+			ends[1]()
+			require.Equal(t, []string{"first"}, e.followers(t))
+			ended := mustEnded(t, followersOf(t, e.db, e.parent)[0])
+			assert.Equal(t, StateDiscarded, ended.State)
+			assert.Equal(t, ReasonCrashed, ended.Reason)
+			assert.Equal(t, runID, ended.RunID)
+			assert.True(t, ended.AttemptMayRun, "nobody saw the parent's worker return")
+		})
+	}
 
 	t.Run("with one, and cancelled before it runs", func(t *testing.T) {
 		t.Parallel()

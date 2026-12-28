@@ -11,18 +11,18 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// TestInsertManyInsertsAllRowsInInputOrderPostgres is A1 on Postgres: every row
-// lands, IDs stay aligned to input order, and the batch is split into the
+// TestInsertManyInsertsAllRowsInInputOrderPostgres proves on PostgreSQL that every
+// row lands, IDs stay aligned to input order, and the batch is split into the
 // expected number of statements.
 func TestInsertManyInsertsAllRowsInInputOrderPostgres(t *testing.T) {
 	t.Parallel()
 	insertManyInputOrderSuite(t, postgresOpener)
 }
 
-// TestInsertManyHonorsCallerTransactionPostgres is A2, the non-negotiable trap:
-// with BatchOpts.Tx set the batch opens no transaction of its own, so its rows
-// are invisible to any other connection until the caller commits, a rolled-back
-// caller transaction leaves nothing, and a committed one lands every row.
+// TestInsertManyHonorsCallerTransactionPostgres proves that a batch whose
+// BatchOpts.Exec is the caller's transaction opens none of its own: its rows are
+// invisible to any other connection until the caller commits, a rolled-back caller
+// transaction leaves nothing, and a committed one lands every row.
 func TestInsertManyHonorsCallerTransactionPostgres(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()
@@ -73,17 +73,18 @@ func TestInsertManyHonorsCallerTransactionPostgres(t *testing.T) {
 	})
 }
 
-// TestInsertManyReportsPartialProgressPostgres is A3 on Postgres: a row the
-// insert refuses in the third chunk leaves chunks 0–1 committed, names chunk 2
-// in the error, and reports no id for a row that never landed.
+// TestInsertManyReportsPartialProgressPostgres proves on PostgreSQL that a row the
+// insert refuses in the third chunk leaves chunks 0–1 committed, that the error
+// names chunk 2, and that no id is reported for a row that never landed.
 func TestInsertManyReportsPartialProgressPostgres(t *testing.T) {
 	t.Parallel()
 	insertManyPartialProgressSuite(t, postgresOpener)
 }
 
-// TestInsertManySkipsDuplicatesPerRowPostgres is A4 on Postgres: 250 unique_key
-// and 100 unique_active_key collisions → Inserted 650, Skipped 350, exactly the
-// 350 colliding IDs empty, each naming its holder in ExistingIDs, no error.
+// TestInsertManySkipsDuplicatesPerRowPostgres proves on PostgreSQL that colliding
+// rows are skipped one by one: 250 unique_key and 100 unique_active_key collisions
+// → Inserted 650, Skipped 350, exactly the 350 colliding IDs empty, each naming its
+// holder in ExistingIDs, no error.
 func TestInsertManySkipsDuplicatesPerRowPostgres(t *testing.T) {
 	t.Parallel()
 	insertManySkipsDuplicatesSuite(t, postgresOpener)

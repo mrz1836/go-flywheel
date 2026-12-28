@@ -217,55 +217,7 @@ func waitInOwnQueueSuite(t *testing.T, db Executor) {
 
 // --- the suites ---------------------------------------------------------------
 
-// slotArgs is the job these suites run. The slow one is the straggler.
-type slotArgs struct{ Slow bool }
-
-func (slotArgs) Kind() string { return "slots.work" }
-
-// stragglerWorker runs fast jobs quickly and holds the straggler open until the test
-// releases it, tracking concurrency and completions.
-type stragglerWorker struct {
-	fast time.Duration
-	// stragglerIn closes when the straggler enters Work; release lets it finish.
-	stragglerIn chan struct{}
-	release     chan struct{}
-
-	current atomic.Int32
-	peak    atomic.Int32
-	// fastDone counts completed fast jobs. The straggler is excluded so the count
-	// is a clean "everything else drained around it".
-	fastDone atomic.Int32
-	// stragglerDone records that the straggler's Work returned. It is the
-	// deterministic form of "it is still holding its slot": InFlight can read 2 for
-	// the moment the last fast job spends between its worker returning and its
-	// finalize committing.
-	stragglerDone atomic.Bool
-}
-
-func (*stragglerWorker) Kind() string { return "slots.work" }
-
-func (w *stragglerWorker) Work(_ context.Context, job *Job[slotArgs]) (Result, error) {
-	cur := w.current.Add(1)
-	for {
-		peak := w.peak.Load()
-		if cur <= peak || w.peak.CompareAndSwap(peak, cur) {
-			break
-		}
-	}
-	defer w.current.Add(-1)
-
-	if job.Args.Slow {
-		close(w.stragglerIn)
-		<-w.release
-		w.stragglerDone.Store(true)
-		return Result{}, nil
-	}
-	time.Sleep(w.fast)
-	w.fastDone.Add(1)
-	return Result{}, nil
-}
-
-// seedStraggler enqueues the one job that will not finish until released, at a
+// seedStraggler enqueues job 0, the one that will not finish until released, at a
 // priority that puts it at the head of the claim order.
 //
 // Ordering is load-bearing. The claim is ORDER BY priority, scheduled_at, so a
@@ -275,18 +227,18 @@ func (w *stragglerWorker) Work(_ context.Context, job *Job[slotArgs]) (Result, e
 // assertion would pass against the very behavior it exists to reject.
 func seedStraggler(t *testing.T, db Executor) {
 	t.Helper()
-	_, err := Insert(context.Background(), NewClient(db), slotArgs{Slow: true},
+	_, err := Insert(context.Background(), NewClient(db), peakArgs{N: 0},
 		InsertOpts{Priority: -1})
 	require.NoError(t, err)
 }
 
-// seedFastJobs enqueues n jobs that finish on their own.
+// seedFastJobs enqueues n jobs that finish on their own, numbered from 1.
 func seedFastJobs(t *testing.T, db Executor, n int) {
 	t.Helper()
 	ctx := context.Background()
 	client := NewClient(db)
-	for range n {
-		_, err := Insert(ctx, client, slotArgs{}, InsertOpts{})
+	for i := range n {
+		_, err := Insert(ctx, client, peakArgs{N: i + 1}, InsertOpts{})
 		require.NoError(t, err)
 	}
 }
@@ -314,11 +266,15 @@ func stragglerSuite(t *testing.T, db Executor, slots, fast int) {
 	var releaseOnce sync.Once
 	defer releaseOnce.Do(func() { close(release) })
 
-	w := &stragglerWorker{
-		fast:        time.Millisecond,
-		stragglerIn: make(chan struct{}),
-		release:     release,
-	}
+	stragglerIn := make(chan struct{})
+	w := &peakWorker{hold: func(_ context.Context, n int) {
+		if n > 0 {
+			time.Sleep(time.Millisecond)
+			return
+		}
+		close(stragglerIn)
+		<-release
+	}}
 	reg := NewRegistry()
 	Register(reg, w)
 
@@ -334,6 +290,9 @@ func stragglerSuite(t *testing.T, db Executor, slots, fast int) {
 		Concurrency:   slots,
 		PollInterval:  2 * time.Millisecond,
 		LeaseDuration: time.Minute,
+		// A loop whose slots are all busy goes on at the next refresh at the latest. With
+		// that an hour off, only a slot that comes free lets it claim the next job.
+		QueueStateRefresh: time.Hour,
 	})
 	require.NoError(t, err)
 
@@ -344,13 +303,15 @@ func stragglerSuite(t *testing.T, db Executor, slots, fast int) {
 
 	// The straggler is confirmed in flight before anything is asserted about the
 	// rest, so "they drained around it" cannot be satisfied by it having finished.
-	<-w.stragglerIn
+	<-stragglerIn
 
-	require.Eventually(t, func() bool { return w.fastDone.Load() == int32(fast) },
+	require.Eventually(t, func() bool { return w.done.Load() == int32(fast) },
 		60*time.Second, 10*time.Millisecond,
 		"every other job drained while the straggler held its slot")
 
-	assert.False(t, w.stragglerDone.Load(), "the straggler is still holding its slot")
+	// Of the worker, since InFlight can read 2 for the moment the last fast job spends
+	// between its worker returning and its finalize committing.
+	assert.EqualValues(t, 1, w.current.Load(), "the straggler is still holding its slot")
 	require.Eventually(t, func() bool { return r.InFlight() == 1 },
 		10*time.Second, 10*time.Millisecond,
 		"exactly the straggler remains in flight once the last fast job finalizes")
@@ -385,9 +346,8 @@ func abandonedDrainSuite(t *testing.T, db Executor) {
 	var releaseOnce sync.Once
 	defer releaseOnce.Do(func() { close(release) })
 
-	blocked := &blockedWorker{started: started, release: release}
 	reg := NewRegistry()
-	Register(reg, blocked)
+	Register(reg, heldWorker(started, release))
 	seedFastJobs(t, db, jobs)
 
 	driver := driverForTest(t, db)
@@ -438,18 +398,4 @@ func abandonedDrainSuite(t *testing.T, db Executor) {
 
 	releaseOnce.Do(func() { close(release) })
 	require.NoError(t, <-runErr, "Run returns nil for a requested stop")
-}
-
-// blockedWorker holds every job until released, announcing each entry.
-type blockedWorker struct {
-	started chan<- struct{}
-	release <-chan struct{}
-}
-
-func (*blockedWorker) Kind() string { return "slots.work" }
-
-func (w *blockedWorker) Work(context.Context, *Job[slotArgs]) (Result, error) {
-	w.started <- struct{}{}
-	<-w.release
-	return Result{}, nil
 }

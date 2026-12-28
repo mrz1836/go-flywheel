@@ -7,10 +7,10 @@ import (
 )
 
 // TestIndexDriftErrorDescribesAnInvalidIndex pins the message an operator reads
-// when a concurrent build failed part-way. Its definition usually matches, so
-// the old "drifted, enable reconciliation" text pointed at the wrong problem and
-// the wrong fix; the message must say the index is invalid and name the fix for
-// its kind.
+// when a concurrent build failed part-way. Its definition usually matches, so a
+// "drifted, enable reconciliation" text would point at the wrong problem and the
+// wrong fix; the message must say the index is invalid and name the fix for its
+// kind.
 func TestIndexDriftErrorDescribesAnInvalidIndex(t *testing.T) {
 	t.Parallel()
 	const def = `CREATE INDEX jobs_finished ON jobs (state, finalized_at DESC, id DESC)`

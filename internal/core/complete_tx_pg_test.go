@@ -15,65 +15,54 @@ import (
 // the fence and the run row's data-modifying CTE run on the worker's own
 // transaction, and the job row stays locked until it commits.
 
-// forEachIDSchema runs suite as a parallel subtest on each PostgreSQL id schema.
-func forEachIDSchema(t *testing.T, suite func(t *testing.T, open dbOpener)) {
-	t.Helper()
-	for _, schema := range postgresIDSchemas() {
-		t.Run(schema.name, func(t *testing.T) {
-			t.Parallel()
-			suite(t, schema.open)
-		})
-	}
-}
-
 func TestCompleteTxCommitsWriteAndCompletionTogetherPostgres(t *testing.T) {
 	t.Parallel()
-	forEachIDSchema(t, completeTxCommitsSuite)
+	onBothIDTypes(t, completeTxCommitsSuite)
 }
 
 func TestCompleteTxRollbackLeavesJobToRunnerPostgres(t *testing.T) {
 	t.Parallel()
-	forEachIDSchema(t, completeTxRollbackSuite)
+	onBothIDTypes(t, completeTxRollbackSuite)
 }
 
 func TestCompleteTxAfterLostClaimFailsPostgres(t *testing.T) {
 	t.Parallel()
-	forEachIDSchema(t, completeTxLostClaimSuite)
+	onBothIDTypes(t, completeTxLostClaimSuite)
 }
 
 func TestHeartbeatStopsQuietlyAfterCompleteTxPostgres(t *testing.T) {
 	t.Parallel()
-	forEachIDSchema(t, completeTxHeartbeatSuite)
+	onBothIDTypes(t, completeTxHeartbeatSuite)
 }
 
 func TestCompleteTxLateErrorKeepsTheCompletionPostgres(t *testing.T) {
 	t.Parallel()
-	forEachIDSchema(t, completeTxLateErrorSuite)
+	onBothIDTypes(t, completeTxLateErrorSuite)
 }
 
 func TestCompleteTxCancelledContextLeavesJobToRunnerPostgres(t *testing.T) {
 	t.Parallel()
-	forEachIDSchema(t, completeTxCancelledSuite)
+	onBothIDTypes(t, completeTxCancelledSuite)
 }
 
 func TestCompleteTxEnqueuesFollowUpsWithTheCommitPostgres(t *testing.T) {
 	t.Parallel()
-	forEachIDSchema(t, completeTxFollowUpsSuite)
+	onBothIDTypes(t, completeTxFollowUpsSuite)
 }
 
 func TestCompleteTxWakesFollowUpsAfterTheCommitPostgres(t *testing.T) {
 	t.Parallel()
-	forEachIDSchema(t, completeTxWakesSuite)
+	onBothIDTypes(t, completeTxWakesSuite)
 }
 
 func TestCompleteTxFromEverySlotAtOncePostgres(t *testing.T) {
 	t.Parallel()
-	forEachIDSchema(t, completeTxSlotsSuite)
+	onBothIDTypes(t, completeTxSlotsSuite)
 }
 
 func TestCompleteTxStatementCountsPostgres(t *testing.T) {
 	t.Parallel()
-	forEachIDSchema(t, completeTxStatementSuite)
+	onBothIDTypes(t, completeTxStatementSuite)
 }
 
 // TestCompleteTxStampsTheStatementTimePostgres proves the completion is stamped
@@ -83,7 +72,7 @@ func TestCompleteTxStatementCountsPostgres(t *testing.T) {
 // and it is later than the transaction's now().
 func TestCompleteTxStampsTheStatementTimePostgres(t *testing.T) {
 	t.Parallel()
-	forEachIDSchema(t, func(t *testing.T, open dbOpener) {
+	onBothIDTypes(t, func(t *testing.T, open dbOpener) {
 		t.Helper()
 		db := open(t)
 		d := driverForTest(t, db)

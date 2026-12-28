@@ -11,9 +11,8 @@ import (
 	flywheel "github.com/mrz1836/go-flywheel"
 )
 
-// TestWorkerKillMidDrainReclaimsEveryJob is the plan's one asserting chaos
-// scenario: a runner dies mid-drain, and the lease sweep must recover
-// everything it was holding without any job running twice.
+// TestWorkerKillMidDrainReclaimsEveryJob proves that when a runner dies mid-drain,
+// the lease sweep recovers everything it was holding without any job running twice.
 //
 // Two thousand jobs, not a hundred thousand. This is an assertion, not a
 // measurement — the measurements are the benchmarks — and it has to fit inside
@@ -257,10 +256,9 @@ func TestFaultSchedulingAndValidation(t *testing.T) {
 // interface rather than to a type switch.
 //
 // The rule it encodes: a fault that declares a window is reverted when the
-// window closes, and one that does not is reverted at the end of the run. Under
-// the type switch this file used to rely on, a new windowed fault would silently
-// take the second branch — compiling, running, and quietly ignoring its own
-// duration.
+// window closes, and one that does not is reverted at the end of the run. Under a
+// type switch, a new windowed fault would silently take the second branch —
+// compiling, running, and quietly ignoring its own duration.
 func TestWindowedFaultIsDeclaredNotInferred(t *testing.T) {
 	t.Parallel()
 

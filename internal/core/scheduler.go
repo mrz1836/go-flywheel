@@ -133,8 +133,9 @@ type SchedulerConfig struct {
 	// RetentionMaxAge enables the retention sweep: terminal jobs (and their
 	// job_runs) finalized longer ago than this are hard-deleted. Zero (the
 	// default) disables retention entirely — no surprise deletes for an embedded
-	// consumer that never asked for them. A parent whose OnChildrenEnd waits for an
-	// unfinished child is kept past it (see DeleteFinishedJobsWithOptions).
+	// consumer that never asked for them. A job that is still needed
+	// (ErrStillNeeded), and the row of a batch that has items, are kept past it (see
+	// DeleteFinishedJobsWithOptions).
 	//
 	// With the stats rollup enabled, retention never deletes a run the rollup has
 	// not counted yet: the cutoff is the earlier of now minus RetentionMaxAge and
@@ -322,8 +323,8 @@ type SchedulerConfig struct {
 	// Election makes the Schedulers on one database elect a leader, so running
 	// several (two replicas, a rolling deploy's overlap) is safe and costs no
 	// more than running one. The zero value and ElectionOn elect; ElectionOff
-	// runs every activity on every Scheduler, as before the election existed.
-	// Turn it off only to compare the two. ElectionSole elects too, for a host
+	// runs every activity on every Scheduler: turn the election off only to
+	// compare the two. ElectionSole elects too, for a host
 	// with one Scheduler on its database: that Scheduler leads as soon as it
 	// starts, even over the lease a crash left. NewScheduler refuses any
 	// other value.
@@ -418,7 +419,7 @@ func NewScheduler(cfg SchedulerConfig) (*Scheduler, error) {
 		return nil, errSchedulerNeedsClient
 	}
 	cfg.DB = withSQLiteTimes(cfg.DB)
-	if err := requireBeginner("DB", cfg.DB); err != nil {
+	if err := requireBeginner(cfg.DB); err != nil {
 		return nil, err
 	}
 	if cfg.Driver == nil {
@@ -1092,8 +1093,6 @@ func (s *Scheduler) prunedOnItsCeiling(n int64) bool {
 //
 // A row naming a policy this release does not know fails its fire with
 // errPeriodicUnknownPolicy and keeps its cursor, as one with no schedule does.
-//
-//nolint:gocognit,gocyclo // schedule selection plus a single enqueue loop
 func (s *Scheduler) fire(ctx context.Context, def jobPeriodicRow, now time.Time) (int, error) {
 	policy, err := policyOf(def)
 	if err != nil {

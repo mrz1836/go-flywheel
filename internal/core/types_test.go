@@ -41,14 +41,14 @@ func TestEnumWireValuesAreStable(t *testing.T) {
 // TestPausedIsNonTerminalButNotClaimable pins the one category the state machine
 // gained with paused: a state that is neither claimable nor terminal. A runner
 // must never claim a paused job, and a "still in flight" scope must still count
-// it — so it belongs to nonTerminalStates and NonTerminalStates but not to
-// claimableStates or TerminalStates.
+// it — so it belongs to NonTerminalStates but not to claimableStates or
+// TerminalStates.
 func TestPausedIsNonTerminalButNotClaimable(t *testing.T) {
 	t.Parallel()
 
 	assert.NotContains(t, claimableStates, string(StatePaused),
 		"a paused job must never be claimed")
-	assert.Contains(t, nonTerminalStates, string(StatePaused),
+	assert.Contains(t, nonTerminalStateStrings(), string(StatePaused),
 		"a paused job is unfinished work, so RunUntilIdle keeps polling around it")
 
 	nonTerminal := map[JobState]bool{}

@@ -382,23 +382,15 @@ func conflictInsertChunk(ctx context.Context, ex Executor, rows []jobRow) (map[s
 		}
 		args = append(args, insertArgsOn(&rows[i], now)...)
 	}
-	returned, err := ex.Query(ctx, insertJobsSQL(len(rows), dialectOf(ex)), args...)
-	if err != nil {
-		return nil, err
-	}
-	defer func() { _ = returned.Close() }()
 	landed := make(map[string]struct{}, len(rows))
-	for returned.Next() {
+	if err := queryEach(ctx, ex, insertJobsSQL(len(rows), dialectOf(ex)), args, func(returned Rows) error {
 		var id string
 		if err := returned.Scan(&id); err != nil {
-			return nil, fmt.Errorf("jobs: batch: read the landed ids: %w", err)
+			return fmt.Errorf("jobs: batch: read the landed ids: %w", err)
 		}
 		landed[id] = struct{}{}
-	}
-	if err := returned.Err(); err != nil {
-		return nil, err
-	}
-	if err := returned.Close(); err != nil {
+		return nil
+	}); err != nil {
 		return nil, err
 	}
 	noteLandedRows(ctx, ex, rows, landed)

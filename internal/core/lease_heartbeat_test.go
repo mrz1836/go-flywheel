@@ -72,10 +72,9 @@ func (d *countingRenewDriver) RenewLease(
 // heartbeatRunner builds a SQLite runner with a short lease and a fast
 // heartbeat.
 //
-// The plan's acceptance is written at a 5 s lease and a 30 s worker; this runs
-// the same shapes three orders of magnitude faster so the suite stays fast. The
-// only property the scaling relies on is that the interval divides the lease
-// several times over, which it does.
+// The lease is far shorter than a deployment's, so that the suite stays fast. The
+// only property the tests rely on is that the interval divides the lease several
+// times over, which it does.
 func heartbeatRunner(t *testing.T, db Executor, driver Driver, reg *Registry, tune func(*RunnerConfig)) *Runner {
 	t.Helper()
 	cfg := RunnerConfig{
@@ -114,16 +113,15 @@ func runSweeps(t *testing.T, ctx context.Context, driver Driver) { //nolint:revi
 	t.Cleanup(wg.Wait)
 }
 
-// --- A1: the heartbeat prevents reclaim -------------------------------------
+// --- the heartbeat prevents reclaim -----------------------------------------
 
-// TestLeaseHeartbeatPreventsReclaim is A1. A worker that outlives its lease
-// several times over, with a sweeper running throughout, is not reclaimed and
-// is not re-dispatched: its lease advances under it, and its body runs exactly
-// once.
+// TestLeaseHeartbeatPreventsReclaim proves that a running job's lease advances
+// under it, and that with a sweeper running throughout the job is not reclaimed
+// and not re-dispatched: its body runs exactly once.
 //
-// Without renewal this is the library's default configuration plus a job that
-// takes longer than 30 seconds — the failure is not exotic, and this test is
-// the same shape scaled down.
+// Without renewal, a job that takes longer than its lease and the sweep's grace
+// would be reclaimed while it still runs, and with a lease of 30 seconds such a
+// job is not exotic.
 func TestLeaseHeartbeatPreventsReclaim(t *testing.T) {
 	t.Parallel()
 	db := newDB(t)
@@ -143,9 +141,8 @@ func TestLeaseHeartbeatPreventsReclaim(t *testing.T) {
 	drained := make(chan error, 1)
 	go func() { drained <- r.RunUntilIdle(ctx) }()
 
-	// Watch the lease move. Three distinct expiries means the heartbeat ran at
-	// least three times, which is more than the lease's own lifetime — so the
-	// job survived a window in which a fixed lease would have expired twice.
+	// Watch the lease move. Three distinct expiries, the claim's own among them,
+	// mean the heartbeat has renewed the lease at least twice.
 	seen := map[time.Time]bool{}
 	require.Eventually(t, func() bool {
 		if until := leasedUntil(t, db, id); until != nil {
@@ -169,9 +166,9 @@ func TestLeaseHeartbeatPreventsReclaim(t *testing.T) {
 	assert.EqualValues(t, 1, runCount(t, db, id), "and was audited exactly once")
 }
 
-// --- A2: renewal stops when the attempt ends --------------------------------
+// --- renewal stops when the attempt ends ------------------------------------
 
-// TestLeaseHeartbeatStopsWhenTheAttemptEnds is A2. Renewal must stop on every
+// TestLeaseHeartbeatStopsWhenTheAttemptEnds proves that renewal stops on every
 // exit path from the attempt, not just the tidy one — a heartbeat that outlived
 // its worker would hold a lease against a job nobody is running.
 //
@@ -230,12 +227,13 @@ func closedChan() chan struct{} {
 	return ch
 }
 
-// --- A3: a lost claim stops renewal -----------------------------------------
+// --- a lost claim stops renewal ---------------------------------------------
 
-// TestLeaseHeartbeatStopsOnClaimLoss is A3. A job forcibly reclaimed mid-run
-// leaves its original attempt holding a token that matches nothing: the next
-// renewal reports the claim lost, renewal stops, and — the half that matters —
-// the stale attempt cannot extend the lease the *new* claim now holds.
+// TestLeaseHeartbeatStopsOnClaimLoss proves that a lost claim ends renewal. A job
+// forcibly reclaimed mid-run leaves its original attempt holding a token that
+// matches nothing: the next renewal reports the claim lost, renewal stops, and —
+// the half that matters — the stale attempt cannot extend the lease the *new*
+// claim now holds.
 //
 // That last clause is why renewal is fenced at all. An unfenced heartbeat would
 // have the superseded attempt holding the new attempt's job open for as long as
@@ -295,11 +293,11 @@ func TestLeaseHeartbeatStopsOnClaimLoss(t *testing.T) {
 		"nor did its finalize advance the job out from under that claim")
 }
 
-// --- A9: OnLeaseRenewed ------------------------------------------------------
+// --- OnLeaseRenewed ----------------------------------------------------------
 
-// TestLeaseHeartbeatCallsOnLeaseRenewed is A9. The callback fires once per
-// successful renewal, carrying the expiry the lease was actually extended to,
-// and an error from it is logged without stopping renewal.
+// TestLeaseHeartbeatCallsOnLeaseRenewed proves that the callback fires on
+// successful renewals, carrying the expiry the lease was actually extended to,
+// and that an error from it does not stop renewal.
 //
 // The no-stop half is the load-bearing one: the lease is already extended by the
 // time the callback runs, so a callback error cannot un-extend it — and

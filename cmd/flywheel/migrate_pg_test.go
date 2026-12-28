@@ -36,10 +36,10 @@ func invalidateIndex(t *testing.T, db *database, name string) {
 }
 
 // TestMigrateOnStartRepairsAnInvalidIndexPostgres is the startup path of
-// `flywheel serve` after an interrupted `flywheel migrate --concurrently`: the
-// leftover invalid jobs_finished used to fail the start with an IndexDriftError
-// until someone re-ran the migration by hand. migrateOnStart builds concurrently,
-// so it rebuilds the index without blocking writers and the start proceeds.
+// `flywheel serve` after an interrupted `flywheel migrate --concurrently`, which
+// leaves jobs_finished behind as an invalid index. migrateOnStart builds
+// concurrently, so it rebuilds the index without blocking writers and the start
+// proceeds, where a plain build would stop it with an IndexDriftError.
 func TestMigrateOnStartRepairsAnInvalidIndexPostgres(t *testing.T) {
 	t.Parallel()
 	db := newCLIPostgresDB(t)

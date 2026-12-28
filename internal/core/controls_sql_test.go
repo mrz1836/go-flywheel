@@ -155,7 +155,7 @@ func seedCtlChildren(t testing.TB, db Executor, n int, state JobState) (string, 
 	return parent, ids
 }
 
-// ctlState reads a job's state and the columns a control writes, soft-deleted
+// ctlRow is a job's state and the columns a control writes, soft-deleted
 // or not.
 type ctlRow struct {
 	State       string

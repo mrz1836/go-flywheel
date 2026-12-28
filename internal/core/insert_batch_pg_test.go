@@ -45,12 +45,7 @@ func TestInsertBatchStampsItsRowsPostgres(t *testing.T) {
 func TestBatchWholeLifePostgres(t *testing.T) {
 	t.Parallel()
 	onBothIDTypes(t, batchLifeSuite)
-	for name, open := range mixedIDSchemas() {
-		t.Run(name, func(t *testing.T) {
-			t.Parallel()
-			batchLifeSuite(t, open)
-		})
-	}
+	onMixedIDTypes(t, batchLifeSuite)
 }
 
 func TestBatchRowCannotBeRetriedPostgres(t *testing.T) {

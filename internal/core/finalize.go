@@ -6,12 +6,11 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"time"
 	"unicode/utf8"
 
-	"github.com/mrz1836/go-foundation/backoff"
 	"github.com/mrz1836/go-foundation/ctxutil"
-	"github.com/mrz1836/go-foundation/ids"
 )
 
 // maxErrorMessage is the byte cap on a stored JobRun.error_message.
@@ -103,8 +102,6 @@ type finalizePlan struct {
 // of a kind it does not register: it finalizes a snooze carrying ErrUnknownKind,
 // so the error reaches the audit row's error_message while the snooze is what
 // the job takes.
-//
-//nolint:gocognit // one switch over the four mutually exclusive outcomes
 func planFinalize(raw RawJob, result Result, workErr error, finishedAt time.Time) finalizePlan {
 	switch {
 	case result.Cancel:
@@ -149,20 +146,6 @@ func planFinalize(raw RawJob, result Result, workErr error, finishedAt time.Time
 			finalizedAt: &finishedAt, followUps: true,
 		}
 	}
-}
-
-// expBackoff is the exponential retry ladder shared by the Runner's
-// configurable backoff and the driver's fallback: base, doubling once per
-// attempt past the first, capped at maxDelay. The canonical implementation lives
-// in go-foundation/backoff; this thin wrapper keeps the call sites and their
-// tests unchanged.
-func expBackoff(base, maxDelay time.Duration, attempt int) time.Duration {
-	return backoff.Exponential(base, maxDelay, attempt)
-}
-
-// defaultBackoff is the fallback retry delay when the Runner supplied none.
-func defaultBackoff(attempt int) time.Duration {
-	return expBackoff(time.Second, time.Minute, attempt)
 }
 
 // truncate caps s at n bytes, cutting on a rune boundary so a multi-byte rune is
@@ -729,7 +712,7 @@ const runStartedSQL = `SELECT started_at FROM job_runs WHERE id = $1 LIMIT 1`
 // running under the attempt's own claim, and not soft-deleted, matches. The
 // first %s is the SET list (setList); the other two are the job's id and the
 // attempt's lease token, bound after the list's values.
-const finalizeFenceSQL = `UPDATE jobs SET %s WHERE id = %s AND state = 'running' AND lease_token = %s ` +
+const finalizeFenceSQL = `UPDATE jobs SET %s WHERE id = %s AND ` + runningSQL + ` AND lease_token = %s ` +
 	`AND deleted_at IS NULL`
 
 // noNextSQL narrows finalizeFenceSQL to a job that nothing follows (hasNextSQL).
@@ -754,9 +737,9 @@ const attemptJobStateSQL = `SELECT state FROM jobs WHERE id = $1 LIMIT 1`
 // Its tags are fu's, else d's. Its metadata is fu's, merged over inherited (the
 // finishing job's trace context) and under the context's request id, and stamped by
 // the InsertHook of the Client ctx carries, the Runner's. A refused one fails the
-// finalize; an inherited key never does. What follows its end is fu.OnEnd and what fu's
-// kind declares in the Registry ctx carries, each entry filled from its own kind's
-// defaults there.
+// finalize; an inherited key never does. When the hook panics, the error wraps a
+// *hookPanicError. What follows its end is fu.OnEnd and what fu's kind declares in the
+// Registry ctx carries, each entry filled from its own kind's defaults there.
 //
 // A NUL or invalid UTF-8 in its args or metadata is replaced (storableJSON): the
 // row is written in the transaction that records finished work, which PostgreSQL
@@ -787,7 +770,7 @@ func buildChildRow(
 	if fu.Parent {
 		recordedParent = parentID
 	}
-	st, err := stampRow(ctx, insertHookFrom(ctx), InsertInfo{
+	st, err := hookedStamp(ctx, insertHookFrom(ctx), InsertInfo{
 		Kind: fu.Kind, Queue: queue, Source: InsertSourceFollowUp, SpawnedBy: parentID, ParentJobID: recordedParent,
 	}, routed.Tags, fu.Metadata, ctxutil.RequestIDFrom(ctx), inherited)
 	if err == nil {
@@ -802,36 +785,13 @@ func buildChildRow(
 			return jobRow{}, fmt.Errorf("jobs: build follow-up %q: its metadata holds %w", fu.Kind, err)
 		}
 	}
-	row := jobRow{
-		ID:            ids.NewID(),
-		CreatedAt:     now.stamp(),
-		UpdatedAt:     now.stamp(),
-		Metadata:      storableJSON(st.metadata),
-		Kind:          fu.Kind,
-		Queue:         queue,
-		Args:          storableJSON(payload),
-		Priority:      orInt(routed.Priority, defaultPriority),
-		State:         string(StateAvailable),
-		MaxAttempts:   orInt(routed.MaxAttempts, defaultMaxAttempts),
-		ScheduledAt:   now.stamp(),
-		ExecutorClass: string(routed.ExecutorClass),
-		Tags:          st.tags,
-		OnEnd:         st.onEnd,
-	}
-	if routed.Timeout > 0 {
-		ms := int(routed.Timeout.Milliseconds())
-		row.TimeoutMs = &ms
-	}
-	if fu.ScheduleAt != nil {
-		row.ScheduledAt = *fu.ScheduleAt
-	}
-	if fu.UniqueKey != "" {
-		uk := fu.UniqueKey
-		row.UniqueKey = &uk
-	}
+	routed.ScheduleAt, routed.UniqueKey = fu.ScheduleAt, fu.UniqueKey
 	if fu.Parent {
-		row.ParentJobID = &recordedParent
+		routed.Parent = &parentID
 	}
+	row := buildRow(now, fu.Kind, storableJSON(payload), routed)
+	st.metadata = storableJSON(st.metadata)
+	st.apply(&row)
 	return row, nil
 }
 
@@ -880,7 +840,9 @@ func finalizeRunRow(ctx context.Context, ex Executor, runID string, upd map[stri
 // Registry ctx carries, which is the Runner's when a Runner finalizes, and is
 // stamped as spawned by parentID, the finishing job, by the InsertHook of the
 // Client ctx carries, if any. A child whose tags or metadata are refused fails
-// the call before anything is written.
+// the call before anything is written. One on which the hook panics is inserted
+// without what the hook adds, since the finishing job's work is done, and the call
+// logs one warning, however many there are.
 //
 // The fan-out is bounded on both axes. A count over the configured limit fails
 // with ErrFollowUpLimit before anything is written, so the finalize transaction
@@ -909,19 +871,20 @@ func insertFollowUps(
 	inherited := traceContextOf(parentMetadata)
 	now := clockOf(ctx, ex)
 	rows := make([]jobRow, len(followUps))
+	warned := false
 	for i, fu := range followUps {
 		if err := validateRouting(fu.Kind, fu.Queue, fu.ExecutorClass); err != nil {
 			return 0, nil, &refusedResultError{cause: err}
 		}
-		row, err := buildChildRow(ctx, now, fu, parentID, kindDefaultsFrom(ctx, fu.Kind), inherited)
+		row, panicked, err := followUpRow(ctx, now, fu, parentID, inherited)
 		if err != nil {
-			// The insert hook's metadata may be what was refused. Only a follow-up
-			// that cannot be built without the hook is the worker's own mistake.
-			if _, own := buildChildRow(withoutInsertClient(ctx), now, fu, parentID,
-				kindDefaultsFrom(ctx, fu.Kind), inherited); own != nil {
-				return 0, nil, &refusedResultError{cause: own}
-			}
 			return 0, nil, err
+		}
+		if panicked != nil && !warned {
+			warned = true
+			stepLoggerFrom(ctx).WarnContext(ctx, "jobs: a follow-up was enqueued without part of what was asked for",
+				slog.String("kind", fu.Kind), slog.String("job_id", parentID),
+				slog.String("reason", "what the InsertHook returned was left out: "+panicked.Error()))
 		}
 		if now.postgres && storableText(fu.UniqueKey) != fu.UniqueKey {
 			// Replacing bytes could make two keys one and silently drop a child.
@@ -955,6 +918,27 @@ func insertFollowUps(
 		}
 	}
 	return enqueued, collided, nil
+}
+
+// followUpRow is buildChildRow for a finalize, which records work that is done. When the
+// InsertHook panics on fu, the row is built without what the hook adds, and panicked is
+// the panic. What can't be built without the hook either is the worker's own mistake, a
+// *refusedResultError.
+func followUpRow(
+	ctx context.Context, now dbClock, fu FollowUp, parentID string, inherited traceContext,
+) (row jobRow, panicked *hookPanicError, err error) {
+	d := kindDefaultsFrom(ctx, fu.Kind)
+	if row, err = buildChildRow(ctx, now, fu, parentID, d, inherited); err == nil {
+		return row, nil, nil
+	}
+	unhooked, own := buildChildRow(withoutInsertClient(ctx), now, fu, parentID, d, inherited)
+	if own != nil {
+		return jobRow{}, nil, &refusedResultError{cause: own}
+	}
+	if panicked, ok := errors.AsType[*hookPanicError](err); ok {
+		return unhooked, panicked, nil
+	}
+	return jobRow{}, nil, err // the hook's metadata was refused
 }
 
 // validateRouting rejects a follow-up whose kind the runtime keeps for its own

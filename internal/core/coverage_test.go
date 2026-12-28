@@ -130,7 +130,7 @@ func TestClassifyUsesClassifierAndRetryableDelay(t *testing.T) {
 	e, _ := reg.lookup("cov.full")
 
 	r := &Runner{cfg: RunnerConfig{RetryBackoffBase: time.Second}}
-	err := r.classify(e, errors.New("x"), RawJob{Attempt: 1})
+	err := r.classify(t.Context(), e, errors.New("x"), RawJob{Attempt: 1})
 
 	var ce *classifiedError
 	require.ErrorAs(t, err, &ce)

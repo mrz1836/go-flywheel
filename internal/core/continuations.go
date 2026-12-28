@@ -100,6 +100,8 @@ type Continuation struct {
 	// A []byte is taken as JSON that is encoded already, as BatchItem.Args and Enqueue take it,
 	// and refused when it isn't valid. An empty one is {}, as there: a nil []byte is no args,
 	// and passes nothing on.
+	//
+	// Args in which arrays and objects are nested more than 900 deep are refused.
 	Args any
 	// Queue and ExecutorClass route it, and Priority orders it. An empty one takes
 	// its kind's Defaults, then the followed job's. Neither they nor Kind may be longer
@@ -281,7 +283,7 @@ func (e EndedJob) StillEnded(ctx context.Context, db Executor) (bool, error) {
 
 // storedContinuation is one entry of a list in jobs.on_end or jobs.on_children_end.
 // It holds what the Continuation and its kind's Defaults say and nothing else: what is
-// empty is filled when the job ends (continuationRow). Args is nil when the entry
+// empty is filled when the job ends (continuationBuilder.row). Args is nil when the entry
 // passes on the args of the job it follows, and null for a typed nil.
 type storedContinuation struct {
 	On            EndCondition    `json:"on"`
@@ -357,6 +359,13 @@ func (e *storedContinuation) fill(d *kindDefaults) {
 // would fail the end of the job it follows, at every try.
 const maxRoutingBytes = 512
 
+// maxArgsDepth is how deep arrays and objects may be nested in a Continuation's args. SQLite's
+// JSON functions read 1,000 levels, and a stored list puts a few around the args. The claim
+// of a queue and the end of a job read the list with them, so one that is deeper would fail
+// both, at every try. It is the same on PostgreSQL, which reads more, so that args that can
+// be stored on one database can be on the other.
+const maxArgsDepth = 900
+
 // refusal is why a job can't be enqueued from e as it is, or "" when it can.
 func (e *storedContinuation) refusal() string {
 	if e.Kind == "" {
@@ -401,6 +410,17 @@ func encodeArgs(args any) ([]byte, error) {
 	return json.Marshal(json.RawMessage(raw))
 }
 
+// StoredArgs returns the Args of a Continuation as a job stores them: encoded, with what
+// PostgreSQL can't store in a text replaced (storableJSON). It is exported for
+// flywheeltest, which holds what a test wants against what is stored.
+func StoredArgs(args any) ([]byte, error) {
+	encoded, err := encodeArgs(args)
+	if err != nil {
+		return nil, err
+	}
+	return storableJSON(encoded), nil
+}
+
 // errBytesNoJSON is why a []byte given as Args is refused.
 var errBytesNoJSON = errors.New("they are a []byte, which is taken as JSON, and isn't valid")
 
@@ -424,14 +444,17 @@ func storeContinuations(field string, list []Continuation, regs ...*Registry) ([
 			Tags: slices.Clone(c.Tags),
 		}
 		if c.Args != nil {
-			args, err := encodeArgs(c.Args)
+			args, err := StoredArgs(c.Args)
 			if err != nil {
 				return nil, newValidationError(field, fmt.Sprintf("entry %d has Args that can't be encoded: %v", i, err))
 			}
 			if err := checkJSONNumbers(args); err != nil {
 				return nil, newValidationError(field, fmt.Sprintf("entry %d has Args that can't be stored: they hold %v", i, err))
 			}
-			e.Args = storableJSON(args)
+			if jsonDepth(args) > maxArgsDepth {
+				return nil, newValidationError(field, fmt.Sprintf("entry %d has Args nested more than %d deep", i, maxArgsDepth))
+			}
+			e.Args = args
 		}
 		for _, reg := range regs {
 			e.fill(reg.defaultsFor(c.Kind))
@@ -726,7 +749,7 @@ func (b *continuationBuilder) row(ctx context.Context, e storedContinuation, j f
 	}
 	id := ids.NewID()
 	if b.hook != nil {
-		if hooked, err := b.hookedStamp(ctx, in, e.Tags, requestID, trace); err != nil {
+		if hooked, err := hookedStamp(ctx, b.hook, in, e.Tags, nil, requestID, trace); err != nil {
 			b.warnHook(ctx, e.Kind, err)
 		} else {
 			if b.unhooked == nil {
@@ -762,19 +785,33 @@ func (b *continuationBuilder) row(ctx context.Context, e storedContinuation, j f
 	return row
 }
 
-// hookedStamp is stampRow with b's hook, for the row of a continuation. A panic of the
-// hook's is returned as an error: the job that is followed has ended, and nothing its
-// host's code does may undo that, or stop the sweep that ended it.
-func (b *continuationBuilder) hookedStamp(
-	ctx context.Context, in InsertInfo, tags []string, requestID string, trace traceContext,
+// hookedStamp is stampRow for the row of a continuation or a follow-up. A panic of hook's is
+// returned as a *hookPanicError: the job behind the row has ended, or its work is done, and
+// nothing its host's code does may undo that, or stop the finalize or the sweep that records
+// it. Without a hook, what can panic is a value of meta's that encodes itself, which is an
+// error of its own.
+func hookedStamp(
+	ctx context.Context, hook InsertHook, in InsertInfo, tags []string, meta map[string]any, requestID string,
+	inherited traceContext,
 ) (st stamp, err error) {
 	defer func() {
-		if value := recover(); value != nil {
-			st, err = stamp{}, fmt.Errorf("it panicked: %v", value)
+		value := recover()
+		switch {
+		case value != nil && hook == nil:
+			st, err = stamp{}, fmt.Errorf("its metadata panicked as it was encoded: %v", value)
+		case value != nil:
+			st, err = stamp{}, &hookPanicError{value: value}
 		}
 	}()
-	return stampRow(ctx, b.hook, in, tags, nil, requestID, trace)
+	return stampRow(ctx, hook, in, tags, meta, requestID, inherited)
 }
+
+// hookPanicError is a panic that hookedStamp recovered with an InsertHook in place. The hook's
+// it is only when the row can be built without it (followUpRow).
+type hookPanicError struct{ value any }
+
+// Error says what the InsertHook did, for the warning that names the hook.
+func (e *hookPanicError) Error() string { return fmt.Sprintf("it panicked: %v", e.value) }
 
 // onEndOf is on_end of a continuation of kind: what the kind declares, as for any other
 // insert that knows the worker. A Continuation names nothing to follow it.
@@ -882,8 +919,7 @@ const followedChunk = 100
 // made only for a job with a continuation to enqueue.
 func enqueueOnEnd(ctx context.Context, ex Executor, moved []transition, ended []int) (groups []group, err error) {
 	b := newContinuationBuilder(ctx, ex)
-	for start := 0; start < len(ended); start += followedChunk {
-		chunk := ended[start:min(start+followedChunk, len(ended))]
+	for chunk := range slices.Chunk(ended, followedChunk) {
 		jobs, lists, err := b.readEnded(ctx, ex, moved, chunk)
 		if err != nil {
 			return nil, err

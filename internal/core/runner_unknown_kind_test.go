@@ -813,7 +813,7 @@ func mixedFleetSuite(t *testing.T, db Executor) {
 	require.Eventually(t, func() bool {
 		var pending int64
 		var a sqlArgs
-		err := db.QueryRow(ctx, `SELECT count(*) FROM jobs WHERE state IN `+a.bindList(nonTerminalStates), a.vals...).
+		err := db.QueryRow(ctx, `SELECT count(*) FROM jobs WHERE state IN `+a.bindList(nonTerminalStateStrings()), a.vals...).
 			Scan(&pending)
 		return assert.NoError(t, err) && pending == 0
 	}, 60*time.Second, 10*time.Millisecond, "every job reaches a terminal state")

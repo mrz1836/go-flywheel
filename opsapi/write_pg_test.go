@@ -18,7 +18,7 @@ func newPostgresWorld(t *testing.T) *world {
 }
 
 // TestEveryWriteRouteCallsItsControlPostgres is runWriteRoutes on PostgreSQL,
-// where each control locks its rows FOR UPDATE. The cases run one after
+// where each control locks the rows it changes. The cases run one after
 // another, each on a schema of its own, to keep the connections the suite
 // holds at once low.
 func TestEveryWriteRouteCallsItsControlPostgres(t *testing.T) {

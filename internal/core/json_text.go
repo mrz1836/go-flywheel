@@ -3,7 +3,6 @@ package core
 import (
 	"bytes"
 	"database/sql/driver"
-	"encoding/json"
 	"fmt"
 	"math"
 	"slices"
@@ -59,21 +58,8 @@ func (j *jsonText) Scan(value any) error {
 	return nil
 }
 
-// MarshalJSON implements json.Marshaler: the stored JSON as it is, or null when
-// empty.
-func (j jsonText) MarshalJSON() ([]byte, error) {
-	return json.RawMessage(j).MarshalJSON()
-}
-
-// UnmarshalJSON implements json.Unmarshaler: it keeps a copy of the JSON given.
-func (j *jsonText) UnmarshalJSON(b []byte) error {
-	var raw json.RawMessage
-	err := raw.UnmarshalJSON(b)
-	*j = jsonText(raw)
-	return err
-}
-
-// String returns the stored JSON as text.
+// String returns the stored JSON as text. Without it, a row printed with %v, as a
+// failed assertion prints one, would show the column as a list of numbers.
 func (j jsonText) String() string { return string(j) }
 
 // storableText returns s with each NUL, and each run of bytes that is not UTF-8,
@@ -179,7 +165,8 @@ func fitsNumeric(number []byte) bool {
 	if at := bytes.IndexAny(number, "eE"); at >= 0 {
 		var err error
 		mantissa = number[:at]
-		if exponent, err = strconv.Atoi(string(number[at+1:])); err != nil || exponent > math.MaxInt32/2 {
+		if exponent, err = strconv.Atoi(string(number[at+1:])); err != nil || exponent > math.MaxInt32/2 ||
+			exponent < -maxNumericFraction {
 			return false // more than PostgreSQL reads, of zero too
 		}
 	} else if len(number) <= maxNumericFraction {
@@ -194,4 +181,26 @@ func fitsNumeric(number []byte) bool {
 	}
 	significant := bytes.TrimLeft(fraction, "0")
 	return len(significant) == 0 || len(significant)-len(fraction)+exponent <= maxNumericWhole
+}
+
+// jsonDepth returns how deep arrays and objects are nested in b, valid JSON: 0 for a value
+// that is neither.
+func jsonDepth(b []byte) int {
+	depth, deepest := 0, 0
+	for i := 0; i < len(b); i++ {
+		switch b[i] {
+		case '"':
+			for i++; b[i] != '"'; i++ {
+				if b[i] == '\\' {
+					i++
+				}
+			}
+		case '[', '{':
+			depth++
+			deepest = max(deepest, depth)
+		case ']', '}':
+			depth--
+		}
+	}
+	return deepest
 }

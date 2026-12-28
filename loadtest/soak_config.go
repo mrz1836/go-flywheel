@@ -119,8 +119,6 @@ func (c Config) refuseForSoak() error {
 
 // validateSoak checks the soak's own settings and applies its defaults. It runs
 // after the general checks, on a Config they have already normalized.
-//
-//nolint:gocognit,gocyclo // a flat sequence of independent field checks and defaults
 func (c Config) validateSoak() (Config, error) {
 	if c.Processes < 0 || c.SweepInterval < 0 || c.CheckInterval < 0 || c.FaultEvery < 0 || c.RecoverTimeout < 0 {
 		return Config{}, fmt.Errorf(

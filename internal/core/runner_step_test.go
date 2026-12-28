@@ -771,7 +771,6 @@ func stepConcurrentClaimsSuite(t *testing.T, open dbOpener) {
 	assert.Equal(t, 1, loadJob(t, db, id).Attempt)
 }
 
-//nolint:maintidx // one subtest per source and per filter, each short
 func nextDueSuite(t *testing.T, open dbOpener) {
 	t.Helper()
 

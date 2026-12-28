@@ -75,7 +75,7 @@ type explorerShape struct {
 //
 // It provisions and drops its own schema, like ExplainStats.
 //
-//nolint:gocognit,funlen // one linear characterization: seed, index, vacuum, measure, measure again
+//nolint:funlen // one linear characterization: seed, index, vacuum, measure, measure again
 func ExplainExplorer(ctx context.Context, cfg ExplainConfig) (ExplorerExplainReport, error) {
 	cfg, err := cfg.validate()
 	if err != nil {

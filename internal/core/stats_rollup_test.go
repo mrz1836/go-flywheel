@@ -16,7 +16,7 @@ var rollupBase = time.Date(2026, 9, 1, 0, 0, 0, 0, time.UTC)
 
 // rollupSuite is the rollup's maintenance contract, run against one dialect.
 //
-//nolint:gocognit,maintidx // one subtest per guarantee the rollup makes
+//nolint:maintidx // one subtest per guarantee the rollup makes
 func rollupSuite(t *testing.T, open dbOpener) {
 	t.Run("rolling an hour twice stores identical rows", func(t *testing.T) {
 		t.Parallel()

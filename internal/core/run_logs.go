@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"log/slog"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -249,8 +250,7 @@ func (b *runLogBuffer) flush(ctx context.Context, db Executor, logger *slog.Logg
 // column's default.
 func writeRunLogRows(ctx context.Context, db Executor, rows []jobRunLogRow) error {
 	ex := withSQLiteTimes(db)
-	for start := 0; start < len(rows); start += runLogWriteBatch {
-		batch := rows[start:min(start+runLogWriteBatch, len(rows))]
+	for batch := range slices.Chunk(rows, runLogWriteBatch) {
 		args := make([]any, 0, runLogRunValues+len(batch)*runLogLineValues)
 		args = append(args, batch[0].RunID, batch[0].RunID, batch[0].JobID)
 		for i := range batch {

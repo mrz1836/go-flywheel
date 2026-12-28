@@ -37,6 +37,16 @@ func (w *progressWorker) Work(ctx context.Context, job *Job[progressArgs]) (Resu
 	return w.work(ctx, job)
 }
 
+// newProgressSink returns an empty sink: nothing set, nothing to write.
+func newProgressSink() *progressSink { return &progressSink{} }
+
+// latest returns the value last set.
+func (s *progressSink) latest() RunProgress {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.value
+}
+
 // progressRunner builds a Runner with a fast heartbeat and a lease long enough
 // that nothing but the test takes the claim.
 func progressRunner(t *testing.T, db Executor, d Driver, w *progressWorker) *Runner {

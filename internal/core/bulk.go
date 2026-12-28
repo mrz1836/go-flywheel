@@ -355,16 +355,10 @@ func bulkFlaggedDest(c *bulkCandidate) []any {
 	return append(bulkCandidateDest(c), &c.Held, &c.AttemptRuns)
 }
 
-// waitingStatesSQL is the waiting states as a list of literals, which an index condition can
-// be matched with, as liveStatesSQL is the live ones.
-func waitingStatesSQL() string {
-	return "('" + strings.Join(stateStrings(waitingStates()), "', '") + "')"
-}
-
 // waitingContinuationSQL is the condition that a jobs row is a continuation that waits. Its
-// two parts are each a condition an index can serve.
+// two parts are each a condition an index can serve, the states written as literals.
 func waitingContinuationSQL() string {
-	return "jobs.source_job_id IS NOT NULL AND jobs.state IN " + waitingStatesSQL()
+	return "jobs.source_job_id IS NOT NULL AND jobs.state IN " + statesSQL(stateStrings(waitingStates()))
 }
 
 // sparesContinuations reports whether the run leaves the waiting continuations alone: a
@@ -977,10 +971,7 @@ func (r *bulkRun) updates(slots []string, now dbClock) map[string]any {
 	}
 	switch r.spec.Action {
 	case BulkCancel:
-		return map[string]any{
-			"state": string(StateCancelled), "leased_until": nil, "lease_token": nil,
-			"finalized_at": now.value(), "updated_at": now.value(),
-		}
+		return cancelUpdates(now)
 	case BulkRetry:
 		upd := retryUpdates(now, r.retry())
 		upd["scheduled_at"] = due(r.base())
@@ -990,9 +981,9 @@ func (r *bulkRun) updates(slots []string, now dbClock) map[string]any {
 	case BulkDelete:
 		return softDeleteUpdates(now)
 	case BulkPause:
-		return map[string]any{"state": string(StatePaused), "updated_at": now.value()}
+		return stateUpdates(StatePaused, now)
 	default: // BulkResume
-		return map[string]any{"state": string(StateAvailable), "updated_at": now.value()}
+		return stateUpdates(StateAvailable, now)
 	}
 }
 
@@ -1207,7 +1198,7 @@ func bulkSources(spec BulkSpec) []string {
 	case BulkDelete:
 		return terminalStateStrings()
 	case BulkPause:
-		return stateStrings([]JobState{StateAvailable, StateRetryable, StateScheduled})
+		return claimableStates
 	case BulkResume:
 		return []string{string(StatePaused)}
 	default:
@@ -1287,15 +1278,11 @@ type bulkHooks struct {
 	afterBatch func(res BulkResult)
 }
 
-// bulkHooksKey is the context key withBulkHooks stores the hooks under.
+// bulkHooksKey is the context key the hooks travel under. Only a test sets it,
+// through an unexported helper in a _test.go file.
 type bulkHooksKey struct{}
 
-// withBulkHooks returns a copy of ctx carrying h.
-func withBulkHooks(ctx context.Context, h bulkHooks) context.Context {
-	return context.WithValue(ctx, bulkHooksKey{}, h)
-}
-
-// bulkHooksFrom returns the hooks withBulkHooks put on ctx, or none.
+// bulkHooksFrom returns the hooks a test put on ctx, or none.
 func bulkHooksFrom(ctx context.Context) bulkHooks {
 	h, _ := ctx.Value(bulkHooksKey{}).(bulkHooks)
 	return h

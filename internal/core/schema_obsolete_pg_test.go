@@ -22,12 +22,7 @@ func TestMigrateRepairsAfterAnOlderReleasePostgres(t *testing.T) {
 // 0004_continuations.sql adds is text.
 func TestRunbookFindsWhatNothingFollowedPostgres(t *testing.T) {
 	t.Parallel()
-	for name, open := range mixedIDSchemas() {
-		t.Run(name, func(t *testing.T) {
-			t.Parallel()
-			runbookQuerySuite(t, open)
-		})
-	}
+	onMixedIDTypes(t, runbookQuerySuite)
 }
 
 // waitsOnALock waits until a backend waits for a lock that the backend pid holds, and

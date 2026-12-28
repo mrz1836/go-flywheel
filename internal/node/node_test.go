@@ -391,8 +391,8 @@ func TestDBPingerReadiness(t *testing.T) {
 
 // TestNodeRunSurfacesHealthListenError proves a Node whose health server cannot
 // bind its address fails fast: serveHealth returns the listen error, the fail
-// closure records it and tears down the siblings, and Run returns that first
-// error through drainErrors.
+// closure records it (firstError) and tears down the siblings, and Run returns
+// that first error.
 func TestNodeRunSurfacesHealthListenError(t *testing.T) {
 	t.Parallel()
 	db := ft.NewDB(t)

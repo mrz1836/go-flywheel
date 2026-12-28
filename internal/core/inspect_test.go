@@ -45,7 +45,7 @@ func seedRunning(t *testing.T, db Executor, id, kind, queue string, startedAgo, 
 
 // inspectSuite covers the live and recent read APIs against one dialect.
 //
-//nolint:gocognit,maintidx // one subtest per API
+//nolint:maintidx // one subtest per API
 func inspectSuite(t *testing.T, open dbOpener) {
 	t.Run("ListRunning reports each attempt, longest first, starting last", func(t *testing.T) {
 		t.Parallel()

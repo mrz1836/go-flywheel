@@ -164,9 +164,9 @@ func TestProgressManyReturnsEntryPerParent(t *testing.T) {
 	assert.Empty(t, out["P3"].ParentState, "an unknown parent is distinguished by an empty state")
 }
 
-// TestProgressManyIssuesConstantQueryCount is A2: the multi-parent form must not
-// scale its query count with the number of parents. It issues the same two reads
-// for fifty parents as for two.
+// TestProgressManyIssuesConstantQueryCount proves that the multi-parent form does
+// not scale its query count with the number of parents: it issues the same two
+// reads for fifty parents as for two.
 func TestProgressManyIssuesConstantQueryCount(t *testing.T) {
 	t.Parallel()
 	db := newDB(t)

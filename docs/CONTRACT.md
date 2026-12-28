@@ -101,13 +101,14 @@ discarded, with the reason on its run, and none of its follow-ups is enqueued. A
 was cancelled keeps its own outcome. An output over `DriverOpts.MaxOutputBytes` is not refused: a marker with its
 size and first bytes is stored in its place.
 
-**A worker's verdict is explicit, and its order is fixed.** A worker steers its job by what it returns. In
-order of precedence: a job cancelled under the attempt; `Result.Cancel`; `Result.Snooze`; a returned
+<a name="the-order-of-verdicts"></a>**A worker's verdict is explicit, and its order is fixed.** A worker steers its job by what
+it returns. In order of precedence: a job cancelled under the attempt; `Result.Cancel`; `Result.Snooze`; a returned
 `flywheel.Cancel`, `flywheel.Snooze` or `flywheel.Permanent` error, found with `errors.As` so wrapping
 keeps it (Cancel first, then Snooze, then Permanent, when one error wraps several); then a `CompleteTx` that
-[lost to another transaction](#completing-a-job-inside-your-own-transaction), which is a snooze; then
-`ErrDecodeArgs`, the kind's `Classifier`, an `ErrValidation` default, and the timeout override. A snooze
-spends no attempt, and a zero or negative delay makes the job claimable at once. `Permanent` is not
+[lost to another transaction](#completing-a-job-inside-your-own-transaction), which is a snooze unless the worker
+panicked or its error wraps `ErrValidation`; then `ErrDecodeArgs`; an execution timeout, which is any error that wraps
+`context.DeadlineExceeded`; the class the kind's `Classifier` returns; and `ErrValidation`. Any other error is
+transient. A snooze spends no attempt, and a zero or negative delay makes the job claimable at once. `Permanent` is not
 overridden by the `Classifier` or by a deadline.
 
 **Middleware runs where the worker runs, under the same guarantees.** `RunnerConfig.Middleware` wraps each
@@ -121,6 +122,17 @@ reports that verdict to a middleware before it is recorded. `OnFinish`, `OnRetry
 after the whole chain has returned, and report what it returned. A middleware that does not call `next`
 skips the worker, and its result is recorded all the same. The context a middleware passes on reaches the
 worker only: the finalize, and the follow-ups it inserts, run on the Runner's own context.
+
+**A panic in a worker costs its attempt at most, never the process.** One in `Work`, in a middleware, in the
+worker's `Timeout`, or in the `Error` method of what it returned, as of a nil pointer to an error type, fails the attempt as
+an error does, and the run keeps its stack. After one in `Timeout` the worker
+is not called, since it would run without its bound. One in `Classify` or `NextRetry` decides nothing: the attempt has
+the class, or the job the wait, that it would have without that method. One in an `InsertHook`, while a finalize inserts
+a follow-up or a continuation, leaves that job without what the hook adds, and the finished work stands. One in the
+`MarshalJSON` of a follow-up's metadata discards the job that returned it, as metadata that is refused does. A panic in one of
+the worker's three methods, or in the hook, is logged at warn. Other code of yours is not covered: a panic on a goroutine
+that you start, in an `Observer`, in the `Is`, `As`, `Unwrap` or `Fingerprint` method of an error, or in the `MarshalJSON` of an
+output or of args ends the process.
 
 **Enqueue is idempotent under a unique key, and enqueue-in-transaction is atomic with your state.** An insert
 carrying `UniqueKey` collides with any job that bears that key, terminal or not, and returns

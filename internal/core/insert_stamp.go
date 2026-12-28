@@ -107,7 +107,9 @@ type InsertInfo struct {
 // limit, or that JSON cannot encode, fails the insert, and for a follow-up the whole
 // finalize. A continuation is inserted without it instead, with a warning, since the
 // end of the job it follows must stand: also when the database refuses what the hook
-// returned, and when the hook panics. The hook may run inside the
+// returned. When the hook panics, a follow-up and a continuation are both inserted
+// without it, with a warning, so a finished job's work stands; on any other insert, a
+// periodic fire included, nothing recovers the panic. The hook may run inside the
 // transaction of a finalize or a sweep batch, so it must not block, and it may
 // be called from several finalizes at once. It may read ctx: the caller's on a
 // Client insert, and in a finalize the context the Runner finalizes on, which

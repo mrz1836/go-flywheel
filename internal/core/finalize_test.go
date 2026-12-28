@@ -10,9 +10,9 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// TestFinalizePersistsThroughCancelledContext covers A1: a finalize whose ctx is
-// already cancelled (as during a drain) must still persist the job state and the
-// run row rather than roll them back.
+// TestFinalizePersistsThroughCancelledContext proves that a finalize whose ctx is
+// already cancelled (as during a drain) still persists the job state and the run
+// row rather than rolling them back.
 func TestFinalizePersistsThroughCancelledContext(t *testing.T) {
 	t.Parallel()
 	db := newDB(t)
@@ -44,7 +44,7 @@ func TestFinalizePersistsThroughCancelledContext(t *testing.T) {
 	assert.Equal(t, string(OutcomeSuccess), outcome, "the run row persists despite the cancelled ctx")
 }
 
-// TestFinalizeSkipsSupersededCancel covers A2(a): a job cancelled out from under
+// TestFinalizeSkipsSupersededCancel proves that a job cancelled out from under
 // a running attempt (operator CancelJob, or a worker cancelling its own job
 // mid-run) stays cancelled when the attempt finishes — the finishing worker does
 // not overwrite it — while the attempt is still audited and no follow-ups fire.
@@ -90,8 +90,8 @@ func TestFinalizeSkipsSupersededCancel(t *testing.T) {
 	assert.Zero(t, enqueued, "the audit row records that no children were enqueued")
 }
 
-// TestFinalizeSuccessPathEnqueuesFollowUps covers A2(b): the normal success path
-// is unchanged — the state advances to succeeded and follow-ups are enqueued.
+// TestFinalizeSuccessPathEnqueuesFollowUps proves the ordinary success path: the
+// state advances to succeeded and the follow-ups are enqueued.
 func TestFinalizeSuccessPathEnqueuesFollowUps(t *testing.T) {
 	t.Parallel()
 	db := newDB(t)
@@ -139,9 +139,9 @@ func seedRunningJob(t *testing.T, db Executor, d baseDriver, id string, now time
 	return raw, runID
 }
 
-// TestFinalizeChunksLargeFollowUpFanOut is A5's success half: a 5000-child fan-out
-// is enqueued and counted exactly. It also proves the insert is chunked — 5000
-// rows × 22 columns exceed both dialects' bind-parameter caps (65535 on Postgres,
+// TestFinalizeChunksLargeFollowUpFanOut proves that a 5000-child fan-out is
+// enqueued and counted exactly. It also proves the insert is chunked — 5000
+// rows × 20 columns exceed both dialects' bind-parameter caps (65535 on Postgres,
 // 32766 on SQLite) in a single INSERT, so a finalize that succeeds can only have
 // split them, ⌈5000/500⌉ = 10 statements at the default chunk size.
 func TestFinalizeChunksLargeFollowUpFanOut(t *testing.T) {
@@ -177,8 +177,8 @@ func finalizeLargeFanOutSuite(t *testing.T, open dbOpener) {
 	assert.Equal(t, n, enqueued, "the audit row records the exact fan-out")
 }
 
-// TestFinalizeFailsLoudlyOverFollowUpLimit is A5's failure half: one child past
-// the configured limit fails the finalize with ErrFollowUpLimit and enqueues
+// TestFinalizeFailsLoudlyOverFollowUpLimit proves that one child past the
+// configured limit fails the finalize with ErrFollowUpLimit and enqueues
 // nothing — the whole transaction rolls back, so the state advance and the run
 // row roll back with the fan-out.
 func TestFinalizeFailsLoudlyOverFollowUpLimit(t *testing.T) {
@@ -238,9 +238,9 @@ func TestFinalizeAllowsFollowUpsAtLimit(t *testing.T) {
 	assert.EqualValues(t, 3, children)
 }
 
-// TestFinalizeSkipsCollidingFollowUp proves the chunked fan-out preserves the old
-// per-child ErrAlreadyEnqueued swallow: a child whose unique_key already exists is
-// skipped by ON CONFLICT DO NOTHING, not counted, and not fatal.
+// TestFinalizeSkipsCollidingFollowUp proves that a child whose unique_key already
+// exists is skipped by the chunked insert's ON CONFLICT DO NOTHING, not counted,
+// and not fatal.
 func TestFinalizeSkipsCollidingFollowUp(t *testing.T) {
 	t.Parallel()
 	finalizeCollidingFollowUpSuite(t, sqliteOpener)

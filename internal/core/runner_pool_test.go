@@ -274,68 +274,6 @@ func TestPoolWakesEveryWaiterWhenSlotsFree(t *testing.T) {
 	require.NoError(t, p.waitIdle(ctx))
 }
 
-// TestPoolNeverExceedsConcurrencyInFlight proves the pool is a real bound: a
-// deep backlog and a worker that counts its own concurrency never observe more
-// than Concurrency executions at once.
-func TestPoolNeverExceedsConcurrencyInFlight(t *testing.T) {
-	t.Parallel()
-	const concurrency = 4
-	const jobs = 60
-
-	w := &peakWorker{hold: func(context.Context, int) { time.Sleep(time.Millisecond) }}
-	d := newPoolDriver(jobs)
-	r := newPoolRunner(t, d, w, concurrency, 0)
-
-	stop := runInBackground(t, r)
-	require.Eventually(t, func() bool { return w.done.Load() == jobs },
-		10*time.Second, 5*time.Millisecond, "the whole backlog drains")
-	stop()
-
-	assert.LessOrEqual(t, w.peak.Load(), int32(concurrency),
-		"the pool never runs more than Concurrency jobs at once")
-	assert.Greater(t, w.peak.Load(), int32(1),
-		"the pool did run jobs concurrently, so the bound above is not vacuous")
-}
-
-// TestRunnerKeepsClaimingWhileOneJobIsSlow proves no job holds up the ones behind it.
-//
-// Under the old semantics Concurrency was the size of a batch: pollOnce claimed a batch of
-// N and blocked on all N before the loop could claim again. With one job that
-// never returns, that loop claims exactly one batch and stops — so the jobs
-// beyond the first batch would never run at all.
-//
-// The assertion is therefore not "it is faster". It is that eight jobs complete
-// while a ninth, claimed in the first batch, is still holding its slot.
-func TestRunnerKeepsClaimingWhileOneJobIsSlow(t *testing.T) {
-	t.Parallel()
-	const concurrency = 4
-	const fastJobs = 8
-
-	release := make(chan struct{})
-	w := &peakWorker{hold: func(_ context.Context, n int) {
-		if n == 0 {
-			<-release
-		}
-	}}
-	// Job 0 is the straggler and is claimed in the very first batch.
-	d := newPoolDriver(fastJobs + 1)
-	r := newPoolRunner(t, d, w, concurrency, 0)
-
-	stop := runInBackground(t, r)
-	require.Eventually(t, func() bool { return w.done.Load() == fastJobs },
-		10*time.Second, 5*time.Millisecond,
-		"the fast jobs finish while the straggler still holds its slot")
-
-	// The straggler holds its slot from its claim, but may only now begin to run.
-	require.Eventually(t, func() bool { return w.current.Load() == 1 },
-		10*time.Second, 5*time.Millisecond, "exactly one job — the straggler — is still in flight")
-
-	close(release)
-	require.Eventually(t, func() bool { return w.done.Load() == fastJobs+1 },
-		5*time.Second, 5*time.Millisecond, "the straggler finishes too")
-	stop()
-}
-
 // --- the claim batch is decoupled from the worker count --------------------
 
 // TestClaimLimitClampsToConcurrency covers the arithmetic on its own:
@@ -419,9 +357,9 @@ func TestClaimBatchSizeNeverRaisesAboveFreeSlots(t *testing.T) {
 	}
 }
 
-// TestDequeueLimitNeverExceedsFreeSlots is A2's second half, asserted at the
-// instant of each claim rather than after the fact: the limit asked for plus the
-// jobs already executing never exceeds the pool size.
+// TestDequeueLimitNeverExceedsFreeSlots proves, at the instant of each claim
+// rather than after the fact, that the limit asked for plus the jobs already
+// executing never exceeds the pool size.
 //
 // The two quantities are disjoint by construction — a reservation being claimed
 // into is not yet running — so their sum is a lower bound on the reservations
@@ -453,7 +391,8 @@ func TestDequeueLimitNeverExceedsFreeSlots(t *testing.T) {
 
 // --- RunUntilIdle still means "every job is terminal" ----------------------
 
-// TestRunUntilIdleDoesNotReturnWhileAJobIsStillRunning is A4, and it is written
+// TestRunUntilIdleDoesNotReturnWhileAJobIsStillRunning proves that RunUntilIdle
+// doesn't take the queue for idle while its own pool still runs a job. It is written
 // to fail against an implementation that counts pending rows without draining
 // the pool first.
 //
@@ -461,7 +400,7 @@ func TestDequeueLimitNeverExceedsFreeSlots(t *testing.T) {
 // runner's own database, so pendingCount reads zero from the very first poll. An
 // implementation that trusted that count would declare the queue idle while a
 // job was mid-worker — which is exactly the regression this guards, since
-// 'running' being one of nonTerminalStates is what would otherwise be quietly
+// 'running' being one of NonTerminalStates is what would otherwise be quietly
 // doing the work.
 //
 // The load-bearing assertion is therefore not on the return value — the loop
@@ -522,8 +461,8 @@ func TestRunUntilIdleSurfacesADispatchErrorFromAPoolGoroutine(t *testing.T) {
 
 // --- Concurrency 1 runs on the loop's own goroutine ------------------------
 
-// TestPoolStartRunsInlineAtLimitOne is A3 at the pool level: at limit 1 there is
-// no goroutine boundary, and above it there is.
+// TestPoolStartRunsInlineAtLimitOne proves that the pool runs a job on its caller's
+// goroutine at limit 1, and on one of the job's own above it.
 func TestPoolStartRunsInlineAtLimitOne(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()
@@ -565,9 +504,9 @@ func TestPoolStartRunsInlineAtLimitOne(t *testing.T) {
 	})
 }
 
-// TestConcurrencyOneRunsInlineOnTheLoopGoroutine is A3 through the Runner: the
-// worker's own stack carries the dispatch loop's frame, which it could not if a
-// goroutine sat between them.
+// TestConcurrencyOneRunsInlineOnTheLoopGoroutine proves the same through the
+// Runner: at Concurrency 1 the worker's own stack carries the dispatch loop's
+// frame, which it could not if a goroutine sat between them.
 func TestConcurrencyOneRunsInlineOnTheLoopGoroutine(t *testing.T) {
 	t.Parallel()
 

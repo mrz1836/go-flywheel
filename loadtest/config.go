@@ -36,16 +36,15 @@ const (
 	WorkloadGroup Workload = "group"
 	// WorkloadMixedSpeed gives a minority of jobs a much longer work duration.
 	//
-	// It is the most informative of the five: a runner's poll waits for the whole
-	// claimed batch before claiming again, so one slow member holds its entire
-	// batch — and at Workers: 8 with 10% slow jobs, most batches contain one.
+	// A slow job holds one slot of its runner while the other slots go on claiming,
+	// so the mix shows what a few slow jobs cost the fast ones around them.
 	WorkloadMixedSpeed Workload = "mixed-speed"
 	// WorkloadFairness seeds Parents synthetic parents, each with Children ready leaf
 	// children, all available at once — the shape that exposes head-of-line blocking.
 	// Under strict FIFO the first parent's whole batch drains before the second gets a
 	// claim; the Fairness strategy bands the children's priorities at enqueue so the
-	// claim interleaves the parents instead. It is what measures A4 (window share) and
-	// A5 (non-starvation).
+	// claim interleaves the parents instead. It measures how evenly the parents share
+	// the claims, and that none of them starves (FairnessReport).
 	WorkloadFairness Workload = "fairness"
 	// WorkloadSoak runs a mixed workload for Duration across several worker
 	// processes and one scheduler process, injects real faults on a schedule
@@ -347,8 +346,8 @@ type Config struct {
 	// MetricsAddr, when non-empty, serves the runtime's Prometheus /metrics
 	// exposition on this host:port for the life of the run. It wires an
 	// observers.MetricsObserver alongside the harness's own, so the runtime's
-	// histograms accumulate in one recorder — the source the A1 oracle scrapes and
-	// compares against the harness's independent timings. Empty disables it.
+	// histograms accumulate in one recorder, to compare with the harness's own,
+	// independent timings. Empty disables it.
 	MetricsAddr string
 
 	// Limiter selects the pre-claim admission gate the runners consult before
@@ -356,9 +355,9 @@ type Config struct {
 	// LimiterDB (shared across processes through the target). Rate, Burst, and
 	// MaxConcurrent parameterize it, per second.
 	//
-	// It is the mechanism plan-08's A1 measures against WorkerSnooze: a gated
-	// runner never claims work it cannot run, so job_runs grows at the completion
-	// rate rather than the snooze rate.
+	// Compare it with WorkerSnooze, its alternative: a gated runner never claims
+	// work it cannot run, so job_runs grows at the completion rate rather than the
+	// snooze rate.
 	Limiter       LimiterKind
 	Rate          int
 	Burst         int

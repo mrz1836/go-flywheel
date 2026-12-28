@@ -56,9 +56,8 @@ func TestDurationRequiresTheSteadyMix(t *testing.T) {
 	}
 }
 
-// TestZeroDurationPreservesTodaysBehavior proves the new field is inert when
-// unset, which is what makes every previously committed report still
-// reproducible.
+// TestZeroDurationPreservesTodaysBehavior proves that Duration is inert when unset,
+// which keeps a report made without it reproducible.
 func TestZeroDurationPreservesTodaysBehavior(t *testing.T) {
 	t.Parallel()
 

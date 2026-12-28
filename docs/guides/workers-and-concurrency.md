@@ -255,6 +255,12 @@ with a due time in the future, not `scheduled`.
 A failure on the last attempt discards the job whatever its class. A worker that implements `Classifier`
 chooses the class itself.
 
+**A panic costs one attempt, not the process.** One in `Work` fails the attempt as an error does, and [its stack is
+kept](run-output-and-logs.md). One in the worker's `Timeout` does the same, and `Work` isn't called without its bound. One in
+`Classify` or `NextRetry` changes less: the attempt has the class, or the wait, that it would have without that method. The
+runner [logs a warning](observability.md#observers-health-and-metrics) for a panic in any of these three methods. It can't
+recover a panic on a goroutine that a worker starts, which ends the process.
+
 **A timeout bounds one attempt.** It comes from the first of these that is set: the job's `InsertOpts.Timeout`
 (or its kind's `Defaults`), the worker's `Timeouter`, and `RunnerConfig.DefaultTimeout`. None is set by default,
 and `workers.HTTPWorker` then bounds its request at five minutes. The runner cancels the worker's context when
@@ -271,12 +277,9 @@ whatever attempts remain; `flywheel.Snooze(d)` reschedules it after `d` without 
 `Result.Snooze` does; `flywheel.Cancel(err)` ends it as `cancelled`, as `Result.Cancel` does, with the
 message on the run. Each survives wrapping (`errors.As`), so a helper several calls deep can return one
 without the worker translating it. A zero or negative `Snooze` delay makes the job available at once. When
-several apply, the order is: a job cancelled under the attempt, `Result.Cancel`, `Result.Snooze`, a returned
-`Cancel`, `Snooze`, then `Permanent` (which the worker's `Classifier` and the timeout override do not
-change), then a `CompleteTx` that [lost to another
-transaction](../CONTRACT.md#completing-a-job-inside-your-own-transaction), which snoozes the job for a moment, then
-`ErrDecodeArgs`, the `Classifier`, and the timeout override. See the
-[cookbook](../COOKBOOK.md#8-stop-retrying-snooze-or-cancel-from-deep-inside-a-helper).
+several apply, what the `Result` sets wins over a returned error, and `Cancel` wins over `Snooze`, and `Snooze` over
+`Permanent`. The contract has [the whole order](../CONTRACT.md#the-order-of-verdicts), and the
+[cookbook](../COOKBOOK.md#8-stop-retrying-snooze-or-cancel-from-deep-inside-a-helper) an example.
 
 **A worker's `ErrValidation` is not retried.** A worker error that wraps `ErrValidation` (or a
 `*ValidationError`) is classified `validation`, so the job is discarded instead of retried. A `Classifier`

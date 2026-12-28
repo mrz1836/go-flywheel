@@ -11,8 +11,8 @@ import (
 // transaction of the call that made it.
 type transition struct {
 	JobID string
-	// ParentJobID is the job's parent, nil for none. A replay doesn't read it, and
-	// leaves it nil: only the parent of a job that ended matters.
+	// ParentJobID is the job's parent, nil for none. A replay leaves it nil: only the
+	// parent of a job that ended matters.
 	ParentJobID *string
 	From, To    JobState
 	// Reason is why the job ended, when the move ended it.

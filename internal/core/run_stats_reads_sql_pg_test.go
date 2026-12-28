@@ -6,20 +6,10 @@ import "testing"
 
 func TestRunStatsReadsPostgres(t *testing.T) {
 	t.Parallel()
-	for _, schema := range postgresIDSchemas() {
-		t.Run(schema.name, func(t *testing.T) {
-			t.Parallel()
-			runStatsReadsSQLSuite(t, schema.open)
-		})
-	}
+	onBothIDTypes(t, runStatsReadsSQLSuite)
 }
 
 func TestRunStatsReadStatementCountsPostgres(t *testing.T) {
 	t.Parallel()
-	for _, schema := range postgresIDSchemas() {
-		t.Run(schema.name, func(t *testing.T) {
-			t.Parallel()
-			runStatsReadStatementSuite(t, schema.open)
-		})
-	}
+	onBothIDTypes(t, runStatsReadStatementSuite)
 }

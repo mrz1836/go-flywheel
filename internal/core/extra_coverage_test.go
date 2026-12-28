@@ -79,7 +79,7 @@ func TestSQLiteDequeueSurfacesRowConversionError(t *testing.T) {
 	require.Error(t, err, "a row whose tags cannot be decoded aborts the claim transaction")
 }
 
-// --- finalize.go and sweep.go error branches ------------------------------
+// --- finalize and sweep error branches ------------------------------
 
 // TestFinalizeSurfacesLoadStubError proves Finalize surfaces a failure loading
 // the run stub it must read to compute the attempt duration. The transaction
@@ -565,7 +565,7 @@ func TestEnqueueBucketSurfacesInsertError(t *testing.T) {
 	require.Error(t, err, "a non-collision insert failure is surfaced")
 }
 
-// --- runner.go RunUntilIdle error branches ----------------------------------
+// --- RunUntilIdle error branches ----------------------------------
 
 // TestRunUntilIdleSurfacesPendingCountError proves RunUntilIdle returns the error
 // from a failing pendingCount once the queue has nothing claimable. The fake

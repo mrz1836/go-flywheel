@@ -157,7 +157,8 @@ Output that ends in `[rest not shown: too many near matches of a secret]` was so
 masking all of it would have taken too long.
 
 If a value got out, change it at its source. Then remove what holds it: `flywheel jobs delete --purge <id>` erases a job
-with its runs.
+with its runs. A job that followed it keeps the start of its error, and may keep its args:
+[purge those jobs too](job-controls.md#copies-of-a-purged-job).
 
 <br>
 

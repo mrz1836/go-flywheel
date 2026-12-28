@@ -96,12 +96,8 @@ func (w writeRetry) retry(ctx context.Context, name string, giveUp time.Time, wr
 				slog.String("write", name), slog.String("job_id", w.raw.ID), slog.String("run_id", w.runID),
 				slog.String("kind", w.raw.Kind), slog.Int("attempt", w.raw.Attempt), slog.String("error", err.Error()))
 		}
-		timer := time.NewTimer(wait)
-		select {
-		case <-ctx.Done():
-			timer.Stop()
-			return fmt.Errorf("%w: %w", ctx.Err(), err)
-		case <-timer.C:
+		if ended := sleep(ctx, wait); ended != nil {
+			return fmt.Errorf("%w: %w", ended, err)
 		}
 		pause = min(2*pause, writeRetryMax)
 	}

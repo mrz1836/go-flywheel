@@ -23,9 +23,9 @@ const (
 	// lease runs out or it resigns. It is the default; the zero value elects
 	// too.
 	ElectionOn ElectionMode = "on"
-	// ElectionOff runs every maintenance activity on every Scheduler, as before
-	// the election existed: two Schedulers on one database each sweep, prune and
-	// sample. Turn it off only to compare the two.
+	// ElectionOff runs every maintenance activity on every Scheduler: two
+	// Schedulers on one database each sweep, prune and sample. Turn the election
+	// off only to compare the two.
 	ElectionOff ElectionMode = "off"
 	// ElectionSole is ElectionOn for a host that runs one Scheduler on its
 	// database by construction, such as a supervised process with a database of

@@ -2,7 +2,7 @@
 #  Integration — PostgreSQL Workflow
 #
 #  Purpose: Run the tests that need a real PostgreSQL server.
-#  The runtime's claim path is a single CTE using FOR UPDATE SKIP LOCKED, which SQLite
+#  The runtime's claim path is a single CTE using FOR NO KEY UPDATE SKIP LOCKED, which SQLite
 #  cannot express, so what it guarantees (concurrent claims, multi-runner dispatch,
 #  unique-key races, lease expiry, fan-out atomicity) is proven nowhere else.
 #

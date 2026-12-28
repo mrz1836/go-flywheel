@@ -80,10 +80,8 @@ func TestRunDrainsEverySeededJob(t *testing.T) {
 	}
 }
 
-// TestRunTimesClaimFinalizeAndSweep is the acceptance criterion for the
-// harness's own instrumentation: a drain run must report non-zero percentiles
-// for all three operations, produced without importing the observer or metrics
-// packages.
+// TestRunTimesClaimFinalizeAndSweep proves that the harness's own instrumentation
+// works: a drain run reports non-zero percentiles for all three operations.
 //
 // Sweep is the one that could silently report nothing. The Runner does not
 // sweep — nothing in its dispatch loop calls Sweep — so those observations exist
@@ -242,8 +240,9 @@ func TestRunEveryMixCompletes(t *testing.T) {
 	}
 }
 
-// TestRunIsReproducibleAcrossRuns is acceptance A3 reduced to a comparison of
-// two strings: two runs with identical configs must generate the same workload.
+// TestRunIsReproducibleAcrossRuns proves, by comparing two strings, that two runs
+// with one seed and one job count generate the same workload, whatever their
+// concurrency.
 func TestRunIsReproducibleAcrossRuns(t *testing.T) {
 	dsn := requireDSN(t)
 

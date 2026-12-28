@@ -19,7 +19,7 @@ import (
 // the rollups speak for, how every writer extends it, and what reads and
 // retention do at its edges. It runs against each dialect.
 //
-//nolint:gocognit,maintidx // one subtest per guarantee the covered range makes
+//nolint:maintidx // one subtest per guarantee the covered range makes
 func coverageSuite(t *testing.T, open dbOpener) {
 	t.Run("a rebuild past the watermark rolls the gap instead of skipping it", func(t *testing.T) {
 		t.Parallel()

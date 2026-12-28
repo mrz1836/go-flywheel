@@ -6,10 +6,7 @@ import (
 	"database/sql/driver"
 	"errors"
 	"fmt"
-	"slices"
-	"strconv"
 	"strings"
-	"sync"
 )
 
 // Dialect names the SQL dialect an Executor speaks.
@@ -357,7 +354,7 @@ func (e *sqlExecutor) Dialect() Dialect { return e.dialect }
 
 // Exec implements Executor.
 func (e *sqlExecutor) Exec(ctx context.Context, query string, args ...any) (int64, error) {
-	q, err := prepareSQL(ctx, e, e.dialect, query)
+	q, err := prepareSQL(ctx, e, query)
 	if err != nil {
 		return 0, err
 	}
@@ -370,7 +367,7 @@ func (e *sqlExecutor) Exec(ctx context.Context, query string, args ...any) (int6
 
 // Query implements Executor.
 func (e *sqlExecutor) Query(ctx context.Context, query string, args ...any) (Rows, error) {
-	q, err := prepareSQL(ctx, e, e.dialect, query)
+	q, err := prepareSQL(ctx, e, query)
 	if err != nil {
 		return nil, err
 	}
@@ -383,7 +380,7 @@ func (e *sqlExecutor) Query(ctx context.Context, query string, args ...any) (Row
 
 // QueryRow implements Executor.
 func (e *sqlExecutor) QueryRow(ctx context.Context, query string, args ...any) Row {
-	q, err := prepareSQL(ctx, e, e.dialect, query)
+	q, err := prepareSQL(ctx, e, query)
 	if err != nil {
 		return errRow{err}
 	}
@@ -396,80 +393,16 @@ type errRow struct{ err error }
 // Scan returns the error.
 func (r errRow) Scan(...any) error { return r.err }
 
-// sqliteMinVersion is the oldest SQLite the runtime runs on (ErrSQLiteTooOld), as its
-// major, minor and patch numbers.
-var sqliteMinVersion = [3]int{3, 35, 5} //nolint:gochecknoglobals // a constant, which an array can't be
-
-var sqliteGate struct {
-	mu   sync.Mutex
-	done bool
-	err  error
-}
-
-// ErrSQLiteTooOld reports a SQLite library older than 3.35.5. RETURNING came with 3.35.0,
-// and until 3.35.5 the DROP COLUMN in a schema file could damage the database file.
-var ErrSQLiteTooOld = errors.New("flywheel: SQLite 3.35.5 or later is required (RETURNING and DROP COLUMN)")
-
 // prepareSQL readies a statement for e's dialect: it rebinds the placeholders
 // for SQLite, after checking once per process that the library is new enough.
-func prepareSQL(ctx context.Context, e *sqlExecutor, d Dialect, query string) (string, error) {
-	if d != DialectSQLite {
+func prepareSQL(ctx context.Context, e *sqlExecutor, query string) (string, error) {
+	if e.dialect != DialectSQLite {
 		return query, nil
 	}
 	if err := checkSQLiteVersion(ctx, e.conn); err != nil {
 		return "", err
 	}
 	return rebindQuestion(query), nil
-}
-
-// checkSQLiteVersion runs select sqlite_version() on conn, once per process, and
-// caches a definite answer: the library's version is a property of the linked
-// driver, not of a connection. A failed query is not cached.
-func checkSQLiteVersion(ctx context.Context, conn SQLConn) error {
-	if done, err := sqliteGateResult(); done {
-		return err
-	}
-	// The query runs outside the lock: on a one-connection pool the lock holder
-	// would otherwise wait for a connection that another caller holds while it
-	// waits for the lock.
-	var v string
-	if err := conn.QueryRowContext(ctx, "SELECT sqlite_version()").Scan(&v); err != nil {
-		return fmt.Errorf("jobs: read the SQLite version: %w", err)
-	}
-	sqliteGate.mu.Lock()
-	defer sqliteGate.mu.Unlock()
-	if !sqliteGate.done {
-		sqliteGate.done = true
-		if !sqliteAtLeast(v, sqliteMinVersion) {
-			sqliteGate.err = fmt.Errorf("%w (found %s)", ErrSQLiteTooOld, v)
-		}
-	}
-	return sqliteGate.err
-}
-
-// sqliteGateResult returns the cached version verdict, and whether there is one.
-func sqliteGateResult() (done bool, err error) {
-	sqliteGate.mu.Lock()
-	defer sqliteGate.mu.Unlock()
-	return sqliteGate.done, sqliteGate.err
-}
-
-// sqliteAtLeast reports whether version, "major.minor.patch" or "major.minor", is
-// least or a later one.
-func sqliteAtLeast(version string, least [3]int) bool {
-	parts := strings.Split(version, ".")
-	if len(parts) < 2 {
-		return false
-	}
-	var v [3]int
-	for i := range min(len(parts), len(v)) {
-		n, err := strconv.Atoi(parts[i])
-		if err != nil {
-			return false
-		}
-		v[i] = n
-	}
-	return slices.Compare(v[:], least[:]) >= 0
 }
 
 // rebindQuestion rewrites $n placeholders as ?, leaving anything inside a

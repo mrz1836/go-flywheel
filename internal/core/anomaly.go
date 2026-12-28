@@ -61,8 +61,6 @@ type AnomalyThresholds struct {
 }
 
 // withDefaults resolves every zero field.
-//
-//nolint:gocyclo // a flat list of independent zero-value defaults
 func (t AnomalyThresholds) withDefaults() AnomalyThresholds {
 	if t.MinSamples <= 0 {
 		t.MinSamples = 20

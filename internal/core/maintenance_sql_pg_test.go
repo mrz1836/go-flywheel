@@ -14,32 +14,17 @@ import (
 
 func TestMaintenanceStatementsPostgres(t *testing.T) {
 	t.Parallel()
-	for _, schema := range postgresIDSchemas() {
-		t.Run(schema.name, func(t *testing.T) {
-			t.Parallel()
-			maintenanceSQLSuite(t, schema.open)
-		})
-	}
+	onBothIDTypes(t, maintenanceSQLSuite)
 }
 
 func TestMaintenanceStatementCountsPostgres(t *testing.T) {
 	t.Parallel()
-	for _, schema := range postgresIDSchemas() {
-		t.Run(schema.name, func(t *testing.T) {
-			t.Parallel()
-			maintenanceStatementSuite(t, schema.open)
-		})
-	}
+	onBothIDTypes(t, maintenanceStatementSuite)
 }
 
 func TestRollupUpsertColumnsPostgres(t *testing.T) {
 	t.Parallel()
-	for _, schema := range postgresIDSchemas() {
-		t.Run(schema.name, func(t *testing.T) {
-			t.Parallel()
-			rollupUpsertSuite(t, schema.open)
-		})
-	}
+	onBothIDTypes(t, rollupUpsertSuite)
 }
 
 // lockTestHour returns an hour no other test rolls: the advisory lock that

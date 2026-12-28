@@ -81,7 +81,7 @@ func (e *AlreadyEnqueuedError) Unwrap() error { return ErrAlreadyEnqueued }
 
 // ErrFollowUpLimit is returned by Finalize when a worker returns more follow-ups
 // than the configured limit. It is deliberately fatal rather than truncating:
-// silently dropping children would lose work with no signal, so the finalize
+// silently dropping some would lose work with no signal, so the finalize
 // transaction rolls back and nothing is enqueued. The Runner then discards the job
 // with this error on its run, since every retry would return the same fan-out;
 // CompleteTx returns it to the worker like any other error. A worker with more children
@@ -442,6 +442,19 @@ func (e *panicError) Unwrap() error { return errWorkerPanicked }
 // holds the frames that panicked.
 func recoveredPanic(rec any) *panicError {
 	return &panicError{value: rec, stack: truncate(string(debug.Stack()), maxPanicStack)}
+}
+
+// recovering calls fn, code of the host's that the Runner runs outside Work, and returns
+// its panic, or nil when it didn't: one that nothing recovers ends the process, with every
+// other job on it.
+func recovering(fn func()) (panicked *panicError) {
+	defer func() {
+		if rec := recover(); rec != nil {
+			panicked = recoveredPanic(rec)
+		}
+	}()
+	fn()
+	return nil
 }
 
 // SchedulerConfig validation errors returned by NewScheduler.

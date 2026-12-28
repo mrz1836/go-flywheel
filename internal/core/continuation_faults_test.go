@@ -252,6 +252,118 @@ func refusedArgsSuite(t *testing.T, open dbOpener) {
 	})
 }
 
+// nestedArgs is JSON nested depth deep, of arrays and objects by turns, around a string
+// whose brackets nest nothing.
+func nestedArgs(depth int) json.RawMessage {
+	text := `"[{\"[{"`
+	for i := range depth {
+		if i%2 == 0 {
+			text = "[" + text + "]"
+		} else {
+			text = `{"in":` + text + "}"
+		}
+	}
+	return json.RawMessage(text)
+}
+
+func TestArgsNestedTooDeepAreRefused(t *testing.T) {
+	t.Parallel()
+	nestedArgsSuite(t, sqliteOpener)
+}
+
+// nestedArgsSuite stores args as deep as a continuation's may be, and one level deeper, by
+// every way that a list is stored. SQLite reads 1,000 levels of a stored list, args and all:
+// one that is deeper fails the claim of its queue, or the sweep, for good.
+func nestedArgsSuite(t *testing.T, open dbOpener) {
+	t.Helper()
+	deepest := []Continuation{{On: EndAny, Kind: "after", Args: nestedArgs(900)}}
+	tooDeep := []Continuation{{On: EndAny, Kind: "after", Args: nestedArgs(901)}}
+	const refusal = "entry 0 has Args nested more than 900 deep"
+	splitting := func(ownList, childrenList []Continuation) *Registry {
+		return workerRegistry(listWorker{kind: "job", work: func(*Job[json.RawMessage]) (Result, error) {
+			return Result{
+				FollowUps:     []FollowUp{{Kind: "page", Queue: "followed", Parent: true, OnEnd: ownList}},
+				OnChildrenEnd: childrenList,
+			}, nil
+		}}, listWorker{kind: "page"})
+	}
+	// followedWith checks that the job is followed once, by a job with the deepest args.
+	followedWith := func(t *testing.T, db Executor, id string) {
+		t.Helper()
+		followers := followersOf(t, db, id)
+		require.Len(t, followers, 1)
+		assert.JSONEq(t, string(nestedArgs(900)), string(followers[0].Args))
+	}
+
+	t.Run("InsertOpts.OnEnd", func(t *testing.T) {
+		t.Parallel()
+		db := open(t)
+		_, err := Enqueue(t.Context(), NewClient(db), "job", nil, InsertOpts{OnEnd: tooDeep})
+		assertInvalid(t, err, "on_end")
+		require.ErrorContains(t, err, refusal)
+		assert.Zero(t, countRows(t, db, "jobs"))
+
+		id, beside := insertFollowed(t, db, "job", deepest...), insertFollowed(t, db, "job")
+		for range 2 {
+			pollOneOn(t, db, workerRegistry(listWorker{kind: "job"}), "followed")
+		}
+		assert.Equal(t, string(StateSucceeded), jobState(t, db, beside), "the queue is claimed from")
+		followedWith(t, db, id)
+
+		id = insertFollowed(t, db, "job", deepest...)
+		require.NoError(t, CancelJob(t.Context(), db, id))
+		followedWith(t, db, id)
+	})
+
+	t.Run("Defaults", func(t *testing.T) {
+		t.Parallel()
+		db := open(t)
+		assert.PanicsWithValue(t, `jobs: the Defaults of kind "job": flywheel: on_end `+refusal, func() {
+			workerRegistry(listWorker{kind: "job", defaults: InsertOpts{OnEnd: tooDeep}})
+		})
+		id := insertFollowed(t, db, "job")
+		pollOneOn(t, db, workerRegistry(listWorker{kind: "job", defaults: InsertOpts{OnEnd: deepest}}), "followed")
+		followedWith(t, db, id)
+	})
+
+	t.Run("FollowUp.OnEnd and Result.OnChildrenEnd", func(t *testing.T) {
+		t.Parallel()
+		db := open(t)
+		for field, reg := range map[string]*Registry{
+			"on_end": splitting(tooDeep, nil), "on_children_end": splitting(nil, tooDeep),
+		} {
+			id := insertFollowed(t, db, "job")
+			pollOneOn(t, db, reg, "followed")
+			assert.Equal(t, string(StateDiscarded), jobState(t, db, id))
+			runs := runsOf(t, db, id)
+			require.Len(t, runs, 1)
+			assert.Contains(t, deref(runs[0].ErrorMessage), field+" "+refusal)
+			assert.Zero(t, countJobsOfKind(t, db, "page"))
+		}
+
+		id, reg := insertFollowed(t, db, "job"), splitting(deepest, deepest)
+		for range 2 {
+			pollOneOn(t, db, reg, "followed")
+		}
+		followedWith(t, db, id)
+		followedWith(t, db, jobRowOfKind(t, db, "page").ID)
+	})
+
+	t.Run("BatchSpec.OnEnd", func(t *testing.T) {
+		t.Parallel()
+		db := open(t)
+		items := []BatchItem{{Kind: "job", Opts: InsertOpts{Queue: "followed"}}}
+		_, err := InsertBatch(t.Context(), NewClient(db), BatchSpec{Items: items, OnEnd: tooDeep})
+		assertInvalid(t, err, "on_end")
+		require.ErrorContains(t, err, refusal)
+		assert.Zero(t, countRows(t, db, "jobs"))
+
+		batch := mustInsertBatch(t, db, BatchSpec{Items: items, OnEnd: deepest})
+		pollOneOn(t, db, workerRegistry(listWorker{kind: "job"}), "followed")
+		followedWith(t, db, batch.BatchID)
+	})
+}
+
 func TestAnUnknownKindsEndIsFollowedAsAnyOther(t *testing.T) {
 	t.Parallel()
 	unknownKindSuite(t, sqliteOpener)
@@ -277,8 +389,9 @@ func unknownKindSuite(t *testing.T, open dbOpener) {
 	assert.JSONEq(t, `{"tenant":"t1"}`, hostMetadata(t, followers[0]))
 }
 
-// TestAPanicInAHookIsNotSwallowedElsewhere proves only a continuation is built without a
-// hook that panics: an insert of the host's own still panics where the host can see it.
+// TestAPanicInAHookIsNotSwallowedElsewhere proves only a continuation and a follow-up are
+// built without a hook that panics: an insert of the host's own still panics where the host
+// can see it.
 func TestAPanicInAHookIsNotSwallowedElsewhere(t *testing.T) {
 	t.Parallel()
 	db := newDB(t)

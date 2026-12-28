@@ -1,7 +1,6 @@
 package core
 
 import (
-	"encoding/json"
 	"fmt"
 	"strings"
 	"testing"
@@ -41,13 +40,6 @@ func TestJSONTextBindsAndScansAsTheColumnsExpect(t *testing.T) {
 	assert.Equal(t, at.String(), j.String(), "a value with a String method is read as its text")
 
 	require.Error(t, j.Scan(42), "a value with no text is refused")
-
-	out, err := json.Marshal(struct{ Args jsonText }{Args: jsonText(`{"a":1}`)})
-	require.NoError(t, err)
-	assert.JSONEq(t, `{"Args":{"a":1}}`, string(out), "marshals as the JSON it holds")
-	var back struct{ Args jsonText }
-	require.NoError(t, json.Unmarshal(out, &back))
-	assert.JSONEq(t, `{"a":1}`, back.Args.String())
 }
 
 // jsonNumber is a number as JSON writes it, and whether jsonb refuses it.
@@ -88,6 +80,13 @@ func jsonNumbers() []jsonNumber {
 		{"0e99999999999999999999", true},
 		{"0e2000000000", true},
 		{"1e-99999999999999999999", true},
+		{"0e1073741823", false},
+		{"0e1073741824", true},
+		{"1e-9223372036854775807", true},
+		{"1e-9223372036854775808", true},
+		{"0e-9223372036854775808", true},
+		{"1.5e-9223372036854775807", true},
+		{"0.05e-9223372036854775807", true},
 		{digits(131072), false},
 		{digits(131073), true},
 		{digits(131073) + "e-1", false},
@@ -113,4 +112,17 @@ func TestNumbersPostgresCannotStore(t *testing.T) {
 	}
 	require.NoError(t, checkJSONNumbers([]byte(`{"text":"1e200000","\\":"-1e200000","ok":[true,false,null,"e"]}`)))
 	require.NoError(t, checkJSONNumbers(nil))
+}
+
+// TestJSONDepth proves arrays and objects count alike, siblings don't add up, and a string
+// nests nothing, whatever it holds.
+func TestJSONDepth(t *testing.T) {
+	t.Parallel()
+	for text, want := range map[string]int{
+		``: 0, `1`: 0, `null`: 0, `"[[{"`: 0, `[]`: 1, `{}`: 1, `[[],[],{}]`: 2, `{"a":{"b":[1]},"c":[]}`: 3,
+		`{"[[[":"]]]"}`: 1, `["\"[[", [1]]`: 2, `["\\", [[1]]]`: 3,
+	} {
+		assert.Equal(t, want, jsonDepth([]byte(text)), text)
+	}
+	assert.Equal(t, 900, jsonDepth(nestedArgs(900)))
 }

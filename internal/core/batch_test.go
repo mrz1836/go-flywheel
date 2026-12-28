@@ -50,11 +50,11 @@ func TestChunkSizeFor(t *testing.T) {
 	}
 }
 
-// TestConflictChunkSkipsIntraBatchDuplicate is the second characterization gate:
-// two rows sharing a unique_key in ONE statement. The old one-by-one loop got
-// intra-batch dedup for free; the batch relies on the DB's conflict semantics, so
-// this proves targetless ON CONFLICT DO NOTHING dedups within a single statement
-// on glebarez SQLite, and that RETURNING reports only the row that landed.
+// TestConflictChunkSkipsIntraBatchDuplicate proves that of two rows that share a
+// unique_key in ONE statement, the first lands and the second is skipped. The batch
+// relies on the database for that: a targetless ON CONFLICT DO NOTHING skips a
+// duplicate within a single statement, and RETURNING reports only the row that
+// landed.
 func TestConflictChunkSkipsIntraBatchDuplicate(t *testing.T) {
 	t.Parallel()
 	db := newDB(t)
@@ -71,8 +71,8 @@ func TestConflictChunkSkipsIntraBatchDuplicate(t *testing.T) {
 	assert.EqualValues(t, 1, countRows(t, db, "jobs WHERE unique_key = $1", "same"))
 }
 
-// TestInsertManyInsertsAllRowsInInputOrder is A1's core on SQLite: every row
-// lands, IDs stay aligned to input order, and the chunk count matches ChunkSize.
+// TestInsertManyInsertsAllRowsInInputOrder proves on SQLite that every row lands,
+// IDs stay aligned to input order, and the chunk count matches ChunkSize.
 func TestInsertManyInsertsAllRowsInInputOrder(t *testing.T) {
 	t.Parallel()
 	insertManyInputOrderSuite(t, sqliteOpener)
@@ -125,10 +125,10 @@ func TestInsertManyDefaultChunkSizeIsDialectDefault(t *testing.T) {
 	assert.Equal(t, 3, res.Chunks) // ceil((2*500+10)/500)
 }
 
-// TestInsertManySkipsDuplicatesPerRow is A4 on SQLite: 250 unique_key and 100
-// unique_active_key collisions against pre-existing jobs → Inserted 650,
-// Skipped 350, exactly the 350 colliding IDs empty, each naming its holder in
-// ExistingIDs, with no error.
+// TestInsertManySkipsDuplicatesPerRow proves on SQLite that colliding rows are
+// skipped one by one: 250 unique_key and 100 unique_active_key collisions against
+// pre-existing jobs → Inserted 650, Skipped 350, exactly the 350 colliding IDs
+// empty, each naming its holder in ExistingIDs, with no error.
 func TestInsertManySkipsDuplicatesPerRow(t *testing.T) {
 	t.Parallel()
 	insertManySkipsDuplicatesSuite(t, sqliteOpener)
@@ -376,10 +376,10 @@ func TestInsertManyHolderReadFailureLeavesTheRowsLanded(t *testing.T) {
 		"the chunk's landed row is committed")
 }
 
-// TestInsertManyReportsPartialProgress is A3 on SQLite: a row the insert refuses
-// in the third chunk aborts that chunk before any SQL, leaves chunks 0–1
-// committed, names chunk 2 in the error, and reports no id for a row that never
-// landed.
+// TestInsertManyReportsPartialProgress proves on SQLite that a row the insert
+// refuses in the third chunk aborts that chunk before any SQL and leaves chunks 0–1
+// committed, that the error names chunk 2, and that no id is reported for a row that
+// never landed.
 func TestInsertManyReportsPartialProgress(t *testing.T) {
 	t.Parallel()
 	insertManyPartialProgressSuite(t, sqliteOpener)
@@ -413,9 +413,10 @@ func insertManyPartialProgressSuite(t *testing.T, open dbOpener) {
 		"a row that never landed has no id: its chunk failed")
 }
 
-// TestInsertManyHonorsCallerTransaction proves the Tx seam on SQLite: a
+// TestInsertManyHonorsCallerTransaction proves BatchOpts.Exec on SQLite: a
 // rolled-back caller transaction leaves no orphaned job, and a committed one
-// lands every row. The cross-connection invisibility is proven on Postgres (A2).
+// lands every row. That no other connection sees the rows before the commit is
+// proven on PostgreSQL.
 func TestInsertManyHonorsCallerTransaction(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()
