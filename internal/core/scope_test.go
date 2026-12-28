@@ -50,10 +50,9 @@ func countChildrenInState(t testing.TB, db Executor, parent string, state JobSta
 	return countRows(t, db, "jobs WHERE parent_job_id = $1 AND state = $2 AND deleted_at IS NULL", parent, string(state))
 }
 
-// TestCancelByParentGuardsTerminalAndRunning is A3: the charter's own acceptance.
-// A parent with 400 succeeded, 100 running, and 500 available children is cancelled
-// down to exactly the 500, with the succeeded outcomes and the running attempts left
-// untouched and reported by reason.
+// TestCancelByParentGuardsTerminalAndRunning proves that of a parent's 400 succeeded,
+// 100 running, and 500 available children exactly the 500 are cancelled, with the
+// succeeded outcomes and the running attempts left untouched and reported by reason.
 func TestCancelByParentGuardsTerminalAndRunning(t *testing.T) {
 	t.Parallel()
 	db := newDB(t)
@@ -160,10 +159,10 @@ func TestPauseThenResumeRoundTrips(t *testing.T) {
 	assert.Zero(t, countChildrenInState(t, db, p, StatePaused))
 }
 
-// TestScopeBatchingBoundsEveryTransaction is A5's shape at unit scale: with a
-// BatchSize of B and N eligible children, the operation uses ceil(N/B) batches and
-// no single transaction touches more than B rows. The bound holds identically at
-// 200k; the count here is kept small so the seed is fast.
+// TestScopeBatchingBoundsEveryTransaction proves that BatchSize bounds each
+// transaction: with a BatchSize of B and N eligible children, the operation uses
+// ceil(N/B) batches, so no single transaction touches more than B rows. The bound is
+// the same for any N; the count here is kept small so the seed is fast.
 func TestScopeBatchingBoundsEveryTransaction(t *testing.T) {
 	t.Parallel()
 	db := newDB(t)

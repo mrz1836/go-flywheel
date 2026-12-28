@@ -2555,7 +2555,7 @@
                         "type": "boolean"
                     },
                     "stagger": {
-                        "description": "Stagger, when > 0, spreads the replayed cohort's scheduled_at uniformly across that window instead of making every job immediately available — how a 30,000-job replay avoids arriving at a just-recovered dependency all at once. Job i of n (a global index across batches, over the pre-counted cohort) lands at base + Stagger*i/n, where base is now + Delay. The placement is deterministic — no randomness — so an operator can predict when the last job lands, and it is reproducible.\n\nn counts every job the replay targets, including the ones it leaves terminal because their UniqueActiveKey is held, and such a job keeps its slot unused: the jobs after it land where they would have, so the window stays an upper bound and the gaps are negligible unless much of the cohort shares keys.\n\nStagger shapes arrival; it is not a rate ceiling. It does not cap how fast the cohort is claimed once each job is due, only when each becomes due. Admission control — an actual claim-rate ceiling — is a separate, later capability. A Go duration, such as 90s or 1h30m.",
+                        "description": "Stagger, when > 0, spreads the replayed cohort's scheduled_at uniformly across that window instead of making every job immediately available — how a 30,000-job replay avoids arriving at a just-recovered dependency all at once. Job i of n (a global index across batches, over the pre-counted cohort) lands at base + Stagger*i/n, where base is now + Delay. The placement is deterministic — no randomness — so an operator can predict when the last job lands, and it is reproducible.\n\nn counts every job the replay targets, including the ones it leaves terminal because their UniqueActiveKey is held, and such a job keeps its slot unused: the jobs after it land where they would have, so the window stays an upper bound and the gaps are negligible unless much of the cohort shares keys.\n\nStagger shapes arrival; it is not a rate ceiling. It does not cap how fast the cohort is claimed once each job is due, only when each becomes due. For a cap on the claim rate, give the runner a Limiter (RunnerConfig.Limiter). A Go duration, such as 90s or 1h30m.",
                         "type": "string"
                     },
                     "states": {
@@ -3006,7 +3006,7 @@
                         "type": "integer"
                     },
                     "skipped_running": {
-                        "description": "SkippedRunning is the number of children left in flight. None of the three operations interrupts a running attempt: it finalizes normally, and the pause or cancel applies to its next claim. A replay that targets cancelled jobs also counts here each one whose attempt is still running, which it leaves cancelled.",
+                        "description": "SkippedRunning is the number of children left in flight. None of the three operations interrupts a running attempt: it finalizes normally, and the pause or cancel doesn't reach its job, which runs again if the attempt is retried or snoozed. A replay that targets cancelled jobs also counts here each one whose attempt is still running, which it leaves cancelled.",
                         "format": "int64",
                         "type": "integer"
                     },
@@ -5905,7 +5905,7 @@
         },
         "/v1/jobs/{id}/children/pause": {
             "post": {
-                "description": "Holds every claimable child of a parent — available, retryable, or scheduled — in the paused state, so no further child is claimed. It is state-guarded: a terminal child is never touched (counted in SkippedTerminal), and a running child is left to finalize (counted in SkippedRunning). A running attempt is not interrupted; the pause takes effect on its next claim.",
+                "description": "Holds every claimable child of a parent — available, retryable, or scheduled — in the paused state, so no further child is claimed. It is state-guarded: a terminal child is never touched (counted in SkippedTerminal), and a running child is left to finalize (counted in SkippedRunning). A running attempt is not interrupted, and its job is not paused: if it is retried or snoozed, it is claimed again. Call again to hold it.",
                 "operationId": "pauseByParent",
                 "parameters": [
                     {
@@ -6523,7 +6523,7 @@
         },
         "/v1/jobs/{id}/purge": {
             "post": {
-                "description": "Removes the job, deleted before or not, with its args, its runs with their outputs and errors, their log lines and their finish-log entries. It cannot be undone. The control history stays: the reasons typed, and, when the job was deleted before this purge, the unique keys that delete recorded. If a key holds data to erase, purge the job without deleting it first. An error group already rolled up keeps its sample message.",
+                "description": "Removes the job, deleted before or not, with its args, its runs with their outputs and errors, their log lines and their finish-log entries. It cannot be undone. The control history stays: the reasons typed, and, when the job was deleted before this purge, the unique keys that delete recorded. If a key holds data to erase, purge the job without deleting it first. An error group already rolled up keeps its sample message. The jobs that followed this one stay too, each with the first 512 bytes of its error, and with its args when it was given none of its own: GET /v1/jobs and GET /v1/deleted-jobs list them by source_job_id. To erase the data, purge them too, and what followed them.",
                 "operationId": "purgeJob",
                 "parameters": [
                     {
@@ -7536,7 +7536,7 @@
                         }
                     },
                     {
-                        "description": "Until lists the starts before it; zero reads to now, by the context's clock. An RFC 3339 time.",
+                        "description": "Until lists the starts before it; zero reads to now: the database's now on PostgreSQL, unless the context carries a clock (clock.WithClock), and the process's on SQLite. An RFC 3339 time.",
                         "in": "query",
                         "name": "until",
                         "schema": {

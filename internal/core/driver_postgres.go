@@ -135,8 +135,6 @@ RETURNING jobs.id, jobs.state, jobs.kind, jobs.queue, jobs.attempt, jobs.max_att
 // own, whose reading they bind instead (dbClock). The queues bind one
 // placeholder each, which is what lets the planner walk jobs_ready
 // (docs/DATABASE.md), and now's placeholder is written for both of its uses.
-// The class predicate keeps its OR spelling, which the claim-plan tool rewrites
-// to compare it with an IN.
 //
 // A change to what it claims is a change to selectClaimable and canClaimSQL too.
 func (d *postgresDriver) Dequeue(

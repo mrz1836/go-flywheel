@@ -15,10 +15,10 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// TestReplayByParentAccountingPostgres runs the A4 accounting invariant against real
-// PostgreSQL on a mixed cohort large enough to span several batches, where the
-// UPDATE's state re-guard is what keeps a concurrent finalize from being
-// double-counted or a terminal row resurrected. It proves the parity claim too: the
+// TestReplayByParentAccountingPostgres proves on PostgreSQL that ScopeResult accounts
+// for every child that had finished or was running, over a mixed cohort large enough
+// to span several batches, where the UPDATE's state re-guard is what keeps a
+// concurrent finalize from being double-counted or a terminal row resurrected. The
 // buckets, the re-convergence, and the budget reset match the SQLite path.
 func TestReplayByParentAccountingPostgres(t *testing.T) {
 	t.Parallel()
@@ -118,9 +118,9 @@ func TestReplayUnscopedByKindAndWindowPostgres(t *testing.T) {
 	assert.EqualValues(t, 25, weatherDiscarded, "the weather kind is untouched")
 }
 
-// TestStaggerDistributesUniformlyPostgres is A5 against real PostgreSQL — the same
-// deterministic decile assertion as the SQLite path, proving the CASE-based
-// scheduled_at placement reads identically on both dialects.
+// TestStaggerDistributesUniformlyPostgres makes the SQLite test's deterministic
+// decile assertion on PostgreSQL, proving the CASE-based scheduled_at placement
+// reads identically on both dialects.
 func TestStaggerDistributesUniformlyPostgres(t *testing.T) {
 	t.Parallel()
 	assertStaggerDeciles(t, NewPostgresIsolatedDB(t))

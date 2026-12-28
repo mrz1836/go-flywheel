@@ -291,6 +291,13 @@ func RestoreJob(ctx context.Context, db Executor, id string) error {
 // DeleteAuditEntries removes old entries. The hourly rollups keep their counts,
 // and an error group rolled up from the job's runs keeps its sample message.
 //
+// A job that followed this one (a Continuation) stays too, with what it copied: the
+// first 512 bytes of this job's error (EndedJob.Error), and this job's args when it
+// was given none of its own. What followed that job in turn may have those args
+// from it. To erase the data, purge them as well: JobQuery.SourceJobID finds the
+// jobs that followed one, before its purge and after, and with JobQuery.Deleted
+// those among them that were deleted.
+//
 // A cancelled job's attempt may still run: a cancel does not wait for it. A purge
 // then leaves it nothing to write to. Its log lines, its result and its finish
 // are dropped, and it ends as an attempt that lost its claim does
@@ -469,9 +476,6 @@ type RetryOpts struct {
 // twice at once. Use RetryJobWithOptions with Force to re-run a terminal job
 // deliberately, and with AllowRunning to re-queue a running one anyway. It returns
 // ErrJobNotFound when no live job has the id.
-//
-// This is a change from the earlier unguarded behavior, which returned any job —
-// including a succeeded one — to available. The guard is the point.
 //
 // It records one AuditRetried entry under the context's actor (WithActor), as
 // RetryJobWithOptions does.
@@ -823,9 +827,9 @@ type ScopeResult struct {
 	SkippedTerminal int64 `json:"skipped_terminal"`
 	// SkippedRunning is the number of children left in flight. None of the three
 	// operations interrupts a running attempt: it finalizes normally, and the pause
-	// or cancel applies to its next claim. A replay that targets cancelled jobs
-	// also counts here each one whose attempt is still running, which it leaves
-	// cancelled.
+	// or cancel doesn't reach its job, which runs again if the attempt is retried or
+	// snoozed. A replay that targets cancelled jobs also counts here each one whose
+	// attempt is still running, which it leaves cancelled.
 	SkippedRunning int64 `json:"skipped_running"`
 	// SkippedActiveKey is set by a replay alone; the batch controls leave it zero. It
 	// is the number of targeted jobs left terminal because another job held their
@@ -874,7 +878,8 @@ type scopeTransition struct {
 // or scheduled — in the paused state, so no further child is claimed. It is
 // state-guarded: a terminal child is never touched (counted in SkippedTerminal),
 // and a running child is left to finalize (counted in SkippedRunning). A running
-// attempt is not interrupted; the pause takes effect on its next claim.
+// attempt is not interrupted, and its job is not paused: if it is retried or
+// snoozed, it is claimed again. Call again to hold it.
 //
 // The work is bounded — one transaction per batch, BatchSize children each —
 // exactly like the lease sweep. A held child leaves the claimable scope, so the
@@ -986,8 +991,7 @@ func scopeByParent(
 	// Count what the operation deliberately leaves alone, before it runs. Counting
 	// terminal children first is what keeps a cancel's own freshly-cancelled rows out
 	// of SkippedTerminal: after the loop those rows are terminal too, and a post-hoc
-	// count could not tell them from ones that were terminal all along. The states
-	// are bound, as they always were.
+	// count could not tell them from ones that were terminal all along.
 	if err := ex.QueryRow(ctx,
 		`SELECT count(*) FROM jobs WHERE parent_job_id = $1 AND state = $2 AND deleted_at IS NULL`,
 		parentJobID, string(StateRunning),

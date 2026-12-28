@@ -68,11 +68,11 @@ func TestInspectStorageParametersReportsDriftPostgres(t *testing.T) {
 	assert.True(t, ok, "the second unset autovacuum parameter must be reported too")
 }
 
-// TestInstallStorageParametersConvergesFillfactorPostgres is the corrected A7: a
-// storage parameter does not silently drift the way an index does, because the
-// install unconditionally SETs it. A jobs table left at fillfactor 100 converges
+// TestInstallStorageParametersConvergesFillfactorPostgres proves that a storage
+// parameter does not silently drift the way an index does, because the install
+// sets every one that differs. A jobs table left at fillfactor 100 converges
 // to 80 on the next InstallStorageParameters, with no error and no opt-in — so
-// there is no fail-loud default to add, only the detection above.
+// no fail-loud default is needed, only the detection above.
 func TestInstallStorageParametersConvergesFillfactorPostgres(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()

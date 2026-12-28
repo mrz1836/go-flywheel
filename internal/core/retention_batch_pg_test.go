@@ -13,14 +13,14 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// TestDeleteFinishedJobsPrunesADeepBacklogPostgres is the depth half of the
-// retention acceptance.
+// TestDeleteFinishedJobsPrunesADeepBacklogPostgres proves that a pass prunes a
+// backlog of any depth.
 //
-// Before this change the pass built one DELETE binding a parameter per row, and
 // PostgreSQL's extended protocol rejects a statement carrying more than 65,535
-// of them: measured at HEAD, retention failed outright at 65,536 rows. A first
-// prune against a long-lived database is exactly where that ceiling is met, so
-// the batching is what makes retention usable rather than merely faster.
+// parameters, so a pass that built one DELETE binding a parameter per row would
+// fail outright past that many rows. A first prune against a long-lived database is
+// exactly where that ceiling is met, so the batching is what makes retention usable
+// rather than merely faster.
 func TestDeleteFinishedJobsPrunesADeepBacklogPostgres(t *testing.T) {
 	t.Parallel()
 	db := NewPostgresIsolatedDB(t)
@@ -122,18 +122,15 @@ func TestDeleteFinishedJobsPurgesSoftDeletedTerminalJobsPostgres(t *testing.T) {
 	assert.EqualValues(t, 0, jobs)
 }
 
-// TestDeleteFinishedJobsOnAUUIDKeyedSchemaPostgres is the regression gate for a
-// defect the library's own tests structurally could not catch.
+// TestDeleteFinishedJobsOnAUUIDKeyedSchemaPostgres proves that a pass works where
+// the ids are uuid, which no test on a schema of the library's own can show.
 //
 // Migrate creates jobs.id as text, because it comes from a Go string field. A
-// host whose migration tool owns the schema is free to declare it uuid, and one
-// does. The keyset cursor used to be seeded with an empty string — a valid text
-// value that every id sorts after, and an invalid uuid literal — so the first
-// batch failed outright with `invalid input syntax for type uuid: ""` on
-// precisely the schemas the library never builds for itself.
-//
-// It was found by running the runtime against a consumer's freshly migrated
-// database rather than by review, which is the argument for doing that at all.
+// host whose migration tool owns the schema is free to declare it uuid. A keyset
+// cursor seeded with an empty string — a valid text value that every id sorts
+// after, and an invalid uuid literal — would fail the first batch outright, with
+// `invalid input syntax for type uuid: ""`, on precisely the schemas the library
+// never builds for itself.
 func TestDeleteFinishedJobsOnAUUIDKeyedSchemaPostgres(t *testing.T) {
 	t.Parallel()
 	db := newPostgresUUIDDB(t)
@@ -299,7 +296,7 @@ func TestRetentionIsNotCompiledPostgres(t *testing.T) {
 	db := NewPostgresIsolatedDB(t)
 	seedPlainJobs(t, db, 20, "succeeded", "NULL")
 	mustExec(t, db, `UPDATE jobs SET finalized_at = scheduled_at`)
-	// jitAt is what jit is set to when each statement of a call on ex asks.
+	// asked is what jit is set to at each statement that asks what follows a job.
 	var asked []string
 	hookStatements(t, db, stmtHook{before: func(ctx context.Context, query string, _ []any) error {
 		if !strings.Contains(query, "AS follower") {

@@ -273,7 +273,7 @@ type jobStatsHourlyRow struct {
 
 	CostMicrosSum int64
 	// HistVersion names the bucket bounds DurHist and WaitHist were counted
-	// against (see histBounds), so a future change of bounds cannot be merged with
+	// against (see histBoundsV1), so a future change of bounds cannot be merged with
 	// counts taken under the old ones.
 	HistVersion int
 	RolledAt    time.Time

@@ -15,9 +15,9 @@ import (
 	"github.com/mrz1836/go-foundation/clock"
 )
 
-// Stats-explain fixture shape. The defaults are the plan's acceptance scale: a
-// million runs over thirty days across twenty kinds, plus one dense hour of a
-// hundred thousand runs for the rollup's per-hour bound.
+// Stats-explain fixture shape. By default it is a million runs over thirty days
+// across twenty kinds, plus one dense hour of a hundred thousand runs for the
+// rollup's per-hour bound.
 const (
 	statsExplainKinds     = 20
 	statsExplainDays      = 30

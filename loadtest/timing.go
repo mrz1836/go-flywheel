@@ -121,7 +121,7 @@ func (d *timingDriver) RenewLease(
 // Sweep times the lease sweep and counts what it reclaimed.
 //
 // The reclaim counter lives here rather than in the loop above the driver
-// because the loop is now the runtime's own Scheduler, which the harness does
+// because the loop is the runtime's own Scheduler, which the harness does
 // not get to instrument. Counting at the seam is also the more honest place:
 // Report.Reclaimed then means "what the driver reported", the same relationship
 // every other harness number has to the operation it measures.

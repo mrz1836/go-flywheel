@@ -9,8 +9,7 @@ import (
 	"time"
 )
 
-// benchRuns is the SQLite benchmark fixture's size: the plan's SQLite target is
-// stated at 100k runs.
+// benchRuns is how many runs the SQLite benchmark fixture holds.
 const benchRuns = 100_000
 
 // benchDB is one seeded fixture per process, so `go test -bench` pays the seed
@@ -63,8 +62,8 @@ func seededBenchDB(b *testing.B) (*testDB, time.Time) {
 	return benchDB.db, benchDB.now
 }
 
-// BenchmarkStats24hSQLite is the plan's SQLite target: Stats over the last day
-// of a 100k-run history, served from rollups plus the open hour raw.
+// BenchmarkStats24hSQLite reads the last day of the history with Stats: rolled
+// hours, plus the open hour raw.
 func BenchmarkStats24hSQLite(b *testing.B) {
 	db, now := seededBenchDB(b)
 	ctx := context.Background()

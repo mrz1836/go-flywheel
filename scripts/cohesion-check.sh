@@ -127,11 +127,11 @@ PERL
 
 # ---------------------------------------------------------------------------
 # 2. Voice: the README, the docs index, and the guides carry no
-#    version/history/changelog register (rule 4).
+#    version/history/changelog register.
 # ---------------------------------------------------------------------------
-section "rule-4 voice grep (README.md + docs/README.md + docs/guides/*.md must be empty)"
+section "voice grep (README.md + docs/README.md + docs/guides/*.md must be empty)"
 if grep -nE 'v[0-9]+\.[0-9]|Changed in|New in|used to |previously|no longer|breaking|migration note' README.md docs/README.md docs/guides/*.md; then
-    echo "  FAIL: rule-4 hits above"; fail=1
+    echo "  FAIL: hits above"; fail=1
 else
     echo "clean"
 fi

@@ -33,9 +33,9 @@ import (
 // index DDL. A test that wants a deliberately reduced schema builds it from
 // IndexSet through applyIndexKinds and says at the call site why.
 //
-// It lives in the core integration suite; the peeled packages (node, and any
-// later peel) reach an equivalent fixture through internal/flywheeltest, which
-// the test-import-cycle rule keeps core's own tests from sharing.
+// It is for this package's own tests. Those of other packages have an equivalent
+// fixture in flywheeltest, which this package can't use: flywheeltest imports it,
+// so that would be an import cycle.
 func NewPostgresIsolatedDB(t testing.TB) *testDB {
 	t.Helper()
 	db := newPostgresSchema(t, "t")

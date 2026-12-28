@@ -283,7 +283,7 @@ func (e EndedJob) StillEnded(ctx context.Context, db Executor) (bool, error) {
 
 // storedContinuation is one entry of a list in jobs.on_end or jobs.on_children_end.
 // It holds what the Continuation and its kind's Defaults say and nothing else: what is
-// empty is filled when the job ends (continuationRow). Args is nil when the entry
+// empty is filled when the job ends (continuationBuilder.row). Args is nil when the entry
 // passes on the args of the job it follows, and null for a typed nil.
 type storedContinuation struct {
 	On            EndCondition    `json:"on"`

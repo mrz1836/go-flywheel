@@ -23,14 +23,13 @@ const (
 	defaultMaxAttempts = 25
 )
 
-// Client is the producer-side handle for enqueuing jobs. It is built lazily by
-// the service container from the write database connection.
+// Client is the producer-side handle for enqueuing jobs.
 //
 // A Client built with ClientOpts.Registry fills the fields an insert leaves zero
-// from its kind's Defaults, on Insert, Enqueue, InsertMany, InsertManyTyped, and
-// a Scheduler's periodic fires through it. A Client built with NewClient applies
-// no worker defaults: an insert takes the caller's options and the runtime's
-// defaults alone.
+// from its kind's Defaults, on Insert, Enqueue, InsertMany, InsertManyTyped,
+// InsertBatch, TriggerPeriodic, and a Scheduler's periodic fires through it. A
+// Client built with NewClient applies no worker defaults: an insert takes the
+// caller's options and the runtime's defaults alone.
 type Client struct {
 	writeDB  Executor
 	registry *Registry
@@ -163,9 +162,9 @@ func (c *Client) enqueue(ctx context.Context, kind string, payload []byte, opts 
 	return id, nil
 }
 
-// insert is the non-generic enqueue core shared by Insert, Enqueue, and the
-// Scheduler: insertOn on the executor opts selects. A unique-key collision is
-// reported as collided, never as an error.
+// insert is insertOn on the executor opts selects, for the fires of the Scheduler
+// and of TriggerPeriodic. A unique-key collision is reported as collided, never as
+// an error.
 func (c *Client) insert(
 	ctx context.Context, kind string, payload []byte, opts InsertOpts, origin insertOrigin,
 ) (id string, collided bool, err error) {

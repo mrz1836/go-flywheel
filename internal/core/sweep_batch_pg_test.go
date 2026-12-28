@@ -12,9 +12,9 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// TestSweepReclaimsADeepBacklogInBoundedBatchesPostgres is the bounds half of
-// the mass-expiry acceptance, seeded rather than produced by expiring live
-// leases.
+// TestSweepReclaimsADeepBacklogInBoundedBatchesPostgres proves that a sweep
+// reclaims a backlog of any depth, one seeded here rather than produced by expiring
+// live leases.
 //
 // The distinction is the point. Only a *held* lease can be expired, and the
 // in-flight set is capped by the connection budget, so no live scenario reaches
@@ -22,11 +22,10 @@ import (
 // construction. A backlog of 200k is what an executor pool leaves behind when
 // it dies, and it is reachable here only by writing the rows directly.
 //
-// Before this change the sweep did not merely take longer at this depth: it
-// built one UPDATE binding a parameter per row, and PostgreSQL's extended
-// protocol rejects a statement carrying more than 65,535 of them. The unbounded
-// sweep failed outright at 65,532 rows, which made a deep backlog permanently
-// unrecoverable rather than slow.
+// PostgreSQL's extended protocol rejects a statement carrying more than 65,535
+// parameters. A sweep that built one UPDATE binding a parameter per row would not
+// merely take longer at this depth: it would fail outright, which would make a deep
+// backlog permanently unrecoverable rather than slow.
 func TestSweepReclaimsADeepBacklogInBoundedBatchesPostgres(t *testing.T) {
 	t.Parallel()
 	db := NewPostgresIsolatedDB(t)
@@ -56,9 +55,9 @@ func TestSweepReclaimsADeepBacklogInBoundedBatchesPostgres(t *testing.T) {
 // batches and their union is complete, rather than one blocking on the other's
 // row locks for a whole transaction.
 //
-// It does not make two schedulers a supported deployment — the scheduler is a
-// singleton by design. It makes an accidental second one a throughput cost
-// instead of an outage.
+// Schedulers elect a leader, which sweeps alone, so two sweeps meet only where a
+// host calls Sweep itself or turns the election off. SKIP LOCKED makes that a
+// throughput cost instead of an outage.
 func TestSweepSkipsRowsLockedByAConcurrentSweepPostgres(t *testing.T) {
 	t.Parallel()
 	db := NewPostgresIsolatedDB(t)
@@ -107,8 +106,8 @@ func TestSweepSkipsRowsLockedByAConcurrentSweepPostgres(t *testing.T) {
 // TestFenceSweepClearsTheTokenPostgres mirrors the SQLite fence assertion on the
 // dialect whose reclaim is a hand-written statement.
 //
-// It is the regression gate for the single most dangerous line in the sweep
-// rewrite. The SQLite path builds its update from reclaimUpdate, so the token
+// It guards the single most dangerous line in the sweep. The SQLite path builds
+// its update from reclaimUpdate, so the token
 // clear is shared; the PostgreSQL path spells the SET list out in raw SQL, and
 // an omitted `lease_token = NULL` there would return the job to available while
 // leaving the expired attempt able to finalize over the next claim — silently

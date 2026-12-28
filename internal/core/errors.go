@@ -81,7 +81,7 @@ func (e *AlreadyEnqueuedError) Unwrap() error { return ErrAlreadyEnqueued }
 
 // ErrFollowUpLimit is returned by Finalize when a worker returns more follow-ups
 // than the configured limit. It is deliberately fatal rather than truncating:
-// silently dropping children would lose work with no signal, so the finalize
+// silently dropping some would lose work with no signal, so the finalize
 // transaction rolls back and nothing is enqueued. The Runner then discards the job
 // with this error on its run, since every retry would return the same fan-out;
 // CompleteTx returns it to the worker like any other error. A worker with more children

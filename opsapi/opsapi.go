@@ -2,8 +2,9 @@
 // http.Handler a host mounts under its own mux, behind its own sign-in,
 // described by the OpenAPI 3.1 document it serves at /v1/openapi.json. It
 // serves the reads, and, once a host turns them on, the controls: retry,
-// cancel, pause and resume, reschedule, priority and delete for one job; the
-// same by parent; replay; bulk actions and their previews; queue, schedule and
+// cancel, pause and resume, reschedule, priority, delete, restore and purge for
+// one job; pause, resume, cancel and replay for a parent's children; replay by
+// kind or failure window; bulk actions and their previews; queue, schedule and
 // limiter controls; and node drain.
 //
 // It never authenticates anyone itself. Every request passes through the
@@ -247,7 +248,8 @@ type Config struct {
 	ReadTimeout time.Duration
 	// OnError, when set, receives the error behind each 5xx response, with a
 	// request whose context carries the actor (flywheel.ActorFrom). The response
-	// itself says only "internal error" or "the read timed out".
+	// itself has a fixed text, such as "internal error" or "the read timed out", and
+	// nothing of the error.
 	OnError func(r *http.Request, err error)
 	// BasePath is the path the handler is mounted at, such as "/ops": every route
 	// is served under it, and it is the served document's server URL. Empty

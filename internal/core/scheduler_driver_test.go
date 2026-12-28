@@ -24,10 +24,10 @@ func (d *countingDriver) Sweep(ctx context.Context, now time.Time) (int, error) 
 	return d.Driver.Sweep(ctx, now)
 }
 
-// TestSchedulerSweepRoutesThroughTheInjectedDriver is the regression gate for
-// the defect this change exists to fix: the Scheduler used to construct a
-// baseDriver inline, so a host that wrapped its Driver for metrics, tracing, or
-// fault injection saw every claim and finalize and never saw a sweep.
+// TestSchedulerSweepRoutesThroughTheInjectedDriver proves that the Scheduler sweeps
+// through the Driver it was given. If it built one of its own, a host that wrapped
+// its Driver for metrics, tracing, or fault injection would see every claim and
+// finalize and never see a sweep.
 func TestSchedulerSweepRoutesThroughTheInjectedDriver(t *testing.T) {
 	t.Parallel()
 	db := newDB(t)
@@ -67,8 +67,8 @@ func TestSchedulerSweepReclaimsThroughTheInjectedDriver(t *testing.T) {
 	assert.Equal(t, 1, reclaimed, "the count the Scheduler reports is the injected driver's")
 }
 
-// TestNewSchedulerRequiresDBAndClient proves the constructor is the
-// single authority on the config, not just on its new field.
+// TestNewSchedulerRequiresDBAndClient proves that the constructor refuses a config
+// that lacks either.
 func TestNewSchedulerRequiresDBAndClient(t *testing.T) {
 	t.Parallel()
 	db := newDB(t)

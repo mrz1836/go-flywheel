@@ -40,7 +40,7 @@ func TestParseFlagsDefaults(t *testing.T) {
 		{"WorkDuration", opts.cfg.WorkDuration, time.Duration(0)},
 		{"Lease", opts.cfg.Lease, time.Duration(0)},
 		// Zero defers to the mix's own cadence, which Config.validate applies: a
-		// second, as before, or thirty seconds for the soak.
+		// second, or thirty seconds for the soak.
 		{"SampleInterval", opts.cfg.SampleInterval, time.Duration(0)},
 		{"Timeout", opts.cfg.Timeout, 30 * time.Minute},
 		{"Limiter", opts.cfg.Limiter, loadtest.LimiterNone},

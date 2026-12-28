@@ -11,8 +11,9 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// TestChildOutputsReturnsFinalOutputPerChild is A8: a completed generation yields
-// one entry per child with its final state and its last attempt's recorded output.
+// TestChildOutputsReturnsFinalOutputPerChild proves that a parent whose children
+// have all ended yields one entry per child, with its final state and its last
+// attempt's recorded output.
 func TestChildOutputsReturnsFinalOutputPerChild(t *testing.T) {
 	t.Parallel()
 	db := newDB(t)

@@ -48,14 +48,14 @@ func migrateWithin(t *testing.T, db Executor, opts MigrateOpts, limit time.Durat
 	}
 }
 
-// TestMigrateLockTimeoutHoldsNoLockPastItsOwnStepPostgres is finding 11's
-// regression test. With LockTimeout set, every step used to run in one
-// transaction, so the ACCESS EXCLUSIVE lock the job_runs ADD COLUMNs take was
-// held until the whole migration committed — including while a later statement
-// waited, up to the timeout, for another table. Here that later statement is the
-// storage-parameter ALTER on jobs, queued behind a SHARE UPDATE EXCLUSIVE lock
-// (what a running VACUUM holds). While it waits, job_runs must already be
-// committed and readable by a session that will not wait for it.
+// TestMigrateLockTimeoutHoldsNoLockPastItsOwnStepPostgres proves that with
+// LockTimeout set each step of a migration commits on its own. In one
+// transaction for them all, the ACCESS EXCLUSIVE lock the job_runs ADD COLUMNs
+// take would be held until the whole migration committed — including while a later
+// statement waited, up to the timeout, for another table. Here that later
+// statement is the storage-parameter ALTER on jobs, queued behind a SHARE UPDATE
+// EXCLUSIVE lock (what a running VACUUM holds). While it waits, job_runs must
+// already be committed and readable by a session that will not wait for it.
 func TestMigrateLockTimeoutHoldsNoLockPastItsOwnStepPostgres(t *testing.T) {
 	t.Parallel()
 	db := newBarePostgres(t)

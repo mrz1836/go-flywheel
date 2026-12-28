@@ -629,8 +629,8 @@ func (h *Harness) collect(ctx context.Context, report *Report) error {
 		}
 	}
 
-	// The outage-length backoff account, on a clock-driven run. Attempt volume per
-	// cohort is the A2 number; SimSpanCovered is the outage the ladder rode out.
+	// The outage-length backoff account, on a clock-driven run: the attempts the
+	// cohort spent, and SimSpanCovered, the outage the ladder rode out.
 	if h.clockDriven() {
 		h.recordBackoff(report)
 	}
@@ -641,7 +641,7 @@ func (h *Harness) collect(ctx context.Context, report *Report) error {
 		h.recordFairness(report)
 	}
 
-	// Superseded is a measurement now: the runtime reports every discarded
+	// Superseded is a measurement: the runtime reports every discarded
 	// attempt through the Observer, so the harness counts events rather than
 	// inferring from row residue after the fact.
 	report.Superseded = h.prog.superseded.Load()
@@ -660,10 +660,9 @@ func (h *Harness) collect(ctx context.Context, report *Report) error {
 }
 
 // crossCheckSuperseded compares the observed supersede count against the row
-// residue the old inference used, and notes a disagreement.
+// residue that supersedes leave (supersededCount), and notes a disagreement.
 //
-// The residue query is kept precisely because the event replaced it. The two
-// count different things and are expected to differ — the residue misses a
+// The two count different things and are expected to differ — the residue misses a
 // superseded attempt whose job later succeeded on a retry, and counts a
 // successful run row against a job an operator cancelled afterwards — so this is
 // a smoke check on the event plumbing, not an assertion. A wildly larger residue
@@ -697,7 +696,7 @@ func (h *Harness) runRowCount(ctx context.Context) (int64, error) {
 }
 
 // noteAdmission records how the run gated its claims and what that cost in audit
-// rows — the A1 finding, stated as the ratio of job_runs written to jobs drained.
+// rows, stated as the ratio of job_runs written to jobs drained.
 func (h *Harness) noteAdmission(report *Report) {
 	switch {
 	case h.cfg.Limiter.gated():
@@ -813,11 +812,8 @@ func (h *Harness) stateCounts(ctx context.Context) (map[string]int64, error) {
 // supersededCount counts the row residue a supersede leaves behind: a run row
 // that recorded success against a job that did not end up succeeded.
 //
-// This used to be the *only* way to see a supersede — the runtime computed the
-// signal and returned nil regardless, so neither an Observer nor a Driver
-// decorator could observe it. It is now the cross-check rather than the number,
-// and it is kept for exactly that: an independent view, derived from the
-// database rather than from the event stream the plumbing under test produces.
+// It is the cross-check rather than the number: an independent view, derived from
+// the database rather than from the event stream the plumbing under test produces.
 func (h *Harness) supersededCount(ctx context.Context) (int64, error) {
 	var n int64
 	if err := h.probe.ex.QueryRow(ctx,

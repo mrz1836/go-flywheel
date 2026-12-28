@@ -139,11 +139,10 @@ const idleQueue = "q-idle"
 
 // explainConditions returns the matrix's claim shapes.
 //
-// A through D are the four shapes the plan of record names: the two queue
-// cardinalities crossed with the two routing modes. E and F are additions —
-// the same two routing modes against a queue with nothing ready — because a
-// candidate index can fix every one of A through D and still ruin the case a
-// deployment spends most of its wall clock in.
+// A through D are the two queue cardinalities crossed with the two routing modes.
+// E and F are the same two routing modes against a queue with nothing ready,
+// because a candidate index can fix every one of A through D and still ruin the
+// case a deployment spends most of its wall clock in.
 func explainConditions() []explainCondition {
 	return []explainCondition{
 		{Name: "A", Queues: 1, ClaimAny: false, Desc: "1 queue,  routed by executor_class"},
@@ -495,10 +494,9 @@ func parsePlan(lines []string) PlanSummary {
 // claimSubtree returns the lines under the plan's CTE node.
 //
 // EXPLAIN's text format encodes the tree as indentation, so the subtree is every
-// following line indented further than the CTE line itself. A statement without
-// a CTE — which the claim always has, but a rewritten candidate might not —
-// yields the whole plan rather than nothing, so a parser change cannot silently
-// empty the summary.
+// following line indented further than the CTE line itself. A plan without a CTE,
+// which the claim always has, yields the whole plan rather than nothing, so a
+// change to the statement or the parser cannot silently empty the summary.
 func claimSubtree(lines []string) []string {
 	start, depth := -1, 0
 	for i, line := range lines {

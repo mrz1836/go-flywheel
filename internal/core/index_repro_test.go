@@ -69,9 +69,8 @@ func driftNames(drift []IndexDrift) []string {
 // the incidents hid in — and the definition check is then shown to report exactly
 // those two, and the default install to fail rather than report success. Each of
 // those assertions is one that fails against the stale definition, not one that
-// merely passes against a fresh schema: run this reproduction against the
-// name-only installer this change replaces and InstallIndexes returns nil and the
-// ErrIndexDrift assertion fails.
+// merely passes against a fresh schema: an installer that compared names alone
+// would return nil here, and the ErrIndexDrift assertion would fail.
 func TestInstallerCatchesTheHistoricalDrift(t *testing.T) {
 	t.Parallel()
 	installerHistoricalDriftSuite(t, bareSQLiteOpener, sqliteHasIndex)
@@ -85,7 +84,7 @@ func installerHistoricalDriftSuite(t *testing.T, open dbOpener, hasIndex func(t 
 	db := open(t)
 	seedSchemaWithHistoricalDrift(t, db)
 
-	// The old-style presence check is blind: both stale indexes exist under their
+	// A check for presence alone is blind: both stale indexes exist under their
 	// runtime names, so a name assertion is green. This is the failure mode.
 	assert.True(t, hasIndex(t, db, "jobs_ready"),
 		"the stale jobs_ready exists by name — a presence check passes against it")

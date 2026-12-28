@@ -752,12 +752,11 @@ func (h *Harness) startRunners(ctx context.Context) error {
 	}
 
 	// The sweep runs through the runtime's own Scheduler, carrying the harness's
-	// timingDriver. Nothing in the dispatch loop calls Sweep, so this is still
-	// the only reason Report.Sweep has observations — but the loop above the
-	// driver is now the one a deployment runs, not a hand-rolled ticker that
-	// resembled it. That is precisely what an injected Driver is for, and it
-	// means the sweep numbers describe the scheduler's behavior rather than the
-	// harness's imitation of it.
+	// timingDriver. Nothing in the dispatch loop calls Sweep, so this is
+	// the only reason Report.Sweep has observations. The loop above the
+	// driver is the one a deployment runs, which is precisely what an injected
+	// Driver is for, so the sweep numbers describe the scheduler's behavior
+	// rather than a harness's imitation of it.
 	//
 	// The scheduler's driver gets the last histogram shard, past the runners'.
 	sweepCtx, cancelSweep := context.WithCancel(ctx)

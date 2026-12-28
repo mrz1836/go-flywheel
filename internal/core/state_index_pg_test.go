@@ -18,11 +18,9 @@ import (
 // *shape* against the query's, read back from the catalog rather than from the
 // DDL constant this package also owns.
 //
-// Reading pg_indexes.indexdef is the point: Migrate and InstallIndexes reconcile
-// by name, so CREATE INDEX IF NOT EXISTS on a database already carrying an index
-// of that name does nothing and reports success. An assertion that probes by
-// name passes against a stale definition — which has happened in this project
-// before, to a consumer's dev database, through a green suite.
+// Reading pg_indexes.indexdef is the point: CREATE INDEX IF NOT EXISTS on a
+// database already carrying an index of that name does nothing and reports
+// success, so an assertion that probes by name passes against a stale definition.
 func TestStateIndexCoversTheCountsPredicatePostgres(t *testing.T) {
 	t.Parallel()
 	db := NewPostgresIsolatedDB(t)

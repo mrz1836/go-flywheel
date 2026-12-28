@@ -46,8 +46,8 @@ func newBareSQLite(t testing.TB) *testDB {
 //
 // The schema comes from Migrate rather than from a local DDL list so it cannot
 // drift: there is one installer, every real caller uses it (cmd/flywheel/serve.go,
-// all four examples/, and every downstream host), and a test fixture that
-// installs something else is testing a database that does not exist anywhere.
+// the examples, and every host whose schema the library owns), and a test fixture
+// that installs something else is testing a database that does not exist anywhere.
 //
 // Concretely, an index-reduced fixture makes a passing test prove something
 // other than what it says. Without jobs_ready the claim runs as a sequential

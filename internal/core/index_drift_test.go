@@ -35,7 +35,7 @@ func loadGoldenDefs(t *testing.T, goldenFile string) map[string]string {
 // the normalizer's own test set: for every runtime index, the DDL the runtime
 // declares and both dialects' catalog renderings of it must reduce to one string.
 //
-// The renderings are the task-1 golden fixtures, so this runs offline — no
+// The renderings are golden fixtures, so this runs offline — no
 // database — and is written against the exact bytes the catalog returned, not
 // against an assumption about how it renders. A normalizer that flagged a correct
 // schema would be worse than none, and this is what proves it does not.

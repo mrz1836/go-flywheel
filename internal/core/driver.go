@@ -189,14 +189,14 @@ type DriverOpts struct {
 	// more than 65,535 of them outright.
 	SweepBatchSize int
 
-	// FollowUpChunkSize is the number of child rows per INSERT when a finalize
+	// FollowUpChunkSize is the number of rows per INSERT when a finalize
 	// enqueues a worker's Result.FollowUps. Zero or negative selects 500, and
 	// above what one statement can bind, 3,276 rows on PostgreSQL and 1,638 on
 	// SQLite, reads that maximum. It bounds how long the finalize transaction
 	// holds its row lock while fanning out.
 	FollowUpChunkSize int
 
-	// FollowUpLimit is the maximum number of children one attempt may enqueue.
+	// FollowUpLimit is the maximum number of follow-ups one attempt may enqueue.
 	// Zero or negative selects defaultFollowUpLimit. A worker returning more than
 	// this fails the finalize with ErrFollowUpLimit rather than silently
 	// truncating, and the Runner discards the job with that error — the fan-out is removed as a way to make the runtime hold an

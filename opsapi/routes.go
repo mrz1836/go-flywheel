@@ -807,7 +807,10 @@ func writeRoutes() []route {
 			description: "Removes the job, deleted before or not, with its args, its runs with their outputs and errors, their " +
 				"log lines and their finish-log entries. It cannot be undone. The control history stays: the reasons typed, and, " +
 				"when the job was deleted before this purge, the unique keys that delete recorded. If a key holds data to erase, " +
-				"purge the job without deleting it first. An error group already rolled up keeps its sample message.",
+				"purge the job without deleting it first. An error group already rolled up keeps its sample message. The jobs " +
+				"that followed this one stay too, each with the first 512 bytes of its error, and with its args when it was given " +
+				"none of its own: GET /v1/jobs and GET /v1/deleted-jobs list them by source_job_id. To erase the data, purge them " +
+				"too, and what followed them.",
 			body: reasonRequest{}, status: http.StatusNoContent,
 			changes: true, notFound: []string{codeJobNotFound}, conflict: []string{codeJobRunning, codeJobNotTerminal, codeJobStillNeeded},
 			write: writer(func(ctx context.Context, in *writeIn, _ *reasonRequest) (any, error) {

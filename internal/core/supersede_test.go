@@ -9,8 +9,9 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// TestSupersedeReplacesFinishForALostClaim is A8, and it is written to fail
-// against observe-before-finalize.
+// TestSupersedeReplacesFinishForALostClaim proves that an attempt whose claim was
+// lost is reported as superseded, and not as finished. It is written to fail
+// against an observer that is told before the finalize.
 //
 // The defect it pins down is not that a supersede goes unreported. It is that
 // the attempt is *mis*reported: the observer is told the outcome before the

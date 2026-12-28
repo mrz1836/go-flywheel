@@ -251,12 +251,9 @@ func DeleteFinishedJobs(ctx context.Context, db Executor, olderThan time.Time) (
 // # Batching is keyset pagination, not an ordering by age
 //
 // Batches advance a cursor over the primary key rather than ordering by
-// finalized_at. When this was written no index carried finalized_at, so ordering
-// by it could not terminate early under a LIMIT and every batch was a full scan
-// plus a top-N sort — measured at 500k rows and batch 1000, that spelling touched
-// 4.7× the heap blocks this one does. jobs_finished now carries finalized_at, but
-// behind state: ordering by it across the three terminal states is a merge of
-// three ranges, and the primary-key walk is still the cheaper plan — at 1M
+// finalized_at. The index jobs_finished carries finalized_at, but behind state:
+// ordering by it across the three terminal states is a merge of
+// three ranges, and the primary-key walk is the cheaper plan — at 1M
 // terminal jobs the planner picks it for a first batch, a mid-pass batch, and a
 // steady-state batch alike, at about 20 buffers each (docs/BENCHMARKS.md).
 //

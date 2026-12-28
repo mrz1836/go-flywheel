@@ -78,10 +78,12 @@ type RunnerConfig struct {
 	// added with Node.AddRunner, and a registering Node reports it on its row
 	// (NodeRunner.Name). A Runner run on its own does not read it.
 	Name string
-	// DB is the database the Runner reads queue state from (RunUntilIdle), and,
-	// with CooperativeCancel, the state of a job whose claim an attempt lost.
-	// It must be able to begin a transaction (a Beginner, such as a wrapped
-	// pool): NewRunner refuses a transaction with a *ValidationError naming DB.
+	// DB is the database the Runner works on beside its Driver: it checks the schema
+	// there, reads its queues' pauses and caps, the state of a job, and what work is
+	// left (RunUntilIdle), and writes the progress and the captured log lines of its
+	// attempts. So it must be the primary, and able to begin a transaction (a
+	// Beginner, such as a wrapped pool): NewRunner refuses a transaction with a
+	// *ValidationError naming DB.
 	DB Executor
 	// Driver claims and finalizes jobs. Nil selects a default one for DB's
 	// dialect, which is PostgreSQL unless DB says otherwise (DialectProvider).
@@ -155,9 +157,10 @@ type RunnerConfig struct {
 	ClaimAnyClass bool
 	// LeaseDuration is the visibility timeout on a claimed job. It bounds
 	// *dispatch liveness*, not run duration: a running job's lease is renewed on
-	// the heartbeat below for as long as its worker is alive, so this is how long
-	// a crashed executor's job stays stranded before the sweep reclaims it — not
-	// a ceiling on how long a worker may take. Size it to how quickly you want a
+	// the heartbeat below for as long as its worker is alive, so this is the first
+	// part of how long a crashed executor's job stays stranded before the sweep
+	// reclaims it (DriverOpts.ReclaimGrace and the sweep's interval come on top) —
+	// not a ceiling on how long a worker may take. Size it to how quickly you want a
 	// crash noticed. DefaultTimeout is what bounds a hung run.
 	//
 	// On PostgreSQL a lease runs from the database's now(), and the sweep judges
@@ -2000,10 +2003,9 @@ func (r *Runner) claimUnknownKindWarning(kind string, now time.Time, grace time.
 // nothing, otherwise OnFinish and — when the job will run again — OnRetry.
 //
 // It is a projection of what the driver persisted and derives nothing of its
-// own. It used to call planFinalize a second time, which was a latent bug as
-// well as a blind spot: the runner and the driver computed the same state-machine
-// decision independently and could diverge, and the observer was told an outcome
-// before the driver had agreed to it.
+// own. If it called planFinalize a second time, the runner and the driver would
+// compute the same state-machine decision independently and could diverge, and the
+// observer would be told an outcome the driver had not agreed to.
 func (r *Runner) observe(
 	ctx context.Context, raw RawJob, ev JobEvent, out FinalizeOutcome, finalErr error, at attemptTimes,
 ) {

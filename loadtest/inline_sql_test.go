@@ -178,9 +178,8 @@ func TestInlineSQLLeavesDollarsOutsideTheCodeAlone(t *testing.T) {
 
 // TestInlineSQLRendersTheClaimAsItsHelpersExpect renders a claim statement in
 // the shape the PostgreSQL driver writes it, its values in the order it binds
-// them, and checks the two edits made to a captured claim still find what they
-// look for: the class clause the predicate rewrite respells, spelled as
-// orClassPredicate spells it, and the lease token pinLeaseToken pins.
+// them, and checks that each value lands where it belongs, and that pinLeaseToken
+// finds the lease token it pins.
 func TestInlineSQLRendersTheClaimAsItsHelpersExpect(t *testing.T) {
 	t.Parallel()
 

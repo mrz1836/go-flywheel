@@ -122,8 +122,8 @@ func TestFenceUnclaimedRowHasNoToken(t *testing.T) {
 	assert.Nil(t, leaseToken(t, db, unclaimed), "a row this claim did not take is left untouched")
 }
 
-// TestFenceSupersededFinalizeAdvancesNothing is A4, and it is the guarantee the
-// whole fence exists for.
+// TestFenceSupersededFinalizeAdvancesNothing proves the guarantee the whole fence
+// exists for: an attempt that lost its claim cannot advance the job.
 //
 // A job reclaimed by the sweep is running again under a *different* attempt.
 // Guarded on state alone the original attempt's finalize still matches the row

@@ -154,9 +154,7 @@ func planFinalize(raw RawJob, result Result, workErr error, finishedAt time.Time
 
 // expBackoff is the exponential retry ladder shared by the Runner's
 // configurable backoff and the driver's fallback: base, doubling once per
-// attempt past the first, capped at maxDelay. The canonical implementation lives
-// in go-foundation/backoff; this thin wrapper keeps the call sites and their
-// tests unchanged.
+// attempt past the first, capped at maxDelay.
 func expBackoff(base, maxDelay time.Duration, attempt int) time.Duration {
 	return backoff.Exponential(base, maxDelay, attempt)
 }

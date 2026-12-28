@@ -99,15 +99,13 @@ func TestActivityLoopEndsWhenDone(t *testing.T) {
 	assert.NoError(t, ctx.Err())
 }
 
-// TestSchedulerRunKeepsMaintenanceActivitiesIndependent proves independence at the level
-// that matters: a retention pass slower than its own interval must not delay the
-// lease sweep.
+// TestSchedulerRunKeepsMaintenanceActivitiesIndependent proves that a sweep that is
+// stuck does not hold up the periodic tick.
 //
-// Before this change Run was one select over four tickers with each case
-// running inline, so this test would see the sweep stall for as long as the
-// prune ran — and the sweep is the only recovery path for work lost to a
-// crashed process, which makes the compounding failure a real outage rather
-// than a latency blip.
+// Independence matters most to the sweep itself. If the activities shared one loop, a
+// slow prune would stall the sweep for as long as it ran — and the sweep is the only
+// recovery path for work lost to a crashed process, which makes that a real outage
+// rather than a latency blip.
 func TestSchedulerRunKeepsMaintenanceActivitiesIndependent(t *testing.T) {
 	t.Parallel()
 	db := newDB(t)

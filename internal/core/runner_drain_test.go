@@ -127,8 +127,8 @@ func TestStopDispatchesAClaimAlreadyInFlight(t *testing.T) {
 
 // --- Drain ------------------------------------------------------------------
 
-// TestDrainWaitsForInFlightJobsThenReturnsNil is A7's happy half: three jobs in
-// flight and a deadline longer than they need.
+// TestDrainWaitsForInFlightJobsThenReturnsNil proves that Drain waits for the jobs
+// in flight, three here, claims no more, and returns nil once they are done.
 func TestDrainWaitsForInFlightJobsThenReturnsNil(t *testing.T) {
 	t.Parallel()
 	const jobs = 3
@@ -165,9 +165,10 @@ func TestDrainWaitsForInFlightJobsThenReturnsNil(t *testing.T) {
 	require.NoError(t, <-runErr)
 }
 
-// TestDrainReportsTheTimeoutAndTheInFlightCount is A7's timeout half: the count
-// is what turns a warning into a diagnostic, and it is taken at the instant the
-// deadline arrived rather than re-read afterwards.
+// TestDrainReportsTheTimeoutAndTheInFlightCount proves that a Drain that times out
+// says how many jobs were still in flight. The count is what turns a warning into a
+// diagnostic, and it is taken at the instant the deadline arrived rather than
+// re-read afterwards.
 func TestDrainReportsTheTimeoutAndTheInFlightCount(t *testing.T) {
 	t.Parallel()
 	const jobs = 2

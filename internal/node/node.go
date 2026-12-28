@@ -88,8 +88,10 @@ type NodeConfig struct {
 	// Zero is genuinely unbounded, not lease-bounded: a running job's lease is
 	// renewed on the heartbeat for as long as its worker is alive, so there is no
 	// expiry to fall back on. Set it to the longest drain the deployment will
-	// tolerate — on timeout the still-running jobs keep their leases and are
-	// recovered by the lease sweep, and the warning names how many there were.
+	// tolerate. On timeout the contexts of the workers still running are cancelled,
+	// and Run returns without waiting for them. One that stops on that before the
+	// process exits has failed its attempt, and a job whose attempt is not recorded
+	// by then is recovered by the lease sweep. A warning names how many were in flight.
 	//
 	// Sizing it needs to account for the workers only. The scheduler also waits
 	// for its in-flight maintenance pass, but that wait is bounded by one batch

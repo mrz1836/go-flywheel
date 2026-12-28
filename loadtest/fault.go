@@ -44,7 +44,7 @@ type Fault interface {
 // bounded time rather than until the run ends.
 //
 // The scheduler asks for it through this interface rather than type-switching on
-// the concrete faults, which it used to do. A type switch means every new
+// the concrete faults. A type switch means every new
 // windowed fault silently gets "reverted at end of run" — it compiles, it runs,
 // and its window is quietly wrong — whereas an unimplemented interface is the
 // author's explicit statement that the fault has no window.
@@ -71,8 +71,7 @@ type clockDrivenFault interface {
 //
 // # Why there are two modes rather than one
 //
-// A plain "block everything" gate cannot reliably produce an orphan, and the
-// first version of this file learned that from a flaky test. Closing it while
+// A plain "block everything" gate cannot reliably produce an orphan. Closing it while
 // the runner happens to be between polls blocks the *next* claim, so the runner
 // simply stops working and every job it had already finished stays finished —
 // killed=1, crashed=0, and a scenario that asserted nothing.
@@ -351,8 +350,8 @@ func (p PauseDatabase) Inject(_ context.Context, h *Harness) (func(), error) {
 //
 // # Why it sweeps rather than waiting to be swept
 //
-// The first version expired the leases and left the harness's own sweeper to
-// notice on its next tick, up to a second later. That reclaimed almost nothing
+// Expiring the leases and leaving the harness's own sweeper to notice, on its
+// next tick, up to a second later, would reclaim almost nothing,
 // and the reason is arithmetic: an attempt is in flight for the length of one
 // job, so the chance the sweeper ticks inside that window is the job duration
 // divided by the sweep interval. At a 25 ms job and a 1 s sweep it is 2.5%, and
