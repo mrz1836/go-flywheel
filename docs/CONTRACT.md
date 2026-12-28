@@ -128,7 +128,8 @@ worker's `Timeout`, or in the `Error` method of what it returned, as of a nil po
 an error does, and the run keeps its stack. After one in `Timeout` the worker
 is not called, since it would run without its bound. One in `Classify` or `NextRetry` decides nothing: the attempt has
 the class, or the job the wait, that it would have without that method. One in an `InsertHook`, while a finalize inserts
-a follow-up or a continuation, leaves that job without what the hook adds, and the finished work stands. A panic in one of
+a follow-up or a continuation, leaves that job without what the hook adds, and the finished work stands. One in the
+`MarshalJSON` of a follow-up's metadata discards the job that returned it, as metadata that is refused does. A panic in one of
 the worker's three methods, or in the hook, is logged at warn. Other code of yours is not covered: a panic on a goroutine
 that you start, in an `Observer`, in the `Is`, `As`, `Unwrap` or `Fingerprint` method of an error, or in the `MarshalJSON` of an
 output or of args ends the process.

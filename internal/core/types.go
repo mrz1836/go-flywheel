@@ -414,7 +414,7 @@ type FollowUp struct {
 	// the finishing job's. A refused one discards the job that returns it, with the
 	// reason on its run. Metadata only an InsertHook makes too large fails the
 	// finalize instead, and the lease sweep recovers the job. When the hook panics,
-	// the child is enqueued without what it adds, with a warning.
+	// the follow-up is enqueued without what it adds, with a warning.
 	//
 	// The follow-up also inherits the finishing job's trace context, its
 	// MetadataKeyTraceParent and MetadataKeyTraceState, unless Metadata or the

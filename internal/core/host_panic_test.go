@@ -204,6 +204,18 @@ func followUpHookSuite(t *testing.T, open dbOpener) {
 		})
 	}
 
+	t.Run("a follow-up whose own metadata panics", func(t *testing.T) {
+		t.Parallel()
+		bad := page
+		bad.Metadata = map[string]any{"own": panickyJSON{}}
+		e := newLedgerEnv(t, open, func(context.Context, *ledgerEnv, *Job[ledgerArgs]) (Result, error) {
+			return Result{FollowUps: []FollowUp{bad}}, nil
+		}, InsertOpts{}, hooked)
+		e.run(t)
+		assert.Equal(t, string(StateDiscarded), jobState(t, e.db, e.jobID), "the worker's mistake is refused as any other")
+		assert.Equal(t, `jobs: finalize: jobs: build follow-up "page": its metadata panicked as it was encoded: no JSON`, deref(e.onlyRun(t).Error))
+	})
+
 	t.Run("a follow-up that can't be stored either way", func(t *testing.T) {
 		t.Parallel()
 		bad := page
@@ -217,6 +229,11 @@ func followUpHookSuite(t *testing.T, open dbOpener) {
 		assert.Contains(t, *e.onlyRun(t).Error, "on_end entry 0")
 	})
 }
+
+// panickyJSON is a value that can't encode itself.
+type panickyJSON struct{}
+
+func (panickyJSON) MarshalJSON() ([]byte, error) { panic("no JSON") }
 
 // declinedError is an error of a worker's own, whose Error reads its fields.
 type declinedError struct{ code string }

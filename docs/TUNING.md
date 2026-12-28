@@ -140,7 +140,8 @@ the claim's shape.
   and not adopted: it is fast when busy, but slower than today's claim when idle
   ([BENCHMARKS](BENCHMARKS.md#claims-across-many-queues-and-behind-a-future-dated-backlog)).
 - **A large future-dated backlog costs a poll nothing on PostgreSQL,** whose index skip scan seeks past it
-  ([BENCHMARKS](BENCHMARKS.md#a-future-dated-backlog)).
+  ([BENCHMARKS](BENCHMARKS.md#a-future-dated-backlog)). On SQLite each poll reads the index entry of every job scheduled
+  ahead in its queue.
 - **On SQLite each poll takes a turn at the file's write lock,** an empty one too. It is held for a moment, so it is
   many runners on one file that add up, not many slots: give one runner more `Concurrency` before you add another, or
   poll less often.

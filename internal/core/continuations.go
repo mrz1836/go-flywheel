@@ -785,23 +785,29 @@ func (b *continuationBuilder) row(ctx context.Context, e storedContinuation, j f
 	return row
 }
 
-// hookedStamp is stampRow for the row of a continuation or a follow-up. A panic of hook's,
-// or of a value that encodes itself, is returned as a *hookPanicError: the job behind the row
-// has ended, or its work is done, and nothing its host's code does may undo that, or stop the
-// finalize or the sweep that records it.
+// hookedStamp is stampRow for the row of a continuation or a follow-up. A panic of hook's is
+// returned as a *hookPanicError: the job behind the row has ended, or its work is done, and
+// nothing its host's code does may undo that, or stop the finalize or the sweep that records
+// it. Without a hook, what can panic is a value of meta's that encodes itself, which is an
+// error of its own.
 func hookedStamp(
 	ctx context.Context, hook InsertHook, in InsertInfo, tags []string, meta map[string]any, requestID string,
 	inherited traceContext,
 ) (st stamp, err error) {
 	defer func() {
-		if value := recover(); value != nil {
+		value := recover()
+		switch {
+		case value != nil && hook == nil:
+			st, err = stamp{}, fmt.Errorf("its metadata panicked as it was encoded: %v", value)
+		case value != nil:
 			st, err = stamp{}, &hookPanicError{value: value}
 		}
 	}()
 	return stampRow(ctx, hook, in, tags, meta, requestID, inherited)
 }
 
-// hookPanicError is a panic that hookedStamp recovered.
+// hookPanicError is a panic that hookedStamp recovered with an InsertHook in place. The hook's
+// it is only when the row can be built without it (insertFollowUps).
 type hookPanicError struct{ value any }
 
 // Error says what the InsertHook did, for the warning that names the hook.

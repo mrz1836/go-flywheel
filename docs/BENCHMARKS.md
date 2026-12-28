@@ -2969,8 +2969,8 @@ go test -run '^$' -bench 'BenchmarkHotPathCalls$' -benchtime 1000x -benchmem -co
 SQLite uses a partial index only for a query that spells the index's own condition. The claim bound its three states as
 values, so SQLite couldn't use `jobs_ready`: it read every job in a claimable state and sorted them, or scanned the table
 once it had statistics, and held the file's write lock meanwhile. The claim writes the states as literals now, as
-PostgreSQL's always did. A claim of one queue reads the jobs it takes, in order, and an idle poll reads none, however many
-have finished.
+PostgreSQL's always did. A claim of one queue walks the index in order and stops once it has its jobs, and an idle poll reads
+nothing of the jobs that have finished. It still passes over each job that is scheduled ahead in the queue.
 
 SQLite counts the steps of the program it runs for a statement, which is the same on a busy machine. For the claim's
 `SELECT`, on 3.43:
