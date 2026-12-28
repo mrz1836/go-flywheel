@@ -14,7 +14,8 @@ import (
 // major, minor and patch numbers.
 var sqliteMinVersion = [3]int{3, 35, 5} //nolint:gochecknoglobals // a constant, which an array can't be
 
-var sqliteGate struct {
+// sqliteVersion is the verdict of checkSQLiteVersion on the linked library, once there is one.
+var sqliteVersion struct {
 	mu   sync.Mutex
 	done bool
 	err  error
@@ -28,7 +29,7 @@ var ErrSQLiteTooOld = errors.New("flywheel: SQLite 3.35.5 or later is required (
 // caches a definite answer: the library's version is a property of the linked
 // driver, not of a connection. A failed query is not cached.
 func checkSQLiteVersion(ctx context.Context, conn SQLConn) error {
-	if done, err := sqliteGateResult(); done {
+	if done, err := sqliteVersionResult(); done {
 		return err
 	}
 	// The query runs outside the lock: on a one-connection pool the lock holder
@@ -38,22 +39,22 @@ func checkSQLiteVersion(ctx context.Context, conn SQLConn) error {
 	if err := conn.QueryRowContext(ctx, "SELECT sqlite_version()").Scan(&v); err != nil {
 		return fmt.Errorf("jobs: read the SQLite version: %w", err)
 	}
-	sqliteGate.mu.Lock()
-	defer sqliteGate.mu.Unlock()
-	if !sqliteGate.done {
-		sqliteGate.done = true
+	sqliteVersion.mu.Lock()
+	defer sqliteVersion.mu.Unlock()
+	if !sqliteVersion.done {
+		sqliteVersion.done = true
 		if !sqliteAtLeast(v, sqliteMinVersion) {
-			sqliteGate.err = fmt.Errorf("%w (found %s)", ErrSQLiteTooOld, v)
+			sqliteVersion.err = fmt.Errorf("%w (found %s)", ErrSQLiteTooOld, v)
 		}
 	}
-	return sqliteGate.err
+	return sqliteVersion.err
 }
 
-// sqliteGateResult returns the cached version verdict, and whether there is one.
-func sqliteGateResult() (done bool, err error) {
-	sqliteGate.mu.Lock()
-	defer sqliteGate.mu.Unlock()
-	return sqliteGate.done, sqliteGate.err
+// sqliteVersionResult returns the cached version verdict, and whether there is one.
+func sqliteVersionResult() (done bool, err error) {
+	sqliteVersion.mu.Lock()
+	defer sqliteVersion.mu.Unlock()
+	return sqliteVersion.done, sqliteVersion.err
 }
 
 // sqliteAtLeast reports whether version, "major.minor.patch" or "major.minor", is
