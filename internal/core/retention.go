@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"log/slog"
 	"math"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -549,8 +550,7 @@ func deleteRunFinishes(ctx context.Context, ex Executor, jobIDs []string) error 
 	// Chunked, because a batch bounds jobs, not runs: a job snoozed or retried
 	// many times has as many runs, and two binds per run must stay under the
 	// bind-parameter ceiling however many runs a batch's jobs carry.
-	for start := 0; start < len(keys); start += finishDeleteChunk {
-		chunk := keys[start:min(start+finishDeleteChunk, len(keys))]
+	for chunk := range slices.Chunk(keys, finishDeleteChunk) {
 		var b strings.Builder
 		b.WriteString(`DELETE FROM job_run_finishes WHERE (finished_at, run_id) IN (`)
 		writeValueRows(&b, len(chunk), 2)

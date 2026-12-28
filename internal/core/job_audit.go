@@ -361,9 +361,17 @@ func recordAudit(ctx context.Context, ex Executor, actor Actor, now dbClock, cha
 }
 
 // lockJobColumns is what a single-job control reads of the job it locks, in the
-// order lockJobRow scans it.
+// order lockedJobDest scans it.
 const lockJobColumns = `id, state, kind, parent_job_id, priority, scheduled_at, attempt, ` +
 	`unique_key, unique_active_key, deleted_at`
+
+// lockedJobDest returns where a row selected as lockJobColumns scans to.
+func lockedJobDest(job *jobRow) []any {
+	return []any{
+		&job.ID, &job.State, &job.Kind, &job.ParentJobID, &job.Priority, &job.ScheduledAt, &job.Attempt,
+		&job.UniqueKey, &job.UniqueActiveKey, &job.DeletedAt,
+	}
+}
 
 // The locks a statement takes on the jobs it reads, on PostgreSQL. Whoever is about to
 // change a job takes lockToUpdate, which is the lock its UPDATE takes anyway: two of them
@@ -423,28 +431,14 @@ func lockJobRow(ctx context.Context, ex Executor, q, lock, id string) (jobRow, e
 	if dialectOf(ex) == DialectPostgres {
 		q += lock
 	}
-	rows, err := ex.Query(ctx, q, id)
+	jobs, err := queryAll(ctx, ex, lockedJobDest, q, id)
 	if err != nil {
 		return jobRow{}, fmt.Errorf("flywheel: read job %q: %w", id, err)
 	}
-	defer func() { _ = rows.Close() }()
-	if !rows.Next() {
-		if err := rows.Err(); err != nil {
-			return jobRow{}, fmt.Errorf("flywheel: read job %q: %w", id, err)
-		}
+	if len(jobs) == 0 {
 		return jobRow{}, ErrJobNotFound
 	}
-	var job jobRow
-	if err := rows.Scan(
-		&job.ID, &job.State, &job.Kind, &job.ParentJobID, &job.Priority, &job.ScheduledAt, &job.Attempt,
-		&job.UniqueKey, &job.UniqueActiveKey, &job.DeletedAt,
-	); err != nil {
-		return jobRow{}, fmt.Errorf("flywheel: read job %q: %w", id, err)
-	}
-	if err := rows.Close(); err != nil {
-		return jobRow{}, fmt.Errorf("flywheel: read job %q: %w", id, err)
-	}
-	return job, nil
+	return jobs[0], nil
 }
 
 // updateLockedJob applies upd to job, on ex, guarded on the state lockJob read.

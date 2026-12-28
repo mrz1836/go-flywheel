@@ -100,12 +100,8 @@ func WaitForJobWithOptions(ctx context.Context, db Executor, id string, opts Wai
 			return view, nil
 		}
 
-		timer := time.NewTimer(o.delay(reads))
-		select {
-		case <-ctx.Done():
-			timer.Stop()
-			return last, waitContextError(id, last, true, ctx.Err())
-		case <-timer.C:
+		if err := sleep(ctx, o.delay(reads)); err != nil {
+			return last, waitContextError(id, last, true, err)
 		}
 	}
 }

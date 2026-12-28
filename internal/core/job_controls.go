@@ -113,8 +113,7 @@ func PauseJob(ctx context.Context, db Executor, id string) error {
 			if JobState(job.State) == StatePaused {
 				return nil, false, nil
 			}
-			upd := map[string]any{"state": string(StatePaused), "updated_at": now.value()}
-			if _, err := updateLockedJob(ctx, ex, job, upd, false); err != nil {
+			if _, err := updateLockedJob(ctx, ex, job, stateUpdates(StatePaused, now), false); err != nil {
 				return nil, false, err
 			}
 			return map[string]any{"from_state": job.State}, true, nil
@@ -147,8 +146,7 @@ func ResumeJob(ctx context.Context, db Executor, id string) error {
 			// The job keeps its scheduled_at: one paused while deferred stays
 			// deferred, and polling finds it when it is due.
 			wakes := wakeupsFrom(ctx) != nil && !job.ScheduledAt.After(processNow(ctx))
-			upd := map[string]any{"state": string(StateAvailable), "updated_at": now.value()}
-			changed, err := updateLockedJob(ctx, ex, job, upd, wakes)
+			changed, err := updateLockedJob(ctx, ex, job, stateUpdates(StateAvailable, now), wakes)
 			if err != nil {
 				return nil, false, err
 			}
@@ -213,6 +211,23 @@ func DeleteJob(ctx context.Context, db Executor, id string) error {
 func softDeleteUpdates(now dbClock) map[string]any {
 	return map[string]any{
 		"deleted_at": now.value(), "unique_key": nil, "unique_active_key": nil, "updated_at": now.value(),
+	}
+}
+
+// stateUpdates is the column map that moves a job to the state to at now and leaves the
+// rest of it as it is: a pause's, to paused, and a resume's, to available.
+func stateUpdates(to JobState, now dbClock) map[string]any {
+	return map[string]any{"state": string(to), "updated_at": now.value()}
+}
+
+// cancelUpdates is the column map a cancel writes at now. A running attempt is not
+// interrupted by it, but its claim is: clearing the token is what keeps the attempt's
+// finalize from overwriting the cancel, and what a cooperative Runner's heartbeat
+// notices.
+func cancelUpdates(now dbClock) map[string]any {
+	return map[string]any{
+		"state": string(StateCancelled), "leased_until": nil, "lease_token": nil,
+		"finalized_at": now.value(), "updated_at": now.value(),
 	}
 }
 
@@ -333,12 +348,6 @@ func PurgeJob(ctx context.Context, db Executor, id string) error {
 			}
 			return deleteDetails(job.State, job.Kind, nil, nil), true, nil
 		})
-}
-
-// waitingStates are the states a job waits to be claimed in, the ones
-// RescheduleJob, SetJobPriority, PauseJob, and ResumeJob act on.
-func waitingStates() []JobState {
-	return []JobState{StateAvailable, StateRetryable, StateScheduled, StatePaused}
 }
 
 // jobChange makes a single-job control's change to job, on ex, at now, the
@@ -597,7 +606,8 @@ func refuseIfState(opts RetryOpts) error {
 	return newValidationError("if_state", "is read by a retry of one job alone")
 }
 
-// retryUpdates is the column map a retry with opts writes at now.
+// retryUpdates is the column map a retry with opts writes at now. A bulk retry and a
+// replay write it too, with a scheduled_at of their own.
 func retryUpdates(now dbClock, opts RetryOpts) map[string]any {
 	upd := map[string]any{
 		"state":        string(StateAvailable),
@@ -655,7 +665,7 @@ func attemptStillRuns(ctx context.Context, ex Executor, job jobRow) (bool, error
 // the waiting states (available, retryable, scheduled, paused) always, the
 // terminal states with Force, and running with AllowRunning.
 func retryStateStrings(opts RetryOpts) []string {
-	states := []JobState{StateAvailable, StateRetryable, StateScheduled, StatePaused}
+	states := waitingStates()
 	if opts.Force {
 		states = append(states, TerminalStates()...)
 	}
@@ -767,16 +777,7 @@ func CancelJob(ctx context.Context, db Executor, id string) error {
 			return controlMiss(from)
 		}
 		now := clockOf(ctx, ex)
-		changed, err := updateLockedJob(ctx, ex, job, map[string]any{
-			"state":        string(StateCancelled),
-			"leased_until": nil,
-			// The running attempt is not interrupted here, but its claim is:
-			// clearing the token is what keeps its finalize from overwriting the
-			// cancel, and what a cooperative Runner's heartbeat notices.
-			"lease_token":  nil,
-			"finalized_at": now.value(),
-			"updated_at":   now.value(),
-		}, false)
+		changed, err := updateLockedJob(ctx, ex, job, cancelUpdates(now), false)
 		if err != nil {
 			return err
 		}
@@ -898,12 +899,10 @@ type scopeTransition struct {
 // before anything is read.
 func PauseByParent(ctx context.Context, db Executor, parentJobID string, opts ScopeOpts) (ScopeResult, error) {
 	return scopeByParent(ctx, db, parentJobID, opts, scopeTransition{
-		op:     "pause",
-		action: AuditPaused,
-		source: []string{string(StateAvailable), string(StateRetryable), string(StateScheduled)},
-		updates: func(now dbClock) map[string]any {
-			return map[string]any{"state": string(StatePaused), "updated_at": now.value()}
-		},
+		op:      "pause",
+		action:  AuditPaused,
+		source:  claimableStates,
+		updates: func(now dbClock) map[string]any { return stateUpdates(StatePaused, now) },
 	})
 }
 
@@ -918,13 +917,11 @@ func PauseByParent(ctx context.Context, db Executor, parentJobID string, opts Sc
 // pauses.
 func ResumeByParent(ctx context.Context, db Executor, parentJobID string, opts ScopeOpts) (ScopeResult, error) {
 	return scopeByParent(ctx, db, parentJobID, opts, scopeTransition{
-		op:     "resume",
-		action: AuditResumed,
-		source: []string{string(StatePaused)},
-		updates: func(now dbClock) map[string]any {
-			return map[string]any{"state": string(StateAvailable), "updated_at": now.value()}
-		},
-		wakes: true,
+		op:      "resume",
+		action:  AuditResumed,
+		source:  []string{string(StatePaused)},
+		updates: func(now dbClock) map[string]any { return stateUpdates(StateAvailable, now) },
+		wakes:   true,
 	})
 }
 
@@ -950,17 +947,10 @@ func ResumeByParent(ctx context.Context, db Executor, parentJobID string, opts S
 // record is refused with a *ValidationError before anything is read.
 func CancelByParent(ctx context.Context, db Executor, parentJobID string, opts ScopeOpts) (ScopeResult, error) {
 	return scopeByParent(ctx, db, parentJobID, opts, scopeTransition{
-		op:     "cancel",
-		action: AuditCancelled,
-		source: []string{
-			string(StatePaused), string(StateAvailable), string(StateRetryable), string(StateScheduled),
-		},
-		updates: func(now dbClock) map[string]any {
-			return map[string]any{
-				"state": string(StateCancelled), "finalized_at": now.value(),
-				"leased_until": nil, "lease_token": nil, "updated_at": now.value(),
-			}
-		},
+		op:      "cancel",
+		action:  AuditCancelled,
+		source:  stateStrings(waitingStates()),
+		updates: cancelUpdates,
 	})
 }
 

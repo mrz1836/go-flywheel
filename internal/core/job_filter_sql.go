@@ -29,11 +29,7 @@ func jobFilterConds(a *sqlArgs, q JobQuery, d Dialect) []string {
 	if states := distinctStates(q.States); len(states) == 1 {
 		conds = append(conds, "jobs.state = '"+string(states[0])+"'")
 	} else if len(states) > 1 {
-		quoted := make([]string, len(states))
-		for i, s := range states {
-			quoted[i] = "'" + string(s) + "'"
-		}
-		conds = append(conds, "jobs.state IN ("+strings.Join(quoted, ", ")+")")
+		conds = append(conds, "jobs.state IN "+statesSQL(stateStrings(states)))
 	}
 	if len(q.IDs) > 0 {
 		conds = append(conds, "jobs.id IN "+a.bindList(q.IDs))

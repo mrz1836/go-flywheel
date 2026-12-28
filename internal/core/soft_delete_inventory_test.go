@@ -153,7 +153,7 @@ func softDeleteInventory() map[string]softDeleteHandling {
 		"progress.go ProgressMany":            {filters: true},
 		"progress.go progressCountsSQL":       {filters: true},
 		"progress.go readParentStates":        {filters: true},
-		"read.go CountActiveJobs":             {filters: true},
+		"read.go countActive":                 {filters: true},
 		"read.go ListJobs":                    {filters: true},
 		"read.go Overview":                    {filters: true},
 		"read.go findJobViewSQL":              {filters: true},
@@ -180,7 +180,6 @@ func softDeleteInventory() map[string]softDeleteHandling {
 		"retention_status.go retentionOldest": {
 			unscoped: "it reports what a retention pass would delete, which includes soft-deleted jobs",
 		},
-		"runner.go Runner.pendingCount":       {filters: true},
 		"runner_step.go NextDue":              {filters: true},
 		"runner_step.go Runner.claimByID #1":  {filters: true},
 		"runner_step.go Runner.claimByID #2":  {filters: true},

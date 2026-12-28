@@ -62,15 +62,6 @@ const (
 	maxUnknownKindDeferral  = time.Minute
 )
 
-// nonTerminalStates are the job states that keep RunUntilIdle polling. paused is
-// among them deliberately: a paused batch is unfinished work, not a drained
-// queue, so RunUntilIdle waits for it to be resumed or cancelled rather than
-// reporting the queue idle around it.
-var nonTerminalStates = []string{ //nolint:gochecknoglobals // intentional shared constant slice
-	string(StateAvailable), string(StateRunning), string(StateRetryable), string(StateScheduled),
-	string(StatePaused),
-}
-
 // RunnerConfig configures a Runner.
 type RunnerConfig struct {
 	// Name labels the Runner on a Node. Optional. A Node refuses two runners
@@ -1041,7 +1032,7 @@ func (r *Runner) run(ctx context.Context, untilIdle bool) error {
 			if stop := r.drainDispatchErr(ctx, untilIdle); stop != nil {
 				return stop
 			}
-			if err := r.sleep(loopCtx, adm.wait); err != nil {
+			if err := sleep(loopCtx, adm.wait); err != nil {
 				return r.ended(ctx, untilIdle)
 			}
 			continue
@@ -1101,7 +1092,7 @@ func (r *Runner) idle(
 		// own in-flight jobs, and with independent slots the claim going empty
 		// no longer implies the pool is empty. Waiting for it here makes the
 		// guarantee hold by construction rather than by the accident that
-		// 'running' happens to be one of nonTerminalStates — and it also pins
+		// 'running' happens to be one of NonTerminalStates — and it also pins
 		// down the narrower window where a worker body has returned but its
 		// Finalize has not committed.
 		//
@@ -1130,7 +1121,7 @@ func (r *Runner) idle(
 		// paused queue); wait and poll again.
 	}
 
-	if err := r.sleepUnlessWoken(loopCtx, wait, woken); err != nil {
+	if err := sleepUnlessWoken(loopCtx, wait, woken); err != nil {
 		return true, r.ended(ctx, untilIdle)
 	}
 	return false, nil
@@ -1180,13 +1171,13 @@ func (r *Runner) checkSchema(ctx context.Context) error {
 }
 
 // sleep waits d out, reporting ctx's error when the wait was cut short.
-func (r *Runner) sleep(ctx context.Context, d time.Duration) error {
-	return r.sleepUnlessWoken(ctx, d, nil)
+func sleep(ctx context.Context, d time.Duration) error {
+	return sleepUnlessWoken(ctx, d, nil)
 }
 
 // sleepUnlessWoken is sleep that also ends, with no error, when woken closes. A
 // nil woken never closes.
-func (r *Runner) sleepUnlessWoken(ctx context.Context, d time.Duration, woken <-chan struct{}) error {
+func sleepUnlessWoken(ctx context.Context, d time.Duration, woken <-chan struct{}) error {
 	if d <= 0 {
 		return nil
 	}
@@ -1254,7 +1245,7 @@ func (r *Runner) onPollError(
 	if untilIdle && saturated {
 		return fmt.Errorf("jobs: run-until-idle: poll failed %d consecutive times: %w", b.failures, err)
 	}
-	_ = r.sleep(loopCtx, delay)
+	_ = sleep(loopCtx, delay)
 	return nil
 }
 
@@ -1376,16 +1367,13 @@ func (r *Runner) stopped(untilIdle bool, err error) error {
 	return fmt.Errorf("jobs: runner stopped: %w", err)
 }
 
-// pendingCount reports how many jobs are still in a non-terminal state, leaving
-// soft-deleted jobs out. It is one count on the executor over RunnerConfig.DB:
-//
-//	SELECT count(*) FROM jobs WHERE state IN ($1,…) AND deleted_at IS NULL
+// pendingCount reports how many jobs keep RunUntilIdle polling: those in a non-terminal
+// state (countActive). paused is among them deliberately: a paused batch is unfinished
+// work, not a drained queue, so RunUntilIdle waits for it to be resumed or cancelled
+// rather than reporting the queue idle around it.
 func (r *Runner) pendingCount(ctx context.Context) (int64, error) {
-	ex := withSQLiteTimes(r.cfg.DB)
-	var a sqlArgs
-	var count int64
-	if err := ex.QueryRow(ctx, "SELECT count(*) FROM jobs WHERE state IN "+a.bindList(nonTerminalStates)+
-		" AND deleted_at IS NULL", a.vals...).Scan(&count); err != nil {
+	count, err := countActive(ctx, r.cfg.DB)
+	if err != nil {
 		return 0, fmt.Errorf("jobs: count pending: %w", err)
 	}
 	return count, nil

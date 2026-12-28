@@ -490,15 +490,9 @@ func replayBatch(
 		for k, r := range rows {
 			ids[k] = r.ID
 		}
-		upd := map[string]any{
-			"state":        string(StateAvailable),
-			"leased_until": nil,
-			"lease_token":  nil,
-			"finalized_at": nil,
-			"scheduled_at": scheduledAtValue(ids, base, opts.Stagger, total, placed),
-			"updated_at":   now,
-		}
-		applyRetryBudget(upd, opts.RetryOpts)
+		// Every batch stamps updated_at with the call's one reading, bound as it is.
+		upd := retryUpdates(dbClock{at: now}, opts.RetryOpts)
+		upd["scheduled_at"] = scheduledAtValue(ids, base, opts.Stagger, total, placed)
 
 		states, e := lockJobStates(ctx, ex, live)
 		if e != nil {

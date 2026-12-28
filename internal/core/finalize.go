@@ -12,7 +12,6 @@ import (
 
 	"github.com/mrz1836/go-foundation/backoff"
 	"github.com/mrz1836/go-foundation/ctxutil"
-	"github.com/mrz1836/go-foundation/ids"
 )
 
 // maxErrorMessage is the byte cap on a stored JobRun.error_message.
@@ -799,36 +798,13 @@ func buildChildRow(
 			return jobRow{}, fmt.Errorf("jobs: build follow-up %q: its metadata holds %w", fu.Kind, err)
 		}
 	}
-	row := jobRow{
-		ID:            ids.NewID(),
-		CreatedAt:     now.stamp(),
-		UpdatedAt:     now.stamp(),
-		Metadata:      storableJSON(st.metadata),
-		Kind:          fu.Kind,
-		Queue:         queue,
-		Args:          storableJSON(payload),
-		Priority:      orInt(routed.Priority, defaultPriority),
-		State:         string(StateAvailable),
-		MaxAttempts:   orInt(routed.MaxAttempts, defaultMaxAttempts),
-		ScheduledAt:   now.stamp(),
-		ExecutorClass: string(routed.ExecutorClass),
-		Tags:          st.tags,
-		OnEnd:         st.onEnd,
-	}
-	if routed.Timeout > 0 {
-		ms := int(routed.Timeout.Milliseconds())
-		row.TimeoutMs = &ms
-	}
-	if fu.ScheduleAt != nil {
-		row.ScheduledAt = *fu.ScheduleAt
-	}
-	if fu.UniqueKey != "" {
-		uk := fu.UniqueKey
-		row.UniqueKey = &uk
-	}
+	routed.ScheduleAt, routed.UniqueKey = fu.ScheduleAt, fu.UniqueKey
 	if fu.Parent {
-		row.ParentJobID = &recordedParent
+		routed.Parent = &parentID
 	}
+	row := buildRow(now, fu.Kind, storableJSON(payload), routed)
+	st.metadata = storableJSON(st.metadata)
+	st.apply(&row)
 	return row, nil
 }
 

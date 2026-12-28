@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"hash/fnv"
 	"log/slog"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -369,8 +370,8 @@ func (s *notifySender) notify(ctx context.Context, queues []string) error {
 	if _, err := tx.Exec(ctx, `SET LOCAL synchronous_commit = off`); err != nil {
 		return err
 	}
-	for start := 0; start < len(queues); start += notifyChunk {
-		query, args := notifySQL(s.channel, queues[start:min(start+notifyChunk, len(queues))])
+	for chunk := range slices.Chunk(queues, notifyChunk) {
+		query, args := notifySQL(s.channel, chunk)
 		if _, err := tx.Exec(ctx, query, args...); err != nil {
 			return err
 		}

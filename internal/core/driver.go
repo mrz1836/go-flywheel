@@ -279,11 +279,6 @@ func (o DriverOpts) maxOutputBytes() int {
 	return o.MaxOutputBytes
 }
 
-// claimableStates are the job states Dequeue may claim from.
-var claimableStates = []string{ //nolint:gochecknoglobals // intentional shared constant slice
-	string(StateAvailable), string(StateRetryable), string(StateScheduled),
-}
-
 // rawFromRow converts a claimed jobs row into a RawJob with the given attempt
 // and lease token.
 //

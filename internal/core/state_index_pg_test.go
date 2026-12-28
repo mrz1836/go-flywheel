@@ -69,7 +69,7 @@ func TestQueueHealthCountsReachTheStateIndexPostgres(t *testing.T) {
 	seedStateMixPG(t, db, 5_000)
 
 	plan := forcedIndexPlan(t, db,
-		`SELECT state, count(*) AS n FROM jobs WHERE state IN `+queueHealthStatesSQL()+
+		`SELECT state, count(*) AS n FROM jobs WHERE state IN `+statesSQL(queueHealthStates())+
 			` AND jobs.deleted_at IS NULL GROUP BY state`)
 
 	assert.Contains(t, plan, "jobs_state",
@@ -158,15 +158,4 @@ func seedStateMixPG(t *testing.T, db Executor, n int) {
 	// about the real table.
 	_, err = db.Exec(ctx, `ANALYZE jobs`)
 	require.NoError(t, err)
-}
-
-// queueHealthStatesSQL renders the states SampleQueueHealth counts as a
-// parenthesized list of SQL literals, for a statement explained as written.
-func queueHealthStatesSQL() string {
-	states := queueHealthStates()
-	quoted := make([]string, len(states))
-	for i, s := range states {
-		quoted[i] = "'" + s + "'"
-	}
-	return "(" + strings.Join(quoted, ", ") + ")"
 }

@@ -461,7 +461,7 @@ func TestDequeueLimitNeverExceedsFreeSlots(t *testing.T) {
 // runner's own database, so pendingCount reads zero from the very first poll. An
 // implementation that trusted that count would declare the queue idle while a
 // job was mid-worker — which is exactly the regression this guards, since
-// 'running' being one of nonTerminalStates is what would otherwise be quietly
+// 'running' being one of NonTerminalStates is what would otherwise be quietly
 // doing the work.
 //
 // The load-bearing assertion is therefore not on the return value — the loop

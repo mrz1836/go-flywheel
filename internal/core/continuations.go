@@ -913,8 +913,7 @@ const followedChunk = 100
 // made only for a job with a continuation to enqueue.
 func enqueueOnEnd(ctx context.Context, ex Executor, moved []transition, ended []int) (groups []group, err error) {
 	b := newContinuationBuilder(ctx, ex)
-	for start := 0; start < len(ended); start += followedChunk {
-		chunk := ended[start:min(start+followedChunk, len(ended))]
+	for chunk := range slices.Chunk(ended, followedChunk) {
 		jobs, lists, err := b.readEnded(ctx, ex, moved, chunk)
 		if err != nil {
 			return nil, err

@@ -6,7 +6,6 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
-	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -444,17 +443,6 @@ func cursorAfter(sortBy JobSort, job jobRow) queryCursor {
 		c.Time = &at
 	}
 	return c
-}
-
-// distinctStates returns states with each repeat dropped, in order.
-func distinctStates(states []JobState) []JobState {
-	out := make([]JobState, 0, len(states))
-	for _, s := range states {
-		if !slices.Contains(out, s) {
-			out = append(out, s)
-		}
-	}
-	return out
 }
 
 // jobListItemFromRow builds a page item: the job's view, its metadata as stored

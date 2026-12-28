@@ -143,67 +143,6 @@ type JobsOverview struct {
 	Total         int            `json:"total"`
 }
 
-// NonTerminalStates returns the job states from which a job may still progress.
-// The terminal states (succeeded, cancelled, discarded) are excluded. A host
-// uses it to scope "still in flight" queries without re-deriving the runtime's
-// state vocabulary. paused is included — a held job is still in flight, waiting
-// on a resume rather than on a runner.
-func NonTerminalStates() []JobState {
-	return []JobState{StateAvailable, StateRunning, StateRetryable, StateScheduled, StatePaused}
-}
-
-// nonTerminalStateStrings returns NonTerminalStates as strings, the values a
-// state IN list binds, so the inspection queries share one conversion instead
-// of each re-deriving it.
-func nonTerminalStateStrings() []string {
-	return stateStrings(NonTerminalStates())
-}
-
-// liveStatesSQL returns the live states as a parenthesized list of quoted SQL
-// literals — ('available', 'running', 'retryable', 'scheduled', 'paused') —
-// built from nonTerminalStateStrings, in its order.
-//
-// A query meant to be served by the partial index jobs_unique_active_key spells
-// its state condition with this list instead of binding nonTerminalStateStrings.
-// A planner may use a partial index only when it can prove the query's WHERE
-// implies the index's, and neither SQLite, which matches the index's terms one by
-// one against the query's, nor a PostgreSQL generic plan can prove it through
-// bound parameters: with a bound list the read falls back to scanning jobs. The
-// index's DDL lists the same states in the same order, which
-// TestHolderLookupMirrorsTheUniqueIndexes pins. The states are the runtime's own
-// constants, so inlining them carries no injection risk.
-func liveStatesSQL() string {
-	states := nonTerminalStateStrings()
-	quoted := make([]string, len(states))
-	for i, s := range states {
-		quoted[i] = "'" + s + "'"
-	}
-	return "(" + strings.Join(quoted, ", ") + ")"
-}
-
-// TerminalStates returns the job states a job can no longer progress from
-// (succeeded, cancelled, discarded). A host uses it to scope "finished" queries
-// — e.g. retention — without re-deriving the runtime's state vocabulary.
-func TerminalStates() []JobState {
-	return []JobState{StateSucceeded, StateCancelled, StateDiscarded}
-}
-
-// terminalStateStrings returns TerminalStates as strings, the values a state IN
-// list binds.
-func terminalStateStrings() []string {
-	return stateStrings(TerminalStates())
-}
-
-// stateStrings converts a JobState slice to strings, the values a state IN list
-// binds.
-func stateStrings(states []JobState) []string {
-	out := make([]string, len(states))
-	for i, s := range states {
-		out[i] = string(s)
-	}
-	return out
-}
-
 // MaxReadLimit is the most rows any list read returns: ListJobs, ListFinished,
 // ListRunning, SlowRuns, RecentFailures, and ListRuns. A larger Limit is
 // clamped to it rather than refused, so a host that passes a request's limit
@@ -516,16 +455,25 @@ func CountRuns(ctx context.Context, db Executor) (int64, error) {
 // reading through db (soft-deleted excluded). It is the inspection seam for
 // "pending work remaining" telemetry.
 func CountActiveJobs(ctx context.Context, db Executor) (int64, error) {
-	ex := withSQLiteTimes(db)
+	n, err := countActive(ctx, db)
+	if err != nil {
+		return 0, fmt.Errorf("flywheel: count active jobs: %w", err)
+	}
+	return n, nil
+}
+
+// countActive counts the live jobs in a non-terminal state, for CountActiveJobs and for
+// RunUntilIdle (Runner.pendingCount), in one statement:
+//
+//	SELECT count(*) FROM jobs WHERE state IN ($1,…) AND deleted_at IS NULL
+func countActive(ctx context.Context, db Executor) (int64, error) {
 	var (
 		a sqlArgs
 		n int64
 	)
-	if err := ex.QueryRow(ctx, "SELECT count(*) FROM jobs WHERE state IN "+a.bindList(nonTerminalStateStrings())+
-		" AND deleted_at IS NULL", a.vals...).Scan(&n); err != nil {
-		return 0, fmt.Errorf("flywheel: count active jobs: %w", err)
-	}
-	return n, nil
+	err := withSQLiteTimes(db).QueryRow(ctx, "SELECT count(*) FROM jobs WHERE state IN "+
+		a.bindList(nonTerminalStateStrings())+" AND deleted_at IS NULL", a.vals...).Scan(&n)
+	return n, err
 }
 
 // jobRunColumns are every column of job_runs, in the order jobRunDest scans

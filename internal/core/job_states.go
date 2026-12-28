@@ -1,0 +1,106 @@
+package core
+
+import (
+	"slices"
+	"strings"
+)
+
+// NonTerminalStates returns the job states from which a job may still progress.
+// The terminal states (succeeded, cancelled, discarded) are excluded. A host
+// uses it to scope "still in flight" queries without re-deriving the runtime's
+// state vocabulary. paused is included — a held job is still in flight, waiting
+// on a resume rather than on a runner.
+func NonTerminalStates() []JobState {
+	return []JobState{StateAvailable, StateRunning, StateRetryable, StateScheduled, StatePaused}
+}
+
+// nonTerminalStateStrings returns NonTerminalStates as strings, the values a
+// state IN list binds, so the inspection queries share one conversion instead
+// of each re-deriving it.
+func nonTerminalStateStrings() []string {
+	return stateStrings(NonTerminalStates())
+}
+
+// liveStatesSQL returns the live states as a parenthesized list of quoted SQL
+// literals — ('available', 'running', 'retryable', 'scheduled', 'paused') —
+// built from nonTerminalStateStrings, in its order.
+//
+// A query meant to be served by the partial index jobs_unique_active_key spells
+// its state condition with this list instead of binding nonTerminalStateStrings.
+// A planner may use a partial index only when it can prove the query's WHERE
+// implies the index's, and neither SQLite, which matches the index's terms one by
+// one against the query's, nor a PostgreSQL generic plan can prove it through
+// bound parameters: with a bound list the read falls back to scanning jobs. The
+// index's DDL lists the same states in the same order, which
+// TestHolderLookupMirrorsTheUniqueIndexes pins. The states are the runtime's own
+// constants, so inlining them carries no injection risk.
+func liveStatesSQL() string {
+	return statesSQL(nonTerminalStateStrings())
+}
+
+// TerminalStates returns the job states a job can no longer progress from
+// (succeeded, cancelled, discarded). A host uses it to scope "finished" queries
+// — e.g. retention — without re-deriving the runtime's state vocabulary.
+func TerminalStates() []JobState {
+	return []JobState{StateSucceeded, StateCancelled, StateDiscarded}
+}
+
+// terminalStateStrings returns TerminalStates as strings, the values a state IN
+// list binds.
+func terminalStateStrings() []string {
+	return stateStrings(TerminalStates())
+}
+
+// isTerminalStateString reports whether a persisted state string is one of the
+// terminal states (succeeded, cancelled, discarded). It is the string-keyed twin
+// of TerminalStates, used to fold a grouped count without allocating a set per
+// call.
+func isTerminalStateString(s string) bool {
+	switch JobState(s) {
+	case StateSucceeded, StateCancelled, StateDiscarded:
+		return true
+	default:
+		return false
+	}
+}
+
+// claimableStates are the job states Dequeue may claim from, and PauseByParent and a bulk
+// pause act on.
+var claimableStates = []string{ //nolint:gochecknoglobals // intentional shared constant slice
+	string(StateAvailable), string(StateRetryable), string(StateScheduled),
+}
+
+// waitingStates are the states a job waits to be claimed in: the ones RescheduleJob,
+// SetJobPriority, PauseJob, ResumeJob, and CancelByParent act on, and every retry may
+// (retryStateStrings).
+func waitingStates() []JobState {
+	return []JobState{StateAvailable, StateRetryable, StateScheduled, StatePaused}
+}
+
+// stateStrings converts a JobState slice to strings, the values a state IN list
+// binds.
+func stateStrings(states []JobState) []string {
+	out := make([]string, len(states))
+	for i, s := range states {
+		out[i] = string(s)
+	}
+	return out
+}
+
+// distinctStates returns states with each repeat dropped, in order.
+func distinctStates(states []JobState) []JobState {
+	out := make([]JobState, 0, len(states))
+	for _, s := range states {
+		if !slices.Contains(out, s) {
+			out = append(out, s)
+		}
+	}
+	return out
+}
+
+// statesSQL returns states, of which there is at least one, as a parenthesized list of
+// quoted SQL literals, for a condition that an index has to be matched with
+// (liveStatesSQL).
+func statesSQL(states []string) string {
+	return "('" + strings.Join(states, "', '") + "')"
+}

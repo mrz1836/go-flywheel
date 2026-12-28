@@ -149,10 +149,8 @@ func (s *Scheduler) awaitUTCTimes(ctx context.Context) error {
 		delay, _ := backoff.next(timesRetryBase, timesRetryMax)
 		s.logger.ErrorContext(ctx, "jobs: scheduler waiting: rewriting stored times in UTC failed",
 			"error", err, "retry_in", delay.String())
-		select {
-		case <-ctx.Done():
-			return ctx.Err()
-		case <-time.After(delay):
+		if err := sleep(ctx, delay); err != nil {
+			return err
 		}
 	}
 }

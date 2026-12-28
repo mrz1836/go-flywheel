@@ -264,12 +264,8 @@ func (l *listener) run(ctx context.Context, done chan<- struct{}) {
 					slog.Int("reconnects", s.failures))
 			}
 		}
-		timer := time.NewTimer(wait)
-		select {
-		case <-ctx.Done():
-			timer.Stop()
+		if sleep(ctx, wait) != nil {
 			return
-		case <-timer.C:
 		}
 	}
 }
