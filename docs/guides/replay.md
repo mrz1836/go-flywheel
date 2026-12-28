@@ -112,7 +112,8 @@ good may have had [an undo](what-runs-next.md#undo-a-job-that-failed-for-good), 
 the failures of a kind:
 
 ```sql
-SELECT failed.id, undo.kind, undo.state FROM jobs AS failed JOIN jobs AS undo ON undo.source_job_id = failed.id
+SELECT failed.id, undo.kind, undo.state FROM jobs AS failed
+JOIN jobs AS undo ON CAST(undo.source_job_id AS text) = CAST(failed.id AS text)
 WHERE failed.kind = 'charge_invoice' AND failed.state IN ('discarded', 'cancelled')
   AND failed.deleted_at IS NULL AND undo.deleted_at IS NULL
 ORDER BY failed.id;

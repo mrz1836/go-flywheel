@@ -348,7 +348,7 @@ Six claim shapes:
 | E | **idle** queue, routed — the empty poll |
 | F | **idle** queue, `ClaimAnyClass` — the empty poll |
 
-E and F are additions to the plan of record, and they turned out to decide the outcome. A runner polls
+E and F, the two routing modes on an idle queue, turned out to decide the outcome. A runner polls
 on a fixed interval whether or not there is work, so on any quiet queue the overwhelming majority of
 claims a deployment ever issues return nothing. An index that answers a hit quickly and a miss slowly
 is a worse deployment than the one it replaced.
@@ -538,8 +538,7 @@ per-queue candidates, with the rule that decides between them written down befor
 **The outcome: the claim is unchanged, and the recipe stands.** Serve each queue with its own runner. A per-queue
 claim keeps one runner fast while busy, but every candidate makes the idle poll slower, and the rule doesn't trade
 the idle poll away. On PostgreSQL 18 a future-dated backlog costs nothing measurable. On 17 it costs 21–24 ms of
-server time per million future-dated jobs, on every idle poll of their queue, which is one more reason to move off
-17.
+server time per million future-dated jobs, on every idle poll of their queue.
 
 ### The candidates
 
@@ -689,7 +688,7 @@ search per priority (`Index Searches: 2` and `3`), so the backlog costs nothing 
 the backlog's priority they are the earliest dated in it, and the scan reaches them first on either version.
 
 On 18 the rule doesn't fire: a claim behind the backlog is 0.95× a claim beside it, and the backlog-only idle polls
-are 1.03× and 0.99× the empty queue's. On 17 it would, at 56× and about 125×, but PostgreSQL 17 is deprecated
+are 1.03× and 0.99× the empty queue's. On 17 it would, at 56× and about 125×, but PostgreSQL 17 is not supported
 ([COMPATIBILITY](COMPATIBILITY.md#supported-versions)), so the index stays as it is.
 
 ### What this means for a deployment
@@ -702,8 +701,6 @@ are 1.03× and 0.99× the empty queue's. On 17 it would, at 56× and about 125×
 - **For a cap across the fleet, share a `DBLimiter`.** `Concurrency` and `SetQueueConcurrency` cap each runner;
   a `DBLimiter` given to every runner that serves a queue, under one `Resource`, caps them together, in every
   process on the database.
-- **On PostgreSQL 17, keep a deep scheduled backlog on a queue of its own,** with a longer `PollInterval` (a job
-  coming due is found by polling either way), **or move to 18.**
 
 ### Environment and reproducing
 

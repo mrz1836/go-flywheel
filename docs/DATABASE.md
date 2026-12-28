@@ -941,7 +941,8 @@ so a partial index can match them, and every other value is bound.
 
 `DeleteJob` and a bulk delete set `jobs.deleted_at` and remove nothing; `RestoreJob` clears it. **The row, with
 its args, and the job's runs, outputs and log lines stay in the tables** until retention removes the job by
-its `finalized_at`, not its `deleted_at`, or `PurgeJob` removes it at once: to erase data, purge. The runtime
+its `finalized_at`, not its `deleted_at`, or `PurgeJob` removes it at once: to erase data, purge, and
+[purge what followed the job](guides/job-controls.md#copies-of-a-purged-job) as well. The runtime
 leaves soft-deleted jobs out of claims, counts, pages and controls. Neither unique index excludes a
 soft-deleted row, so the delete also clears `unique_key` and `unique_active_key`, which frees them; the
 control history's entry keeps their values, and a restored row comes back with both `NULL`.
@@ -1478,7 +1479,7 @@ and each difference is compatible, when the runtime's SQL works on it unchanged,
 | a different primary key | incompatible | the claim, the finish feed and the rollups rely on each key's uniqueness and order |
 | on SQLite, any other change of affinity (`TEXT` for `integer`, `REAL`, `BLOB`) | incompatible | SQLite would store the runtime's values in another form |
 
-**The id columns** are `jobs.id`, `jobs.parent_job_id` and `jobs.lease_token`; `job_runs.id` and `job_id`;
+**The id columns** are `jobs.id`, `jobs.parent_job_id`, `jobs.source_job_id` and `jobs.lease_token`; `job_runs.id` and `job_id`;
 `job_periodics.id`; `job_audit.id`; `job_nodes.id`; `limiter_holds.token`; `job_run_finishes.run_id`;
 `job_run_logs.run_id` and `job_id`; `job_stats_hourly.slowest_run_id`; and
 `job_error_groups_hourly.first_run_id` and `last_run_id`. `job_audit.target_id` is not one: it also holds

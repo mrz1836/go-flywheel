@@ -109,12 +109,7 @@ database is loaded. Adding workers here makes it *worse*. The lever is to reduce
 
 **A queue that is deep but `flywheel_queue_ready` is low, with `flywheel_queue_jobs{state="scheduled"}`
 high → the work is not due yet.** Scheduled-ahead jobs are not lag. Nothing is wrong; the jobs become
-claimable at their `scheduled_at`. On PostgreSQL 17, though, a deep scheduled backlog slows that queue's claims:
-each poll with nothing due reads the claim index entry of every job scheduled ahead in the queue, 21–24 ms per
-million, and so does a claim whose due jobs have a higher priority number than the scheduled ones. Claim latency
-then rises with the scheduled count, not with load. Move scheduled-ahead work to a queue of its own, or move to
-PostgreSQL 18, where the claim skips past the backlog
-([BENCHMARKS](BENCHMARKS.md#a-future-dated-backlog)).
+claimable at their `scheduled_at`.
 
 <br>
 
@@ -591,6 +586,8 @@ priority it already has — changes nothing and records nothing.
   purge keeps the job's history: the reasons typed, and the unique keys an earlier plain delete recorded. If
   the keys themselves are personal data, purge without deleting first, or prune the history
   (`DeleteAuditEntries`). An error group already rolled up keeps its sample message.
+  [The jobs that followed it](guides/job-controls.md#copies-of-a-purged-job) keep copies of its args and its error: purge
+  those too.
 - **Deleted the wrong job?** `flywheel jobs ls --deleted` lists the deleted jobs, with when each was deleted; after a
   bulk delete, the control history (`ListAudit`, or `GET /v1/audit`, with action `deleted`) names each job with its
   `operation_id`. Run `flywheel jobs restore` for each before retention reaches it: the window runs from the job's
@@ -602,7 +599,8 @@ priority it already has — changes nothing and records nothing.
   no past number moves. Counts and lists of jobs, a parent's progress, and the recent failures leave it out.
 - **What a purge removes.** The job, its runs, their log lines, and their finish-log entries, in the order
   `flywheel prune` deletes them. Its history stays, with the purge in it. Its children keep their
-  `parent_job_id`.
+  `parent_job_id`. What followed it stays too, with copies of its args and its error: `flywheel jobs ls --source <job-id>`
+  lists those jobs, and with `--deleted` the deleted ones.
 
 <br>
 
@@ -797,7 +795,8 @@ preview, err := flywheel.BulkJobs(ctx, db, spec)
   `available`; `ByState`, `ByKind`, and the `Sample` show what they are. Check them before going on.
 - **`Skipped`** names what the retry leaves alone: `running` jobs are still in flight, a cancelled one
   among them while its cancelled attempt still runs; `active_key` jobs share a `UniqueActiveKey` that
-  another live job holds, and run once that job finishes. A bulk cancel by a filter also has `continuation`, the waiting
+  another live job holds, and stay finished: retry them again once that job has ended.
+  A bulk cancel by a filter also has `continuation`, the waiting
   jobs that follow another, undos among them, which it [leaves to run](guides/job-controls.md#a-bulk-cancel-and-the-undos).
   To stop those too, pause their queue, list them by their kind, and cancel them by `IDs`.
 - **`MatchedCapped`** means more jobs matched than `MaxJobs` (10,000 by default). Narrow the filter, a

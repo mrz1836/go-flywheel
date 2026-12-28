@@ -554,10 +554,8 @@ func (InvoiceWorker) Work(ctx context.Context, job *flywheel.Job[InvoiceArgs]) (
   enqueued.
 - The message of each lands on the run's `error_message`; `errors.Is` still reaches the cause.
 
-**Precedence.** A job cancelled under the attempt, then `Result.Cancel`, then `Result.Snooze`, then a
-returned `Cancel`, `Snooze`, `Permanent` (in that order, if one error wraps several), then
-`ErrDecodeArgs`, the worker's `Classifier`, an `ErrValidation` default, the timeout override, and finally a
-transient failure.
+**Precedence.** What the `Result` sets wins over a returned error, and `Cancel` wins over `Snooze`, and `Snooze` over
+`Permanent`, also when one error wraps several. The contract has [the whole order](CONTRACT.md#the-order-of-verdicts).
 
 **A worker's `ErrValidation`** is classified `validation` and discarded, as a `*ValidationError` is, unless
 the worker's `Classifier` returns a class for it.

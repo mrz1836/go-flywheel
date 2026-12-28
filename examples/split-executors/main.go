@@ -219,7 +219,7 @@ func enqueueWork(ctx context.Context, db flywheel.Executor, logger *slog.Logger)
 // ticks and the stuck-lease sweep that reclaims jobs whose executor died.
 // Schedulers on one database elect a leader that does that work, so every
 // replica of this process may run one; the burst process, which exits when its
-// work is done, leaves SchedulerConfig nil.
+// work is done, runs none.
 func runWorkerProcess(ctx context.Context, db flywheel.Executor, logger *slog.Logger) error {
 	// One driver and one registry, shared by this process's runner and its scheduler.
 	reg := newRegistry()

@@ -277,12 +277,9 @@ whatever attempts remain; `flywheel.Snooze(d)` reschedules it after `d` without 
 `Result.Snooze` does; `flywheel.Cancel(err)` ends it as `cancelled`, as `Result.Cancel` does, with the
 message on the run. Each survives wrapping (`errors.As`), so a helper several calls deep can return one
 without the worker translating it. A zero or negative `Snooze` delay makes the job available at once. When
-several apply, the order is: a job cancelled under the attempt, `Result.Cancel`, `Result.Snooze`, a returned
-`Cancel`, `Snooze`, then `Permanent` (which the worker's `Classifier` and the timeout override do not
-change), then a `CompleteTx` that [lost to another
-transaction](../CONTRACT.md#completing-a-job-inside-your-own-transaction), which snoozes the job for a moment, then
-`ErrDecodeArgs`, the `Classifier`, and the timeout override. See the
-[cookbook](../COOKBOOK.md#8-stop-retrying-snooze-or-cancel-from-deep-inside-a-helper).
+several apply, what the `Result` sets wins over a returned error, and `Cancel` wins over `Snooze`, and `Snooze` over
+`Permanent`. The contract has [the whole order](../CONTRACT.md#the-order-of-verdicts), and the
+[cookbook](../COOKBOOK.md#8-stop-retrying-snooze-or-cancel-from-deep-inside-a-helper) an example.
 
 **A worker's `ErrValidation` is not retried.** A worker error that wraps `ErrValidation` (or a
 `*ValidationError`) is classified `validation`, so the job is discarded instead of retried. A `Classifier`

@@ -90,8 +90,18 @@ A job that hasn't finished is refused with `ErrJobNotTerminal`: cancel it first.
 **Purging.** `PurgeJob` removes a finished job, deleted or not, from the database at once, with its runs,
 their finish-log entries, and their log lines, in the order retention deletes them. It cannot be undone. What
 stays: the history (with the reasons people typed, and the unique keys an earlier `DeleteJob` recorded, so purge
-directly when a key holds data to erase), the rolled-up stats, and the sample message of an error group already
-rolled up.
+directly when a key holds data to erase), the rolled-up stats, the sample message of an error group already
+rolled up, and the jobs that followed this one.
+
+<a name="copies-of-a-purged-job"></a>**A job that followed a purged one still holds copies of its data:** the first 512 bytes
+of its error, and its args when the [continuation](what-runs-next.md) was given none of its own. What followed that job in
+turn may have the same args from it. To erase the data, purge those jobs too:
+
+- **Find them by the id of the job they followed,** before its purge or after: `JobQuery.SourceJobID`, or
+  `flywheel jobs ls --source <job-id>`. Then look for what followed each of them, by its id.
+- **Look among the deleted jobs as well,** which that leaves out: add `JobQuery.Deleted`, or `--deleted`.
+
+Their runs and their history hold no copy, unless a worker of yours wrote one into its output, its error or its log lines.
 
 <a name="a-job-that-is-still-needed"></a>**A job that is still needed.** An undo reads the job it undoes, and what follows a
 batch reads what its jobs made. A batch is there for as long as its items run. So `DeleteJob` and `PurgeJob` refuse a finished
