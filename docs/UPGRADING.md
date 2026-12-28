@@ -21,7 +21,7 @@ you run, or a later one.
 
 ## From v0.51.0
 
-Three changes ask something of a few programs:
+Four changes ask something of a few programs:
 
 - **A [continuation](guides/what-runs-next.md) whose `Args` are nested more than 900 deep is refused,** counting arrays and
   objects. An insert returns a `*ValidationError` that names `on_end`, `Register` panics for a kind's `Defaults`, and a worker's
@@ -36,6 +36,11 @@ Three changes ask something of a few programs:
   UPDATE jobs SET on_children_end = NULL WHERE json_valid(on_children_end) = 0;
   ```
 
+- **On PostgreSQL, the jobs of one `InsertMany` that have unique keys run in the order of their keys,** after those without one,
+  where they have the same priority and due time. They ran in the order of the slice, which nothing promised. Set `Priority`,
+  or `ScheduleAt`, where the order matters. A call with keys that fails part-way has written its items in that order too: read
+  `BatchResult.IDs` to see which landed. In return, calls that insert the same keys at the same time
+  [no longer deadlock](DATABASE.md#what-the-insert-runs), but for a few cases.
 - **With `sslmode=verify-ca` and no root certificate, the PostgreSQL server's host name is checked too,** as `verify-full`
   does. That comes with pgx v5.14.1, which this module now requires, for `db.postgres` in the command's config and for every
   connection your program opens with pgx. A server that you reach under a name its certificate doesn't have is refused from now on. Name

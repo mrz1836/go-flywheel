@@ -109,7 +109,8 @@ func InsertBatch(ctx context.Context, c *Client, spec BatchSpec) (BatchResult, e
 	// A batch can still deadlock with another insert that takes its keys in another order
 	// (inKeyOrder), and the one that PostgreSQL fails then finds the keys held. A savepoint
 	// lets go of its locks when it is rolled back, so that works in a caller's transaction
-	// too, but a snapshot that is too old stays so.
+	// too, unless it holds from before a key that the other one waits for. A snapshot that is
+	// too old stays so.
 	again := isTxConflict
 	if _, own := ex.(Beginner); !own {
 		again = isDeadlock
@@ -274,10 +275,7 @@ func (b *newBatch) insert(ctx context.Context, ex Executor) error {
 		b.rows[i] = buildRow(now, item.Kind, item.Args, b.opts[i])
 		b.stamps[i].apply(&b.rows[i])
 	}
-	rows := b.rows
-	if dialectOf(ex) == DialectPostgres {
-		rows = inKeyOrder(rows)
-	}
+	rows, _ := inKeyOrder(b.rows, dialectOf(ex))
 	for chunk := range slices.Chunk(rows, chunkSizeFor(dialectOf(ex), 0)) {
 		landed, err := conflictInsertChunk(ctx, ex, chunk)
 		if err != nil {
@@ -294,20 +292,73 @@ func (b *newBatch) insert(ctx context.Context, ex Executor) error {
 	return nil
 }
 
-// inKeyOrder returns rows sorted by their unique keys, those without one first and as they
-// were. A transaction holds each key it inserts until it ends, so two that insert the same
-// keys at once must take them in one order: in two, each waits for a key of the other's, and
-// PostgreSQL breaks the deadlock by failing one, a second later. SQLite has one writer at a
-// time, and no such deadlock.
+// inKeyOrder returns rows in the order to insert them in on dialect d, and where in rows each
+// was. A transaction holds each key it inserts until it ends, so two that insert the same keys
+// at once must take them in one order: in two, each waits for a key of the other's, and
+// PostgreSQL breaks the deadlock by failing one, a second later. So there it is the order of
+// their keys (keyOrder). SQLite has one writer at a time, and no such deadlock. Rows that stay
+// as they are aren't copied.
+func inKeyOrder(rows []jobRow, d Dialect) (ordered []jobRow, at []int) {
+	if d == DialectPostgres && slices.ContainsFunc(rows, func(row jobRow) bool {
+		return row.UniqueKey != nil || row.UniqueActiveKey != nil
+	}) {
+		at = keyOrder(rows)
+		ordered = make([]jobRow, len(rows))
+		for n, i := range at {
+			ordered[n] = rows[i]
+		}
+		return ordered, at
+	}
+	at = make([]int, len(rows))
+	for i := range at {
+		at[i] = i
+	}
+	return rows, at
+}
+
+// keyOrder returns the positions of rows in the order of their keys: those without a key as
+// they were, then those with an active key alone, by it, and then the rest by their unique one.
 //
-// Rows with a key of each kind can still cross in the active ones.
-func inKeyOrder(rows []jobRow) []jobRow {
-	sorted := slices.Clone(rows)
-	slices.SortStableFunc(sorted, func(a, b jobRow) int {
-		return cmp.Or(strings.Compare(deref(a.UniqueKey), deref(b.UniqueKey)),
-			strings.Compare(deref(a.UniqueActiveKey), deref(b.UniqueActiveKey)))
-	})
-	return sorted
+// Of rows that share a key the first is the one that lands. So rows that a key ties together,
+// by way of others too, stay together in the order they came, where the first of them by key
+// belongs.
+//
+// Rows with a key of each kind can still cross, since one order can't suit both kinds.
+func keyOrder(rows []jobRow) []int {
+	byKey := func(a, b int) int {
+		return cmp.Or(strings.Compare(deref(rows[a].UniqueKey), deref(rows[b].UniqueKey)),
+			strings.Compare(deref(rows[a].UniqueActiveKey), deref(rows[b].UniqueActiveKey)))
+	}
+	order := make([]int, len(rows))
+	tied := make([]int, len(rows)) // a row each is tied to, itself for the first of them by key
+	first := func(i int) int {
+		for tied[i] != i {
+			i, tied[i] = tied[i], tied[tied[i]]
+		}
+		return i
+	}
+	unique, active := map[string]int{}, map[string]int{} // the last row with each key
+	for i := range rows {
+		order[i], tied[i] = i, i
+		for _, k := range []struct {
+			key *string
+			row map[string]int
+		}{{rows[i].UniqueKey, unique}, {rows[i].UniqueActiveKey, active}} {
+			if k.key == nil {
+				continue
+			}
+			if other, shared := k.row[*k.key]; shared {
+				a, b := first(other), first(i)
+				if byKey(b, a) < 0 {
+					a, b = b, a
+				}
+				tied[b] = a
+			}
+			k.row[*k.key] = i
+		}
+	}
+	slices.SortStableFunc(order, func(a, b int) int { return byKey(first(a), first(b)) })
+	return order
 }
 
 // insertBatchSQL inserts the row of a batch on dialect d, finished as it lands: its four

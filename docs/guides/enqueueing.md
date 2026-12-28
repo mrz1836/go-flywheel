@@ -172,10 +172,14 @@ res, err := flywheel.InsertMany(ctx, client, items, flywheel.BatchOpts{})
 Everything `Enqueue` guarantees for one row holds per row here: the same defaults, the same unique keys, the
 same tags and metadata rules, the same `InsertHook`. A collision skips its row and never fails the batch.
 `res.Skipped` counts the collisions and `res.ExistingIDs` names the job holding each skipped row's key (an
-earlier job, or a sibling earlier in the batch), at the cost of one read per chunk that skipped a row.
+earlier job, or a sibling in the batch), at the cost of one read per chunk that skipped a row.
 `BatchOpts.SkipDuplicates` drops collisions without reporting them: `Skipped` stays zero, `ExistingIDs` stays
 empty, and that read is not made. `InsertManyTyped[A]` is the generic form: it reads each job's kind from the
 args value, as `Insert` does, and applies one `InsertOpts` to every row.
+
+**The jobs of one call run in no order to rely on.** They have the same priority and due time, unless you set them. On
+PostgreSQL those with a unique key are inserted, and mostly run, in the order of their keys, after those without one, so that
+[calls that share keys don't deadlock](../DATABASE.md#what-the-insert-runs), but for a few cases. Set `Priority` where the order matters.
 
 **A batch can join your transaction.** Set `BatchOpts.Exec` to it and every chunk writes on it, so the rows
 land with your own writes or not at all. The batch opens no transaction of its own, and an item that sets

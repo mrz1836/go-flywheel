@@ -5,6 +5,11 @@ package core
 import (
 	"context"
 	"errors"
+	"fmt"
+	"math/rand/v2"
+	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -104,4 +109,121 @@ func TestInsertManyIntraBatchDuplicatesNameTheSiblingThatLandedPostgres(t *testi
 func TestInsertManyTxNamesHoldersOnTheCallersTransactionPostgres(t *testing.T) {
 	t.Parallel()
 	assertInsertManyTxNamesHolders(t, NewPostgresIsolatedDB(t))
+}
+
+// TestInsertManyOfTheSameItemsPostgres has several callers insert the same items at once, each
+// in an order of its own and in several chunks, wherever a call may write. Each key gets one
+// job, and every row that was skipped names one that landed. Nobody meets a deadlock on the
+// way: a chunk that did would be written again, or on the caller's transaction fail the call.
+func TestInsertManyOfTheSameItemsPostgres(t *testing.T) {
+	t.Parallel()
+	const callers, rounds, size, chunkSize = 8, 5, 100, 40
+	for _, where := range []string{"on the pool", "on the caller's transaction", "by a client on the caller's transaction"} {
+		for name, tc := range map[string]struct {
+			keys func(opts *InsertOpts, round, i int)
+			jobs int // how many land in a round
+		}{
+			"unique keys": {jobs: size, keys: func(opts *InsertOpts, round, i int) {
+				opts.UniqueKey = fmt.Sprintf("event-%d-%d", round, i)
+			}},
+			"active keys": {jobs: size, keys: func(opts *InsertOpts, round, i int) {
+				opts.UniqueActiveKey = fmt.Sprintf("customer-%d-%d", round, i)
+			}},
+			"unique keys, of which some share an active one": {jobs: 60, keys: func(opts *InsertOpts, round, i int) {
+				opts.UniqueKey = fmt.Sprintf("event-%d-%d", round, i)
+				opts.UniqueActiveKey = fmt.Sprintf("customer-%d-%d", round, i%60)
+			}},
+		} {
+			t.Run(where+", "+name, func(t *testing.T) {
+				t.Parallel()
+				db := postgresOpener(t)
+				insert := func(session *testDB, items []BatchItem) (res BatchResult, err error) {
+					if where == "on the pool" {
+						return InsertMany(t.Context(), NewClient(session), items, BatchOpts{ChunkSize: chunkSize})
+					}
+					tx, err := session.Begin(t.Context())
+					if err != nil {
+						return res, err
+					}
+					defer func() { _ = tx.Rollback(context.WithoutCancel(t.Context())) }()
+					client, opts := NewClient(tx), BatchOpts{ChunkSize: chunkSize}
+					if where == "on the caller's transaction" {
+						client, opts.Exec = NewClient(session), tx
+					}
+					if res, err = InsertMany(t.Context(), client, items, opts); err != nil {
+						return res, err
+					}
+					return res, tx.Commit(t.Context())
+				}
+				for round := range rounds {
+					var (
+						wg      sync.WaitGroup
+						start   = make(chan struct{})
+						items   [callers][]BatchItem
+						results [callers]BatchResult
+						errs    [callers]error
+						written [callers]atomic.Int32
+					)
+					for c := range callers {
+						items[c] = leaves(size)
+						for i := range items[c] {
+							tc.keys(&items[c][i].Opts, round, i)
+						}
+						rand.Shuffle(size, func(i, j int) { items[c][i], items[c][j] = items[c][j], items[c][i] })
+						session := db.session()
+						hookStatements(t, session, stmtHook{before: func(_ context.Context, query string, _ []any) error {
+							if strings.HasPrefix(query, "INSERT INTO jobs") {
+								written[c].Add(1)
+							}
+							return nil
+						}})
+						wg.Go(func() {
+							<-start
+							results[c], errs[c] = insert(session, items[c])
+						})
+					}
+					close(start)
+					wg.Wait()
+
+					landed := map[string]bool{}
+					for c := range callers {
+						require.NoError(t, errs[c])
+						assert.Equal(t, size, results[c].Inserted+results[c].Skipped)
+						assert.Equal(t, 3, results[c].Chunks)
+						assert.EqualValues(t, 3, written[c].Load(), "each chunk was written once")
+						for i, id := range results[c].IDs {
+							if id != "" {
+								landed[id] = true
+								assert.JSONEq(t, string(items[c][i].Args), string(loadJob(t, db, id).Args), "the ids are in the items' order")
+							}
+						}
+					}
+					require.Len(t, landed, tc.jobs)
+					for c := range callers {
+						for i, holder := range results[c].ExistingIDs {
+							if results[c].IDs[i] != "" {
+								continue
+							}
+							if assert.True(t, landed[holder], "a skipped item names a job that landed") {
+								job, opts := loadJob(t, db, holder), items[c][i].Opts
+								assert.True(t, deref(job.UniqueKey) == opts.UniqueKey && opts.UniqueKey != "" ||
+									deref(job.UniqueActiveKey) == opts.UniqueActiveKey && opts.UniqueActiveKey != "", "which holds a key of the item's")
+							}
+						}
+					}
+				}
+				assert.EqualValues(t, rounds*tc.jobs, countRows(t, db, "jobs"))
+			})
+		}
+	}
+}
+
+func TestInsertManyWritesAChunkAgainAfterAConflictPostgres(t *testing.T) {
+	t.Parallel()
+	insertManyConflictSuite(t, postgresOpener)
+}
+
+func TestInsertManySiblingsKeepTheirOrderPostgres(t *testing.T) {
+	t.Parallel()
+	insertManySiblingsSuite(t, postgresOpener)
 }

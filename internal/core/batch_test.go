@@ -493,3 +493,160 @@ func TestInsertManyEmptyInputIsNoop(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, BatchResult{}, res)
 }
+
+// TestInsertManyWritesAChunkAgainAfterAConflict proves what a chunk does that PostgreSQL
+// fails for the sake of another transaction. In a transaction of its own it is written again,
+// up to three times. In the caller's the call fails at once, in a savepoint too: that
+// transaction may hold a key from before that the other one waits for.
+func TestInsertManyWritesAChunkAgainAfterAConflict(t *testing.T) {
+	t.Parallel()
+	insertManyConflictSuite(t, sqliteOpener)
+}
+
+// insertManyConflictSuite is the body of TestInsertManyWritesAChunkAgainAfterAConflict and its
+// PostgreSQL twin. It makes up the failures, before the statement is sent.
+func insertManyConflictSuite(t *testing.T, open dbOpener) {
+	t.Helper()
+	const deadlock, serialization = "40P01", "40001"
+	for name, tc := range map[string]struct {
+		where string
+		state string
+		lost  int32 // how many of the first writes are failed
+		sent  int32 // how many writes are sent, for two chunks
+		fails bool
+	}{
+		"a deadlock":                      {where: "pool", state: deadlock, lost: 1, sent: 3},
+		"a serialization failure":         {where: "pool", state: serialization, lost: 3, sent: 5},
+		"once too often":                  {where: "pool", state: deadlock, lost: 4, sent: 4, fails: true},
+		"another failure":                 {where: "pool", state: "53100", lost: 1, sent: 1, fails: true},
+		"a deadlock in the caller's":      {where: "caller", state: deadlock, lost: 1, sent: 1, fails: true},
+		"a deadlock in a savepoint of it": {where: "savepoint", state: deadlock, lost: 1, sent: 1, fails: true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			db := open(t)
+			session := db.session()
+			client, opts := NewClient(session), BatchOpts{ChunkSize: 3}
+			var tx TxExecutor
+			if tc.where != "pool" {
+				tx = beginTx(t, session)
+				if tc.where == "caller" {
+					opts.Exec = tx
+				} else {
+					client = NewClient(tx)
+				}
+			}
+			sent := loseStatements(t, session, "INSERT INTO jobs", tc.lost, sqlStateError(tc.state))
+			res, err := InsertMany(t.Context(), client, batchItems(5), opts)
+			assert.Equal(t, tc.sent, sent.Load())
+			if tx != nil {
+				require.NoError(t, tx.Commit(t.Context()))
+			}
+			if tc.fails {
+				require.ErrorContains(t, err, "jobs: insert many: chunk 0: ")
+				assert.Equal(t, BatchResult{IDs: make([]string, 5), ExistingIDs: make([]string, 5)}, res)
+				assert.Zero(t, countRows(t, db, "jobs"))
+				return
+			}
+			require.NoError(t, err)
+			assert.Equal(t, 5, res.Inserted)
+			assert.Equal(t, 2, res.Chunks, "a chunk written again counts once")
+			assert.EqualValues(t, 5, countRows(t, db, "jobs"))
+		})
+	}
+}
+
+// TestInsertManySiblingsKeepTheirOrder proves that of the items of one call that share a key
+// the first lands, in whatever order their keys are written.
+func TestInsertManySiblingsKeepTheirOrder(t *testing.T) {
+	t.Parallel()
+	insertManySiblingsSuite(t, sqliteOpener)
+}
+
+// insertManySiblingsSuite is the body of TestInsertManySiblingsKeepTheirOrder and its
+// PostgreSQL twin.
+func insertManySiblingsSuite(t *testing.T, open dbOpener) {
+	t.Helper()
+	for name, tc := range map[string]struct {
+		keys [][2]string // each item's unique key, and its active one
+		// The position of the item that holds an item's key, its own where it landed.
+		holder []int
+	}{
+		"a unique key": {
+			keys:   [][2]string{{"b", ""}, {"a", ""}, {"b", ""}, {"a", ""}},
+			holder: []int{0, 1, 0, 1},
+		},
+		"a unique key, beside active ones that sort the other way": {
+			keys:   [][2]string{{"k", "z"}, {"k", "a"}},
+			holder: []int{0, 0},
+		},
+		"an active key": {
+			keys:   [][2]string{{"", "b"}, {"", "a"}, {"", "b"}},
+			holder: []int{0, 1, 0},
+		},
+		"an active key, beside unique ones that sort the other way": {
+			keys:   [][2]string{{"z", "k"}, {"a", "k"}},
+			holder: []int{0, 0},
+		},
+	} {
+		for _, own := range []bool{true, false} {
+			t.Run(fmt.Sprintf("%s, on the caller's transaction: %t", name, !own), func(t *testing.T) {
+				t.Parallel()
+				db := open(t)
+				items := leaves(len(tc.keys))
+				for i, k := range tc.keys {
+					items[i].Opts.UniqueKey, items[i].Opts.UniqueActiveKey = k[0], k[1]
+				}
+				var opts BatchOpts
+				if !own {
+					opts.Exec = beginTx(t, db)
+				}
+				res, err := InsertMany(t.Context(), NewClient(db), items, opts)
+				require.NoError(t, err)
+				for i, holder := range tc.holder {
+					if holder == i {
+						assert.NotEmpty(t, res.IDs[i], "item %d is the first of its key", i)
+						continue
+					}
+					assert.Empty(t, res.IDs[i], "item %d", i)
+					assert.Equal(t, res.IDs[holder], res.ExistingIDs[i], "item %d", i)
+				}
+			})
+		}
+	}
+}
+
+// TestKeyOrder pins the order in which rows with unique keys are written.
+func TestKeyOrder(t *testing.T) {
+	t.Parallel()
+	for name, tc := range map[string]struct {
+		keys [][2]string // each row's unique key, and its active one
+		want []int
+	}{
+		"no keys":                          {keys: [][2]string{{}, {}, {}}, want: []int{0, 1, 2}},
+		"unique keys":                      {keys: [][2]string{{"c"}, {"a"}, {"b"}}, want: []int{1, 2, 0}},
+		"active keys":                      {keys: [][2]string{{"", "c"}, {"", "a"}, {"", "b"}}, want: []int{1, 2, 0}},
+		"rows without a key come first":    {keys: [][2]string{{"b"}, {}, {"a"}, {}}, want: []int{1, 3, 2, 0}},
+		"active keys come before unique":   {keys: [][2]string{{"a"}, {"", "z"}, {"", "b"}}, want: []int{2, 1, 0}},
+		"siblings keep their order":        {keys: [][2]string{{"b", "z"}, {"b", "y"}, {"a"}}, want: []int{2, 0, 1}},
+		"an active key beside unique ones": {keys: [][2]string{{"c", "k"}, {"d"}, {"b", "k"}, {"a"}}, want: []int{3, 0, 2, 1}},
+		"siblings of siblings": {
+			keys: [][2]string{{"z", "k"}, {"m"}, {"y", "k"}, {"y", "l"}, {"a", "l"}, {"b"}},
+			want: []int{0, 2, 3, 4, 5, 1},
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			rows := make([]jobRow, len(tc.keys))
+			for i, k := range tc.keys {
+				if k[0] != "" {
+					rows[i].UniqueKey = &k[0]
+				}
+				if k[1] != "" {
+					rows[i].UniqueActiveKey = &k[1]
+				}
+			}
+			assert.Equal(t, tc.want, keyOrder(rows))
+		})
+	}
+}
