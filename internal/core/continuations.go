@@ -807,7 +807,7 @@ func hookedStamp(
 }
 
 // hookPanicError is a panic that hookedStamp recovered with an InsertHook in place. The hook's
-// it is only when the row can be built without it (insertFollowUps).
+// it is only when the row can be built without it (followUpRow).
 type hookPanicError struct{ value any }
 
 // Error says what the InsertHook did, for the warning that names the hook.

@@ -876,27 +876,15 @@ func insertFollowUps(
 		if err := validateRouting(fu.Kind, fu.Queue, fu.ExecutorClass); err != nil {
 			return 0, nil, &refusedResultError{cause: err}
 		}
-		row, err := buildChildRow(ctx, now, fu, parentID, kindDefaultsFrom(ctx, fu.Kind), inherited)
+		row, panicked, err := followUpRow(ctx, now, fu, parentID, inherited)
 		if err != nil {
-			// The insert hook's metadata may be what was refused, or the hook panicked.
-			// Only a follow-up that cannot be built without the hook is the worker's own
-			// mistake.
-			unhooked, own := buildChildRow(withoutInsertClient(ctx), now, fu, parentID,
-				kindDefaultsFrom(ctx, fu.Kind), inherited)
-			if own != nil {
-				return 0, nil, &refusedResultError{cause: own}
-			}
-			panicked, ok := errors.AsType[*hookPanicError](err)
-			if !ok {
-				return 0, nil, err
-			}
-			if !warned {
-				warned = true
-				stepLoggerFrom(ctx).WarnContext(ctx, "jobs: a follow-up was enqueued without part of what was asked for",
-					slog.String("kind", fu.Kind), slog.String("job_id", parentID),
-					slog.String("reason", "what the InsertHook returned was left out: "+panicked.Error()))
-			}
-			row = unhooked
+			return 0, nil, err
+		}
+		if panicked != nil && !warned {
+			warned = true
+			stepLoggerFrom(ctx).WarnContext(ctx, "jobs: a follow-up was enqueued without part of what was asked for",
+				slog.String("kind", fu.Kind), slog.String("job_id", parentID),
+				slog.String("reason", "what the InsertHook returned was left out: "+panicked.Error()))
 		}
 		if now.postgres && storableText(fu.UniqueKey) != fu.UniqueKey {
 			// Replacing bytes could make two keys one and silently drop a child.
@@ -930,6 +918,27 @@ func insertFollowUps(
 		}
 	}
 	return enqueued, collided, nil
+}
+
+// followUpRow is buildChildRow for a finalize, which records work that is done. When the
+// InsertHook panics on fu, the row is built without what the hook adds, and panicked is
+// the panic. What can't be built without the hook either is the worker's own mistake, a
+// *refusedResultError.
+func followUpRow(
+	ctx context.Context, now dbClock, fu FollowUp, parentID string, inherited traceContext,
+) (row jobRow, panicked *hookPanicError, err error) {
+	d := kindDefaultsFrom(ctx, fu.Kind)
+	if row, err = buildChildRow(ctx, now, fu, parentID, d, inherited); err == nil {
+		return row, nil, nil
+	}
+	unhooked, own := buildChildRow(withoutInsertClient(ctx), now, fu, parentID, d, inherited)
+	if own != nil {
+		return jobRow{}, nil, &refusedResultError{cause: own}
+	}
+	if panicked, ok := errors.AsType[*hookPanicError](err); ok {
+		return unhooked, panicked, nil
+	}
+	return jobRow{}, nil, err // the hook's metadata was refused
 }
 
 // validateRouting rejects a follow-up whose kind the runtime keeps for its own
