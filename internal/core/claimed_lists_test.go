@@ -21,7 +21,7 @@ import (
 func jobUpdates(sent []string) []string {
 	return slices.DeleteFunc(sent, func(q string) bool {
 		return !strings.HasPrefix(q, "UPDATE jobs SET ") || !strings.Contains(q, "finalized_at") ||
-			!strings.Contains(q, "state = 'running' AND lease_token = $")
+			!strings.Contains(q, runningSQL+" AND lease_token = $")
 	})
 }
 

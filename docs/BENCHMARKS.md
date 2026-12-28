@@ -2249,11 +2249,8 @@ transaction:
 
 The PostgreSQL claim's samples fall in two groups on both sides, 1.1–1.2 ms and 2.5–3.7 ms, by the state of
 a schema seeded with 32,000 jobs moments earlier, so its time difference is not resolvable here; its
-allocations are exact. The SQLite claim of 32 takes about 6.5 ms over 32,000 jobs because it reads the whole
-table: it binds its three states as values, as it did before, and SQLite uses a partial index only when a
-query's `WHERE` spells the index's own condition, `jobs_ready`'s `state IN ('available', 'retryable',
-'scheduled')`. This change keeps the statement as it was; writing the states as literals, as the PostgreSQL
-claim does, is a change of its own.
+allocations are exact. The SQLite claim of 32 took about 6.5 ms over 32,000 jobs on both sides because it read every job
+that waited. It finds them [in its index](#the-claim-on-sqlite-reads-its-index) since.
 
 **Drains.** `BenchmarkClaim100k`, `BenchmarkFinalize100k` and `BenchmarkDrainWithHeartbeatOn`, 100,000 jobs
 each, six samples per side, through `benchstat`. Allocations and bytes are the whole process's, harness
@@ -2967,6 +2964,27 @@ go test -run '^$' -bench BenchmarkRunnerSQLiteConcurrency -benchtime 2x -count 3
 go test -run '^$' -bench 'BenchmarkHotPathCalls$' -benchtime 1000x -benchmem -count 6 ./internal/core/
 ```
 
+### The claim on SQLite reads its index
+
+SQLite uses a partial index only for a query that spells the index's own condition. The claim bound its three states as
+values, so SQLite couldn't use `jobs_ready`: it read every job in a claimable state and sorted them, or scanned the table
+once it had statistics, and held the file's write lock meanwhile. The claim writes the states as literals now, as
+PostgreSQL's always did. A claim of one queue reads the jobs it takes, in order, and an idle poll reads none, however many
+have finished.
+
+SQLite counts the steps of the program it runs for a statement, which is the same on a busy machine. For the claim's
+`SELECT`, on 3.43:
+
+| Case | States bound | States as literals |
+|---|---|---|
+| 32 jobs of 32,000 that wait, beside 30,000 finished | 480,273 steps | 369 steps |
+| None to claim, beside 30,000 finished, with statistics | 240,030 steps | 19 steps |
+
+In time, `BenchmarkHotPathCalls/claim32` over 6,400 waiting jobs takes 1.08 ms where it took 2.29 (−53 %, 12 samples per
+side in turns, on a shared machine), its `BEGIN`, `UPDATE` and `COMMIT` included. The stub, the renewal and the finalize take
+what they did. The jobs of several queues are still sorted, since the index has the order within each queue.
+`TestSQLiteClaimReadsTheReadyIndex` pins the plan.
+
 <br/>
 
 ## What follows a job
@@ -2997,6 +3015,20 @@ times each, in a group near its end that nothing has vacuumed. Median and 99th p
 | 100,000 | 18,934 / 27,471 | 2,754 / 7,113 | 19,862 / 23,965 | 163 / 331 |
 
 A job without a parent took 1,646 to 1,812 µs on PostgreSQL and 108 to 122 µs on SQLite beside them.
+
+**The job of a finalize, found by its key.** Those runs show one more cost, which had nothing to do with the group. A
+finalize, a run stub and a renewal find their job by its id, and check that it runs. PostgreSQL's statistics dated from before
+any job ran, so they said that `state = 'running'` was as rare as one id, and each statement read every running job through a
+smaller index on `state`. They write the state as `state || ''` since, which no index can serve. With 4,000 jobs running, the
+lookup reads 5 buffers where it read 38, and skips no row where it skipped 3,999. In the benchmark above, at 10,000 children,
+medians of 10 samples a side in turns, on a shared machine:
+
+| Finalize | Before | After |
+|---|---|---|
+| of a child | 3,769 µs | 3,160 µs (−16 %) |
+| of a job without a parent | 2,425 µs | 1,897 µs (−22 %) |
+
+With 300 jobs running, the difference is within the noise. `TestFenceFindsItsJobByItsKeyPostgres` pins the plans.
 
 **A whole group.** The children of one parent commit their ends one after another, since each takes a turn on the parent's
 row. The load harness drained empty jobs with four runners of 16 slots, on a PostgreSQL that waits for its disk at each

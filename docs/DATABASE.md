@@ -414,7 +414,9 @@ begins on it:
 | Captured log lines, with `CaptureLogs` | `INSERT INTO job_run_logs … SELECT … ON CONFLICT DO NOTHING` while the run's row exists, read `FOR KEY SHARE` on PostgreSQL, up to 500 lines each, each committing on its own | 1 per 500 lines | 1 per 500 lines |
 
 The fence is `id = $1 AND state = 'running' AND lease_token = $2 AND deleted_at IS NULL`: the renewal and the
-finalize touch a job only while it is running under the attempt's own claim ([the contract](CONTRACT.md)). A
+finalize touch a job only while it is running under the attempt's own claim ([the contract](CONTRACT.md)). The statements
+write its state as `state || '' = 'running'`, which no index can serve, so that PostgreSQL always finds the job by its primary
+key. With statistics from before the jobs started, it read every running job through an index on `state` instead. A
 finalize whose claim was lost reads the job's state once more, and writes no follow-up and enqueues nothing. On SQLite it may
 send the `UPDATE` of the state twice first ([below](#what-the-end-of-a-job-adds)).
 
@@ -922,7 +924,8 @@ The statement assembled from the most parts is the job query's. Its filter is a 
 from a `JobQuery`, one for each field it sets, each binding its values on the statement's own list as it is
 written, so the placeholders stay in text order wherever the statement puts the filter; `QueryJobs`,
 `CountJobs`, `ListChildren` and `BulkJobs` select through the same conditions. States are written as literals,
-so a partial index can match them, and every other value is bound.
+so a partial index can match them, and every other value is bound. The claim writes them so too, on both databases:
+SQLite uses `jobs_ready` only for a query that spells the index's own condition.
 
 ## Dialect rules
 

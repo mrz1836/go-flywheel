@@ -104,3 +104,10 @@ func distinctStates(states []JobState) []JobState {
 func statesSQL(states []string) string {
 	return "('" + strings.Join(states, "', '") + "')"
 }
+
+// runningSQL is the condition that a job runs, in a statement that finds one job by its id
+// and checks its claim. The state is written as an expression so that no index on state can
+// serve it. When PostgreSQL's statistics say that hardly any job runs, as they do when they
+// were gathered before the jobs started, an index on state looks as good as the primary key,
+// and the statement would read every running job.
+const runningSQL = `state || '' = 'running'`

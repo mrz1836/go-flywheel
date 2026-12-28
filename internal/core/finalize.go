@@ -712,7 +712,7 @@ const runStartedSQL = `SELECT started_at FROM job_runs WHERE id = $1 LIMIT 1`
 // running under the attempt's own claim, and not soft-deleted, matches. The
 // first %s is the SET list (setList); the other two are the job's id and the
 // attempt's lease token, bound after the list's values.
-const finalizeFenceSQL = `UPDATE jobs SET %s WHERE id = %s AND state = 'running' AND lease_token = %s ` +
+const finalizeFenceSQL = `UPDATE jobs SET %s WHERE id = %s AND ` + runningSQL + ` AND lease_token = %s ` +
 	`AND deleted_at IS NULL`
 
 // noNextSQL narrows finalizeFenceSQL to a job that nothing follows (hasNextSQL).

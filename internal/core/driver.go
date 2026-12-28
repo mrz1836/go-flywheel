@@ -469,7 +469,7 @@ func (d *baseDriver) InsertRunStub(
 // superseded false.
 const insertRunStubSQL = `INSERT INTO job_runs (id, job_id, attempt, kind, queue, executor_class, executor_id, ` +
 	`started_at, outcome, queue_wait_ms, created_at) SELECT $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11 ` +
-	`FROM jobs WHERE id = $12 AND ($13 IS NULL OR (state = 'running' AND lease_token = $14))`
+	`FROM jobs WHERE id = $12 AND ($13 IS NULL OR (` + runningSQL + ` AND lease_token = $14))`
 
 // insertRunStubPostgresSQL is insertRunStubSQL on PostgreSQL, where the database
 // may decide the stub's times: started_at ($8) and created_at ($11) are its
@@ -487,7 +487,7 @@ const insertRunStubPostgresSQL = `INSERT INTO job_runs (id, job_id, attempt, kin
 	`COALESCE($8::timestamptz, now()), $9, COALESCE($10::bigint, CASE WHEN $12::timestamptz IS NULL THEN NULL ` +
 	`ELSE GREATEST(floor(extract(epoch FROM now() - $12::timestamptz) * 1000), 0)::bigint END), ` +
 	`COALESCE($11::timestamptz, now()) FROM jobs WHERE id = $13 ` +
-	`AND ($14::text IS NULL OR (state = 'running' AND lease_token = $15)) ` +
+	`AND ($14::text IS NULL OR (` + runningSQL + ` AND lease_token = $15)) ` +
 	`FOR SHARE RETURNING started_at, queue_wait_ms`
 
 // queueWaitMs is how long an attempt waited for a worker, as job_runs records it:
@@ -587,7 +587,7 @@ func (d *baseDriver) RenewLease(
 // renewLeaseSQL extends a lease under the fence Finalize applies, on a job that
 // has not been soft-deleted.
 const renewLeaseSQL = `UPDATE jobs SET leased_until = $1, updated_at = $2 ` +
-	`WHERE id = $3 AND state = 'running' AND lease_token = $4 AND deleted_at IS NULL`
+	`WHERE id = $3 AND ` + runningSQL + ` AND lease_token = $4 AND deleted_at IS NULL`
 
 // renewLeasePostgresSQL is renewLeaseSQL on PostgreSQL, where the database may
 // decide: a NULL expiry ($1) is its now() plus the lease in microseconds ($2),
@@ -596,5 +596,5 @@ const renewLeaseSQL = `UPDATE jobs SET leased_until = $1, updated_at = $2 ` +
 const renewLeasePostgresSQL = `UPDATE jobs SET ` +
 	`leased_until = COALESCE($1::timestamptz, now() + $2::bigint * interval '1 microsecond'), ` +
 	`updated_at = COALESCE($3::timestamptz, now()) ` +
-	`WHERE id = $4 AND state = 'running' AND lease_token = $5 AND deleted_at IS NULL ` +
+	`WHERE id = $4 AND ` + runningSQL + ` AND lease_token = $5 AND deleted_at IS NULL ` +
 	`RETURNING updated_at, leased_until`

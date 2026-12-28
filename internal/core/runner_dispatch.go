@@ -221,7 +221,7 @@ func (r *Runner) giveKindList(ctx context.Context, raw *RawJob) error {
 	err := addKindList(ctx, r.claimDB(), kindList(raw.Kind, r.cfg.Registry), func(a *sqlArgs) string {
 		where := "id = " + a.bind(raw.ID) + " AND deleted_at IS NULL"
 		if raw.LeaseToken != "" {
-			where += " AND state = 'running' AND lease_token = " + a.bind(raw.LeaseToken)
+			where += " AND " + runningSQL + " AND lease_token = " + a.bind(raw.LeaseToken)
 		}
 		return where
 	})

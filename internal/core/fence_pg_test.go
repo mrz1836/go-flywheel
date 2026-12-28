@@ -4,6 +4,8 @@ package core
 
 import (
 	"context"
+	"fmt"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -59,45 +61,81 @@ func TestRunStubNeedsTheClaimPostgres(t *testing.T) {
 	stubFenceSuite(t, postgresOpener)
 }
 
-// TestRunStubFindsItsJobByItsKeyPostgres proves the run stub reads its job through
-// the primary key, among many running ones, with a plan for its values and with the
-// cached one: the claim it checks costs no more than the job it reads anyway.
-func TestRunStubFindsItsJobByItsKeyPostgres(t *testing.T) {
+// The moments at which the statistics of a table of running jobs were gathered.
+const (
+	statsNoneRan  = "when nothing had run yet"
+	statsAllEnded = "when every job had ended"
+	statsRunning  = "while they ran"
+)
+
+// TestFenceFindsItsJobByItsKeyPostgres proves that every statement of an attempt that
+// holds its job to the claim reads it through the primary key, whenever the table's
+// statistics were gathered, with a plan for its values and with the cached one. Where
+// they say that hardly any job runs, a plain state = 'running' looks as selective as the
+// id, and an index on state is smaller: each statement then read every running job.
+func TestFenceFindsItsJobByItsKeyPostgres(t *testing.T) {
 	t.Parallel()
-	db := NewPostgresIsolatedDB(t)
+	for _, when := range []string{statsNoneRan, statsAllEnded, statsRunning} {
+		t.Run(when, func(t *testing.T) {
+			t.Parallel()
+			db := NewPostgresIsolatedDB(t)
+			mustExec(t, db, `ALTER TABLE jobs SET (autovacuum_enabled = false)`)
+			insertInState := func(prefix, state string, n int) {
+				mustExec(t, db, `INSERT INTO jobs (id, created_at, updated_at, kind, queue, args, state, scheduled_at, leased_until, lease_token)
+					SELECT $1 || n, now(), now(), 'k', 'default', '{}', $2, now(), now() + interval '1 hour', 'token'
+					FROM generate_series(1, $3::int) n`, prefix, state, n)
+			}
+			switch when {
+			case statsNoneRan:
+				insertInState("job-", "available", 5000)
+				mustExec(t, db, `ANALYZE jobs`)
+				mustExec(t, db, `UPDATE jobs SET state = 'running'`)
+			case statsAllEnded:
+				insertInState("ended-", "succeeded", 20_000)
+				mustExec(t, db, `ANALYZE jobs`)
+				insertInState("job-", "running", 5000)
+			case statsRunning:
+				insertInState("job-", "running", 20_000)
+				mustExec(t, db, `ANALYZE jobs`)
+			}
+
+			for i, s := range fencedStatements(t, db, "job-77", "token") {
+				tx := beginTx(t, db)
+				name := fmt.Sprintf("fenced_%d", i)
+				mustExec(t, tx, `PREPARE `+name+` AS `+s.query)
+				for _, mode := range []string{"force_custom_plan", "force_generic_plan"} {
+					mustExec(t, tx, `SET LOCAL plan_cache_mode = `+mode)
+					lines, err := queryStrings(t.Context(), tx,
+						inlineSQL(`EXPLAIN (COSTS OFF) EXECUTE `+name+`(`+placeholderList(len(s.args))+`)`, s.args))
+					require.NoError(t, err)
+					assertScansOnly(t, strings.Join(lines, "\n"), "jobs_pkey", s.query+" "+mode)
+				}
+				require.NoError(t, tx.Rollback(t.Context()))
+			}
+		})
+	}
+}
+
+// fencedStatements makes the writes of one attempt on the job id, which runs under the
+// claim token, and returns those that check the claim, with their values: the kind's list,
+// the run stub, a renewal and the end of the job.
+func fencedStatements(t *testing.T, db *testDB, id, token string) []boundStatement {
+	t.Helper()
 	ctx := t.Context()
-	mustExec(t, db, `INSERT INTO jobs (id, created_at, updated_at, kind, queue, args, state, scheduled_at, leased_until, lease_token)
-		SELECT 'job-' || n, now(), now(), 'k', 'default', '{}', 'running', now(), now() + interval '1 hour', 'token'
-		FROM generate_series(1, 20000) n`)
-	mustExec(t, db, `ANALYZE jobs`)
-
-	var stub struct {
-		query string
-		args  []any
-	}
-	capture := db.session()
-	hookStatements(t, capture, stmtHook{before: func(_ context.Context, query string, args []any) error {
-		stub.query, stub.args = query, args
-		return nil
-	}})
-	raw := RawJob{ID: "job-77", Kind: "k", Queue: "default", Attempt: 1, LeaseToken: "token"}
-	require.NoError(t, NewPostgresDriver(capture).InsertRunStub(ctx, ids.NewID(), raw, time.Now(), "", "exec"))
-	require.Contains(t, stub.query, "INSERT INTO job_runs")
-	values := make([]string, len(stub.args))
-	for i, arg := range stub.args {
-		values[i] = sqlLiteral(arg)
-	}
-
-	for _, mode := range []string{"force_custom_plan", "force_generic_plan"} {
-		tx := beginTx(t, db)
-		mustExec(t, tx, `SET LOCAL plan_cache_mode = `+mode)
-		mustExec(t, tx, `PREPARE stub_probe AS `+stub.query)
-		lines, err := queryStrings(ctx, tx, `EXPLAIN (COSTS OFF) EXECUTE stub_probe(`+strings.Join(values, ", ")+`)`)
-		require.NoError(t, err)
-		mustExec(t, tx, `DEALLOCATE stub_probe`)
-		require.NoError(t, tx.Rollback(ctx))
-		plan := strings.Join(lines, "\n")
-		assert.Contains(t, plan, "Index Scan using jobs_pkey on jobs", "%s; plan was:\n%s", mode, plan)
-		assert.NotContains(t, plan, "Seq Scan", "%s; plan was:\n%s", mode, plan)
-	}
+	reg := NewRegistry()
+	Register(reg, listWorker{kind: "k", defaults: InsertOpts{OnEnd: []Continuation{after(EndFailure)}}})
+	r := rwRunner(t, db, reg)
+	raw, runID := RawJob{ID: id, Kind: "k", Queue: "default", Attempt: 1, MaxAttempts: 3, LeaseToken: token}, ids.NewID()
+	log := logBinds(t, db)
+	require.NoError(t, r.giveKindList(ctx, &raw))
+	require.NoError(t, r.cfg.Driver.InsertRunStub(ctx, runID, raw, time.Now(), "", "exec"))
+	held, err := r.cfg.Driver.RenewLease(ctx, id, token, time.Now().Add(time.Hour))
+	require.NoError(t, err)
+	require.True(t, held)
+	out, err := r.cfg.Driver.Finalize(ctx, raw, runID, Result{}, nil, time.Now())
+	require.NoError(t, err)
+	require.False(t, out.Superseded)
+	fenced := slices.DeleteFunc(log.take(), func(s boundStatement) bool { return !slices.Contains(s.args, any(token)) })
+	require.Len(t, fenced, 4)
+	return fenced
 }
