@@ -43,24 +43,30 @@ type serveSignals struct {
 // unless it takes that signal, and in `serve 2>&1 | tee log` a Ctrl+C, or the terminal's
 // closing, ends tee before serve logs that it stops. Taken, the write fails and serve
 // drains. Ignored, it would stay so in the commands of the jobs too.
+//
+// SIGPIPE, and a SIGHUP that serve minds, stay taken after release, until the process
+// exits. A SIGHUP can still be on its way when serve ends, as the second one of a terminal
+// that closes, and main has yet to print serve's error. Given back, either signal would
+// end the process in place of its own exit code.
 func listenForSignals(ctx context.Context) (_ context.Context, _ serveSignals, release func()) {
-	stop, reload, pipe := make(chan os.Signal, 2), make(chan os.Signal, 1), make(chan os.Signal, 1)
+	stop, reload, nobody := make(chan os.Signal, 2), make(chan os.Signal, 1), make(chan os.Signal, 1)
 	signals := serveSignals{stop: stop, reload: reload, hangup: hangupNow()}
 	signal.Notify(stop, syscall.SIGINT, syscall.SIGTERM)
-	signal.Notify(pipe, syscall.SIGPIPE)
+	signal.Notify(nobody, syscall.SIGPIPE)
 	ended := func() {}
 	switch signals.hangup {
 	case hangupStops:
+		signal.Notify(nobody, syscall.SIGHUP)
 		signal.Notify(stop, syscall.SIGHUP)
 		ctx, ended = signal.NotifyContext(ctx, syscall.SIGHUP)
 	case hangupReloads:
+		signal.Notify(nobody, syscall.SIGHUP)
 		signal.Notify(reload, syscall.SIGHUP)
 	case hangupIgnored, hangupUnsupported:
 	}
 	return ctx, signals, func() {
 		signal.Stop(stop)
 		signal.Stop(reload)
-		signal.Stop(pipe)
 		ended()
 	}
 }

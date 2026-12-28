@@ -187,7 +187,7 @@ func TestHangupWhileTheDatabaseOpens(t *testing.T) {
 			if inTerminal {
 				change, hangUp = onOwnTerminal(t)
 			}
-			serve := launchServe(t, writeConfigFile(t, "db: {postgres: \"postgres://app@"+server.Addr().String()+"/app?sslmode=disable\"}\n"), change)
+			serve := launchServe(t, writeConfigFile(t, silentPostgresConfig(server)), change)
 			conn, err := server.Accept()
 			require.NoError(t, err)
 			if inTerminal {
@@ -204,4 +204,31 @@ func TestHangupWhileTheDatabaseOpens(t *testing.T) {
 			_ = conn.Close()
 		})
 	}
+}
+
+// TestServeFailsWithItsOwnCodeOnABrokenLog proves a serve that ends with an error exits 1
+// though nothing reads its stderr any more: the line main prints last must not end the
+// process with a SIGPIPE.
+func TestServeFailsWithItsOwnCodeOnABrokenLog(t *testing.T) {
+	t.Parallel()
+	server, err := net.Listen("tcp", "127.0.0.1:0") // takes a connection and never answers
+	require.NoError(t, err)
+	defer func() { _ = server.Close() }()
+	reader, writer, err := os.Pipe()
+	require.NoError(t, err)
+	serve := launchServe(t, writeConfigFile(t, silentPostgresConfig(server)), func(cmd *exec.Cmd) { cmd.Stderr = writer })
+	require.NoError(t, writer.Close())
+	conn, err := server.Accept()
+	require.NoError(t, err)
+	require.NoError(t, reader.Close())
+	require.NoError(t, server.Close())
+	require.NoError(t, conn.Close(), "the open fails, so serve ends")
+	var ended *exec.ExitError
+	require.ErrorAs(t, serve.cmd.Wait(), &ended)
+	assert.Equal(t, 1, ended.ExitCode(), "serve ended by itself, not by the signal")
+}
+
+// silentPostgresConfig is a config whose PostgreSQL database is server.
+func silentPostgresConfig(server net.Listener) string {
+	return "db: {postgres: \"postgres://app@" + server.Addr().String() + "/app?sslmode=disable\"}\n"
 }
