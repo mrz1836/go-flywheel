@@ -307,11 +307,13 @@ func sweepChildrenSuite(t *testing.T, open dbOpener) {
 		db := open(t)
 		d := driverForTest(t, db)
 		ctx := context.Background()
-		parentID := declareGroupOn(t, ctx, d, db, "sweep-group", 1)
+		parentID := declareGroupOn(t, ctx, d, db, "sweep-group", 2)
 		_, err := db.Exec(ctx, `UPDATE jobs SET max_attempts = $1, updated_at = $2 WHERE parent_job_id = $3 AND deleted_at IS NULL`,
 			1, time.Now(), parentID)
 		require.NoError(t, err)
+		finalizeJob(t, d, ctx, claimOneFrom(t, d, ctx, "sweep-group"), Result{}, nil)
 		child, childRun := crashAttempt(t, ctx, d, "sweep-group")
+		assertGroupOpen(t, db, parentID)
 		sweepCtx, report := withSweepReport(ctx)
 
 		// No clock is attached, so on PostgreSQL the database stamps the parent:
@@ -330,6 +332,11 @@ func sweepChildrenSuite(t *testing.T, open dbOpener) {
 		assert.Equal(t, StateDiscarded, swept[0].State)
 		parent := assertGroupEnded(t, db, parentID)
 		assertStampWithin(t, parent.UpdatedAt, before, after, "the parent's updated_at")
+
+		n, err := d.Sweep(ctx, time.Now().Add(2*crashLease))
+		require.NoError(t, err)
+		assert.Zero(t, n, "a second sweep finds nothing to reclaim")
+		assertGroupEnded(t, db, parentID)
 	})
 
 	t.Run("the last child's finalize ends the group, stamped by the context's clock", func(t *testing.T) {

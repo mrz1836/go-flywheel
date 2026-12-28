@@ -43,12 +43,7 @@ func TestPeriodicOverlapAllowIsTodaysBehaviorPostgres(t *testing.T) {
 // where the two Schedulers' inserts meet in the unique index concurrently.
 func TestPeriodicOverlapSkipTwoSchedulersPostgres(t *testing.T) {
 	t.Parallel()
-	for _, schema := range postgresIDSchemas() {
-		t.Run(schema.name, func(t *testing.T) {
-			t.Parallel()
-			overlapSkipTwoSchedulersSuite(t, schema.open)
-		})
-	}
+	onBothIDTypes(t, overlapSkipTwoSchedulersSuite)
 }
 
 // TestPeriodicCatchUpPoliciesPostgres runs the catch-up policies on
@@ -56,12 +51,7 @@ func TestPeriodicOverlapSkipTwoSchedulersPostgres(t *testing.T) {
 // zone.
 func TestPeriodicCatchUpPoliciesPostgres(t *testing.T) {
 	t.Parallel()
-	for _, schema := range postgresIDSchemas() {
-		t.Run(schema.name, func(t *testing.T) {
-			t.Parallel()
-			catchUpPoliciesSuite(t, schema.open)
-		})
-	}
+	onBothIDTypes(t, catchUpPoliciesSuite)
 }
 
 // TestDeclaredPeriodicAppliesPoliciesPostgres runs the declared policies on

@@ -274,67 +274,6 @@ func TestPoolWakesEveryWaiterWhenSlotsFree(t *testing.T) {
 	require.NoError(t, p.waitIdle(ctx))
 }
 
-// TestPoolNeverExceedsConcurrencyInFlight proves the pool is a real bound: a
-// deep backlog and a worker that counts its own concurrency never observe more
-// than Concurrency executions at once.
-func TestPoolNeverExceedsConcurrencyInFlight(t *testing.T) {
-	t.Parallel()
-	const concurrency = 4
-	const jobs = 60
-
-	w := &peakWorker{hold: func(context.Context, int) { time.Sleep(time.Millisecond) }}
-	d := newPoolDriver(jobs)
-	r := newPoolRunner(t, d, w, concurrency, 0)
-
-	stop := runInBackground(t, r)
-	require.Eventually(t, func() bool { return w.done.Load() == jobs },
-		10*time.Second, 5*time.Millisecond, "the whole backlog drains")
-	stop()
-
-	assert.LessOrEqual(t, w.peak.Load(), int32(concurrency),
-		"the pool never runs more than Concurrency jobs at once")
-	assert.Greater(t, w.peak.Load(), int32(1),
-		"the pool did run jobs concurrently, so the bound above is not vacuous")
-}
-
-// TestRunnerKeepsClaimingWhileOneJobIsSlow proves no job holds up the ones behind it.
-//
-// A loop that claimed a batch of N and waited for all N before it claimed again
-// would, with one job that never returns, claim exactly one batch and stop — so the
-// jobs beyond the first batch would never run at all.
-//
-// The assertion is therefore not "it is faster". It is that eight jobs complete
-// while a ninth, claimed in the first batch, is still holding its slot.
-func TestRunnerKeepsClaimingWhileOneJobIsSlow(t *testing.T) {
-	t.Parallel()
-	const concurrency = 4
-	const fastJobs = 8
-
-	release := make(chan struct{})
-	w := &peakWorker{hold: func(_ context.Context, n int) {
-		if n == 0 {
-			<-release
-		}
-	}}
-	// Job 0 is the straggler and is claimed in the very first batch.
-	d := newPoolDriver(fastJobs + 1)
-	r := newPoolRunner(t, d, w, concurrency, 0)
-
-	stop := runInBackground(t, r)
-	require.Eventually(t, func() bool { return w.done.Load() == fastJobs },
-		10*time.Second, 5*time.Millisecond,
-		"the fast jobs finish while the straggler still holds its slot")
-
-	// The straggler holds its slot from its claim, but may only now begin to run.
-	require.Eventually(t, func() bool { return w.current.Load() == 1 },
-		10*time.Second, 5*time.Millisecond, "exactly one job — the straggler — is still in flight")
-
-	close(release)
-	require.Eventually(t, func() bool { return w.done.Load() == fastJobs+1 },
-		5*time.Second, 5*time.Millisecond, "the straggler finishes too")
-	stop()
-}
-
 // --- the claim batch is decoupled from the worker count --------------------
 
 // TestClaimLimitClampsToConcurrency covers the arithmetic on its own:

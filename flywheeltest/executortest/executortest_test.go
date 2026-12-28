@@ -47,7 +47,8 @@ func executorFactory(open func(t *testing.T) flywheel.Executor) executortest.Fac
 }
 
 // sqliteSQL opens the database/sql adapter on a migrated SQLite database:
-// WrapSQL over its *sql.DB, which begins its own transactions.
+// WrapSQL over its *sql.DB, which begins its own transactions. That is the executor
+// flywheeltest.NewDB returns.
 func sqliteSQL(t *testing.T) flywheel.Executor { return flywheel.WrapSQL(flywheeltest.NewSQLDB(t)) }
 
 // sqliteWithoutTxlock opens the database/sql adapter on a migrated SQLite database
@@ -63,9 +64,6 @@ func sqliteWithoutTxlock(t *testing.T) flywheel.Executor {
 	return ex
 }
 
-// sqliteExecutor opens the executor flywheeltest.NewDB returns.
-func sqliteExecutor(t *testing.T) flywheel.Executor { return flywheeltest.NewDB(t) }
-
 func TestExecutorConformanceSQL(t *testing.T) {
 	t.Parallel()
 	executortest.Run(t, executorFactory(sqliteSQL))
@@ -78,11 +76,6 @@ func TestExecutorConformanceSQL(t *testing.T) {
 func TestExecutorConformanceWithoutTxlock(t *testing.T) {
 	t.Parallel()
 	executortest.Run(t, executorFactory(sqliteWithoutTxlock))
-}
-
-func TestExecutorConformanceFlywheeltest(t *testing.T) {
-	t.Parallel()
-	executortest.Run(t, executorFactory(sqliteExecutor))
 }
 
 // TestPackageImportsOnlyItsAllowlist holds the suite to its promise: a test that

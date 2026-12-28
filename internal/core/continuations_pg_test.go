@@ -4,17 +4,6 @@ package core
 
 import "testing"
 
-// onBothIDTypes runs suite on PostgreSQL with text and with uuid ids.
-func onBothIDTypes(t *testing.T, suite func(t *testing.T, open dbOpener)) {
-	t.Helper()
-	for _, schema := range postgresIDSchemas() {
-		t.Run(schema.name, func(t *testing.T) {
-			t.Parallel()
-			suite(t, schema.open)
-		})
-	}
-}
-
 func TestContinuationFollowsEveryEndPostgres(t *testing.T) {
 	t.Parallel()
 	onBothIDTypes(t, followsEveryEndSuite)

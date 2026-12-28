@@ -18,12 +18,7 @@ import (
 // with text and with uuid ids.
 func TestSoftDeletePostgres(t *testing.T) {
 	t.Parallel()
-	for _, s := range postgresIDSchemas() {
-		t.Run(s.name, func(t *testing.T) {
-			t.Parallel()
-			softDeleteSuite(t, s.open)
-		})
-	}
+	onBothIDTypes(t, softDeleteSuite)
 }
 
 // TestDeletedJobsReachTheirIndexPostgres is the plan gate of the list and the

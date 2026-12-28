@@ -13,62 +13,32 @@ import (
 
 func TestStepRunnerPostgres(t *testing.T) {
 	t.Parallel()
-	for _, schema := range postgresIDSchemas() {
-		t.Run(schema.name, func(t *testing.T) {
-			t.Parallel()
-			stepRunnerSuite(t, schema.open)
-		})
-	}
+	onBothIDTypes(t, stepRunnerSuite)
 }
 
 func TestStepRunnerJobPostgres(t *testing.T) {
 	t.Parallel()
-	for _, schema := range postgresIDSchemas() {
-		t.Run(schema.name, func(t *testing.T) {
-			t.Parallel()
-			stepRunnerJobSuite(t, schema.open)
-		})
-	}
+	onBothIDTypes(t, stepRunnerJobSuite)
 }
 
 func TestStepRunnerJobRefusalsPostgres(t *testing.T) {
 	t.Parallel()
-	for _, schema := range postgresIDSchemas() {
-		t.Run(schema.name, func(t *testing.T) {
-			t.Parallel()
-			stepRefusalSuite(t, schema.open)
-		})
-	}
+	onBothIDTypes(t, stepRefusalSuite)
 }
 
 func TestStepRunnerJobClaimsWhatDequeueClaimsPostgres(t *testing.T) {
 	t.Parallel()
-	for _, schema := range postgresIDSchemas() {
-		t.Run(schema.name, func(t *testing.T) {
-			t.Parallel()
-			stepClaimMatrix(t, schema.open)
-		})
-	}
+	onBothIDTypes(t, stepClaimMatrix)
 }
 
 func TestStepRunnerJobConcurrentClaimsPostgres(t *testing.T) {
 	t.Parallel()
-	for _, schema := range postgresIDSchemas() {
-		t.Run(schema.name, func(t *testing.T) {
-			t.Parallel()
-			stepConcurrentClaimsSuite(t, schema.open)
-		})
-	}
+	onBothIDTypes(t, stepConcurrentClaimsSuite)
 }
 
 func TestNextDuePostgres(t *testing.T) {
 	t.Parallel()
-	for _, schema := range postgresIDSchemas() {
-		t.Run(schema.name, func(t *testing.T) {
-			t.Parallel()
-			nextDueSuite(t, schema.open)
-		})
-	}
+	onBothIDTypes(t, nextDueSuite)
 }
 
 // TestStepRunnerJobPassesOverAHeldRowPostgres claims a job by id while another

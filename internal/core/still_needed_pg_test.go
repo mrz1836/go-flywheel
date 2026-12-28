@@ -41,15 +41,21 @@ func mixedIDSchemas() map[string]dbOpener {
 	}
 }
 
-func TestNeededJobsStayPostgres(t *testing.T) {
-	t.Parallel()
-	onBothIDTypes(t, neededJobsSuite)
+// onMixedIDTypes runs suite as a parallel subtest on each of mixedIDSchemas.
+func onMixedIDTypes(t *testing.T, suite func(t *testing.T, open dbOpener)) {
+	t.Helper()
 	for name, open := range mixedIDSchemas() {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
-			neededJobsSuite(t, open)
+			suite(t, open)
 		})
 	}
+}
+
+func TestNeededJobsStayPostgres(t *testing.T) {
+	t.Parallel()
+	onBothIDTypes(t, neededJobsSuite)
+	onMixedIDTypes(t, neededJobsSuite)
 }
 
 func TestARetentionPassGoesPastAKeptGroupPostgres(t *testing.T) {

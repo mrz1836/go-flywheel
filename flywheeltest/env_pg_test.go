@@ -158,9 +158,13 @@ func TestJobsEnqueuedMeanwhilePostgres(t *testing.T) {
 	jobsEnqueuedMeanwhile(t, flywheeltest.NewPostgresIsolatedDB)
 }
 
+// TestRunDueKeepsUpWithTheRealTimePostgres runs on a server whose clock is an hour
+// ahead, so that one clock, the server's, both sets a call's target and stamps the job
+// enqueued during the call. A server behind stamps that job before a target that came
+// from this process's clock, and Advance runs it.
 func TestRunDueKeepsUpWithTheRealTimePostgres(t *testing.T) {
 	t.Parallel()
-	runDueKeepsUpWithTheRealTime(t, flywheeltest.NewPostgresIsolatedDB(t))
+	runDueKeepsUpWithTheRealTime(t, newSkewedPostgres(t, "1 hour"))
 }
 
 // TestWorkInAnAbortedTransactionPostgres proves Work gives the advice a check gives

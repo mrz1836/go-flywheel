@@ -19,12 +19,7 @@ import (
 // uuid ids.
 func TestReplacePeriodicsPostgres(t *testing.T) {
 	t.Parallel()
-	for _, schema := range postgresIDSchemas() {
-		t.Run(schema.name, func(t *testing.T) {
-			t.Parallel()
-			replacePeriodicsSuite(t, schema.open)
-		})
-	}
+	onBothIDTypes(t, replacePeriodicsSuite)
 }
 
 // TestReplacePeriodicsIsOneTransactionPostgres fails the replacement on

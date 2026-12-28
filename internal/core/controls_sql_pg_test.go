@@ -15,24 +15,14 @@ import (
 // with uuid ids.
 func TestControlsSQLPostgres(t *testing.T) {
 	t.Parallel()
-	for _, s := range postgresIDSchemas() {
-		t.Run(s.name, func(t *testing.T) {
-			t.Parallel()
-			controlsSQLSuite(t, s.open)
-		})
-	}
+	onBothIDTypes(t, controlsSQLSuite)
 }
 
 // TestControlStatementCountsPostgres pins each control's statements on
 // PostgreSQL, with text and with uuid ids.
 func TestControlStatementCountsPostgres(t *testing.T) {
 	t.Parallel()
-	for _, s := range postgresIDSchemas() {
-		t.Run(s.name, func(t *testing.T) {
-			t.Parallel()
-			controlStatementSuite(t, s.open)
-		})
-	}
+	onBothIDTypes(t, controlStatementSuite)
 }
 
 // TestConcurrentCancelByParentDoesNotDeadlockPostgres runs two CancelByParent

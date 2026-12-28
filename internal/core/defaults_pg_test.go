@@ -34,10 +34,5 @@ func TestDefaultsReachContinuationsOnEveryEndingPathPostgres(t *testing.T) {
 
 func TestAStoredListIsFilledWhenTheGroupEndsPostgres(t *testing.T) {
 	t.Parallel()
-	for _, schema := range postgresIDSchemas() {
-		t.Run(schema.name, func(t *testing.T) {
-			t.Parallel()
-			storedListSuite(t, schema.open)
-		})
-	}
+	onBothIDTypes(t, storedListSuite)
 }

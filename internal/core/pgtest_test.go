@@ -147,3 +147,14 @@ func postgresIDSchemas() []struct {
 		{name: "uuid ids", open: newPostgresUUIDDB},
 	}
 }
+
+// onBothIDTypes runs suite as a parallel subtest on each of postgresIDSchemas.
+func onBothIDTypes(t *testing.T, suite func(t *testing.T, open dbOpener)) {
+	t.Helper()
+	for _, schema := range postgresIDSchemas() {
+		t.Run(schema.name, func(t *testing.T) {
+			t.Parallel()
+			suite(t, schema.open)
+		})
+	}
+}

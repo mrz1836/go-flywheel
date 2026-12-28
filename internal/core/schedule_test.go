@@ -995,7 +995,8 @@ func TestNextFiresHonorCronTZ(t *testing.T) {
 func TestPeriodicViewReportsPauseZoneAndLastJob(t *testing.T) {
 	t.Parallel()
 	db := newDB(t)
-	t0 := time.Now().UTC().Truncate(time.Minute)
+	// A fixed time, so that only every fires a minute later: at 05:59 UTC, plain would fire too.
+	t0 := time.Date(2026, 3, 2, 12, 0, 0, 0, time.UTC)
 	ctx := clockCtx(context.Background(), clock.NewFixedClock(t0))
 	for _, spec := range []PeriodicSpec{
 		{Slug: "zoned", Kind: "test.zoned", Cron: "CRON_TZ=America/New_York 0 6 * * *", Active: true},
