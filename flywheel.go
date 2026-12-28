@@ -402,6 +402,7 @@ const (
 	OutcomeCancelled         = core.OutcomeCancelled
 	OutcomeCrashed           = core.OutcomeCrashed
 	OutcomeError             = core.OutcomeError
+	OutcomeInterrupted       = core.OutcomeInterrupted
 	OutcomeSnooze            = core.OutcomeSnooze
 	OutcomeStarted           = core.OutcomeStarted
 	OutcomeSuccess           = core.OutcomeSuccess
@@ -414,6 +415,7 @@ const (
 	ReasonCancelled          = core.ReasonCancelled
 	ReasonCrashed            = core.ReasonCrashed
 	ReasonFailed             = core.ReasonFailed
+	ReasonInterrupted        = core.ReasonInterrupted
 	ReasonSucceeded          = core.ReasonSucceeded
 	SchemaDriftDefault       = core.SchemaDriftDefault
 	SchemaDriftMissing       = core.SchemaDriftMissing

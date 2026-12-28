@@ -77,7 +77,7 @@ func stateColor(state flywheel.JobState) sgr {
 }
 
 // outcomeColor is the color of a run's outcome, which is always printed too:
-// that of the job state it reads as.
+// that of the job state it reads as. An interrupted job is available again.
 func outcomeColor(outcome flywheel.RunOutcome) sgr {
 	switch outcome {
 	case flywheel.OutcomeStarted:
@@ -88,7 +88,7 @@ func outcomeColor(outcome flywheel.RunOutcome) sgr {
 		return sgrRed
 	case flywheel.OutcomeCancelled:
 		return sgrFaint
-	case flywheel.OutcomeSnooze:
+	case flywheel.OutcomeSnooze, flywheel.OutcomeInterrupted:
 	}
 	return ""
 }

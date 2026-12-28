@@ -114,10 +114,10 @@ type JobEvent struct {
 type FinishEvent struct {
 	JobEvent
 	// Outcome is the attempt's recorded outcome (success, error, snooze,
-	// cancelled, or timeout).
+	// cancelled, timeout, or interrupted).
 	Outcome RunOutcome
-	// ErrorClass is the failure classification; it is the zero value on success
-	// and on a snooze.
+	// ErrorClass is the failure classification; it is the zero value on success,
+	// on a snooze and on an interruption.
 	ErrorClass ErrorClass
 	// Err is the attempt's error, or nil on success. A snooze carries one when
 	// the attempt reported both: a worker that returned an error alongside its
@@ -127,13 +127,15 @@ type FinishEvent struct {
 	// State is the job's state as this attempt's finalize left it: succeeded,
 	// retryable (a failed attempt the job will retry), discarded (a failure
 	// that ended the job: a permanent or validation error, or the attempt
-	// budget spent), cancelled, or scheduled (a snooze). It is the state the
+	// budget spent), cancelled, scheduled (a snooze), or available (an attempt
+	// that a shutdown interrupted, which spent nothing). It is the state the
 	// driver persisted, so an observer can tell a failure that will retry from
 	// one that lost the job's work without waiting for OnRetry.
 	State JobState
 	// MaxAttempts is the attempt budget the job was claimed with, so Attempt
-	// reads against it ("attempt 3 of 5"). A snooze raises the persisted budget
-	// by one so it spends no retry; this is the budget before that.
+	// reads against it ("attempt 3 of 5"). A snooze, and an interruption that
+	// spends nothing, raises the persisted budget by one so it spends no retry;
+	// this is the budget before that.
 	MaxAttempts int
 	// Duration is the wall time the worker body took.
 	Duration time.Duration

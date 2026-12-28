@@ -427,7 +427,7 @@
                 "type": "prometheus",
                 "uid": "${DS_PROMETHEUS}"
             },
-            "description": "Supersede rate: work executed and discarded because a claim was lost. A nonzero rate means the lease is too short or the heartbeat is failing.",
+            "description": "Supersede rate: work executed and discarded because a claim was lost. A nonzero rate means the lease is too short or the heartbeat is failing. Interrupted attempts are those a shutdown stopped: a bump at each deploy is normal.",
             "fieldConfig": {
                 "defaults": {
                     "unit": "ops"
@@ -477,9 +477,18 @@
                     "expr": "sum(rate(flywheel_jobs_errored_total[$__rate_interval]))",
                     "legendFormat": "errored/s",
                     "refId": "C"
+                },
+                {
+                    "datasource": {
+                        "type": "prometheus",
+                        "uid": "${DS_PROMETHEUS}"
+                    },
+                    "expr": "sum(rate(flywheel_jobs_finished_total{outcome=\"interrupted\"}[$__rate_interval]))",
+                    "legendFormat": "interrupted/s",
+                    "refId": "D"
                 }
             ],
-            "title": "Supersede / retry / error rates",
+            "title": "Supersede / retry / error / interruption rates",
             "type": "timeseries"
         },
         {

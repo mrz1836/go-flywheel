@@ -1,9 +1,11 @@
 package flywheeltest
 
 import (
+	"context"
 	"testing"
 	"time"
 
+	core "github.com/mrz1836/go-flywheel/internal/core"
 	"github.com/stretchr/testify/assert"
 )
 
@@ -24,6 +26,49 @@ func TestRoundUp(t *testing.T) {
 	assert.Equal(t, at(5000), roundUp(at(5000)), "a whole microsecond stays")
 	assert.Equal(t, at(6000), roundUp(at(5001)))
 	assert.Equal(t, at(6000), roundUp(at(5999)))
+}
+
+// TestInterruptedAttemptMessage pins what Require says of an attempt that a shutdown
+// interrupted, for each state it can leave its job in.
+func TestInterruptedAttemptMessage(t *testing.T) {
+	t.Parallel()
+	finished := time.Date(2026, 3, 2, 9, 0, 0, 0, time.UTC)
+	const cause = "jobs: attempt interrupted by a shutdown: context canceled"
+	for _, tc := range []struct {
+		name       string
+		state      core.JobState
+		superseded bool
+		want       string
+	}{
+		{name: "a job that went back", state: core.StateAvailable, want: "job j1 (export) is available, want succeeded\n" +
+			"  attempt 2 was interrupted: " + cause + "\n" +
+			"  the job went back to the queue, and no attempt was spent"},
+		{name: "a job that lost an attempt", state: core.StateRetryable, want: "job j1 (export) is retryable, want succeeded\n" +
+			"  attempt 2 was interrupted: " + cause + "\n" +
+			"  the job was interrupted more often than DriverOpts.MaxInterruptions allows, so this spent an attempt\n" +
+			"  next due 2026-03-02 09:00:02 UTC, in 2s"},
+		{name: "a job that lost its last attempt", state: core.StateDiscarded, want: "job j1 (export) is discarded, want succeeded\n" +
+			"  attempt 2 was interrupted: " + cause + "\n" +
+			"  the job was interrupted more often than DriverOpts.MaxInterruptions allows, so this spent an attempt\n" +
+			"  no attempts are left"},
+		{name: "a job somebody retried meanwhile", state: core.StateAvailable, superseded: true, want: "job j1 (export) is available, want succeeded\n" +
+			"  attempt 2 was interrupted: " + cause + "\n" +
+			"  the attempt lost the job while it ran (it was retried, or its lease ran out), so nothing the attempt returned was applied"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			text := cause
+			a := Attempt{Err: context.Canceled}
+			a.Job.JobView = core.JobView{
+				ID: "j1", Kind: "export", State: string(tc.state), Attempt: 2, MaxAttempts: 2, ScheduledAt: finished.Add(2 * time.Second),
+			}
+			a.Run = core.JobRunView{
+				ID: "r2", Attempt: 2, Outcome: string(core.OutcomeInterrupted), Superseded: tc.superseded,
+				FinishedAt: &finished, Error: &text,
+			}
+			assert.Equal(t, tc.want, a.explain(core.StateSucceeded))
+		})
+	}
 }
 
 // TestUsefulStackAcrossCompilers proves a panic's stack is cut below the code that

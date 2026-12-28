@@ -12,8 +12,8 @@ import (
 )
 
 // previousReleaseGapSuite proves the parity checks name exactly what this
-// release adds to a schema the previous release installed: the columns of what follows
-// a job, and their index.
+// release adds to a schema the previous release installed: the count of interrupted
+// attempts, and no table or index.
 func previousReleaseGapSuite(t *testing.T, db Executor) {
 	t.Helper()
 	installPreviousReleaseSchema(t, db)
@@ -193,7 +193,8 @@ func TestMigrateUpgradesThePreviousReleaseSchema(t *testing.T) {
 // installReleaseByMigrate builds, on a bare database, what the Migrate of an earlier
 // release that carried the first count schema files left: those files, each applied and
 // recorded in job_schema_migrations by the runtime's own step, then the storage
-// parameters and its indexes, IndexSet but for this release's.
+// parameters and its indexes: IndexSet, but for the one that came with
+// 0004_continuations.sql when the release had no such file.
 func installReleaseByMigrate(t *testing.T, db Executor, count int) {
 	t.Helper()
 	ctx := context.Background()
@@ -205,7 +206,11 @@ func installReleaseByMigrate(t *testing.T, db Executor, count int) {
 		}), "apply %s", f.name)
 	}
 	require.NoError(t, applyStorageParameters(ctx, db, 0))
-	installIndexesBut(t, db, previousReleaseIndexNames)
+	var later []string
+	if count < continuationsVersion {
+		later = append(later, "jobs_source")
+	}
+	installIndexesBut(t, db, later)
 }
 
 // beforePolicies is how many schema files the release before the schedule policies

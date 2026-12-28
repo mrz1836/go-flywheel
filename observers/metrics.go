@@ -221,7 +221,7 @@ func (m *MetricsObserver) OnRetry(_ context.Context, ev flywheel.RetryEvent) {
 //
 // The discarded outcome is deliberately not a label. A supersede is a supersede
 // whatever the attempt would have recorded, and slicing by it would split the
-// one series an operator alerts on into five that each look small.
+// one series an operator alerts on into six that each look small.
 func (m *MetricsObserver) OnSupersede(_ context.Context, ev flywheel.SupersedeEvent) {
 	m.rec.Count(MetricJobsSuperseded, 1, map[string]string{
 		TagKind:  ev.Kind,

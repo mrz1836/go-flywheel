@@ -1295,12 +1295,14 @@ internal/core/migrations/
 │   ├── 0001_baseline.sql
 │   ├── 0002_leader_election.sql
 │   ├── 0003_periodic_policies.sql
-│   └── 0004_continuations.sql
+│   ├── 0004_continuations.sql
+│   └── 0005_interrupted_attempts.sql
 └── sqlite/
     ├── 0001_baseline.sql
     ├── 0002_leader_election.sql
     ├── 0003_periodic_policies.sql
-    └── 0004_continuations.sql
+    ├── 0004_continuations.sql
+    └── 0005_interrupted_attempts.sql
 ```
 
 - **`0001_baseline.sql`** creates the fifteen tables the runtime had when the files began.
@@ -1313,6 +1315,8 @@ internal/core/migrations/
   and the job this one follows (`source_job_id`), and to `job_kinds` what a kind declares (`on_end`): see
   [What runs next](guides/what-runs-next.md). It converts what `barrier_kind` and `barrier_spec` of `jobs` held, and drops
   both.
+- **`0005_interrupted_attempts.sql`** adds `interrupted` to `job_stats_hourly`, the attempts of the hour that a shutdown
+  stopped, `NOT NULL` with a default of zero.
 
 What the files build is held to the expected catalogs generated from them (below).
 
@@ -1368,12 +1372,14 @@ internal/core/catalogs/
 │   ├── 0001_baseline.json
 │   ├── 0002_leader_election.json
 │   ├── 0003_periodic_policies.json
-│   └── 0004_continuations.json
+│   ├── 0004_continuations.json
+│   └── 0005_interrupted_attempts.json
 └── sqlite/
     ├── 0001_baseline.json
     ├── 0002_leader_election.json
     ├── 0003_periodic_policies.json
-    └── 0004_continuations.json
+    ├── 0004_continuations.json
+    └── 0005_interrupted_attempts.json
 ```
 
 Each lists the runtime's tables as the catalog reads them back once the files up to that one are applied: every column

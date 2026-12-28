@@ -104,13 +104,17 @@ const (
 	OutcomeCancelled RunOutcome = "cancelled"
 	OutcomeTimeout   RunOutcome = "timeout"
 	OutcomeCrashed   RunOutcome = "crashed"
+	// OutcomeInterrupted is an attempt that its process's shutdown stopped before it
+	// finished. It is no failure: its job goes back to the queue at once, and no attempt is
+	// spent, up to DriverOpts.MaxInterruptions times. After that an interruption spends one.
+	OutcomeInterrupted RunOutcome = "interrupted"
 )
 
 // Valid reports whether o is a recognized RunOutcome.
 func (o RunOutcome) Valid() bool {
 	switch o {
 	case OutcomeStarted, OutcomeSuccess, OutcomeError, OutcomeSnooze,
-		OutcomeCancelled, OutcomeTimeout, OutcomeCrashed:
+		OutcomeCancelled, OutcomeTimeout, OutcomeCrashed, OutcomeInterrupted:
 		return true
 	default:
 		return false

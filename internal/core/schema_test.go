@@ -83,19 +83,15 @@ var legacyIndexNames = []string{
 // previousReleaseIndexNames are what this release adds: the previous release's
 // schema is every schema file but the last and IndexSet minus the indexes named
 // here — derived, never hand-written. This release adds, in its own schema
-// file, three jobs columns, what follows a job and what it follows, in place of the
-// two a barrier had, one job_kinds column, and one index.
+// file, one job_stats_hourly column, the interrupted attempts, and no table or index.
 //
 //nolint:gochecknoglobals // shared fixture
 var (
 	previousReleaseTableNames = []string{}
 	previousReleaseColumns    = []SchemaDrift{
-		{Table: "jobs", Column: "on_end"},
-		{Table: "jobs", Column: "on_children_end"},
-		{Table: "jobs", Column: "source_job_id"},
-		{Table: "job_kinds", Column: "on_end"},
+		{Table: "job_stats_hourly", Column: "interrupted"},
 	}
-	previousReleaseIndexNames = []string{"jobs_source"}
+	previousReleaseIndexNames = []string{}
 )
 
 // beforeRunLogsTableNames, beforeRunLogsIndexNames, and beforeRunLogsColumns are
@@ -648,7 +644,7 @@ func TestOldRowsAreAcceptedByTheNewSchemaDefaults(t *testing.T) {
 		{table: "job_periodics", row: &jobPeriodicRow{}, columns: []string{
 			"paused_at", "source", "paused_by_type", "paused_by_id", "paused_reason", "recent_jobs",
 		}},
-		{table: "job_stats_hourly", row: &jobStatsHourlyRow{}, columns: []string{"enqueued"}},
+		{table: "job_stats_hourly", row: &jobStatsHourlyRow{}, columns: []string{"enqueued", "interrupted"}},
 		{table: "limiter_buckets", row: &limiterBucketRow{}, columns: []string{
 			"max_concurrent_override", "rate_override", "burst_override",
 		}},

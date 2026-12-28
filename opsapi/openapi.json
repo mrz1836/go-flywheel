@@ -930,6 +930,7 @@
                             "failed",
                             "cancelled",
                             "crashed",
+                            "interrupted",
                             ""
                         ],
                         "type": "string"
@@ -1852,7 +1853,7 @@
                         "type": "integer"
                     },
                     "discarded": {
-                        "description": "Succeeded and Discarded are job-level outcomes: jobs that finished successfully, and jobs that failed for good — a permanent error, a retryable one on the last attempt, or a crash on the last attempt or on the last one DriverOpts.MaxCrashes allows.",
+                        "description": "Succeeded and Discarded are job-level outcomes: jobs that finished successfully, and jobs that failed for good — a permanent error, a retryable one on the last attempt, a crash on the last attempt or on the last one DriverOpts.MaxCrashes allows, or a last attempt that an interruption spent.",
                         "format": "int64",
                         "type": "integer"
                     },
@@ -1881,7 +1882,7 @@
                         "description": "QueueWait is how long attempts waited for a worker after becoming claimable."
                     },
                     "retries": {
-                        "description": "Retries counts attempts after which the job ran again: failed and crashed attempts that did not discard it, error + timeout + crashed - discarded.",
+                        "description": "Retries counts attempts after which the job ran again: failed and crashed attempts that did not discard it, error + timeout + crashed - discarded, and never less than zero. A job that an interruption discarded is in the last number but in none of the others, so each makes Retries one too low.",
                         "format": "int64",
                         "type": "integer"
                     },
@@ -1890,7 +1891,7 @@
                         "type": "string"
                     },
                     "succeeded": {
-                        "description": "Succeeded and Discarded are job-level outcomes: jobs that finished successfully, and jobs that failed for good — a permanent error, a retryable one on the last attempt, or a crash on the last attempt or on the last one DriverOpts.MaxCrashes allows.",
+                        "description": "Succeeded and Discarded are job-level outcomes: jobs that finished successfully, and jobs that failed for good — a permanent error, a retryable one on the last attempt, a crash on the last attempt or on the last one DriverOpts.MaxCrashes allows, or a last attempt that an interruption spent.",
                         "format": "int64",
                         "type": "integer"
                     },
@@ -2228,6 +2229,11 @@
                         "format": "int64",
                         "type": "integer"
                     },
+                    "interrupted": {
+                        "description": "Interrupted counts the attempts that their process's shutdown stopped before they finished. They are no failures, and none is in Retries.",
+                        "format": "int64",
+                        "type": "integer"
+                    },
                     "snooze": {
                         "format": "int64",
                         "type": "integer"
@@ -2247,7 +2253,8 @@
                     "timeout",
                     "snooze",
                     "cancelled",
-                    "crashed"
+                    "crashed",
+                    "interrupted"
                 ],
                 "type": "object"
             },

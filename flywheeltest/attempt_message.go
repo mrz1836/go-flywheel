@@ -54,6 +54,8 @@ func (a Attempt) whatItDid() string {
 		return attempt + " asked to cancel the job" + a.because()
 	case outcome == core.OutcomeCancelled:
 		return attempt + " cancelled the job" + a.because()
+	case outcome == core.OutcomeInterrupted:
+		return attempt + " was interrupted" + a.because()
 	}
 	attempt += fmt.Sprintf(" of %d", a.Job.MaxAttempts)
 	switch {
@@ -80,8 +82,17 @@ func (a Attempt) whatFollowed() []string {
 		return []string{"the attempt lost the job while it ran (it was retried, or its lease ran out), " +
 			"so nothing the attempt returned was applied"}
 	}
+	interrupted := core.RunOutcome(a.Run.Outcome) == core.OutcomeInterrupted
+	const spent = "the job was interrupted more often than DriverOpts.MaxInterruptions allows, so this spent an attempt"
 	switch core.JobState(a.Job.State) { //nolint:exhaustive // the others need no words
+	case core.StateAvailable:
+		if interrupted {
+			return []string{"the job went back to the queue, and no attempt was spent"}
+		}
 	case core.StateRetryable:
+		if interrupted {
+			return []string{spent, a.nextDue()}
+		}
 		return []string{a.nextDue()}
 	case core.StateScheduled:
 		if a.ranNothing {
@@ -92,6 +103,9 @@ func (a Attempt) whatFollowed() []string {
 		}
 		return []string{a.nextDue()}
 	case core.StateDiscarded:
+		if interrupted {
+			return []string{spent, "no attempts are left"}
+		}
 		return []string{a.whyDiscarded()}
 	}
 	return nil

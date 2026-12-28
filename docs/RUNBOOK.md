@@ -41,7 +41,7 @@ sweep timing lands in the same recorder (without a `Node`, set it on each), then
 | `flywheel_queue_jobs{state}` | `flywheel.queue.jobs{state}` | gauge | How many jobs sit in each state? Every state but `succeeded`, which is history rather than queue (`Overview` counts it). |
 | `flywheel_jobs_claimed_total` | `flywheel.jobs.claimed` | counter | Total jobs claimed. |
 | `flywheel_jobs_started_total` | `flywheel.jobs.started` | counter | Attempts started, by kind and queue. |
-| `flywheel_jobs_finished_total{outcome}` | `flywheel.jobs.finished{outcome}` | counter | State-advancing finalizations by outcome. |
+| `flywheel_jobs_finished_total{outcome}` | `flywheel.jobs.finished{outcome}` | counter | State-advancing finalizations by outcome. `interrupted` counts the attempts that a shutdown stopped: some at each deploy are normal. |
 | `flywheel_jobs_errored_total{error_class}` | `flywheel.jobs.errored` | counter | Failed attempts, by kind and error class: is a failure the downstream's (`transient`, `timeout`) or the job's own (`permanent`, `validation`)? |
 | `flywheel_jobs_retried_total` | `flywheel.jobs.retried` | counter | Scheduled retries. |
 | `flywheel_jobs_superseded_total` | `flywheel.jobs.superseded` | counter | Attempts executed and discarded — the double-execution signal. |
@@ -313,15 +313,20 @@ last attempt, discards the job, and its work is lost until it is replayed (`flyw
 `flywheel.RecentFailures` and `flywheel status` list what was discarded recently and why, and
 `job_runs.error_message` holds every attempt's error.
 
-**Log lines.** With `observers.NewSlog` wired as the runner's observer, a failure never waits for
-debug logging:
+**Log lines.** With `observers.NewSlog` wired as the runner's observer, neither a failure nor an interruption waits
+for debug logging:
 
 | Line | Level | Meaning |
 |---|---|---|
-| `flywheel: job attempt failed` | warn | an attempt failed and the job will retry — fields `job_id`, `run_id`, `kind`, `queue`, `outcome` (`error`, `timeout`, or `crashed`), `attempt`, `max_attempts`, `job_state` (`retryable`, or `available` for a crash), `error_class`, `error`, `duration` |
+| `flywheel: job attempt failed` | warn | an attempt failed and the job will retry — fields `job_id`, `run_id`, `kind`, `queue`, `outcome` (`error`, `timeout`, `crashed`, or `interrupted`), `attempt`, `max_attempts`, `job_state` (`retryable`, or `available` for a crash), `error_class`, `error`, `duration` |
 | `flywheel: job failed and was discarded` | error | the failure ended the job: its work is lost until it is replayed — the same fields, with `job_state` `discarded` |
+| `flywheel: job attempt interrupted by a shutdown` | info | the attempt's process stopped before it finished, and the job went back to the queue with its attempts intact — the same fields, with `job_state` `available` and no `error_class` |
 
-**A crash logs the same two lines, from the sweep.** A crashed attempt never returned, so the scheduler's
+**`interrupted` on one of the first two** means the job had been handed back `DriverOpts.MaxInterruptions` times (10 by
+default) before, so this interruption spent an attempt. The job takes longer than its processes live: split its work up,
+or give them more time to stop.
+
+**A crash logs the first two lines, from the sweep.** A crashed attempt never returned, so the scheduler's
 lease sweep logs it when it reclaims the job, just before its `flywheel: lease sweep completed` line, with
 `outcome` `crashed` and no `error_class`, `error`, or `duration`: there was no worker result to report.
 The `run_id` is the crashed run, empty when the process died before writing it. These lines need the

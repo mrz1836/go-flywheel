@@ -35,9 +35,7 @@ var parityFixtures = []struct {
 		"job_error_groups_hourly (table)", "job_queue_samples (table)", "job_nodes (table)", "job_queues (table)",
 		"job_run_logs (table)", "job_leaders (table)",
 	}},
-	{name: "previous release", install: installPreviousReleaseSchema, want: []string{
-		"jobs.on_end", "jobs.on_children_end", "jobs.source_job_id", "job_kinds.on_end",
-	}},
+	{name: "previous release", install: installPreviousReleaseSchema, want: []string{"job_stats_hourly.interrupted"}},
 	{name: "before run logs, without the schedule, progress and limit columns", install: func(t *testing.T, db Executor) {
 		installBeforeRunLogsSchema(t, db)
 		dropColumns(t, db, scheduleColumns...)
@@ -48,7 +46,8 @@ var parityFixtures = []struct {
 		"job_periodics.paused_by_id", "job_periodics.paused_reason", "job_periodics.recent_jobs",
 		"job_periodics.overlap_policy", "job_periodics.catch_up_policy", "job_periodics.max_catch_up",
 		"limiter_buckets.max_concurrent_override", "limiter_buckets.rate_override", "limiter_buckets.burst_override",
-		"job_kinds.on_end", "job_queues.max_concurrency", "job_run_logs (table)", "job_leaders (table)",
+		"job_stats_hourly.interrupted", "job_kinds.on_end", "job_queues.max_concurrency", "job_run_logs (table)",
+		"job_leaders (table)",
 	}},
 	{name: "current with three gaps", install: func(t *testing.T, db Executor) {
 		require.NoError(t, Migrate(t.Context(), db))

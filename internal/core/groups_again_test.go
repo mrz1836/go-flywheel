@@ -74,6 +74,31 @@ func (e *groupEnv) addChild(t *testing.T) string {
 	return id
 }
 
+// interruptedText is the error a run records when a shutdown stopped its worker.
+const interruptedText = "jobs: attempt interrupted by a shutdown: signal: killed"
+
+// interruptForGood ends the parent's attempt raw as the finalize of an interruption that
+// spends the last attempt does, in its order: the job, what follows it, then the run.
+func (e *groupEnv) interruptForGood(t *testing.T, raw RawJob, runID string) {
+	t.Helper()
+	now := time.Now().UTC()
+	require.NoError(t, inTx(t.Context(), withSQLiteTimes(e.db), func(tx Executor) error {
+		if _, err := tx.Exec(t.Context(), `UPDATE jobs SET state = 'discarded', finalized_at = $1, leased_until = NULL, `+
+			`lease_token = NULL WHERE id = $2`, now, raw.ID); err != nil {
+			return err
+		}
+		if err := afterTransitions(t.Context(), tx, []transition{{
+			JobID: raw.ID, From: StateRunning, To: StateDiscarded, Reason: ReasonInterrupted, HasNext: true, RunID: runID,
+			Error: interruptedText, ByAttempt: true,
+		}}); err != nil {
+			return err
+		}
+		_, err := tx.Exec(t.Context(), `UPDATE job_runs SET outcome = 'interrupted', job_state = 'discarded', finished_at = $1, `+
+			`error_message = $2 WHERE id = $3`, now, interruptedText, runID)
+		return err
+	}))
+}
+
 // retry retries the parent by force.
 func (e *groupEnv) retry(t *testing.T) {
 	t.Helper()
@@ -209,6 +234,34 @@ func retriedParentSuite(t *testing.T, open dbOpener) {
 			assert.Equal(t, ReasonCrashed, ended.Reason)
 			assert.Equal(t, runID, ended.RunID)
 			assert.True(t, ended.AttemptMayRun, "nobody saw the parent's worker return")
+		})
+	}
+
+	for name, childFirst := range map[string]bool{
+		"with a run whose interruption spends the last attempt, before the child has ended": false,
+		"with a run whose interruption spends the last attempt, after the child has ended":  true,
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			e := newGroupEnv(t, open)
+			e.runParent(t, children(1, first), nil)
+			e.retry(t)
+			raw, runID := crashAttempt(t, t.Context(), e.d, "parent")
+			ends := []func(){func() { e.interruptForGood(t, raw, runID) }, func() { e.runChild(t, nil) }}
+			if childFirst {
+				slices.Reverse(ends)
+			}
+			ends[0]()
+			assert.Empty(t, e.followers(t), "one of the two has not ended")
+			ends[1]()
+			require.Equal(t, []string{"first"}, e.followers(t))
+			ended := mustEnded(t, followersOf(t, e.db, e.parent)[0])
+			assert.Equal(t, StateDiscarded, ended.State)
+			assert.Equal(t, ReasonInterrupted, ended.Reason)
+			assert.Equal(t, runID, ended.RunID)
+			assert.Equal(t, interruptedText, ended.Error)
+			assert.Empty(t, ended.ErrorClass)
+			assert.False(t, ended.AttemptMayRun, "the parent's worker has returned")
 		})
 	}
 

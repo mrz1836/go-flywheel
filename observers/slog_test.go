@@ -185,6 +185,51 @@ func TestSlogObserverDiscardedJobLogsAtError(t *testing.T) {
 	}
 }
 
+// TestSlogObserverInterruptedAttemptLevels proves an attempt that a shutdown
+// interrupted logs by what it did to its job: at info, with a message of its
+// own, when the job went back to the queue; at warn when the interruption spent
+// an attempt; and at error when that was the last one. The first is not at the
+// configured level, so a deploy that keeps stopping a job shows without debug
+// on.
+func TestSlogObserverInterruptedAttemptLevels(t *testing.T) {
+	t.Parallel()
+
+	for state, want := range map[flywheel.JobState]struct {
+		level   slog.Level
+		message string
+	}{
+		flywheel.StateAvailable: {slog.LevelInfo, "flywheel: job attempt interrupted by a shutdown"},
+		flywheel.StateRetryable: {slog.LevelWarn, "flywheel: job attempt failed"},
+		flywheel.StateDiscarded: {slog.LevelError, "flywheel: job failed and was discarded"},
+	} {
+		t.Run(string(state), func(t *testing.T) {
+			t.Parallel()
+			h := &capturingHandler{level: slog.LevelDebug}
+			NewSlog(slog.New(h)).OnFinish(context.Background(), flywheel.FinishEvent{
+				JobEvent:    flywheel.JobEvent{JobID: "j1", RunID: "r3", Kind: "k", Queue: "q", Attempt: 3},
+				Outcome:     flywheel.OutcomeInterrupted,
+				Err:         errors.New("jobs: attempt interrupted by a shutdown: signal: killed"),
+				State:       state,
+				MaxAttempts: 3,
+				Duration:    time.Minute,
+			})
+
+			records := h.snapshot()
+			require.Len(t, records, 1)
+			assert.Equal(t, want.level, records[0].Level)
+			assert.Equal(t, want.message, records[0].Message)
+
+			attrs := attrsOf(records[0])
+			assert.Equal(t, "j1", attrs["job_id"].String())
+			assert.Equal(t, "interrupted", attrs["outcome"].String())
+			assert.Equal(t, string(state), attrs["job_state"].String())
+			assert.EqualValues(t, 3, attrs["attempt"].Int64())
+			assert.Equal(t, "jobs: attempt interrupted by a shutdown: signal: killed", attrs["error"].String())
+			assert.NotContains(t, attrs, "error_class", "an interruption has none")
+		})
+	}
+}
+
 // TestSlogObserverRoutineFinishesStayQuietAtInfo: a success, a snooze — even
 // one carrying an error, such as a job of a kind this runner does not register,
 // deferred for one that does — and a cancel are routine, so an info-level

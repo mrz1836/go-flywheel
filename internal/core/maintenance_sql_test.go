@@ -653,7 +653,7 @@ func statsRowOf(bucket, v int64, slowest *string) jobStatsHourlyRow {
 		DurP50Ms: v + 14, DurP95Ms: v + 15, DurP99Ms: v + 16, DurHist: jsonText(fmt.Sprintf(`[[1,%d]]`, v)),
 		SlowestRunID: slowest, WaitCount: v + 17, WaitSumMs: v + 18, WaitMaxMs: v + 19, WaitP95Ms: v + 20,
 		WaitHist: jsonText(fmt.Sprintf(`[[2,%d]]`, v)), CostMicrosSum: v + 21, HistVersion: int(v + 22),
-		RolledAt: maintenanceBase().Add(time.Duration(v) * time.Minute),
+		RolledAt: maintenanceBase().Add(time.Duration(v) * time.Minute), Interrupted: v + 23,
 	}
 }
 

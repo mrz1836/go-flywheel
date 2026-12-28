@@ -203,10 +203,11 @@ read it through a few times, with every process of the runtime stopped.
 A file's statements end at a semicolon that ends a line, and none refuses a transaction, so a tool that splits a file
 at line ends runs it as written. An `ADD COLUMN` takes a brief `ACCESS EXCLUSIVE` lock on its table, so on
 a live database give your tool's connection the lock timeout you give your own migrations. The files
-leave the timeout to you on purpose: a `SET` in a file would override yours. The columns
-`0003_periodic_policies.sql` adds to `job_periodics` carry constant defaults, which PostgreSQL 11 and later
-apply from the catalog without rewriting the table, so the lock is held only while each statement runs,
-once it has it. Apply the files before step 3: the index `jobs_source` is on a column that `0004_continuations.sql` adds.
+leave the timeout to you on purpose: a `SET` in a file would override yours. The columns that
+`0003_periodic_policies.sql` adds to `job_periodics` and `0005_interrupted_attempts.sql` to `job_stats_hourly` carry
+constant defaults, which PostgreSQL 11 and later apply from the catalog without rewriting the table, so the lock is held
+only while each statement runs, once it has it. Apply the files before step 3: the index `jobs_source` is on a column
+that `0004_continuations.sql` adds.
 
 **3. Install the storage parameters and the indexes at deploy**, from your install or deploy path:
 
@@ -435,14 +436,14 @@ once when it ends (by its finalize, or by the lease sweep if its process died).
 |---|---|
 | `id`, `job_id`, `attempt` | the attempt; `(job_id, attempt)` is unique |
 | `kind`, `queue` | the job's, recorded on the attempt; `''` on a row an older release wrote |
-| `outcome` | `started`, `success`, `error`, `timeout`, `snooze`, `cancelled`, `crashed` |
+| `outcome` | `started`, `success`, `error`, `timeout`, `snooze`, `cancelled`, `crashed`, `interrupted`. An `interrupted` attempt is one that its process's shutdown stopped before it finished. It is no failure: its job goes back to the queue at once, up to `DriverOpts.MaxInterruptions` times (10 by default), after which an interruption spends an attempt |
 | `executor_class`, `executor_id` | which pool and which process ran it |
 | `started_at`, `finished_at` | in UTC; `finished_at` is NULL while running and written once |
 | `duration_ms` | start to finalize; NULL while running and for `crashed` |
 | `queue_wait_ms` | claimable to started; NULL on older rows |
-| `job_state` | the state the finalize applied (`succeeded`, `retryable`, `discarded`, `scheduled`, `cancelled`), or, for a crash the lease sweep reclaimed, the state the sweep applied: `available`, or `discarded` when the crashed attempt was the job's last or its `DriverOpts.MaxCrashes`-th crash; NULL while running, when superseded, and on a row an older release or `SeedRun` wrote. The sweep writes it only on the run of the attempt it reclaimed: an older attempt that a retry with `RetryOpts.AllowRunning` left running keeps its run `started`, with no `job_state`, until it returns |
+| `job_state` | the state the finalize applied (`succeeded`, `retryable`, `discarded`, `scheduled`, `cancelled`, or `available` when an interruption gave the job back), or, for a crash the lease sweep reclaimed, the state the sweep applied: `available`, or `discarded` when the crashed attempt was the job's last or its `DriverOpts.MaxCrashes`-th crash; NULL while running, when superseded, and on a row an older release or `SeedRun` wrote. The sweep writes it only on the run of the attempt it reclaimed: an older attempt that a retry with `RetryOpts.AllowRunning` left running keeps its run `started`, with no `job_state`, until it returns |
 | `superseded` | true when the attempt finished after its claim was gone — its outcome was recorded but never applied, so the work may have run twice. An attempt the lease sweep crashed that then finished late keeps the `job_state` the sweep recorded and its sweep-time `finished_at` beside the late outcome. An older attempt the sweep left `started` records its own finish when it returns, superseded, with no `job_state` |
-| `error_class`, `error_message` | for a failed attempt. A `snooze` may carry an `error_message` with no `error_class`: a worker that returned an error alongside its snooze, or a job deferred because the runner that claimed it does not register its kind (`jobs: unknown job kind`). So may a superseded `cancelled` run: a worker that returned an error after its runner's cooperative cancel (`RunnerConfig.CooperativeCancel`) stopped it, recorded as `jobs: job cancelled while running: <its error>` |
+| `error_class`, `error_message` | for a failed attempt. A `snooze` may carry an `error_message` with no `error_class`: a worker that returned an error alongside its snooze, or a job deferred because the runner that claimed it does not register its kind (`jobs: unknown job kind`). So may a superseded `cancelled` run: a worker that returned an error after its runner's cooperative cancel (`RunnerConfig.CooperativeCancel`) stopped it, recorded as `jobs: job cancelled while running: <its error>`. An `interrupted` run always does: `jobs: attempt interrupted by a shutdown: <its error>` |
 | `cost_micros`, `enqueued_children`, `output` | what the worker reported. An `output` whose JSON was larger than `DriverOpts.MaxOutputBytes` (64 KiB by default) holds the marker `{"$truncated": true, "$bytes": <its marshaled size>, "$head": "<its first 1,024 bytes>"}` instead — exactly those three keys — and `JobRunView.OutputTruncated` is true |
 | `error_fingerprint` | for an attempt whose outcome is `error` or `timeout`: its error group, 16 lowercase hex characters (see [error groups](#error-groups-what-is-failing)); NULL for every other outcome, and on a run written before the column existed, for which `JobRunView.ErrorFingerprint` computes it on read |
 | `error_payload` | for a failed attempt, `{"message": …}`, the stored message; plus `"truncated": true` and `"message_bytes"` (its length before the cut) when the message was cut at 4,096 bytes (`JobRunView.ErrorTruncated`); plus `"stack"`, at most 16 KiB, when the worker panicked (`JobRunView.ErrorStack`). `JobRunView.ErrorPayload` returns it as stored, nil when the run has none |
@@ -473,7 +474,7 @@ under `(unknown)`.
 | Column | Meaning |
 |---|---|
 | `attempts` | finished, non-superseded attempts |
-| `success`, `error`, `timeout`, `snooze`, `cancelled`, `crashed` | attempts by outcome (superseded excluded) |
+| `success`, `error`, `timeout`, `snooze`, `cancelled`, `crashed`, `interrupted` | attempts by outcome (superseded excluded) |
 | `superseded` | attempts that finished after losing their claim — to a cancel; an attempt the lease sweep reclaimed counts as `crashed`, even if it finished late |
 | `discarded` | attempts that discarded their job — job-level failures |
 | `dur_count`, `dur_sum_ms`, `dur_max_ms` | exact, over **successful** attempts only |
@@ -486,8 +487,9 @@ under `(unknown)`.
 
 Derived numbers: jobs **succeeded** = `success`; jobs **failed** = `discarded`; **retries** =
 `error + timeout + crashed − discarded`, never below zero (a crash that spent its job's last attempt is a
-discard, not a retry); **success rate** = `success / (success + discarded)`. A failed
-attempt that does not record the state it applied — one an older release wrote, or one `SeedRun`
+discard, not a retry); **success rate** = `success / (success + discarded)`. An `interrupted` attempt is neither a
+failure nor a retry. One that spent its job's last attempt is in `discarded` as well, which makes the retries one too
+low. A failed attempt that does not record the state it applied — one an older release wrote, or one `SeedRun`
 imported — counts as the discard when its job is discarded at that attempt, and as a retry otherwise.
 
 **`job_periodics`** — one row per schedule. Stable for SQL: `slug`, `kind`, `queue`, `cron_expr` and

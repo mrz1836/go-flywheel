@@ -98,14 +98,14 @@ job's retries are siblings in one trace.
 | `flywheel.job.attempt` | the attempt number |
 | `flywheel.run.id` | the attempt's run, the `job_runs` row |
 | `flywheel.job.queue_wait_ms` | how long the attempt waited for a worker, from the run row rather than span timestamps, so clock skew between hosts cannot make it negative |
-| `flywheel.run.outcome` | `success`, `error`, `timeout`, `snooze` or `cancelled`: what the Runner records |
+| `flywheel.run.outcome` | `success`, `error`, `timeout`, `snooze`, `cancelled` or `interrupted`: what the Runner records |
 | `error.type` | the error class (`transient`, `permanent`, `validation`, `timeout`), on a failed attempt |
 
 **The status is the Runner's verdict.** The middleware asks `Attempt.Outcome` what the Runner will record,
 so the worker's `Classifier`, a returned `flywheel.Permanent`, the timeout and a cooperative cancel all count
-as they do in the run row. An error or a timeout sets status `Error` and records the error. A snooze or a
-cancel is not an error. A panic sets status `Error`, records the panic, ends the span, and continues to the
-Runner, which records it on the run.
+as they do in the run row. An error or a timeout sets status `Error` and records the error. A snooze, a
+cancel, or an interruption by a shutdown is not an error. A panic sets status `Error`, records the panic, ends the span,
+and continues to the Runner, which records it on the run.
 
 <br>
 

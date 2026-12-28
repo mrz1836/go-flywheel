@@ -227,9 +227,13 @@ func endedGroup(
 	case StateCancelled:
 		reason = ReasonCancelled
 	case StateDiscarded:
-		reason = ReasonFailed
-		if run.Outcome == OutcomeCrashed {
+		switch run.Outcome { //nolint:exhaustive // any other outcome is a failure
+		case OutcomeCrashed:
 			reason = ReasonCrashed
+		case OutcomeInterrupted:
+			reason = ReasonInterrupted
+		default:
+			reason = ReasonFailed
 		}
 	}
 	e := endedJobOf(parent, run, reason)

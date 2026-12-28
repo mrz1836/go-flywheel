@@ -69,9 +69,9 @@ func NewMiddleware() flywheel.Middleware {
 // Its status follows flywheel.Attempt.Outcome, the outcome the Runner records:
 // an error or a timeout sets status Error, records the error, and sets
 // error.type to the error class (transient, permanent, validation, timeout). A
-// snooze and a cancel are not errors. A panic from the rest of the chain sets
-// status Error, records the panic, ends the span, and continues to the Runner,
-// which records it as it records any panic.
+// snooze, a cancel and an interruption by a shutdown are not errors. A panic from
+// the rest of the chain sets status Error, records the panic, ends the span, and
+// continues to the Runner, which records it as it records any panic.
 func NewMiddlewareWithOptions(opts MiddlewareOpts) flywheel.Middleware {
 	tp := opts.TracerProvider
 	if tp == nil {

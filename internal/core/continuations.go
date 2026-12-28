@@ -69,6 +69,9 @@ const (
 	ReasonCancelled EndReason = "cancelled"
 	// ReasonCrashed is a last attempt whose lease expired, found by the lease sweep.
 	ReasonCrashed EndReason = "crashed"
+	// ReasonInterrupted is a last attempt that a shutdown stopped, of a job that had been
+	// interrupted DriverOpts.MaxInterruptions times before.
+	ReasonInterrupted EndReason = "interrupted"
 )
 
 // Continuation is a job the runtime enqueues when something ends, in the transaction

@@ -34,7 +34,7 @@ The [`observers/`](../../observers) package has adapters for it:
   at warn and a job a failure discarded at error, each with the worker's error, the attempt against its
   budget, and the job's resulting state ([RUNBOOK](../RUNBOOK.md#symptom-jobs-fail-or-are-discarded)).
   A crashed attempt the lease sweep reclaims logs the same lines, with outcome `crashed`, when the same
-  observer is passed to the scheduler.
+  observer is passed to the scheduler. An attempt that a shutdown interrupted logs at info.
   `observers.NewMulti(...)` fans events out to several observers at once.
 
 The runner logs what no event covers to `RunnerConfig.Logger`. Six lines to know, each at warn:
@@ -160,6 +160,11 @@ stamped with another time counts where its id says, and a job inserted with an i
 the hour its leading 48 bits name. Of a [batch](what-runs-next.md#batches) only the items are counted, not the row that
 stands for it. An hour the rollup closed before it counted inserts reads zero until
 `RebuildStats` re-rolls it. `flywheel stats --by queue` prints the same table.
+
+**A deploy doesn't look like an incident.** An attempt that its process's shutdown stopped before it finished counts in
+`Attempts` and `Outcomes.Interrupted`. It is in no retry count and no error group, and raises no anomaly, since the job
+didn't fail: it goes back to the queue at once. A job is handed back like that up to `DriverOpts.MaxInterruptions` times
+(10 by default). After that an interruption spends an attempt, and one that spends the last counts in `Discarded`.
 
 **A queue's depth over time.** `QueueDepths` is this instant. Set `SchedulerConfig.QueueSampleInterval`
 (a minute is typical) and the scheduler samples every queue's depth into `job_queue_samples`, keeping
