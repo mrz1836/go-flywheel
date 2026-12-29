@@ -30,6 +30,12 @@ func TestCrashChild(t *testing.T) {
 		<-ctx.Done()
 		return nil
 	})
+	crashtest.Register("never-stops", func(ctx context.Context, _ crashtest.Input) error {
+		crashtest.Mark("ready")
+		<-ctx.Done()
+		crashtest.Mark("stopping")
+		select {}
+	})
 	crashtest.Register("exit-zero", func(_ context.Context, in crashtest.Input) error {
 		crashtest.Mark("done:" + in["tag"])
 		return nil
@@ -195,6 +201,18 @@ func TestStopEndsAPausedChild(t *testing.T) {
 	c.Pause(t)
 	require.NoError(t, c.Stop(t, 30*time.Second))
 	assert.Contains(t, c.Output(), "CRASHTEST-MARK stopping")
+}
+
+// TestTerminateDoesNotWaitForTheExit asks a child to stop that takes its time: the
+// child has its signal and is still there, so a kill after it is a kill of a process
+// that is stopping.
+func TestTerminateDoesNotWaitForTheExit(t *testing.T) {
+	t.Parallel()
+	c := crashtest.Start(t, "never-stops", nil)
+	c.WaitFor(t, "ready", 30*time.Second)
+	c.Terminate(t)
+	c.WaitFor(t, "stopping", 30*time.Second)
+	c.Kill(t)
 }
 
 // TestPauseOfAChildThatAlreadyExitedFails is Kill's rule for Pause: signalling a

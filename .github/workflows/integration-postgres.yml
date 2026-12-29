@@ -234,6 +234,9 @@ jobs:
           TestRunnerPGFanOutAtomicityNoDoubleDispatch
           TestSIGKILLLeavesTheClaimAndTheSweepRecoversItPostgres
           TestRealCrashIsStillRecoveredAfterTheGracePostgres
+          TestTerminatedProcessHandsItsJobBackPostgres
+          TestFleetIsReplacedWithoutLosingAJobPostgres
+          TestProcessKilledWhileItStopsIsSweptOncePostgres
           TestDropConnectionsCutsOnlyTheTaggedProcessPostgres
           TestTwoSchedulersActOncePostgres
           TestKilledLeaderIsReplacedWithinOneLeasePostgres

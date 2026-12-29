@@ -9,8 +9,9 @@
 // naming what to run. The child announces progress with [Mark]; the parent
 // blocks on [Child.WaitFor] and then, at a moment of its choosing, SIGKILLs the
 // child's whole process group with [Child.Kill], freezes it with [Child.Pause]
-// until [Child.Resume], or asks it to stop with [Child.Stop]. Because the child
-// is the same binary, it inherits -race and every build tag.
+// until [Child.Resume], or asks it to stop with [Child.Stop], or with
+// [Child.Terminate] when it won't wait for that. Because the child is the same
+// binary, it inherits -race and every build tag.
 //
 // A package that uses the harness declares one entry test:
 //
@@ -24,9 +25,9 @@
 // ([DropConnections]) and restarts or pauses the server's container
 // ([RestartPostgres], [PausePostgres]).
 //
-// Never simulate a crash by cancelling a context: finalization strips
-// cancellation, so the job simply finishes. A crash is a process that stops
-// without running any of its own code.
+// Never simulate a crash by cancelling a context: that is a stop in good order.
+// The runner records each attempt that ends, and hands its job back to the queue.
+// A crash is a process that stops without running any of its own code.
 package crashtest
 
 import (
@@ -354,13 +355,12 @@ func (c *Child) Resume(t testing.TB) {
 	c.mu.Unlock()
 }
 
-// Stop asks the child to stop, as a host's supervisor does: SIGTERM to its
-// process group, which cancels the scenario's context (RunChild). A paused child
-// is resumed first: macOS does not deliver a SIGTERM that reached a stopped
-// process once it continues. Stop then waits for the child to exit by itself and
-// returns its exit error, nil for status 0. It fails the test when the child has
-// already exited, or does not exit within timeout.
-func (c *Child) Stop(t testing.TB, timeout time.Duration) error {
+// Terminate asks the child to stop, as a host's supervisor does: SIGTERM to its
+// process group, which cancels the scenario's context (RunChild). It doesn't wait
+// for the child to exit. A paused child is resumed first: macOS does not deliver a
+// SIGTERM that reached a stopped process once it continues. It fails the test when
+// the child has already exited.
+func (c *Child) Terminate(t testing.TB) {
 	t.Helper()
 	c.mu.Lock()
 	paused := c.paused
@@ -369,6 +369,14 @@ func (c *Child) Stop(t testing.TB, timeout time.Duration) error {
 		c.Resume(t)
 	}
 	c.signal(t, syscall.SIGTERM, "stopped")
+}
+
+// Stop is Terminate, and then waits for the child to exit by itself. It returns the
+// child's exit error, nil for status 0, and fails the test when the child does not
+// exit within timeout.
+func (c *Child) Stop(t testing.TB, timeout time.Duration) error {
+	t.Helper()
+	c.Terminate(t)
 	return c.Wait(t, timeout)
 }
 

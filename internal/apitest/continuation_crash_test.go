@@ -52,16 +52,7 @@ func continuationSurvivesAKill(t *testing.T, db flywheel.Executor, dsn string) {
 	child.Kill(t)
 	require.Equal(t, string(flywheel.StateRunning), readCrashJob(t, db, id).State)
 
-	sched, err := newCrashScheduler(db, flywheel.NewClient(db))
-	require.NoError(t, err)
-	require.Eventually(t, func() bool {
-		n, sweepErr := sched.Sweep(ctx)
-		require.NoError(t, sweepErr)
-		return n > 0
-	}, 10*crashLease, 50*time.Millisecond, "the sweep never found the killed runner's job")
-	n, err := sched.Sweep(ctx)
-	require.NoError(t, err)
-	require.Zero(t, n)
+	sweepTheDeadRunnersJob(t, db)
 
 	require.Equal(t, string(flywheel.StateDiscarded), readCrashJob(t, db, id).State)
 	jobs, err := flywheel.QueryJobs(ctx, db, flywheel.JobQuery{Queues: []string{"undo"}})
