@@ -414,7 +414,8 @@ type QueueDepth struct {
 	Running int64 `json:"running"`
 	Paused  int64 `json:"paused"`
 	// OldestReadyAge is how long the queue's oldest ready job has been claimable
-	// — the queue's lag. Zero when nothing is ready.
+	// — the queue's lag. Zero when nothing is ready. It counts a job that went back to
+	// the queue as QueueHealth.OldestReadyAge does.
 	OldestReadyAge time.Duration `json:"oldest_ready_age"`
 }
 

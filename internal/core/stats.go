@@ -37,6 +37,9 @@ type OutcomeCounts struct {
 	Snooze    int64 `json:"snooze"`
 	Cancelled int64 `json:"cancelled"`
 	Crashed   int64 `json:"crashed"`
+	// Interrupted counts the attempts that their process's shutdown stopped before
+	// they finished. They are no failures, and none is in Retries.
+	Interrupted int64 `json:"interrupted"`
 }
 
 // KindStats is one job kind's activity over a window, counted by the instant
@@ -54,12 +57,15 @@ type KindStats struct {
 	Outcomes OutcomeCounts `json:"outcomes"`
 	// Succeeded and Discarded are job-level outcomes: jobs that finished
 	// successfully, and jobs that failed for good — a permanent error, a
-	// retryable one on the last attempt, or a crash on the last attempt or on the
-	// last one DriverOpts.MaxCrashes allows.
+	// retryable one on the last attempt, a crash on the last attempt or on the
+	// last one DriverOpts.MaxCrashes allows, or a last attempt that an
+	// interruption spent.
 	Succeeded int64 `json:"succeeded"`
 	Discarded int64 `json:"discarded"`
 	// Retries counts attempts after which the job ran again: failed and crashed
-	// attempts that did not discard it, error + timeout + crashed - discarded.
+	// attempts that did not discard it, error + timeout + crashed - discarded, and
+	// never less than zero. A job that an interruption discarded is in the last
+	// number but in none of the others, so each makes Retries one too low.
 	Retries int64 `json:"retries"`
 	// Superseded counts attempts that finished after their claim was gone — a
 	// cancel or a lease reclaim underneath them — so the work may have run twice.
@@ -422,7 +428,7 @@ type rolledHour struct {
 // direct SQL and are recomputed from the merged histograms here.
 const rolledColumns = `bucket_start_unix, kind, queue, attempts, success, error, timeout, snooze, cancelled, crashed, ` +
 	`superseded, discarded, dur_count, dur_sum_ms, dur_max_ms, dur_hist, slowest_run_id, ` +
-	`wait_count, wait_sum_ms, wait_max_ms, wait_hist, cost_micros_sum, hist_version, enqueued`
+	`wait_count, wait_sum_ms, wait_max_ms, wait_hist, cost_micros_sum, hist_version, enqueued, interrupted`
 
 // loadRolledHours reads one class of rollup rows for hours in [from, to),
 // filtered, in hour order, on ex. It is one primary-key range read.
@@ -472,6 +478,7 @@ func loadRolledHours(
 		&agg.Snooze, &agg.Cancelled, &agg.Crashed, &agg.Superseded, &agg.Discarded,
 		&agg.DurCount, &agg.DurSumMs, &agg.DurMaxMs, &durHist, &slowest,
 		&agg.WaitCount, &agg.WaitSumMs, &agg.WaitMaxMs, &waitHist, &agg.CostMicrosSum, &version, &agg.Enqueued,
+		&agg.Interrupted,
 	}
 	for rows.Next() {
 		if err := rows.Scan(dest...); err != nil {
@@ -506,7 +513,7 @@ func kindStatsFromAgg(a *runAgg) KindStats {
 		Attempts: a.Attempts,
 		Outcomes: OutcomeCounts{
 			Success: a.Success, Error: a.Error, Timeout: a.Timeout,
-			Snooze: a.Snooze, Cancelled: a.Cancelled, Crashed: a.Crashed,
+			Snooze: a.Snooze, Cancelled: a.Cancelled, Crashed: a.Crashed, Interrupted: a.Interrupted,
 		},
 		Succeeded:    a.Success,
 		Discarded:    a.Discarded,

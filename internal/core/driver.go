@@ -31,6 +31,10 @@ type Driver interface {
 	// claimAny is set, it claims only jobs whose executor_class equals class or is
 	// the empty wildcard. A claimed job has its state advanced to running and its
 	// attempt incremented.
+	//
+	// The Runner calls it, and InsertRunStub, on a context that ends a short while after
+	// the one the Runner was run with, two seconds at most: a claim that the database has
+	// committed is then answered, and its jobs are handed back rather than left on a lease.
 	Dequeue(ctx context.Context, queues []string, class ExecutorClass, claimAny bool, limit int, lease time.Duration) ([]RawJob, error)
 
 	// InsertRunStub commits a job_runs row with outcome started before the
@@ -58,6 +62,22 @@ type Driver interface {
 	// Finalize runs, in one transaction, the run-row outcome update, the
 	// jobs.state advance, and any follow-up inserts. A follow-up colliding with
 	// an existing unique_key is skipped, not fatal.
+	//
+	// ctx carries the values of the one the Runner was run with, but doesn't end with it: a
+	// Runner records the attempts that its own end stopped. A Driver that needs a limit sets
+	// one of its own.
+	//
+	// workErr is the attempt's error with the Runner's verdict on it, nil for a success.
+	// One that errors.Is matches to ErrInterrupted, with neither Result.Snooze nor
+	// Result.Cancel set, is an attempt that a shutdown stopped, which is no failure. The
+	// built-in drivers record it as OutcomeInterrupted with no error class, make the job
+	// available at once with its scheduled_at as it was, and raise max_attempts by one, so
+	// that nothing is spent, up to DriverOpts.MaxInterruptions times. A Driver of the
+	// host's own does the same, or the job loses an attempt to each deploy.
+	//
+	// The built-in drivers know more than the match says. They hand back an attempt whose
+	// worker never started whatever that limit, and they tell an interruption from a
+	// failure whose worker returned ErrInterrupted for a reason of its own.
 	//
 	// When that ends the job, the built-in drivers also enqueue what follows it, in the
 	// same transaction: the continuations its insert named (InsertOpts.OnEnd) and those its
@@ -174,11 +194,15 @@ const (
 	// reclaims it, when DriverOpts.ReclaimGrace is left zero. It is sized to ride
 	// out a typical managed-database failover, which commonly outlasts the lease.
 	defaultReclaimGrace = time.Minute
+	// defaultMaxInterruptions is how many interruptions of a job are free when
+	// DriverOpts.MaxInterruptions is left zero. A busy day has several deploys, and when a
+	// whole fleet stops, a job may be handed from one process that is stopping to another.
+	defaultMaxInterruptions = 10
 )
 
-// DriverOpts configures a Driver's batching behavior and its lease sweep's crash
-// budget. The zero value selects the documented defaults, and no field is ever
-// unbounded.
+// DriverOpts configures a Driver's batching behavior, its lease sweep's crash
+// budget, and how many interruptions of a job are free. The zero value selects the
+// documented defaults, and no field is ever unbounded.
 type DriverOpts struct {
 	// SweepBatchSize is the number of expired leases reclaimed per transaction.
 	// Zero or negative selects 1,000, and above 5,000 reads 5,000.
@@ -217,6 +241,17 @@ type DriverOpts struct {
 	// one attempt, and the job is discarded when its attempts are used up.
 	MaxCrashes int
 
+	// MaxInterruptions is how many times a job is handed back for free after a shutdown
+	// interrupted its attempt (ErrInterrupted), counted over the job's life from its own
+	// runs. After that an interruption spends an attempt, as a failure does: the job is
+	// retried after the usual delay, or discarded when the attempt was its last. So a job
+	// that every deploy stops at its work still ends. Zero selects 10; a negative value
+	// makes every interruption spend one.
+	//
+	// An attempt whose worker never started, since the run ended just after the claim, is
+	// free whatever the limit, and doesn't count toward it.
+	MaxInterruptions int
+
 	// ReclaimGrace is how long a lease must have been expired before the sweep
 	// reclaims it: a job is reclaimed when its leased_until is older than now minus
 	// the grace. Zero selects defaultReclaimGrace (60 seconds); a negative value
@@ -246,6 +281,15 @@ func (o DriverOpts) reclaimGrace() time.Duration {
 		return defaultReclaimGrace
 	}
 	return o.ReclaimGrace
+}
+
+// maxInterruptions resolves how many interruptions of a job are free: zero selects the
+// default, and a negative value allows none.
+func (o DriverOpts) maxInterruptions() int {
+	if o.MaxInterruptions == 0 {
+		return defaultMaxInterruptions
+	}
+	return max(o.MaxInterruptions, 0)
 }
 
 // sweepBatchSize resolves the configured batch size, applying the default for a

@@ -139,6 +139,41 @@ func TestSnoozeAndCancelAreNotErrors(t *testing.T) {
 	}
 }
 
+// TestInterruptionIsNotAnError proves an attempt that the end of its Runner's context
+// stopped ends its span with no error status, though its worker returned an error, and that
+// the span names the outcome the Runner recorded.
+func TestInterruptionIsNotAnError(t *testing.T) {
+	t.Parallel()
+	db := flywheeltest.NewDB(t)
+	tr := newTracing(t)
+	ctx, stop := context.WithCancel(context.Background())
+	defer stop()
+	reg := flywheel.NewRegistry()
+	flywheel.Register(reg, testWorker{kind: "export", fn: func(ctx context.Context, _ *flywheel.Job[json.RawMessage]) (flywheel.Result, error) {
+		stop()
+		<-ctx.Done()
+		return flywheel.Result{}, ctx.Err()
+	}})
+	id := enqueue(t, context.Background(), hookedClient(db), "export", flywheel.InsertOpts{})
+	r, err := flywheel.NewRunner(flywheel.RunnerConfig{
+		DB: db, Driver: mustSQLiteDriver(t, db), Registry: reg, Queues: []string{"default"},
+		Middleware: []flywheel.Middleware{NewMiddlewareWithOptions(MiddlewareOpts{TracerProvider: tr.provider})},
+	})
+	require.NoError(t, err)
+	require.ErrorIs(t, r.Run(ctx), context.Canceled)
+
+	run, ok, err := flywheel.LatestRun(context.Background(), db, id)
+	require.NoError(t, err)
+	require.True(t, ok)
+	s := tr.one(t, "process export")
+	a := attrs(s)
+	assert.Equal(t, "interrupted", a[attrRunOutcome].AsString())
+	assert.Equal(t, run.Outcome, a[attrRunOutcome].AsString(), "what the run says")
+	assert.Equal(t, codes.Unset, s.Status().Code)
+	assert.NotContains(t, a, semconv.ErrorTypeKey)
+	assert.Empty(t, s.Events(), "no error is recorded")
+}
+
 // TestConsumerSpanAttributes proves the consumer span's name, kind, scope and
 // every attribute it carries, each against what the Runner recorded.
 func TestConsumerSpanAttributes(t *testing.T) {

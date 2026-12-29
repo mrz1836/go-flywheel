@@ -446,14 +446,19 @@ type RetryOpts struct {
 	// to stay free. Without it a retry grants no new headroom, so a job discarded at
 	// attempt == max_attempts is re-claimed exactly once and discarded again on that
 	// attempt, which is rarely what "replay the failures" intends.
+	//
+	// It restores attempts alone. No retry renews the free interruptions, which are
+	// counted over the job's life (DriverOpts.MaxInterruptions): once they are used up,
+	// each interruption spends one of the attempts granted here.
 	ResetAttempts bool
 	// Budget is the number of attempts to grant when ResetAttempts is set. A
 	// positive value sets max_attempts to attempt + Budget. Zero (or negative)
 	// grants the job's current max_attempts as headroom — max_attempts becomes
 	// attempt + max_attempts — which is its original budget only for a job that
-	// never snoozed: every snooze raised max_attempts by one, so a job that
-	// snoozed n times gets n more attempts than it was enqueued with. Set Budget
-	// to grant an exact number. It is ignored when ResetAttempts is false.
+	// never snoozed and that no shutdown interrupted: each of those raised
+	// max_attempts by one, so a job that had n of them gets n more attempts than it
+	// was enqueued with. Set Budget to grant an exact number. It is ignored when
+	// ResetAttempts is false.
 	Budget int
 	// Delay, when > 0, schedules the job that far in the future instead of making it
 	// immediately available. The claim gates on scheduled_at <= now in both drivers,
@@ -710,7 +715,7 @@ func retryHolder(ctx context.Context, db Executor, id string) *AlreadyEnqueuedEr
 // applyRetryBudget adds the max_attempts reset to a retry's column map when
 // opts.ResetAttempts is set. The budget is restored as headroom above the current
 // attempt — max_attempts = attempt + Budget, or attempt + max_attempts (the
-// current max_attempts, which every snooze raised by one) when Budget is
+// current max_attempts, which every snooze and every free interruption raised by one) when Budget is
 // non-positive — applied in-SQL per row, mirroring the free-snooze path's
 // max_attempts + n in jobFinalizeUpdate. attempt itself is never written, so it stays
 // strictly monotonic as the job_runs(job_id, attempt) audit key and a replayed

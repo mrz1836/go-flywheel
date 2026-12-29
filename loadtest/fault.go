@@ -216,8 +216,8 @@ func (d *gateDriver) Sweep(ctx context.Context, now time.Time) (int, error) {
 // and the reason is a deliberate design decision in the runtime.
 // baseDriver.Finalize runs its transaction on context.WithoutCancel, so that a
 // drain or a shutdown cannot roll back a result the worker already produced. A
-// cancelled runner therefore finalizes its in-flight job to retryable and leaves
-// no orphan at all. The test would pass, having reproduced nothing.
+// cancelled runner therefore hands its in-flight job back and leaves no orphan at
+// all. The test would pass, having reproduced nothing.
 //
 // Gating leaves the claim and the stub committed while the finalize simply never
 // happens, which is the row shape a SIGKILLed process actually leaves. See gate

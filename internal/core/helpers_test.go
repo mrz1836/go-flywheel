@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/mrz1836/go-foundation/clock"
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
 
@@ -258,4 +259,11 @@ func mustSQLiteDriver(t testing.TB, db Executor) Driver {
 		t.Fatalf("build the SQLite driver: %v", err)
 	}
 	return d
+}
+
+// assertAbout compares the times of a synctest bubble. Nothing waits there, but the SQLite
+// driver may sleep for a microsecond now and then, which moves the bubble's clock.
+func assertAbout(t *testing.T, want, got time.Duration, msg ...any) {
+	t.Helper()
+	assert.InDelta(t, want.Seconds(), got.Seconds(), 0.1, msg...)
 }

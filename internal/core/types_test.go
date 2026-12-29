@@ -36,6 +36,13 @@ func TestEnumWireValuesAreStable(t *testing.T) {
 	assert.Equal(t, "cancelled", string(OutcomeCancelled))
 	assert.Equal(t, "timeout", string(OutcomeTimeout))
 	assert.Equal(t, "crashed", string(OutcomeCrashed))
+	assert.Equal(t, "interrupted", string(OutcomeInterrupted))
+
+	assert.Equal(t, "succeeded", string(ReasonSucceeded))
+	assert.Equal(t, "failed", string(ReasonFailed))
+	assert.Equal(t, "cancelled", string(ReasonCancelled))
+	assert.Equal(t, "crashed", string(ReasonCrashed))
+	assert.Equal(t, "interrupted", string(ReasonInterrupted))
 }
 
 // TestPausedIsNonTerminalButNotClaimable pins the one category the state machine
@@ -74,6 +81,11 @@ func TestEnumValid(t *testing.T) {
 	assert.True(t, ErrorTransient.Valid())
 	assert.False(t, ErrorClass("invented").Valid())
 
-	assert.True(t, OutcomeSuccess.Valid())
+	for _, o := range []RunOutcome{
+		OutcomeStarted, OutcomeSuccess, OutcomeError, OutcomeSnooze, OutcomeCancelled, OutcomeTimeout, OutcomeCrashed,
+		OutcomeInterrupted,
+	} {
+		assert.True(t, o.Valid(), o)
+	}
 	assert.False(t, RunOutcome("invented").Valid())
 }

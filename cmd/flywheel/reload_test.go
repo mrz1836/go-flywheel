@@ -774,11 +774,11 @@ func (r *reloadable) stopsDuringAReload(t *testing.T, id string, open func()) {
 	assert.Equal(t, 3600, r.periodics(t)["a"].IntervalSeconds, "the reload changed nothing")
 }
 
-// TestJobsAreCancelledDuringAReload proves the drain timeout and a second signal still
-// cancel the running jobs while a reload does not end, and that the jobs and the reload
-// share one cancelGrace: serve returns that long after the cancel, though the jobs took
+// TestJobsAreInterruptedDuringAReload proves the drain timeout and a second signal still
+// interrupt the running jobs while a reload does not end, and that the jobs and the reload
+// share one exitGrace: serve returns that long after the interrupt, though the jobs took
 // some of it to end.
-func TestJobsAreCancelledDuringAReload(t *testing.T) {
+func TestJobsAreInterruptedDuringAReload(t *testing.T) {
 	t.Parallel()
 	for name, tt := range map[string]struct {
 		limit time.Duration
@@ -811,13 +811,13 @@ func TestJobsAreCancelledDuringAReload(t *testing.T) {
 				}, tt.limit, func() { close(cancelled) }, slog.New(slog.DiscardHandler))
 				require.ErrorIs(t, err, errReloadStillRunning)
 				assert.Equal(t, tt.after, waited)
-				assert.Equal(t, tt.after+cancelGrace, time.Since(start))
+				assert.Equal(t, tt.after+exitGrace, time.Since(start))
 			})
 		})
 	}
 }
 
-// TestServeGivesUpOnAHungReload proves serve waits cancelGrace, and no longer, for a
+// TestServeGivesUpOnAHungReload proves serve waits exitGrace, and no longer, for a
 // reload that does not end when it is cancelled, and then leaves the database open.
 func TestServeGivesUpOnAHungReload(t *testing.T) {
 	t.Parallel()
@@ -835,7 +835,7 @@ func TestServeGivesUpOnAHungReload(t *testing.T) {
 			<-hung
 		}, 0, func() {}, slog.New(slog.DiscardHandler))
 		require.ErrorIs(t, err, errReloadStillRunning)
-		assert.Equal(t, cancelGrace, time.Since(start))
+		assert.Equal(t, exitGrace, time.Since(start))
 		closeAfterServe(&database{close: func() { assert.Fail(t, "the database was closed") }}, err)
 	})
 }

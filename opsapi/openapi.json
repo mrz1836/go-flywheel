@@ -930,12 +930,13 @@
                             "failed",
                             "cancelled",
                             "crashed",
+                            "interrupted",
                             ""
                         ],
                         "type": "string"
                     },
                     "run_id": {
-                        "description": "RunID, ErrorClass and Error are what the job's last attempt recorded. They are empty when it never started, has not returned, or did not fail. A crash records no error.",
+                        "description": "RunID, ErrorClass and Error are what the job's last attempt recorded. RunID is empty when the attempt never started. ErrorClass and Error are empty when it succeeded, has not returned, or crashed. An attempt that a shutdown interrupted has an Error and no ErrorClass.",
                         "type": "string"
                     },
                     "skipped": {
@@ -1269,7 +1270,7 @@
                         "type": "string"
                     },
                     "scheduled_at": {
-                        "description": "ScheduledAt is when the job is (or was last) claimable. A retry or a snooze moves it forward, so it is not the enqueue time.",
+                        "description": "ScheduledAt is when the job is (or was last) claimable. A retry or a snooze moves it forward, so it is not the enqueue time. A job that a shutdown handed back, or the lease sweep, keeps it.",
                         "format": "date-time",
                         "type": "string"
                     },
@@ -1377,7 +1378,7 @@
                         "type": "string"
                     },
                     "scheduled_at": {
-                        "description": "ScheduledAt is when the job is (or was last) claimable. A retry or a snooze moves it forward, so it is not the enqueue time.",
+                        "description": "ScheduledAt is when the job is (or was last) claimable. A retry or a snooze moves it forward, so it is not the enqueue time. A job that a shutdown handed back, or the lease sweep, keeps it.",
                         "format": "date-time",
                         "type": "string"
                     },
@@ -1533,7 +1534,7 @@
                         "type": "string"
                     },
                     "queue_wait_ms": {
-                        "description": "QueueWaitMs is how long the attempt waited for a worker after it became claimable. It is nil on a row written before the column existed.",
+                        "description": "QueueWaitMs is how long the attempt waited for a worker after it became claimable. It is nil on a row written before the column existed. After an attempt that a shutdown interrupted, or that crashed, it counts from the job's old due time, so it includes the time that attempt ran.",
                         "type": "integer"
                     },
                     "started_at": {
@@ -1623,7 +1624,7 @@
                         "type": "string"
                     },
                     "scheduled_at": {
-                        "description": "ScheduledAt is when the job is (or was last) claimable. A retry or a snooze moves it forward, so it is not the enqueue time.",
+                        "description": "ScheduledAt is when the job is (or was last) claimable. A retry or a snooze moves it forward, so it is not the enqueue time. A job that a shutdown handed back, or the lease sweep, keeps it.",
                         "format": "date-time",
                         "type": "string"
                     },
@@ -1724,7 +1725,7 @@
                         "type": "string"
                     },
                     "scheduled_at": {
-                        "description": "ScheduledAt is when the job is (or was last) claimable. A retry or a snooze moves it forward, so it is not the enqueue time.",
+                        "description": "ScheduledAt is when the job is (or was last) claimable. A retry or a snooze moves it forward, so it is not the enqueue time. A job that a shutdown handed back, or the lease sweep, keeps it.",
                         "format": "date-time",
                         "type": "string"
                     },
@@ -1852,7 +1853,7 @@
                         "type": "integer"
                     },
                     "discarded": {
-                        "description": "Succeeded and Discarded are job-level outcomes: jobs that finished successfully, and jobs that failed for good — a permanent error, a retryable one on the last attempt, or a crash on the last attempt or on the last one DriverOpts.MaxCrashes allows.",
+                        "description": "Succeeded and Discarded are job-level outcomes: jobs that finished successfully, and jobs that failed for good — a permanent error, a retryable one on the last attempt, a crash on the last attempt or on the last one DriverOpts.MaxCrashes allows, or a last attempt that an interruption spent.",
                         "format": "int64",
                         "type": "integer"
                     },
@@ -1881,7 +1882,7 @@
                         "description": "QueueWait is how long attempts waited for a worker after becoming claimable."
                     },
                     "retries": {
-                        "description": "Retries counts attempts after which the job ran again: failed and crashed attempts that did not discard it, error + timeout + crashed - discarded.",
+                        "description": "Retries counts attempts after which the job ran again: failed and crashed attempts that did not discard it, error + timeout + crashed - discarded, and never less than zero. A job that an interruption discarded is in the last number but in none of the others, so each makes Retries one too low.",
                         "format": "int64",
                         "type": "integer"
                     },
@@ -1890,7 +1891,7 @@
                         "type": "string"
                     },
                     "succeeded": {
-                        "description": "Succeeded and Discarded are job-level outcomes: jobs that finished successfully, and jobs that failed for good — a permanent error, a retryable one on the last attempt, or a crash on the last attempt or on the last one DriverOpts.MaxCrashes allows.",
+                        "description": "Succeeded and Discarded are job-level outcomes: jobs that finished successfully, and jobs that failed for good — a permanent error, a retryable one on the last attempt, a crash on the last attempt or on the last one DriverOpts.MaxCrashes allows, or a last attempt that an interruption spent.",
                         "format": "int64",
                         "type": "integer"
                     },
@@ -2228,6 +2229,11 @@
                         "format": "int64",
                         "type": "integer"
                     },
+                    "interrupted": {
+                        "description": "Interrupted counts the attempts that their process's shutdown stopped before they finished. They are no failures, and none is in Retries.",
+                        "format": "int64",
+                        "type": "integer"
+                    },
                     "snooze": {
                         "format": "int64",
                         "type": "integer"
@@ -2247,7 +2253,8 @@
                     "timeout",
                     "snooze",
                     "cancelled",
-                    "crashed"
+                    "crashed",
+                    "interrupted"
                 ],
                 "type": "object"
             },
@@ -2455,7 +2462,7 @@
                         "type": "integer"
                     },
                     "oldest_ready_age": {
-                        "description": "OldestReadyAge is how long the queue's oldest ready job has been claimable — the queue's lag. Zero when nothing is ready. In nanoseconds.",
+                        "description": "OldestReadyAge is how long the queue's oldest ready job has been claimable — the queue's lag. Zero when nothing is ready. It counts a job that went back to the queue as QueueHealth.OldestReadyAge does. In nanoseconds.",
                         "format": "int64",
                         "type": "integer"
                     },
@@ -2523,7 +2530,7 @@
                         "type": "integer"
                     },
                     "budget": {
-                        "description": "Budget is the number of attempts to grant when ResetAttempts is set. A positive value sets max_attempts to attempt + Budget. Zero (or negative) grants the job's current max_attempts as headroom — max_attempts becomes attempt + max_attempts — which is its original budget only for a job that never snoozed: every snooze raised max_attempts by one, so a job that snoozed n times gets n more attempts than it was enqueued with. Set Budget to grant an exact number. It is ignored when ResetAttempts is false.",
+                        "description": "Budget is the number of attempts to grant when ResetAttempts is set. A positive value sets max_attempts to attempt + Budget. Zero (or negative) grants the job's current max_attempts as headroom — max_attempts becomes attempt + max_attempts — which is its original budget only for a job that never snoozed and that no shutdown interrupted: each of those raised max_attempts by one, so a job that had n of them gets n more attempts than it was enqueued with. Set Budget to grant an exact number. It is ignored when ResetAttempts is false.",
                         "type": "integer"
                     },
                     "delay": {
@@ -2551,7 +2558,7 @@
                         "type": "string"
                     },
                     "reset_attempts": {
-                        "description": "ResetAttempts restores the job's retry budget by raising max_attempts so the job has Budget attempts remaining. It never lowers attempt: the attempt counter is the audit key for job_runs and stays strictly monotonic, so the budget is expressed as headroom rather than as a rewind — the same mechanism a snooze uses to stay free. Without it a retry grants no new headroom, so a job discarded at attempt == max_attempts is re-claimed exactly once and discarded again on that attempt, which is rarely what \"replay the failures\" intends.",
+                        "description": "ResetAttempts restores the job's retry budget by raising max_attempts so the job has Budget attempts remaining. It never lowers attempt: the attempt counter is the audit key for job_runs and stays strictly monotonic, so the budget is expressed as headroom rather than as a rewind — the same mechanism a snooze uses to stay free. Without it a retry grants no new headroom, so a job discarded at attempt == max_attempts is re-claimed exactly once and discarded again on that attempt, which is rarely what \"replay the failures\" intends.\n\nIt restores attempts alone. No retry renews the free interruptions, which are counted over the job's life (DriverOpts.MaxInterruptions): once they are used up, each interruption spends one of the attempts granted here.",
                         "type": "boolean"
                     },
                     "stagger": {
@@ -2650,7 +2657,7 @@
                 "description": "A retry's options, as flywheel.RetryOpts reads them.",
                 "properties": {
                     "budget": {
-                        "description": "Budget is the number of attempts to grant when ResetAttempts is set. A positive value sets max_attempts to attempt + Budget. Zero (or negative) grants the job's current max_attempts as headroom — max_attempts becomes attempt + max_attempts — which is its original budget only for a job that never snoozed: every snooze raised max_attempts by one, so a job that snoozed n times gets n more attempts than it was enqueued with. Set Budget to grant an exact number. It is ignored when ResetAttempts is false.",
+                        "description": "Budget is the number of attempts to grant when ResetAttempts is set. A positive value sets max_attempts to attempt + Budget. Zero (or negative) grants the job's current max_attempts as headroom — max_attempts becomes attempt + max_attempts — which is its original budget only for a job that never snoozed and that no shutdown interrupted: each of those raised max_attempts by one, so a job that had n of them gets n more attempts than it was enqueued with. Set Budget to grant an exact number. It is ignored when ResetAttempts is false.",
                         "type": "integer"
                     },
                     "delay": {
@@ -2662,7 +2669,7 @@
                         "type": "boolean"
                     },
                     "reset_attempts": {
-                        "description": "ResetAttempts restores the job's retry budget by raising max_attempts so the job has Budget attempts remaining. It never lowers attempt: the attempt counter is the audit key for job_runs and stays strictly monotonic, so the budget is expressed as headroom rather than as a rewind — the same mechanism a snooze uses to stay free. Without it a retry grants no new headroom, so a job discarded at attempt == max_attempts is re-claimed exactly once and discarded again on that attempt, which is rarely what \"replay the failures\" intends.",
+                        "description": "ResetAttempts restores the job's retry budget by raising max_attempts so the job has Budget attempts remaining. It never lowers attempt: the attempt counter is the audit key for job_runs and stays strictly monotonic, so the budget is expressed as headroom rather than as a rewind — the same mechanism a snooze uses to stay free. Without it a retry grants no new headroom, so a job discarded at attempt == max_attempts is re-claimed exactly once and discarded again on that attempt, which is rarely what \"replay the failures\" intends.\n\nIt restores attempts alone. No retry renews the free interruptions, which are counted over the job's life (DriverOpts.MaxInterruptions): once they are used up, each interruption spends one of the attempts granted here.",
                         "type": "boolean"
                     }
                 },
@@ -2673,7 +2680,7 @@
                 "description": "The body of a single-job retry.",
                 "properties": {
                     "budget": {
-                        "description": "Budget is the number of attempts to grant when ResetAttempts is set. A positive value sets max_attempts to attempt + Budget. Zero (or negative) grants the job's current max_attempts as headroom — max_attempts becomes attempt + max_attempts — which is its original budget only for a job that never snoozed: every snooze raised max_attempts by one, so a job that snoozed n times gets n more attempts than it was enqueued with. Set Budget to grant an exact number. It is ignored when ResetAttempts is false.",
+                        "description": "Budget is the number of attempts to grant when ResetAttempts is set. A positive value sets max_attempts to attempt + Budget. Zero (or negative) grants the job's current max_attempts as headroom — max_attempts becomes attempt + max_attempts — which is its original budget only for a job that never snoozed and that no shutdown interrupted: each of those raised max_attempts by one, so a job that had n of them gets n more attempts than it was enqueued with. Set Budget to grant an exact number. It is ignored when ResetAttempts is false.",
                         "type": "integer"
                     },
                     "delay": {
@@ -2689,7 +2696,7 @@
                         "type": "string"
                     },
                     "reset_attempts": {
-                        "description": "ResetAttempts restores the job's retry budget by raising max_attempts so the job has Budget attempts remaining. It never lowers attempt: the attempt counter is the audit key for job_runs and stays strictly monotonic, so the budget is expressed as headroom rather than as a rewind — the same mechanism a snooze uses to stay free. Without it a retry grants no new headroom, so a job discarded at attempt == max_attempts is re-claimed exactly once and discarded again on that attempt, which is rarely what \"replay the failures\" intends.",
+                        "description": "ResetAttempts restores the job's retry budget by raising max_attempts so the job has Budget attempts remaining. It never lowers attempt: the attempt counter is the audit key for job_runs and stays strictly monotonic, so the budget is expressed as headroom rather than as a rewind — the same mechanism a snooze uses to stay free. Without it a retry grants no new headroom, so a job discarded at attempt == max_attempts is re-claimed exactly once and discarded again on that attempt, which is rarely what \"replay the failures\" intends.\n\nIt restores attempts alone. No retry renews the free interruptions, which are counted over the job's life (DriverOpts.MaxInterruptions): once they are used up, each interruption spends one of the attempts granted here.",
                         "type": "boolean"
                     }
                 },

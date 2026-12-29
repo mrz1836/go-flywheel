@@ -122,8 +122,8 @@ flywheel.Register(registry, ReleaseStockWorker{DB: db, Release: warehouse.Releas
 client := flywheel.NewClientWithOptions(db, flywheel.ClientOpts{Registry: registry})
 ```
 
-**A failure is every end but a success:** the last attempt failed or crashed, the error was permanent, or somebody cancelled
-the job. An attempt that will be retried is no end.
+**A failure is every end but a success:** the last attempt failed, crashed or was spent by a shutdown, the error was
+permanent, or somebody cancelled the job. An attempt that will be retried is no end.
 
 **Keep a Scheduler running,** as the [quick start](../../README.md#quick-start) does. When a process is killed, the
 Scheduler's lease sweep finds its jobs, within about two minutes at the defaults. It returns each to the queue while it has
@@ -281,8 +281,9 @@ func (w Alert) Work(ctx context.Context, job *flywheel.Job[struct{}]) (flywheel.
 
 1. **Say when.** `EndSuccess`, `EndFailure` or `EndAny`. For children, success means every one succeeded, and failure
    means at least one didn't. A cancelled job didn't succeed.
-2. **Once per end.** The runtime's own retries, snoozes and crash recoveries are no ends. A finished job that somebody
-   retries by hand can end again, and its continuations then run again. That is why an undo asks `StillEnded` first.
+2. **Once per end.** The runtime's own retries, snoozes and crash recoveries are no ends, and neither is a job handed back
+   by a shutdown. A finished job that somebody retries by hand can end again, and its continuations then run again. That is
+   why an undo asks `StillEnded` first.
 3. **A cancelled or crashed job's worker may still be running** when its continuation starts. `ended.AttemptMayRun` says
    so.
 4. **A continuation isn't a child.** Its worker finds what it follows with `job.Ended()`, not `job.ParentJobID`, and
@@ -364,7 +365,7 @@ no more than that either.
 | Field | What it says |
 |---|---|
 | `JobID`, `Kind`, `Queue` | which job it follows. For children it is their parent, and for a batch the batch's own row, of the kind `flywheel:batch` |
-| `State`, `Reason`, `EndedAt` | how that job ended, and when. The reason is `succeeded`, `failed`, `cancelled` or `crashed` |
+| `State`, `Reason`, `EndedAt` | how that job ended, and when. The reason is `succeeded`, `failed`, `cancelled`, `crashed`, or `interrupted`: a shutdown stopped its last attempt, and [no interruption was free](workers-and-concurrency.md#how-often-an-interruption-is-free) any more |
 | `Attempt`, `RunID`, `ErrorClass`, `Error` | its last attempt, and the first 512 bytes of the error it recorded. A crash records none |
 | `AttemptMayRun` | that its worker may still be running, since a cancel or the lease sweep ended it. For a group, that any worker of it may |
 | `Children` | how many children ended in each state, when it follows their end, and nil otherwise |

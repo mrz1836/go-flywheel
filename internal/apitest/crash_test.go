@@ -193,6 +193,7 @@ func TestCrashChild(t *testing.T) {
 	registerElectScenario()
 	registerCompleteTxScenarios()
 	registerSharedFileScenario()
+	registerStopScenarios()
 	crashtest.RunChild(t)
 }
 
@@ -209,6 +210,25 @@ func readCrashJob(t *testing.T, db flywheel.Executor, id string) crashJob {
 	require.NoError(t, db.QueryRow(context.Background(), `SELECT state, attempt, lease_token FROM jobs WHERE id = $1`, id).
 		Scan(&j.State, &j.Attempt, &j.LeaseToken))
 	return j
+}
+
+// sweepTheDeadRunnersJob sweeps until the one job of a runner that was killed has been
+// taken off its lease, and checks that no later sweep takes it again. Nothing renews that
+// lease any more, so it polls the sweep rather than sleep the lease out.
+func sweepTheDeadRunnersJob(t *testing.T, db flywheel.Executor) {
+	t.Helper()
+	sched, err := newCrashScheduler(db, flywheel.NewClient(db))
+	require.NoError(t, err)
+	swept := 0
+	require.Eventually(t, func() bool {
+		n, sweepErr := sched.Sweep(context.Background())
+		require.NoError(t, sweepErr)
+		swept += n
+		return swept > 0
+	}, 10*crashLease, 50*time.Millisecond, "the sweep never found the killed runner's job")
+	n, err := sched.Sweep(context.Background())
+	require.NoError(t, err)
+	require.Equal(t, 1, swept+n, "one job, once")
 }
 
 // killARunnerMidAttempt is the proof both dialects share. A child runner claims a
@@ -239,15 +259,7 @@ func killARunnerMidAttempt(t *testing.T, db flywheel.Executor, dsn string) {
 	assert.Equal(t, string(flywheel.OutcomeStarted), runs[0].Outcome)
 	assert.Nil(t, runs[0].FinishedAt)
 
-	// Nothing renews the lease now, so the sweep reclaims the job as soon as it
-	// has expired. Poll the sweep rather than sleeping out the lease.
-	sched, err := newCrashScheduler(db, flywheel.NewClient(db))
-	require.NoError(t, err)
-	require.Eventually(t, func() bool {
-		n, sweepErr := sched.Sweep(ctx)
-		require.NoError(t, sweepErr)
-		return n > 0
-	}, 10*crashLease, 50*time.Millisecond, "the sweep never reclaimed the killed runner's job")
+	sweepTheDeadRunnersJob(t, db)
 
 	// A runner in the test picks it up and finishes it.
 	reg := flywheel.NewRegistry()

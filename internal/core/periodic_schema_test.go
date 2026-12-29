@@ -12,8 +12,8 @@ import (
 )
 
 // previousReleaseGapSuite proves the parity checks name exactly what this
-// release adds to a schema the previous release installed: the columns of what follows
-// a job, and their index.
+// release adds to a schema the previous release installed: the count of interrupted
+// attempts, and no table or index.
 func previousReleaseGapSuite(t *testing.T, db Executor) {
 	t.Helper()
 	installPreviousReleaseSchema(t, db)
@@ -41,6 +41,30 @@ func previousReleaseGapSuite(t *testing.T, db Executor) {
 func TestInspectSchemaReportsWhatThePreviousReleaseLacks(t *testing.T) {
 	t.Parallel()
 	previousReleaseGapSuite(t, newBareSQLite(t))
+}
+
+// olderReleaseGapSuite is previousReleaseGapSuite against the release before the
+// continuations, which lacks an index as well as columns: both are named.
+func olderReleaseGapSuite(t *testing.T, db Executor) {
+	t.Helper()
+	installReleaseByMigrate(t, db, beforeContinuations)
+	drift, err := InspectSchema(t.Context(), db)
+	require.NoError(t, err)
+	assert.Equal(t, []string{
+		"jobs.on_end", "jobs.on_children_end", "jobs.source_job_id", "job_stats_hourly.interrupted", "job_kinds.on_end",
+	}, schemaDriftNames(drift))
+	missing, err := InspectIndexes(t.Context(), db)
+	require.NoError(t, err)
+	require.Len(t, missing, 1)
+	assert.Equal(t, "jobs_source", missing[0].Name)
+	assert.Empty(t, missing[0].Installed, "it is absent")
+	assert.NotEmpty(t, missing[0].Expected)
+}
+
+// TestInspectNamesTheIndexAnOlderReleaseLacks runs the check on SQLite.
+func TestInspectNamesTheIndexAnOlderReleaseLacks(t *testing.T) {
+	t.Parallel()
+	olderReleaseGapSuite(t, newBareSQLite(t))
 }
 
 // schedulerRefusesWithoutPausedAtSuite is the deploy-order guard for the
@@ -193,7 +217,8 @@ func TestMigrateUpgradesThePreviousReleaseSchema(t *testing.T) {
 // installReleaseByMigrate builds, on a bare database, what the Migrate of an earlier
 // release that carried the first count schema files left: those files, each applied and
 // recorded in job_schema_migrations by the runtime's own step, then the storage
-// parameters and its indexes, IndexSet but for this release's.
+// parameters and its indexes: IndexSet, but for the one that came with
+// 0004_continuations.sql when the release had no such file.
 func installReleaseByMigrate(t *testing.T, db Executor, count int) {
 	t.Helper()
 	ctx := context.Background()
@@ -205,7 +230,11 @@ func installReleaseByMigrate(t *testing.T, db Executor, count int) {
 		}), "apply %s", f.name)
 	}
 	require.NoError(t, applyStorageParameters(ctx, db, 0))
-	installIndexesBut(t, db, previousReleaseIndexNames)
+	var later []string
+	if count < continuationsVersion {
+		later = append(later, "jobs_source")
+	}
+	installIndexesBut(t, db, later)
 }
 
 // beforePolicies is how many schema files the release before the schedule policies

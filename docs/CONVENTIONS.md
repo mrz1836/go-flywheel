@@ -174,9 +174,9 @@ Two tools prove crash behavior, and each has its job.
   recovery at scale. They cannot show what only a real death or outage exposes: a goroutine that keeps a
   connection alive, a pool that hands out a dead connection, a renewal that blocks on a TCP timeout.
 - **`internal/crashtest`** does the real thing: it runs a scenario in a child process, SIGKILLs the child's
-  process group at a marker the child printed, drops one process's PostgreSQL connections server-side, and
-  restarts or pauses the PostgreSQL container. Use it for any claim about what a dead process or a lost
-  connection leaves behind.
+  process group at a marker the child printed or stops it with SIGTERM as a deploy does, drops one process's
+  PostgreSQL connections server-side, and restarts or pauses the PostgreSQL container. Use it for any claim about
+  what a dead process, a stopped one or a lost connection leaves behind.
 - **The soak** (`loadtest`, `-mix soak`) runs the same mechanism for long-lived processes: each worker and
   scheduler process in its own process group, a kill that is a SIGKILL of the group, and a kill that counts
   only once the process has been reaped and seen to die of that signal. It is its own supervisor rather than
@@ -211,9 +211,9 @@ test's own.
 Restarting or pausing the server cuts every connection to it, so set `FLYWHEEL_TEST_PG_CONTAINER` only for a
 run of those tests alone, not for `go test ./...`, whose packages run in parallel against the same server.
 
-**Never simulate a crash by cancelling a context.** Finalization strips cancellation from its context, so a
-job whose context is cancelled still finishes. A crash is a process that stops without running any of its own
-code, and only a signal the process cannot catch does that.
+**Never simulate a crash by cancelling a context.** That is a stop in good order: the runner records each attempt that
+ends, and hands its job back to the queue. A crash is a process that stops without running any of its own code, and
+only a signal the process cannot catch does that.
 
 **Wait on the database, not the clock.** To wait for a lease to run out, poll the sweep or the row, not
 `time.Sleep(lease)`. Keep each test's lease short (a couple of seconds) and give `WaitFor` a generous deadline

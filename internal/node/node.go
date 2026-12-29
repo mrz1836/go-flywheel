@@ -1,6 +1,6 @@
 // Package node hosts the Node lifecycle: it wires one or more runners, an
 // optional scheduler, and an optional health server into a single Run call that
-// starts them together and drains cleanly on context cancellation. A host may
+// starts them together and, once its context ends, stops them in good order. A host may
 // also add runners to a Node and remove them while it runs, and the Node covers
 // those as it covers its configured ones. It is a leaf over internal/core,
 // re-exported through the root flywheel facade as Node, NodeConfig,
@@ -81,24 +81,52 @@ type NodeConfig struct {
 	// two are never combined, so nothing is counted twice (observers.NewMulti
 	// reports to several). Nil fills nothing.
 	Observer core.Observer
-	// DrainTimeout bounds how long Run waits for in-flight work after ctx is
-	// cancelled before returning regardless. Zero waits for in-flight work however
-	// long it takes.
+	// DrainTimeout is how long Run takes to stop, in all: from the end of its context, a
+	// call of Interrupt or the failure of a component until Run returns. Zero selects 25
+	// seconds, so that a process is gone before the kill that platforms commonly send 30
+	// seconds after they ask it to stop. Negative waits for the running jobs, however long
+	// they take: their leases are renewed for as long.
 	//
-	// Zero is genuinely unbounded, not lease-bounded: a running job's lease is
-	// renewed on the heartbeat for as long as its worker is alive, so there is no
-	// expiry to fall back on. Set it to the longest drain the deployment will
-	// tolerate. On timeout the contexts of the workers still running are cancelled,
-	// and Run returns without waiting for them. One that stops on that before the
-	// process exits has failed its attempt, and a job whose attempt is not recorded
-	// by then is recovered by the lease sweep. A warning names how many were in flight.
+	// The first part of it is for the running jobs to finish in. When only InterruptGrace is
+	// left, the contexts of the workers still running end with the cause ErrInterrupted, and
+	// the job of each one that then returns an error goes back to the queue at once, with no
+	// attempt spent. A worker that returns no error has succeeded. When DrainTimeout has
+	// passed, Run returns whatever still runs. It logs a warning for each runner with jobs
+	// left, naming how many. Those keep their leases, and once the process is gone the lease
+	// sweep recovers them, each at the cost of an attempt.
 	//
-	// Sizing it needs to account for the workers only. The scheduler also waits
-	// for its in-flight maintenance pass, but that wait is bounded by one batch
-	// rather than one backlog: the lease sweep and the retention prune both work
-	// in bounded transactions, so neither can hold shutdown open for the length
-	// of whatever it happened to be draining.
+	// It is a limit, not a wait: Run returns as soon as nothing is running and the rest has
+	// stopped. The Scheduler, the health server and a registering node's row come after the
+	// jobs. They have what is left of DrainTimeout, and at least a second, so with jobs that
+	// use all of it Run takes about a second more. That is seldom needed: the Scheduler's
+	// part is short, since the lease sweep and the retention prune both work in bounded
+	// transactions.
+	//
+	// A claim that a runner has sent is waited for as a job is, since it may have taken one.
+	// It is over in a moment, unless the database doesn't answer. Then it is given up two
+	// seconds after the jobs are interrupted, or a third of the lease when that is less. With
+	// a negative DrainTimeout nothing interrupts it but Interrupt or a failure, and Run waits
+	// until the database answers.
+	//
+	// Set it a few seconds below what the platform allows between its stop signal and its
+	// kill, to leave room for that second and for what the program does after Run.
+	//
+	// Set to a positive value, it bounds RemoveRunner too. The default does not.
 	DrainTimeout time.Duration
+	// InterruptGrace is the last part of DrainTimeout, which the workers still running have
+	// to stop in, and their attempts to be recorded. When only this much is left, they are
+	// interrupted. Zero selects a third of DrainTimeout, at most ten seconds. As long as
+	// DrainTimeout, it interrupts them as soon as the stop begins; NewNode refuses a longer
+	// one with a *ValidationError.
+	//
+	// Negative interrupts only as DrainTimeout passes, and Run doesn't wait for the workers
+	// after it. It is for workers that must not be asked to stop early: a job that is still
+	// running then is handed back only if its worker is quicker than the process's exit, and
+	// recovered by the lease sweep otherwise.
+	//
+	// With a negative DrainTimeout it has no use, since nothing is interrupted for its time.
+	// Interrupt, and the failure of a component, interrupt at once whatever it is.
+	InterruptGrace time.Duration
 	// Version and Commit are recorded on the node's job_nodes row, for a host to
 	// tell which build each node runs. Both are optional and unused unless the
 	// node registers.
@@ -138,23 +166,27 @@ type NodeConfig struct {
 	//
 	// A hub built with WakeupsOpts.Listen also wakes these runners for work
 	// committed in other processes: the Node runs its listener (Wakeups.Listen)
-	// from when its runners start until they have drained, and /readyz adds a
-	// line with the listener's state, "wake-up listener: listening" for one, to
-	// its body. The status never depends on it: the runners still poll.
+	// from when its runners start until they have drained, or a component fails,
+	// and /readyz adds a line with the listener's state, "wake-up listener:
+	// listening" for one, to its body. The status never depends on it: the
+	// runners still poll.
 	Wakeups *core.Wakeups
 }
 
 // Node is a self-contained job-runtime process: it owns its runners, an optional
-// scheduler, and an optional health server, starts them together, and drains
-// cleanly when its context is cancelled. It turns the ~100 lines of lifecycle
+// scheduler, and an optional health server, starts them together, and stops them in
+// good order when its context ends: the running jobs have time to finish, and those that
+// don't are handed back to the queue. It turns the ~100 lines of lifecycle
 // boilerplate every host re-implements into a single Run call.
 //
 // A host whose work comes and goes, such as a runner per resource that is
 // switched on and off, adds runners with AddRunner and removes them with
 // RemoveRunner without restarting the Node. An added runner is covered as a
-// configured one is: by the registry row, a requested drain, and Run's drain.
+// configured one is: by the registry row, a requested drain, and Run's stop.
 type Node struct {
-	cfg       NodeConfig
+	cfg NodeConfig
+	// limits is how long Run may take to stop, from cfg.
+	limits    stopLimits
 	scheduler *core.Scheduler
 	logger    *slog.Logger
 	// registry is the node's job_nodes row and its upkeep; nil when the node
@@ -169,8 +201,13 @@ type Node struct {
 	// order, then each one AddRunner added and RemoveRunner has not removed.
 	runners []*hostedRunner
 	state   nodeState
-	// start starts a runner on Run's run context, and writeRow writes a
-	// registering node's row at once on it. Run sets both before it starts its
+	// interrupted reports that Interrupt was called. It is never taken back.
+	interrupted bool
+	// interrupt interrupts every running attempt and has Run stop. Run sets it before it
+	// does anything else, and it does no harm once Run has returned.
+	interrupt func()
+	// start starts a runner on the runners' context, and writeRow writes a
+	// registering node's row at once. Run sets both before it starts its
 	// runners; until then they are nil, and writeRow stays nil for a node that
 	// does not register.
 	start    func(hr *hostedRunner)
@@ -183,6 +220,10 @@ type Node struct {
 func NewNode(cfg NodeConfig) (*Node, error) {
 	if len(cfg.Runners) == 0 && cfg.Scheduler == nil {
 		return nil, errNodeNeedsRunner
+	}
+	limits, err := resolveStop(cfg)
+	if err != nil {
+		return nil, fmt.Errorf("flywheel: node: %w", err)
 	}
 	logger := cfg.Logger
 	if logger == nil {
@@ -214,7 +255,6 @@ func NewNode(cfg NodeConfig) (*Node, error) {
 		if schedulerCfg.Observer == nil {
 			schedulerCfg.Observer = cfg.Observer
 		}
-		var err error
 		if scheduler, err = core.NewScheduler(schedulerCfg); err != nil {
 			return nil, fmt.Errorf("flywheel: node scheduler: %w", err)
 		}
@@ -224,7 +264,7 @@ func NewNode(cfg NodeConfig) (*Node, error) {
 		cfg.Health.Readiness = dbPinger(nodeDB(cfg))
 	}
 
-	n := &Node{cfg: cfg, scheduler: scheduler, logger: logger, runners: runners, state: stateIdle}
+	n := &Node{cfg: cfg, limits: limits, scheduler: scheduler, logger: logger, runners: runners, state: stateIdle}
 	n.registry = newRegistration(cfg, logger, scheduler, n.hostedRunners, n.drainRequested)
 	if n.registry != nil {
 		// The lease's holder is the node's row, so ListNodes can mark the leader.
@@ -255,48 +295,89 @@ func nodeDB(cfg NodeConfig) core.Executor {
 	return cfg.Scheduler.DB
 }
 
-// Run starts every component and blocks until ctx is cancelled and all components
-// have drained, bounded by DrainTimeout when one is set. It returns the first
-// non-cancellation error any component reported, or nil on a clean drain. Signal
-// handling stays with the caller: pass a context from signal.NotifyContext.
+// Run starts every component and blocks until the node has stopped: once ctx has ended,
+// Interrupt was called, or a component failed. It returns the first non-cancellation error
+// any component reported, or nil. Signal handling stays with the caller: pass a context from
+// signal.NotifyContext.
 //
-// Cancelling ctx is a *drain* request, not an abort. Every runner is told to stop
-// claiming, then drained; only once the drain has finished — or run out of
-// DrainTimeout — is the rest of the node torn down.
+// The end of ctx asks for a stop, and aborts nothing. Every runner stops claiming, and the
+// running jobs have time to finish. Those still running when only InterruptGrace is left of
+// DrainTimeout are interrupted, and handed back to the queue once their workers have
+// returned. Only then do the Scheduler, the health server and the rest stop. Run returns
+// when all of that is done, bounded by DrainTimeout: see there for the moment it leaves the
+// rest, and for what becomes of a job that is still running.
+//
+// A component that fails begins a stop too, one that interrupts the running jobs at once.
+// The failure is none of theirs, so they are handed back, and DrainTimeout counts from it.
+// The other components stop beside the jobs then, not after them: a node that has failed
+// leads no more, and its health server is gone.
+//
+// Interrupt interrupts the jobs in the same way, and during a drain it skips what is left of
+// their time. A component that fails while the node is already stopping changes nothing for them: they
+// need none of the others to finish, so they keep the time they have, and Run returns
+// the error at the end.
 //
 // The runners are those in NodeConfig.Runners and those AddRunner added, before
-// Run or while it runs. Run starts them together, and its drain covers every one
+// Run or while it runs. Run starts them together, and its stop covers every one
 // still on the node, under the one DrainTimeout.
 func (n *Node) Run(ctx context.Context) error {
+	// stopping ends when Run has to stop: with ctx, on Interrupt, or when a component fails.
+	stopping, stop := context.WithCancel(ctx)
+	defer stop()
+	// The components run on contexts detached from the caller's. That is what makes the
+	// stop above real: a runner's context reaches every worker it dispatches, so deriving
+	// it from ctx would interrupt the running jobs the instant the host cancelled. The
+	// runners have one of their own, because its end is what interrupts their attempts. The
+	// Scheduler, the health server and the listener go on, on runCtx, until those are
+	// recorded, unless a component fails. The node's row says that the node runs for as long
+	// as it does, so its upkeep, on rowCtx, always goes on until then.
+	runnersCtx, endRunners := context.WithCancel(context.WithoutCancel(ctx))
+	defer endRunners()
+	runCtx, cancel := context.WithCancel(context.WithoutCancel(ctx))
+	defer cancel()
+	rowCtx, endRow := context.WithCancel(context.WithoutCancel(ctx))
+	defer endRow()
+	interrupt := n.interrupter(ctx, endRunners, stop)
+
+	n.mu.Lock()
+	if n.interrupted {
+		n.state = stateStopped
+		n.mu.Unlock()
+		n.logger.InfoContext(ctx, "flywheel: node interrupted before it started; it runs nothing")
+		return nil
+	}
+	n.interrupt = interrupt
+	n.mu.Unlock()
+
 	// A registering node checks its table before anything starts, so a node that
 	// cannot register claims nothing.
 	if n.registry != nil {
-		if err := n.registry.checkSchema(ctx); err != nil {
+		if err := n.registry.checkSchema(stopping); err != nil {
 			return err
 		}
 	}
 
-	// The components run on a context detached from the caller's. That is what
-	// makes the drain above real: a runner's run context reaches every worker it
-	// dispatches, so deriving it from ctx would abort in-flight work the instant
-	// the host cancelled and leave the drain that follows with nothing to wait for.
-	runCtx, cancel := context.WithCancel(context.WithoutCancel(ctx))
-	defer cancel()
-
-	// fail records a component's first real (non-cancellation) error and tears
-	// down its siblings by cancelling the shared run context.
+	// fail records a component's first real (non-cancellation) error and has the node stop,
+	// with its jobs interrupted. The other components stop beside them, since no job needs
+	// one: a standby can lead at once, and nobody is told any more that this node is ready.
+	// Once the node is stopping, fail only records: no running job needs what has failed
+	// either, and cutting its time to finish would gain nothing.
 	var failure firstError
 	fail := func(err error) {
-		if err != nil && !errors.Is(err, context.Canceled) {
-			failure.keep(err)
+		if err == nil || errors.Is(err, context.Canceled) {
+			return
+		}
+		failure.keep(err)
+		if stopping.Err() == nil {
 			cancel()
+			interrupt()
 		}
 	}
 
 	n.mu.Lock()
-	n.start = func(hr *hostedRunner) { n.launch(runCtx, fail, hr) }
+	n.start = func(hr *hostedRunner) { n.launch(runnersCtx, fail, hr) }
 	if n.registry != nil {
-		n.writeRow = func() { n.registry.refresh(runCtx) }
+		n.writeRow = func() { n.registry.refresh(rowCtx) }
 	}
 	n.mu.Unlock()
 
@@ -304,11 +385,13 @@ func (n *Node) Run(ctx context.Context) error {
 	// listed from its first claim. A runner AddRunner adds meanwhile is on the
 	// row too: start writes it, or AddRunner does once start has.
 	if n.registry != nil {
-		n.registry.start(ctx)
+		n.registry.start(stopping)
 	}
 
 	n.mu.Lock()
-	n.state = stateRunning
+	if !n.interrupted { // else it goes on draining, and AddRunner refusing
+		n.state = stateRunning
+	}
 	for _, hr := range n.runners {
 		n.start(hr)
 	}
@@ -337,7 +420,7 @@ func (n *Node) Run(ctx context.Context) error {
 	}
 	if n.registry != nil {
 		wg.Go(func() {
-			fail(n.registry.run(runCtx))
+			fail(n.registry.run(rowCtx))
 		})
 	}
 	components := make(chan struct{})
@@ -348,39 +431,44 @@ func (n *Node) Run(ctx context.Context) error {
 		"scheduler", n.scheduler != nil,
 		"health_addr", n.cfg.Health.Addr)
 
-	select {
-	case <-ctx.Done():
-	case <-runCtx.Done():
-		// A component failed, and cancelling the run context ends every other
-		// one. The node takes no new runner while they exit, and a host cancel
-		// meanwhile turns the wait into the drain below, bounded as any drain is.
-		_, exits := n.beginDrain(false)
-		awaitComponents(ctx, append(exits, components))
-	}
-	if ctx.Err() != nil {
-		drainCtx, cancelDrain := n.drainContext(context.Background())
-		defer cancelDrain()
+	<-stopping.Done()
 
-		exits := n.drainRunners(ctx, drainCtx)
-		// The runners have stopped claiming and have had their whole drain budget.
-		// What is left is the scheduler and the health server, which have no
-		// in-flight work to protect and stop on the run context.
-		cancel()
-		awaitComponents(drainCtx, append(exits, components))
+	limit, release := n.limits.begin()
+	defer release()
+	n.logger.InfoContext(ctx, "flywheel: node stopping",
+		"in_flight", n.inFlight(), "drain_timeout", n.limits.String())
+	exits, left := n.drainRunners(ctx, runnersCtx, limit, interrupt)
+	// The runners have stopped claiming, and their jobs are over or out of time. One that
+	// waits for an answer of its database has none to protect. One whose worker ignores its
+	// context would not exit however long this waited, so there is no time beyond the limit.
+	endRunners()
+	awaitExits(limit, exits)
+
+	// What follows the jobs shares one deadline, which leaves it a moment also when they
+	// have used all of the limit. The row's last word is its stop time. It is written while
+	// the others stop, so that one that hangs doesn't cost the row its stop.
+	last, releaseLast := teardownContext(ctx, limit)
+	defer releaseLast()
+	cancel()
+	endRow()
+	rowStopped := func() {}
+	if n.registry != nil {
+		rowStopped = n.registry.stop(last)
 	}
+	awaitExits(last, []<-chan struct{}{components})
+	rowStopped()
 
 	n.mu.Lock()
 	n.state = stateStopped
 	n.mu.Unlock()
 
-	// The runners have stopped, so the row's last word is its stop time.
-	if n.registry != nil {
-		n.registry.stop(ctx)
-	}
-
 	if err := failure.get(); err != nil {
 		n.logger.ErrorContext(ctx, "flywheel: node stopped with error", "error", err)
 		return err
+	}
+	if left > 0 {
+		n.logger.InfoContext(ctx, "flywheel: node stopped, with jobs left on their leases", "in_flight", left)
+		return nil
 	}
 	n.logger.InfoContext(ctx, "flywheel: node drained and stopped")
 	return nil
@@ -404,68 +492,6 @@ func (n *Node) ReplacePeriodicsWithOptions(
 			&core.ValidationError{Field: "Scheduler", Message: "is required: this node has none"})
 	}
 	return n.scheduler.ReplacePeriodicsWithOptions(ctx, specs, opts)
-}
-
-// drainContext bounds a drain by DrainTimeout, on parent. Run's drain passes a
-// fresh background context, since the caller's is already cancelled by the time
-// it is needed; RemoveRunner passes its caller's, so whichever ends first ends
-// the wait.
-//
-// A zero DrainTimeout leaves parent unbounded: Run's drain then waits for
-// in-flight work however long it takes.
-func (n *Node) drainContext(parent context.Context) (context.Context, context.CancelFunc) {
-	if n.cfg.DrainTimeout <= 0 {
-		return parent, func() {}
-	}
-	return context.WithTimeout(parent, n.cfg.DrainTimeout)
-}
-
-// drainRunners expresses the Node's drain in terms of the Runner's
-// rather than duplicating it: waiting on component goroutines conflates "the
-// loop returned" with "in-flight work finished". It covers every runner on the
-// node, added ones included, and returns the channels that close as each
-// started one exits.
-//
-// Every runner is stopped before any is drained, so none picks up fresh work
-// while a sibling is still finishing — the alternative drains runner 0 while
-// runner 1 keeps claiming. The Drain calls then share one deadline, because
-// DrainTimeout bounds the node's shutdown and not each runner's separately.
-func (n *Node) drainRunners(logCtx, drainCtx context.Context) []<-chan struct{} {
-	runners, exits := n.beginDrain(true)
-	for i, hr := range runners {
-		err := hr.runner.Drain(drainCtx)
-		if err == nil {
-			continue
-		}
-		// The count comes off the error, taken at the instant the deadline arrived,
-		// rather than from a second InFlight call that would race the jobs finishing.
-		inFlight := -1
-		if timeout, ok := errors.AsType[*core.DrainTimeoutError](err); ok {
-			inFlight = timeout.InFlight
-		}
-		n.logger.WarnContext(logCtx, "flywheel: node drain timed out with jobs still in flight",
-			"runner", i,
-			"name", hr.cfg.Name,
-			"in_flight", inFlight,
-			"drain_timeout", n.cfg.DrainTimeout.String(),
-			"error", err)
-	}
-	return exits
-}
-
-// awaitComponents waits for each of exits to close: the runners' and the other
-// components'. After a drain it is bounded by the same deadline the runners'
-// drain spent. A runner whose drain timed out may still be parked on its own
-// in-flight job, which is why this wait is bounded too: the drain budget has
-// already been spent once and must not be spent twice.
-func awaitComponents(ctx context.Context, exits []<-chan struct{}) {
-	for _, exit := range exits {
-		select {
-		case <-exit:
-		case <-ctx.Done():
-			return
-		}
-	}
 }
 
 // serveHealth runs the liveness/readiness server until ctx is cancelled, then

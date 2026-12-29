@@ -6,9 +6,9 @@ package core
 // so an effect that already happened is recognized when the work runs again.
 //
 // The key is the same on every attempt of the job. A retry after an error, a
-// snooze, a reclaim of an expired lease, a forced retry of a finished job
-// (RetryJobWithOptions with Force) and a replay all run the same job, so they
-// all carry the same key. That is what separates it from RunID, which names one
+// snooze, an interruption by a shutdown, a reclaim of an expired lease, a forced
+// retry of a finished job (RetryJobWithOptions with Force) and a replay all run the
+// same job, so they all carry the same key. That is what separates it from RunID, which names one
 // attempt and changes with each. Another job, even one with the same args, has
 // other keys; to repeat an effect on purpose, enqueue a new job.
 //

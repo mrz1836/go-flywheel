@@ -53,8 +53,11 @@ func (t *transition) attemptMayRun() bool { return t.From == StateRunning && !t.
 // lastRun is how the job's last attempt went, as the move tells it.
 func (t *transition) lastRun() lastRun {
 	run := lastRun{ID: t.RunID, Class: t.ErrorClass, Message: t.Error}
-	if t.Reason == ReasonCrashed {
-		run.Outcome = OutcomeCrashed
+	switch t.Reason { //nolint:exhaustive // no reader tells the other outcomes apart
+	case ReasonCrashed:
+		run.Outcome, run.Crashed = OutcomeCrashed, true
+	case ReasonInterrupted:
+		run.Outcome = OutcomeInterrupted
 	}
 	return run
 }

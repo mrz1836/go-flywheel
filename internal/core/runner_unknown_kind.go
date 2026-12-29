@@ -90,6 +90,7 @@ func unknownKindDeferral(createdAt, now time.Time, attempt int, grace time.Durat
 func (r *Runner) finalizeUnknownKind(
 	ctx context.Context, raw RawJob, runID string, ev JobEvent, at attemptTimes, retry writeRetry,
 ) error {
+	ctx = context.WithoutCancel(ctx)
 	at.finished = processNow(ctx)
 	grace := r.unknownKindGrace()
 	now := at.finished

@@ -64,7 +64,7 @@ Without `FLYWHEEL_TEST_DATABASE_URL` they skip themselves, and `go test` still p
 
 - **Beside the code it tests,** for anything in a package of its own.
 - **[`internal/apitest`](../internal/apitest)** for the runtime as a program sees it, through the root package's API:
-  crashes, outages, the election, wake-ups.
+  crashes, clean stops, outages, the election, wake-ups.
 - **In a `*_pg_test.go` file** in either place, if it needs PostgreSQL, under a name that ends in `Postgres`
   ([why](CONVENTIONS.md#the-postgres-test-mirror-_pg_testgo-testpostgres)).
 - **[`internal/docstest`](../internal/docstest)** for what holds the documentation to the code.

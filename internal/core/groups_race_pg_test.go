@@ -655,7 +655,7 @@ func TestChildrenThatJoinTogetherPostgres(t *testing.T) {
 	errs := make([]error, joining)
 	var ending sync.WaitGroup
 	for i, raw := range claimed {
-		ending.Go(func() { errs[i] = runner.dispatch(ctx, raw, func() {}, time.Minute) })
+		ending.Go(func() { errs[i] = dispatchAlone(ctx, runner, raw, time.Minute) })
 	}
 	require.Eventually(t, func() bool {
 		return countRows(t, r.db, `pg_stat_activity WHERE query LIKE 'SELECT on_children_end%'

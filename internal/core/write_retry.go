@@ -53,6 +53,9 @@ type writeRetry struct {
 // renews the lease yet, so a stub that lands late leaves its worker
 // little of it, and one that lands after the sweep took the job is refused by its
 // fence. Nothing has run, so nothing is lost by giving up: the sweep hands the job on.
+//
+// ctx is the claim's (runContexts), which outlives the run by a short while: a stub that
+// lands in it is what an interrupted job needs to be handed back.
 func (w writeRetry) stub(ctx context.Context, claimed time.Time, write func() error) error {
 	return w.retry(ctx, "run stub", claimed.Add(w.patience/heartbeatDivisor), write)
 }

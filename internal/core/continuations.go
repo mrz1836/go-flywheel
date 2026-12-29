@@ -69,6 +69,9 @@ const (
 	ReasonCancelled EndReason = "cancelled"
 	// ReasonCrashed is a last attempt whose lease expired, found by the lease sweep.
 	ReasonCrashed EndReason = "crashed"
+	// ReasonInterrupted is a last attempt that a shutdown stopped, of a job that had been
+	// interrupted DriverOpts.MaxInterruptions times before.
+	ReasonInterrupted EndReason = "interrupted"
 )
 
 // Continuation is a job the runtime enqueues when something ends, in the transaction
@@ -124,9 +127,10 @@ type EndedJob struct {
 	JobID string `json:"job_id"`
 	Kind  string `json:"kind"`
 	Queue string `json:"queue"`
-	// RunID, ErrorClass and Error are what the job's last attempt recorded. They are
-	// empty when it never started, has not returned, or did not fail. A crash records no
-	// error.
+	// RunID, ErrorClass and Error are what the job's last attempt recorded. RunID is empty
+	// when the attempt never started. ErrorClass and Error are empty when it succeeded, has
+	// not returned, or crashed. An attempt that a shutdown interrupted has an Error and no
+	// ErrorClass.
 	RunID string   `json:"run_id,omitempty"`
 	State JobState `json:"state"`
 	// EndedAt is the job's finalized_at. A batch's is the time it was inserted.
@@ -633,12 +637,16 @@ type lastRun struct {
 	Outcome RunOutcome
 	Class   ErrorClass
 	Message string
+	// Crashed is set when the lease sweep crashed the attempt. Its worker may have
+	// returned after that, and then Outcome is what it returned.
+	Crashed bool
 }
 
 // lastRunsSQL reads the run of each of some jobs at the job's attempt, soft-deleted
-// jobs included: %s is the jobs' ids.
-const lastRunsSQL = `SELECT r.job_id, r.id, r.outcome, r.error_class, r.error_message FROM jobs AS j ` +
-	`JOIN job_runs AS r ON r.job_id = j.id AND r.attempt = j.attempt WHERE j.id IN %s`
+// jobs included: %s is the jobs' ids. Whether the sweep crashed it is the stats' own
+// rule (crashedRunCondition).
+const lastRunsSQL = `SELECT r.job_id, r.id, r.outcome, r.error_class, r.error_message, ` + crashedRunCondition +
+	` FROM jobs AS j JOIN job_runs AS r ON r.job_id = j.id AND r.attempt = j.attempt WHERE j.id IN %s`
 
 // readLastRuns reads the last run of each job in ids on ex, by job id. A job that no
 // attempt has begun is absent.
@@ -650,7 +658,7 @@ func readLastRuns(ctx context.Context, ex Executor, ids []string) (map[string]la
 		class, message *string
 		out            = make(map[string]lastRun, len(ids))
 	)
-	if err := scanEach(ctx, ex, []any{&jobID, &run.ID, &outcome, &class, &message}, func() {
+	if err := scanEach(ctx, ex, []any{&jobID, &run.ID, &outcome, &class, &message, &run.Crashed}, func() {
 		run.Outcome, run.Class, run.Message = RunOutcome(outcome), ErrorClass(deref(class)), deref(message)
 		out[jobID] = run
 	}, fmt.Sprintf(lastRunsSQL, a.bindList(ids)), a.vals...); err != nil {

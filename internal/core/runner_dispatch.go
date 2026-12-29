@@ -27,9 +27,14 @@ import (
 // again while the SQLite database is busy, and when PostgreSQL failed them for the sake of
 // another transaction, for as long as patience says (writeRetry). The permit and the
 // slot are held meanwhile. The heartbeat, which starts once the stub is written, goes on.
-func (r *Runner) dispatch(ctx context.Context, raw RawJob, releasePermit func(), patience time.Duration) error {
+//
+// Up to the stub it runs on ctxs.claim, and from there on ctxs.work, which the worker's
+// context derives from. When the run has ended before the worker starts, the job is handed
+// back without one (handBack).
+func (r *Runner) dispatch(ctxs runContexts, raw RawJob, releasePermit func(), patience time.Duration) error {
 	defer releasePermit()
 
+	ctx := ctxs.work
 	runID := ids.NewID()
 	retry := writeRetry{logger: r.cfg.Logger, raw: raw, runID: runID, patience: patience}
 	// The stub's call is marked, so on PostgreSQL a built-in driver stamps the
@@ -38,13 +43,13 @@ func (r *Runner) dispatch(ctx context.Context, raw RawJob, releasePermit func(),
 	// process's monotonic reading, which times the attempt.
 	var stub *runtimeCall
 	var startedAt time.Time
-	if err := retry.stub(ctx, time.Now(), func() error {
-		if err := r.giveKindList(ctx, &raw); err != nil {
+	if err := retry.stub(ctxs.claim, time.Now(), func() error {
+		if err := r.giveKindList(ctxs.claim, &raw); err != nil {
 			return err
 		}
 		stub, startedAt = &runtimeCall{}, processNow(ctx)
 		return r.cfg.Driver.InsertRunStub(
-			withRuntimeCall(ctx, stub), runID, raw, startedAt, r.cfg.ExecutorClass, r.executorID,
+			withRuntimeCall(ctxs.claim, stub), runID, raw, startedAt, r.cfg.ExecutorClass, r.executorID,
 		)
 	}); err != nil {
 		if errors.Is(err, ErrClaimLost) {
@@ -55,7 +60,7 @@ func (r *Runner) dispatch(ctx context.Context, raw RawJob, releasePermit func(),
 				slog.String("job_id", raw.ID), slog.String("kind", raw.Kind), slog.Int("attempt", raw.Attempt))
 			return nil
 		}
-		return err
+		return ctxs.claimFailed(err)
 	}
 	at := attemptTimes{started: startedAt, startedOn: startedAt}
 	at.queueWait, _ = queueWaitOf(raw.ScheduledAt, startedAt)
@@ -84,6 +89,12 @@ func (r *Runner) dispatch(ctx context.Context, raw RawJob, releasePermit func(),
 	if reqID := ctxutil.RequestIDFromMetadata(raw.Metadata); reqID != "" {
 		ctx = ctxutil.WithRequestID(ctx, reqID)
 		logger = logger.With("request_id", reqID)
+	}
+
+	// The run may have ended since the claim, which its own context tells sooner than the
+	// interrupt does.
+	if ctxs.caller.Err() != nil {
+		return r.handBack(ctx, raw, runID, jobEv, at, retry)
 	}
 
 	// With CaptureLogs, the worker's logger also copies its lines into the
@@ -121,11 +132,12 @@ func (r *Runner) dispatch(ctx context.Context, raw RawJob, releasePermit func(),
 
 	r.cfg.Observer.OnStart(ctx, jobEv)
 
-	// With CooperativeCancel or CancelOnLostClaim the attempt's context carries a
+	// The worker's context ends with the run, for the cause ErrInterrupted. With
+	// CooperativeCancel or CancelOnLostClaim the attempt's context also carries a
 	// cancel of its own, which the heartbeat fires with the cause ErrJobCancelled
 	// when it finds the job cancelled, or ErrClaimLost when it finds the claim
-	// gone. The execution timeout derives from it, so context.Cause reports the
-	// cancel through both.
+	// gone. The execution timeout derives from it, so context.Cause reports whichever
+	// of them came first.
 	workCtx := ctx
 	if r.cfg.CooperativeCancel || r.cfg.CancelOnLostClaim {
 		var cancelWork context.CancelCauseFunc
@@ -163,6 +175,9 @@ func (r *Runner) dispatch(ctx context.Context, raw RawJob, releasePermit func(),
 	}
 
 	result, workErr := r.runWork(workCtx, entry, in)
+	// What follows records the attempt and reports it. The run may have ended, and must not
+	// take that with it: the Driver's writes, a host's own too, and what an Observer sends.
+	ctx = context.WithoutCancel(ctx)
 	at.finished = processNow(ctx)
 	// From here on a renewal that finds the claim gone is not a lost claim: what
 	// follows ends the claim itself, or finds it lost and reports it.
@@ -183,8 +198,8 @@ func (r *Runner) dispatch(ctx context.Context, raw RawJob, releasePermit func(),
 	// outcome before the driver has applied it means a superseded attempt is
 	// reported as a success it never had.
 	//
-	// Finalize runs on the parent ctx, not the (possibly expired) workCtx, so a
-	// timed-out attempt still records its outcome.
+	// Finalize runs on ctx, not on workCtx with its timeout and its cancel, so an attempt
+	// that was stopped still records its outcome.
 	finalizeCtx := r.stepContext(ctx)
 	out, err := r.finalize(finalizeCtx, raw, runID, result, finalErr, &at, retry)
 	// The finalize rolled back, so the attempt still holds its claim, and another
@@ -244,8 +259,8 @@ func (r *Runner) stepContext(ctx context.Context) context.Context {
 // store part of what the worker returned. A success becomes a permanent error
 // carrying the refusal, since a retry would only return the same result. Any
 // other attempt keeps its own verdict, with its error class and retry delay: it
-// failed, snoozed or was cancelled whatever its output holds, and the refusal is
-// added to its error message.
+// failed, snoozed, was cancelled or was interrupted whatever its output holds, and the
+// refusal is added to its error message.
 //
 // What is recorded has no follow-ups and no OnChildrenEnd, and no output when the output is
 // what was refused. The cost the worker reported is kept.
@@ -412,13 +427,18 @@ func (r *Runner) runWork(
 }
 
 // settle turns what an attempt returned into the result and error its finalize
-// records, with the Runner's retry delay on a classified failure.
+// records, with the Runner's retry delay on a classified failure, and on an interruption,
+// which waits for it only when it spends an attempt.
 func (r *Runner) settle(
 	workCtx context.Context, entry registryEntry, raw RawJob, result Result, workErr error, completion *txCompletion,
 ) (Result, error) {
-	return settle(workCtx, result, workErr, completion, func(err error) error {
+	result, err := settle(workCtx, result, workErr, completion, func(err error) error {
 		return r.classify(workCtx, entry, err, raw)
 	})
+	if stopped, ok := err.(*interruptedError); ok { //nolint:errorlint // settle's own, not one the worker wrapped
+		stopped.retryDelay = r.retryDelay(workCtx, entry, workErr, raw)
+	}
+	return result, err
 }
 
 // conflictSnooze is the longest an attempt whose CompleteTx lost to another
@@ -445,12 +465,18 @@ const conflictSnooze = time.Second
 // neither the worker's Classifier nor the deadline override reaches an outcome
 // the worker asked for by name.
 //
+// Any other error of an attempt that the end of its run stopped (endedWithRun) is an
+// *interruptedError, unless the worker's return is a verdict on the job itself
+// (judgesTheJob). What the error says doesn't matter: a command that was killed, or a
+// connection that was cut, has a text of its own. An attempt that something else stopped
+// first, its execution timeout say, has the verdict of that.
+//
 // completion is the attempt's (nil for none). When its last CompleteTx lost to
 // another transaction (lostConflict), the work was done and only its timing was
 // wrong, so the job is snoozed for a moment rather than failed, with the error on its
 // run. That holds whatever the error the worker returned says, and whatever its
-// Classifier makes of it, unless the worker's return is a verdict on the job itself
-// (judgesTheJob).
+// Classifier makes of it, with the same exception. An interruption comes first: it hands
+// the job on at once.
 func settle(
 	workCtx context.Context, result Result, workErr error, completion *txCompletion, classify func(error) error,
 ) (Result, error) {
@@ -478,18 +504,23 @@ func settle(
 				return result, &classifiedError{cause: workErr, class: ErrorPermanent}
 			}
 		}
-		if completion.lostConflict() && !judgesTheJob(workErr) {
-			wait := rand.N(conflictSnooze) //nolint:gosec // jitter, not security
-			result.Snooze = &wait
-			return result, workErr
+		if !judgesTheJob(workErr) {
+			if endedWithRun(workCtx) {
+				return result, &interruptedError{cause: workErr}
+			}
+			if completion.lostConflict() {
+				wait := rand.N(conflictSnooze) //nolint:gosec // jitter, not security
+				result.Snooze = &wait
+				return result, workErr
+			}
 		}
 	}
 	return result, classify(workErr)
 }
 
-// judgesTheJob reports whether a worker's error is a verdict on its job that a
-// conflict in its CompleteTx doesn't explain: the input is invalid, which no other
-// run changes, or the worker panicked, which is a fault of its own.
+// judgesTheJob reports whether a worker's error is a verdict on its job that neither
+// the end of its run nor a conflict in its CompleteTx explains: the input is invalid,
+// which no other run changes, or the worker panicked, which is a fault of its own.
 func judgesTheJob(workErr error) bool {
 	if errors.Is(workErr, ErrValidation) || errors.Is(workErr, ErrDecodeArgs) {
 		return true
@@ -499,15 +530,21 @@ func judgesTheJob(workErr error) bool {
 }
 
 // classify wraps a worker error with the Runner's verdict — the error class
-// (errorClassOf) and the retry delay (worker Retryable or the exponential
-// backoff) — for the Driver to apply. A Classify or a NextRetry that panics is
-// logged and gives no answer, so the attempt takes what it would without the
-// method.
+// (errorClassOf) and the retry delay (retryDelay) — for the Driver to apply. A
+// Classify that panics is logged and gives no answer, so the attempt takes what it
+// would without the method.
 func (r *Runner) classify(ctx context.Context, entry registryEntry, workErr error, raw RawJob) error {
 	class, panicked := errorClassOf(entry.classifier, workErr)
 	if panicked != nil {
 		r.warnPanicked(ctx, raw, "Classify", panicked)
 	}
+	return &classifiedError{cause: workErr, class: class, retryDelay: r.retryDelay(ctx, entry, workErr, raw)}
+}
+
+// retryDelay is how long raw waits for its next attempt when this one is spent: what the
+// worker's Retryable says, else the exponential backoff. A NextRetry that panics is logged
+// and gives no answer.
+func (r *Runner) retryDelay(ctx context.Context, entry registryEntry, workErr error, raw RawJob) time.Duration {
 	var delay time.Duration
 	if entry.retryable != nil {
 		if panicked := recovering(func() { delay = entry.retryable.NextRetry(workErr, raw.Attempt) }); panicked != nil {
@@ -517,7 +554,7 @@ func (r *Runner) classify(ctx context.Context, entry registryEntry, workErr erro
 	if delay <= 0 {
 		delay = r.backoff(raw.Attempt)
 	}
-	return &classifiedError{cause: workErr, class: class, retryDelay: delay}
+	return delay
 }
 
 // warnPanicked logs that method, an optional one of raw's worker, panicked.

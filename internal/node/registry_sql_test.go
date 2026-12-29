@@ -313,7 +313,7 @@ func registrySQLSuite(t *testing.T, open registryOpener) {
 		runners, kinds := g.rowRunners()
 
 		stopAt := start.Add(5 * time.Minute)
-		g.stop(clockAt(stopAt))
+		g.stop(clockAt(stopAt))()
 		row := readNodeRow(t, db, g.id)
 		require.NotNil(t, row.StoppedAt)
 		assert.True(t, stopAt.Equal(*row.StoppedAt))
@@ -365,6 +365,6 @@ func registryStatementSuite(t *testing.T, open registryOpener) {
 	take()
 	updateAt(g, now.Add(2*time.Minute))
 	assert.Equal(t, []string{"UPDATE", "INSERT"}, take(), "a heartbeat that finds no row re-inserts it")
-	g.stop(clockAt(now.Add(3 * time.Minute)))
+	g.stop(clockAt(now.Add(3 * time.Minute)))()
 	assert.Equal(t, []string{"UPDATE"}, take(), "the stop")
 }

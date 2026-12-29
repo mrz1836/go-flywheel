@@ -4,9 +4,13 @@ import (
 	"context"
 	"errors"
 	"log/slog"
+	"os"
+	"os/signal"
 	"strings"
 	"sync/atomic"
+	"syscall"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	flywheel "github.com/mrz1836/go-flywheel"
@@ -178,20 +182,106 @@ func TestGuideWorkersPool(t *testing.T) {
 	require.NoError(t, runner.RunUntilIdle(ctx))
 }
 
-// TestGuideWorkersDrain runs the guide's stop and drain on an idle Runner: it
-// drains at once, and the stopped Runner then returns without claiming.
-func TestGuideWorkersDrain(t *testing.T) {
-	t.Parallel()
-	db := flywheeltest.NewDB(t)
-	driver, err := flywheel.NewSQLiteDriver(db)
-	require.NoError(t, err)
-	runner, err := flywheel.NewRunner(flywheel.RunnerConfig{
-		DB: db, Driver: driver, Registry: flywheel.NewRegistry(), Queues: []string{"default"},
+// workersHold is a registry whose one worker runs until its context ends, and tells started
+// that it runs.
+func workersHold(started chan<- struct{}) *flywheel.Registry {
+	registry := flywheel.NewRegistry()
+	flywheel.RegisterFunc(registry, func(ctx context.Context, _ *flywheel.Job[SummarizeDoc]) (flywheel.Result, error) {
+		started <- struct{}{}
+		<-ctx.Done()
+		return flywheel.Result{}, ctx.Err()
 	})
-	require.NoError(t, err)
+	return registry
+}
 
-	assert.Zero(t, workersDrain(runner))
-	require.NoError(t, runner.Run(t.Context()))
+// TestGuideWorkersStopARunner stops a runner as the guide does while a job runs that never
+// ends by itself. The job has the 20 seconds, which take no time in the bubble, and is then
+// handed back, before the sample returns. With nothing to run, it returns at once.
+func TestGuideWorkersStopARunner(t *testing.T) {
+	t.Parallel()
+	for name, tc := range map[string]struct {
+		jobs int
+		took time.Duration
+	}{
+		"a job that doesn't end": {jobs: 1, took: 20 * time.Second},
+		"nothing to run":         {},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			synctest.Test(t, func(t *testing.T) {
+				db, started := flywheeltest.NewDB(t), make(chan struct{}, 1)
+				runner, err := flywheel.NewRunner(flywheel.RunnerConfig{DB: db, Registry: workersHold(started), Queues: []string{"default"}})
+				require.NoError(t, err)
+				for range tc.jobs {
+					_, err = flywheel.Insert(t.Context(), flywheel.NewClient(db), SummarizeDoc{}, flywheel.InsertOpts{MaxAttempts: 1})
+					require.NoError(t, err)
+				}
+				signalCtx, sendSignal := context.WithCancel(t.Context())
+				defer sendSignal()
+				returned := make(chan error, 1)
+				go func() { returned <- workersStopARunner(signalCtx, runner) }()
+				for range tc.jobs {
+					<-started
+				}
+				synctest.Wait()
+				began := time.Now()
+				sendSignal()
+				require.NoError(t, <-returned)
+				assert.InDelta(t, tc.took, time.Since(began), float64(time.Second))
+				jobs, err := flywheel.QueryJobs(t.Context(), db, flywheel.JobQuery{States: []flywheel.JobState{flywheel.StateAvailable}})
+				require.NoError(t, err)
+				assert.Len(t, jobs.Items, tc.jobs)
+			})
+		})
+	}
+}
+
+// TestGuideWorkersNodeStop builds the guide's node and interrupts it while a job runs, as the
+// guide's second signal does. A signal would reach the other tests of this process too, so
+// none is sent.
+func TestGuideWorkersNodeStop(t *testing.T) {
+	t.Parallel()
+	db, started := flywheeltest.NewDB(t), make(chan struct{}, 1)
+	node, err := workersDrainTimeout([]flywheel.RunnerConfig{{
+		DB: db, Registry: workersHold(started), Queues: []string{"default"},
+	}})
+	require.NoError(t, err)
+	id, err := flywheel.Insert(t.Context(), flywheel.NewClient(db), SummarizeDoc{}, flywheel.InsertOpts{MaxAttempts: 1})
+	require.NoError(t, err)
+	done := make(chan error, 1)
+	go func() { done <- workersSecondSignal(node) }()
+	<-started
+	node.Interrupt()
+	require.NoError(t, <-done)
+	assert.Equal(t, flywheel.StateAvailable, flywheeltest.StateOf(t, db, id))
+}
+
+// TestGuideWorkersMaxInterruptions interrupts a job more often than the guide's driver lets
+// it for free. The one for PostgreSQL is built, and used by nothing.
+func TestGuideWorkersMaxInterruptions(t *testing.T) {
+	t.Parallel()
+	db, started := flywheeltest.NewDB(t), make(chan struct{}, 1)
+	assert.NotNil(t, workersPostgresDriver(db))
+	driver, err := workersSQLiteDriver(db)
+	require.NoError(t, err)
+	id, err := flywheel.Insert(t.Context(), flywheel.NewClient(db), SummarizeDoc{}, flywheel.InsertOpts{MaxAttempts: 1})
+	require.NoError(t, err)
+	for _, want := range []flywheel.JobState{
+		flywheel.StateAvailable, flywheel.StateAvailable, flywheel.StateAvailable, flywheel.StateDiscarded,
+	} {
+		runner, err := flywheel.NewRunner(flywheel.RunnerConfig{
+			DB: db, Driver: driver, Registry: workersHold(started), Queues: []string{"default"},
+		})
+		require.NoError(t, err)
+		ctx, stop := context.WithCancel(t.Context())
+		done := make(chan error, 1)
+		go func() { done <- runner.Run(ctx) }()
+		<-started
+		time.Sleep(2 * time.Millisecond) // a worker that is stopped in its first millisecond isn't counted
+		stop()
+		require.ErrorIs(t, <-done, context.Canceled)
+		require.Equal(t, want, flywheeltest.StateOf(t, db, id))
+	}
 }
 
 // workersPoolConfig is the guide's pool and backoff settings.
@@ -224,20 +314,78 @@ func workersPoolConfig() flywheel.RunnerConfig {
 	return cfg
 }
 
-// workersDrain stops runner, waits for its jobs, and returns how many were in
-// flight when it stopped.
-func workersDrain(runner *flywheel.Runner) int {
-	// snippet:drain
-	runner.Stop()          // claim nothing further; non-blocking, idempotent, final
-	n := runner.InFlight() // how many jobs are executing right now
-
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-	defer cancel()
-	if err := runner.Drain(ctx); err != nil {
-		if timeout, ok := errors.AsType[*flywheel.DrainTimeoutError](err); ok {
-			slog.Warn("drain timed out", "in_flight", timeout.InFlight)
-		}
-	}
+// workersDrainTimeout builds a node for a platform that waits two minutes.
+func workersDrainTimeout(runners []flywheel.RunnerConfig) (*flywheel.Node, error) {
+	// snippet:drain-timeout
+	node, err := flywheel.NewNode(flywheel.NodeConfig{
+		Runners:      runners,
+		DrainTimeout: 110 * time.Second, // for jobs of up to 100, where the platform kills the process after 120
+		// InterruptGrace, the last part of it, is a third of DrainTimeout, and at most ten seconds.
+	})
 	// end snippet
-	return n
+	return node, err
+}
+
+// workersSecondSignal runs node until a first signal, and interrupts its jobs on a second.
+func workersSecondSignal(node *flywheel.Node) error {
+	// snippet:second-signal
+	ctx, drain := context.WithCancel(context.Background())
+	defer drain()
+	signals := make(chan os.Signal, 2)
+	signal.Notify(signals, syscall.SIGINT, syscall.SIGTERM)
+	defer signal.Stop(signals)
+	go func() {
+		<-signals
+		drain() // the first signal ends ctx: the running jobs may finish
+		<-signals
+		signal.Stop(signals) // a third one ends the process
+		node.Interrupt()     // the second: the running jobs are handed back now
+	}()
+	return node.Run(ctx)
+	// end snippet
+}
+
+func workersPostgresDriver(db flywheel.Executor) flywheel.Driver {
+	// snippet:max-interruptions
+	driver := flywheel.NewPostgresDriverWithOptions(db, flywheel.DriverOpts{MaxInterruptions: 3})
+	// end snippet
+	return driver
+}
+
+func workersSQLiteDriver(db flywheel.Executor) (flywheel.Driver, error) {
+	// snippet:max-interruptions-sqlite
+	driver, err := flywheel.NewSQLiteDriverWithOptions(db, flywheel.SQLiteOpts{
+		DriverOpts: flywheel.DriverOpts{MaxInterruptions: 3},
+	})
+	// end snippet
+	return driver, err
+}
+
+// workersStopARunner runs runner until signalCtx ends, and then stops it in good order.
+func workersStopARunner(signalCtx context.Context, runner *flywheel.Runner) error {
+	// snippet:stop-a-runner
+	runCtx, interruptJobs := context.WithCancel(context.Background())
+	defer interruptJobs()
+	ended := make(chan error, 1)
+	go func() { ended <- runner.Run(runCtx) }()
+
+	select {
+	case err := <-ended:
+		return err // it couldn't start: the schema is outdated, say
+	case <-signalCtx.Done(): // from signal.NotifyContext
+	}
+
+	// Claim nothing more, and give the running jobs 20 seconds to finish.
+	drainCtx, cancelDrain := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancelDrain()
+	if err := runner.Drain(drainCtx); err != nil {
+		slog.Warn("interrupting the jobs still running", "error", err) // the error says how many
+	}
+
+	interruptJobs() // the jobs that are left go back to the queue
+	if err := <-ended; !errors.Is(err, context.Canceled) {
+		return err
+	}
+	return nil // every attempt is recorded
+	// end snippet
 }

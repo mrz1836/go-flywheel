@@ -402,8 +402,8 @@ func TestRunStubRetriesABusyFile(t *testing.T) {
 }
 
 // TestRunStubGivesUpWithinTheLease proves a run stub is given up a third of the
-// lease after the claim, before the job could be anyone else's, and at once when
-// its context ends. Nothing has run.
+// lease after the claim, before the job could be anyone else's, and when its context
+// ends, a short while after the run's. Nothing has run.
 func TestRunStubGivesUpWithinTheLease(t *testing.T) {
 	t.Parallel()
 	const lease = 12 * time.Second
@@ -421,19 +421,38 @@ func TestRunStubGivesUpWithinTheLease(t *testing.T) {
 			assert.Empty(t, f.observer.starts)
 		})
 	})
+	// The statements around a claim have a short while after the end of the run.
+	const long, ended = time.Minute, 1500 * time.Millisecond
 	t.Run("its context ends", func(t *testing.T) {
 		t.Parallel()
 		synctest.Test(t, func(t *testing.T) {
 			f := openBusyFile(t)
 			f.insert(t)
-			f.takeBefore(t, "INSERT INTO job_runs", time.Minute)
-			ctx, cancel := context.WithTimeout(t.Context(), 1500*time.Millisecond)
+			f.takeBefore(t, "INSERT INTO job_runs", time.Hour)
+			ctx, cancel := context.WithTimeout(t.Context(), ended)
 			defer cancel()
 			began := time.Now()
-			require.ErrorIs(t, f.runner(t, doNothing, leaseOf(lease)).RunUntilIdle(ctx), context.DeadlineExceeded)
-			assert.Less(t, time.Since(began), lease/3)
+			require.ErrorIs(t, f.runner(t, doNothing, leaseOf(long)).RunUntilIdle(ctx), context.DeadlineExceeded)
+			assert.GreaterOrEqual(t, time.Since(began), ended+claimGrace)
+			assert.Less(t, time.Since(began), ended+claimGrace+2*time.Second, "long before a third of the lease")
 			assert.Zero(t, f.calls.Load())
+			assert.Empty(t, f.observer.finishes, "nothing was recorded, so nothing is reported")
 			assert.Len(t, f.logs.recordsFor(busyRetryMessage), 1, "it was being tried again")
+		})
+	})
+	t.Run("the file is free before that", func(t *testing.T) {
+		t.Parallel()
+		synctest.Test(t, func(t *testing.T) {
+			f := openBusyFile(t)
+			id := f.insert(t)
+			f.takeBefore(t, "INSERT INTO job_runs", ended+claimGrace/2)
+			ctx, cancel := context.WithTimeout(t.Context(), ended)
+			defer cancel()
+			require.ErrorIs(t, f.runner(t, doNothing, leaseOf(long)).RunUntilIdle(ctx), context.DeadlineExceeded)
+			assert.Zero(t, f.calls.Load(), "the run is over, so no worker starts")
+			f.requireOneRun(t, id, StateAvailable, OutcomeInterrupted)
+			assert.Empty(t, f.observer.starts)
+			assert.Len(t, f.observer.finishes, 1)
 		})
 	})
 }

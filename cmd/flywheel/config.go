@@ -179,10 +179,11 @@ type RuntimeConfig struct {
 	// runner's polls take a turn at the file.
 	RunnerPerQueue *bool `yaml:"runner_per_queue"`
 	// DrainTimeout bounds how long a stopping `serve` waits for the jobs still
-	// running. When it passes they are cancelled, which kills their commands, and
-	// serve exits within cancelGrace. Unset (zero) waits for them however long they
-	// take. Under a supervisor that kills a slow stop, keep it more than cancelGrace
-	// below that supervisor's own limit: the kill does not reach a running command.
+	// running. When it passes they are interrupted, which kills their commands and puts
+	// the jobs back in the queue, and serve exits within exitGrace. Unset (zero) waits
+	// for them however long they take. Under a supervisor that kills a slow stop, keep it
+	// more than exitGrace below that supervisor's own limit: the kill does not reach a
+	// running command.
 	// `serve --drain-timeout` overrides it.
 	DrainTimeout Duration `yaml:"drain_timeout"`
 	// EnvAllowlist names the host environment variables every command inherits,

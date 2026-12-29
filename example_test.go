@@ -310,7 +310,7 @@ func ExampleNode_AddRunner() {
 
 	node, err := flywheel.NewNode(flywheel.NodeConfig{
 		Runners:      []flywheel.RunnerConfig{runner("base", "default")}, // stays for the node's life
-		DrainTimeout: 30 * time.Second,
+		DrainTimeout: 25 * time.Second,                                   // bounds Run's stop and, since it is set, RemoveRunner
 	})
 	if err != nil {
 		panic(err)

@@ -294,8 +294,9 @@ type RunnerConfig struct {
 	//   - after Observer.OnStart and the lease heartbeat's start, on a context
 	//     that carries the job's request id, so a context derived from it keeps
 	//     the id;
-	//   - inside the cooperative-cancel and execution-timeout contexts, so a
-	//     cancel reaches the middleware and a timeout covers it too;
+	//   - on the worker's own context, inside the cooperative cancel and the
+	//     execution timeout, so a cancel or the end of the run reaches the
+	//     middleware and a timeout covers it too;
 	//   - inside the panic recovery, so a middleware's panic is recorded as a
 	//     worker's is: an ordinary failed attempt, with its stack. A worker's own
 	//     panic is recovered at the end of the chain first, so every middleware
@@ -304,7 +305,8 @@ type RunnerConfig struct {
 	//     whole chain has returned, and report what it returned.
 	//
 	// A job of a kind the Runner does not register runs no middleware, as it
-	// fires no OnStart. The context a middleware passes on reaches the worker
+	// fires no OnStart, and neither does one whose run ended before its worker
+	// started. The context a middleware passes on reaches the worker
 	// only: the finalize, and the follow-ups it inserts, run on the Runner's own.
 	//
 	// An Observer watches; a middleware steers. The context it passes to next is
@@ -538,10 +540,11 @@ func (r *Runner) Stop() {
 // leases and are recovered by the lease sweep, exactly as they would be after a
 // process kill.
 //
-// Drain does not cancel in-flight work. A worker that must be interrupted should
-// respect the context it was given, and per-job timeouts already exist; Drain's
-// contract is "no new claims, then wait", which is what makes a rolling deploy
-// lose no work.
+// Drain does not cancel in-flight work: its contract is "no new claims, then wait",
+// which is what makes a rolling deploy lose no work. To interrupt what is still
+// running when the wait is over, end the context given to Run: a worker that stops
+// for that leaves its job to another runner, with no attempt spent. Run returns once
+// that is recorded, and a second Drain waits for it too.
 //
 // Like Stop, it is safe before Run, concurrently with it, and after it returns.
 func (r *Runner) Drain(ctx context.Context) error {
@@ -572,7 +575,8 @@ func (r *Runner) stopping() bool {
 // the slot reservation, the poll sleep, the backoff sleep, the drain wait. It
 // ends when ctx does or when Stop is called.
 //
-// Dequeue, dispatch, and pendingCount deliberately take the caller's ctx instead.
+// The claim, the attempts and pendingCount deliberately don't end with Stop: they run
+// on the caller's ctx, or on contexts that end with it or a little later (splitContext).
 // Stop must not cancel work already running — that is Drain's whole contract —
 // and it must not cancel a Dequeue mid-transaction, whose claim is nearly done.
 // WrapSQL keeps the connection of a cancelled SQLite transaction, but an adapter
@@ -614,7 +618,25 @@ func (r *Runner) ended(ctx context.Context, untilIdle bool) error {
 
 // --- worker pool -------------------------------------------------------------
 
-// Run drives the dispatch loop until ctx is cancelled.
+// Run drives the dispatch loop until ctx ends, or Stop is called. It returns once
+// every attempt it started is over and recorded. One that can't be recorded, since the
+// database is down for instance, is logged as "jobs: dispatch failed", and the lease
+// sweep recovers its job.
+//
+// The end of ctx, by a cancel or by its deadline, interrupts the attempts still
+// running: each worker's context ends with the cause ErrInterrupted. An interrupted
+// attempt has not failed. Once its worker has returned an error, the run is recorded
+// with OutcomeInterrupted, and the job is available to any runner at once, in its
+// old place and with no attempt spent, up to DriverOpts.MaxInterruptions times. A job
+// that was claimed as ctx ended goes back in the same way without its worker being
+// called, and that one doesn't count. What the worker asks for by name still holds
+// (Cancel, Snooze, Permanent), and so do an ErrValidation and a panic; a worker that
+// returns no error has succeeded.
+//
+// A worker that ignores its context keeps Run from returning. A claim that is on its way
+// when ctx ends has two seconds more, so that the jobs it took can be handed back: a
+// database that doesn't answer holds Run that long. To stop without interrupting anything,
+// call Stop or Drain.
 //
 // On SQLite it first rewrites in UTC any time the database holds in another zone
 // (NormalizeRunTimestamps), once per process and database handle, and claims
@@ -627,6 +649,11 @@ func (r *Runner) Run(ctx context.Context) error { return r.run(ctx, false) }
 // state, then returns. It is for a bounded process that drains the queue and
 // exits: it waits in real time for each retry and each job scheduled for later.
 // A test runs its jobs with flywheeltest.New instead, one at a time.
+//
+// When ctx ends first, by its deadline say, the attempts still running are
+// interrupted as Run's are: their jobs go back to the queue for the next process, and
+// the error wraps ctx's. A process that is killed at a fixed time gives ctx a deadline a few
+// seconds before that, for the workers to return and for a claim on its way (see Run).
 //
 // A job of a kind this Runner does not register is not terminal until
 // RunnerConfig.UnknownKindGrace has passed since its enqueue: it is deferred,
@@ -651,18 +678,32 @@ func (r *Runner) RunUntilIdle(ctx context.Context) error { return r.run(ctx, tru
 //
 // beforeClaim repeats what it does before a claim, for StepRunner: a change to one
 // belongs in the other.
-func (r *Runner) run(ctx context.Context, untilIdle bool) error {
+func (r *Runner) run(ctx context.Context, untilIdle bool) (result error) {
 	if err := r.checkSchema(ctx); err != nil {
 		return err
 	}
 	loopCtx, endLoop := r.loopContext(ctx)
 	defer endLoop()
+	// Released after the wait below: until then a job may be running, and must be told
+	// when ctx ends.
+	ctxs, release := r.splitContext(ctx)
+	defer release()
 
 	// Every dispatch this invocation started is finished before it returns, so a
 	// Runner reused for a second invocation starts from an empty pool. The wait is
 	// unbounded and on a context of its own: Stop and a host cancel both mean
-	// "stop claiming", never "abandon a running job".
-	defer func() { _ = r.pool.waitIdle(context.WithoutCancel(ctx)) }()
+	// "stop claiming", and the cancel asks the workers to stop too, but neither
+	// means "abandon a running job".
+	//
+	// An attempt that outlived the loop may have failed to be recorded, and the loop can't
+	// say so any more. It is said here, and not left for the next invocation to find:
+	// logged, or returned by a RunUntilIdle that has no other error to return.
+	defer func() {
+		_ = r.pool.waitIdle(context.WithoutCancel(ctx))
+		if failed := r.drainDispatchErr(ctx, untilIdle && result == nil); failed != nil {
+			result = failed
+		}
+	}()
 
 	// A wake of any of the Runner's queues ends an idle wait early. Without a
 	// hub the subscription is nil, its channel is nil, and every wait runs its
@@ -772,7 +813,15 @@ func (r *Runner) run(ctx context.Context, untilIdle bool) error {
 		// progress, so any starvation streak is over.
 		starvation.granted()
 
-		claimed, claimErr := r.claimAndDispatch(ctx, queues, adm.toClaim, adm.grant)
+		// Nothing is claimed for a run that has ended while the queues were read or the
+		// Limiter asked: the slots and the permits go back.
+		if ctx.Err() != nil {
+			r.pool.release(adm.toClaim)
+			r.releasePermits(ctx, adm.grant, adm.grant.N)
+			continue
+		}
+
+		claimed, claimErr := r.claimAndDispatch(ctxs, queues, adm.toClaim, adm.grant)
 		if stop := r.drainDispatchErr(ctx, untilIdle); stop != nil {
 			return stop
 		}
@@ -975,15 +1024,15 @@ func (r *Runner) claimLimit() int {
 }
 
 // drainDispatchErr takes any per-job errors the pool has collected and either
-// returns the first for RunUntilIdle to fail on, or logs them for Run and returns
-// nil. It is factored out of the loop so the gate's park paths drain in-flight
-// errors on the same terms the claim path does.
-func (r *Runner) drainDispatchErr(ctx context.Context, untilIdle bool) error {
+// returns them, for RunUntilIdle to fail on, or logs them for Run and returns
+// nil. It is factored out of the loop so the gate's park paths, and the end of the
+// run, drain in-flight errors on the same terms the claim path does.
+func (r *Runner) drainDispatchErr(ctx context.Context, fail bool) error {
 	dispatchErr := r.pool.takeErr()
 	if dispatchErr == nil {
 		return nil
 	}
-	if untilIdle {
+	if fail {
 		return dispatchErr
 	}
 	r.cfg.Logger.ErrorContext(ctx, "jobs: dispatch failed", "error", dispatchErr)
@@ -1004,16 +1053,20 @@ func (r *Runner) drainDispatchErr(ctx context.Context, untilIdle bool) error {
 // are released across this function — the unused remainder up front, then one per
 // dispatched job when it finishes. A job dispatched past grant.N (a Driver that
 // over-served the reservation, holding no permit) gets a no-op releaser.
-func (r *Runner) claimAndDispatch(ctx context.Context, queues []string, reserved int, grant Grant) (int, error) {
+//
+// The claim runs on ctxs.claim, so one the database has committed as the run ends is not
+// lost with its answer: its jobs are dispatched, which hands each back.
+func (r *Runner) claimAndDispatch(ctxs runContexts, queues []string, reserved int, grant Grant) (int, error) {
+	ctx := ctxs.caller
 	claimStart := processNow(ctx)
 	batch, err := r.cfg.Driver.Dequeue(
-		ctx, queues, r.cfg.ExecutorClass, r.cfg.ClaimAnyClass, reserved, r.cfg.LeaseDuration,
+		ctxs.claim, queues, r.cfg.ExecutorClass, r.cfg.ClaimAnyClass, reserved, r.cfg.LeaseDuration,
 	)
 	claimDuration := processNow(ctx).Sub(claimStart)
 	if err != nil {
 		r.pool.release(reserved)
 		r.releasePermits(ctx, grant, grant.N)
-		return 0, err
+		return 0, ctxs.claimFailed(err)
 	}
 	if len(batch) == 0 {
 		r.pool.release(reserved)
@@ -1050,7 +1103,7 @@ func (r *Runner) claimAndDispatch(ctx context.Context, queues []string, reserved
 		if i < grant.N {
 			release = func() { r.releasePermits(ctx, grant, 1) }
 		}
-		r.pool.start(func() error { return r.dispatch(ctx, raw, release, r.cfg.LeaseDuration) })
+		r.pool.start(func() error { return r.dispatch(ctxs, raw, release, r.cfg.LeaseDuration) })
 	}
 	return len(batch), nil
 }

@@ -34,8 +34,14 @@ The [`observers/`](../../observers) package has adapters for it:
   at warn and a job a failure discarded at error, each with the worker's error, the attempt against its
   budget, and the job's resulting state ([RUNBOOK](../RUNBOOK.md#symptom-jobs-fail-or-are-discarded)).
   A crashed attempt the lease sweep reclaims logs the same lines, with outcome `crashed`, when the same
-  observer is passed to the scheduler.
+  observer is passed to the scheduler. An attempt that a shutdown interrupted logs at info.
   `observers.NewMulti(...)` fans events out to several observers at once.
+
+**While a process stops, an observer is still told of each attempt.** The context of `OnFinish`, `OnRetry` and `OnSupersede`
+doesn't end with the run, so what an observer sends with it isn't cut off. A `Node` logs its own stop to `NodeConfig.Logger`,
+from `flywheel: node stopping` to its last line, and [the runbook](../RUNBOOK.md#symptom-leases-keep-expiring) says what each
+line tells. A runner logs an attempt that couldn't be recorded at error, as `jobs: dispatch failed`: the job waits for the
+lease sweep.
 
 The runner logs what no event covers to `RunnerConfig.Logger`. Six lines to know, each at warn:
 
@@ -159,7 +165,15 @@ for _, q := range res.Kinds {
 stamped with another time counts where its id says, and a job inserted with an id of your own counts in
 the hour its leading 48 bits name. Of a [batch](what-runs-next.md#batches) only the items are counted, not the row that
 stands for it. An hour the rollup closed before it counted inserts reads zero until
-`RebuildStats` re-rolls it. `flywheel stats --by queue` prints the same table.
+`RebuildStats` re-rolls it. So does `Outcomes.Interrupted` in an hour that a scheduler of an older release rolled up while
+it still led during an upgrade: it counted such attempts in `Attempts` alone. `flywheel stats --by queue` prints the same
+table.
+
+**A deploy doesn't look like an incident.** An attempt that its process's shutdown stopped before it finished counts in
+`Attempts` and `Outcomes.Interrupted`. It is in no error group and raises no anomaly, since the job didn't fail: it goes back
+to the queue at once. Once a job has used up [its free interruptions](workers-and-concurrency.md#how-often-an-interruption-is-free), one
+spends an attempt. The observer then gets `OnRetry`, so `flywheel_jobs_retried_total` counts it, with an empty `error_class`,
+though `Retries` of the stats never does. One that spends the last attempt counts in `Discarded`.
 
 **A queue's depth over time.** `QueueDepths` is this instant. Set `SchedulerConfig.QueueSampleInterval`
 (a minute is typical) and the scheduler samples every queue's depth into `job_queue_samples`, keeping

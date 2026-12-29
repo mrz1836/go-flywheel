@@ -220,6 +220,8 @@ func discardRun(kind string, finishedAt time.Time) histRun {
 // rows mixed in — the oracle's input. A crashed row records the state the sweep
 // applied, available or discarded, and some crashed rows finished late: their
 // superseded finalize wrote its own outcome beside the state the sweep recorded.
+// An interrupted row went back to available, but for one in four, which spent an
+// attempt; no legacy row is interrupted, since no older binary wrote the outcome.
 // Each job was inserted up to three hours before its run finished, so the
 // enqueue counts fall in other hours than the finishes, some before the history.
 // Every error and timeout carries a class and a message of one of four shapes,
@@ -230,7 +232,7 @@ func randomHistory(rng *rand.Rand, n int, from time.Time, span time.Duration) []
 	queues := []string{"default", "bulk"}
 	outcomes := []RunOutcome{
 		OutcomeSuccess, OutcomeSuccess, OutcomeSuccess, OutcomeSuccess,
-		OutcomeError, OutcomeTimeout, OutcomeSnooze, OutcomeCancelled, OutcomeCrashed,
+		OutcomeError, OutcomeTimeout, OutcomeSnooze, OutcomeCancelled, OutcomeCrashed, OutcomeInterrupted,
 	}
 	runs := make([]histRun, n)
 	for i := range runs {
@@ -260,6 +262,12 @@ func randomHistory(rng *rand.Rand, n int, from time.Time, span time.Duration) []
 			r.JobState = StateScheduled
 		case OutcomeCancelled:
 			r.JobState = StateCancelled
+		case OutcomeInterrupted:
+			r.JobState = StateAvailable
+			if rng.IntN(4) == 0 {
+				r.JobState = []JobState{StateRetryable, StateDiscarded}[rng.IntN(2)]
+			}
+			r.Legacy = false
 		case OutcomeCrashed:
 			r.JobState = StateAvailable
 			if rng.IntN(3) == 0 {
@@ -272,7 +280,7 @@ func randomHistory(rng *rand.Rand, n int, from time.Time, span time.Duration) []
 				// finalize recorded its own outcome, duration, and cost, and kept
 				// the state the sweep had recorded.
 				lateCrash = true
-				r.Outcome = []RunOutcome{OutcomeSuccess, OutcomeError}[rng.IntN(2)]
+				r.Outcome = []RunOutcome{OutcomeSuccess, OutcomeError, OutcomeInterrupted}[rng.IntN(3)]
 				r.DurationMs = 1 + rng.IntN(5000)
 				r.Superseded, r.Legacy = true, false
 			}
@@ -424,7 +432,7 @@ func statsRows(t testing.TB, db Executor) []jobStatsHourlyRow {
 const statsHourlyColumns = `bucket_start_unix, kind, queue, attempts, success, error, timeout, snooze, ` +
 	`cancelled, crashed, superseded, discarded, enqueued, dur_count, dur_sum_ms, dur_max_ms, dur_p50_ms, ` +
 	`dur_p95_ms, dur_p99_ms, dur_hist, slowest_run_id, wait_count, wait_sum_ms, wait_max_ms, wait_p95_ms, ` +
-	`wait_hist, cost_micros_sum, hist_version, rolled_at`
+	`wait_hist, cost_micros_sum, hist_version, rolled_at, interrupted`
 
 // statsHourlyDest returns where a row selected as statsHourlyColumns scans to:
 // r's fields, in the list's order, each histogram as the bytes stored.
@@ -434,7 +442,7 @@ func statsHourlyDest(r *jobStatsHourlyRow) []any {
 		&r.Cancelled, &r.Crashed, &r.Superseded, &r.Discarded, &r.Enqueued, &r.DurCount, &r.DurSumMs,
 		&r.DurMaxMs, &r.DurP50Ms, &r.DurP95Ms, &r.DurP99Ms, (*[]byte)(&r.DurHist), &r.SlowestRunID,
 		&r.WaitCount, &r.WaitSumMs, &r.WaitMaxMs, &r.WaitP95Ms, (*[]byte)(&r.WaitHist), &r.CostMicrosSum,
-		&r.HistVersion, &r.RolledAt,
+		&r.HistVersion, &r.RolledAt, &r.Interrupted,
 	}
 }
 

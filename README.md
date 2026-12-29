@@ -222,6 +222,9 @@ On SQLite, begin the transaction [on `db`](docs/DATABASE.md#enqueueing-in-your-t
 - **Make side effects safe to repeat.** A process can die after the work is done and before that is recorded, so a
   worker can run twice for one job. [The exactly-once contract](docs/CONTRACT.md) says what is guaranteed, and what
   helps.
+- **Give a process time to stop.** A node needs about 25 seconds at most, below the 30 that platforms commonly allow. A
+  worker that is stopped before it is done must return an error, and its job then goes back to the queue ([Stopping and
+  draining](docs/guides/workers-and-concurrency.md#stopping-and-draining)).
 - **SQLite suits one machine.** Jobs run side by side, in one process or several, but writes to the file take turns. Use
   PostgreSQL for workers on several machines, or for jobs that mostly write to the database.
   [Compatibility](docs/COMPATIBILITY.md#supported-versions) lists the supported versions.
@@ -341,7 +344,8 @@ Prometheus, OpenTelemetry, and stats in SQL.
 **Run**
 
 - **Typed workers** — a plain function, or a generic `Worker[A]`, receives decoded, typed arguments ([Registering a worker](docs/guides/workers-and-concurrency.md#registering-a-worker))
-- **One-call lifecycle** — a `Node` runs the runners, the scheduler, and an optional health and metrics server, and drains on shutdown; runners can join and leave while it runs ([Nodes and queues](docs/guides/nodes-and-queues.md))
+- **One-call lifecycle** — a `Node` runs the runners, the scheduler, and an optional health and metrics server; runners can join and leave while it runs ([Nodes and queues](docs/guides/nodes-and-queues.md))
+- **Clean stops** — a process that stops lets its jobs finish, and hands the ones that can't back to the queue at once, with no attempt spent ([Stopping and draining](docs/guides/workers-and-concurrency.md#stopping-and-draining))
 - **Bounded concurrency** — each runner keeps up to `Concurrency` jobs in flight, and one slow job never holds up the others ([Workers and concurrency](docs/guides/workers-and-concurrency.md))
 - **Retries and timeouts** — exponential backoff with jitter, per-job and per-kind timeouts, and errors that discard, snooze or cancel a job ([What an error does](docs/guides/workers-and-concurrency.md#what-an-error-does-to-a-job))
 - **Crash recovery** — a heartbeat holds each job's lease, and the jobs of a dead process are reclaimed ([Leases and cancellation](docs/guides/leases-and-cancellation.md))

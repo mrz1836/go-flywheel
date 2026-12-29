@@ -78,9 +78,31 @@ died. The sweep crashes only the run of the attempt it reclaimed: an older attem
 **A worker starts only if its attempt still holds the claim.** The stub is written under the finalize's fence. When the
 job was purged, cancelled or reclaimed between its claim and its start, there is no stub and the worker doesn't run.
 
-**An outcome, once recorded, survives shutdown.** The finalize transaction detaches from context
-cancellation (`context.WithoutCancel`), so a shutdown that cancels the runner's context mid-finalize does not
-roll back the outcome the worker already produced.
+**An outcome survives a shutdown.** The finalize transaction detaches from context cancellation
+(`context.WithoutCancel`), so the end of the runner's context mid-finalize does not roll back the outcome the worker
+already produced, and `Run` waits for every attempt it started.
+
+<a name="an-attempt-that-a-shutdown-stopped"></a>**An attempt that a shutdown stopped has not failed.** When the context
+given to `Run` or `RunUntilIdle` ends, by a cancel or by its deadline, each running worker's context ends with the cause
+`flywheel.ErrInterrupted`. A worker that then returns an error leaves its run `interrupted`, and its job `available`: any
+runner can claim it at once, its `scheduled_at` has not moved, and no attempt is spent. A job that was claimed as the
+context ended goes back in the same way, without its worker being called. A `Node` ends its runners' context itself: once
+the running jobs have had [their time to finish](guides/workers-and-concurrency.md#stopping-and-draining), and at once
+when a component fails or `Interrupt` is called.
+
+- **No second copy of it is running.** The job is handed back only after its worker has returned, in the transaction that
+  records the attempt, and until that commits the heartbeat holds the lease. The update carries the fence above, so when a
+  sweep or a cancel got to the job first, nothing is handed back.
+- **It is free up to `DriverOpts.MaxInterruptions` times over the job's life,** 10 by default, counted from the job's own
+  runs. After that an interruption spends its attempt: the job waits out the usual backoff, or is discarded when the
+  attempt was its last, for the reason `interrupted`. So a job that is interrupted at its work every time ends. An attempt
+  whose worker never started is always free, and doesn't count.
+
+Its limits: a worker that is still running when its process exits, or when a `Node` has waited out its `DrainTimeout`,
+keeps its lease, and its job is recovered by the lease sweep once the process is gone, as after a crash, and
+so is every job of a process that is killed without a warning, or that can't reach its database while it stops. Each
+spends an attempt. A goroutine that a worker started and did not wait for can still be running when the next attempt
+begins, as after any attempt. And a worker that returns no error is recorded as succeeded, whether it finished or not.
 
 **On SQLite, a finished job waits for a busy file.** When another program holds the file for longer than the
 connection's busy timeout, the runner tries the finalize again for about one `LeaseDuration`, and doesn't call the
@@ -97,24 +119,30 @@ again for about one `LeaseDuration` too, under the same fence, and doesn't call 
 **A result that cannot be stored does not run the work again.** It is refused the same way every time: a follow-up
 fan-out over `DriverOpts.FollowUpLimit`, an `OnChildrenEnd` with no children, a follow-up or a continuation with
 invalid tags, metadata or args, or an output JSON cannot encode. So a successful attempt that returns one is
-discarded, with the reason on its run, and none of its follow-ups is enqueued. An attempt that failed, snoozed or
-was cancelled keeps its own outcome. An output over `DriverOpts.MaxOutputBytes` is not refused: a marker with its
-size and first bytes is stored in its place.
+discarded, with the reason on its run, and none of its follow-ups is enqueued. An attempt that failed, snoozed, was
+cancelled or was interrupted keeps its own outcome. An output over `DriverOpts.MaxOutputBytes` is not refused: a
+marker with its size and first bytes is stored in its place.
 
 <a name="the-order-of-verdicts"></a>**A worker's verdict is explicit, and its order is fixed.** A worker steers its job by what
 it returns. In order of precedence: a job cancelled under the attempt; `Result.Cancel`; `Result.Snooze`; a returned
 `flywheel.Cancel`, `flywheel.Snooze` or `flywheel.Permanent` error, found with `errors.As` so wrapping
-keeps it (Cancel first, then Snooze, then Permanent, when one error wraps several); then a `CompleteTx` that
-[lost to another transaction](#completing-a-job-inside-your-own-transaction), which is a snooze unless the worker
-panicked or its error wraps `ErrValidation`; then `ErrDecodeArgs`; an execution timeout, which is any error that wraps
-`context.DeadlineExceeded`; the class the kind's `Classifier` returns; and `ErrValidation`. Any other error is
-transient. A snooze spends no attempt, and a zero or negative delay makes the job claimable at once. `Permanent` is not
-overridden by the `Classifier` or by a deadline.
+keeps it (Cancel first, then Snooze, then Permanent, when one error wraps several); then the
+[end of the run](#an-attempt-that-a-shutdown-stopped), if that is what stopped the attempt, which is an interruption
+whatever the error says; then a `CompleteTx` that
+[lost to another transaction](#completing-a-job-inside-your-own-transaction), which is a snooze; then `ErrDecodeArgs`; an
+execution timeout, which is any error that wraps `context.DeadlineExceeded`; the class the kind's `Classifier` returns;
+and `ErrValidation`. Any other error is transient. A panic, `ErrValidation` and `ErrDecodeArgs` are verdicts on the job
+itself, so neither an interruption nor a lost transaction takes their place. A zero or negative snooze makes the job
+claimable at once. `Permanent` is not overridden by the `Classifier` or by a deadline.
+
+**An attempt is spent by a failure, a timeout or a crash.** It is not spent by a snooze, by a deferral of a kind the
+runner doesn't register, by a `CompleteTx` that lost to another transaction, or by an interruption that is still free.
+Each of those raises `max_attempts` by one, because `attempt` counts every claim and never goes down.
 
 **Middleware runs where the worker runs, under the same guarantees.** `RunnerConfig.Middleware` wraps each
 attempt of a registered kind, outermost first. The chain starts after `OnStart` and after the lease
-heartbeat starts, so the claim is held while it runs. It runs inside the cooperative-cancel and
-execution-timeout contexts, so a cancel reaches a middleware and a timeout covers it as well as the worker.
+heartbeat starts, so the claim is held while it runs. It runs on the worker's context, so a cancel or the end
+of the run reaches a middleware, and a timeout covers it as well as the worker.
 It runs inside the panic recovery, so a middleware's panic costs one attempt and is recorded with its stack,
 as a worker's is; a worker's own panic is recovered at the end of the chain first, so every middleware sees
 it as an error. What the chain returns is what the verdict above is decided from, and `Attempt.Outcome`
@@ -162,8 +190,8 @@ that gives up on a job whose process died. So each is enqueued exactly once for 
 same holds for the end of a parent's children, and of a batch: the children take turns on the parent's row, so when several
 end at once, exactly one of them is the last. Its limits:
 
-- **A retry, a snooze and a reclaim are no ends.** A finished job that somebody retries by hand can end again, and what
-  follows it is then enqueued again.
+- **A retry, a snooze, a reclaim and a job that a shutdown handed back are no ends.** A finished job that somebody
+  retries by hand can end again, and what follows it is then enqueued again.
 - **What is enqueued is a job like any other.** Its worker can run more than once, and it can fail.
 - **What a kind declares in its `Defaults`** reaches a job through somebody who knows the worker, which can come too late
   for a cancel ([A kind's own list](guides/what-runs-next.md#a-kinds-own-list)).
@@ -202,8 +230,8 @@ holds the schedule as a fire would. See [Overlap and catch-up](guides/periodic-j
 **Exactly-once execution of side effects is not guaranteed, and cannot be.** A worker that makes an external
 call — charges a card, sends an email, writes to another system — and is then killed *after* the call returns
 but *before* its finalize commits will run again on recovery (unless that was its last attempt, or its
-`MaxCrashes`-th crash, which discards the job), and make the call a second time. Every system that recovers work
-after a crash has this window. The runtime guarantees exactly-once **state advance** (the job moves forward
+`MaxCrashes`-th crash, which discards the job), and make the call a second time. So will one that a shutdown
+stopped after the call. Every system that recovers work after a crash has this window. The runtime guarantees exactly-once **state advance** (the job moves forward
 once), not exactly-once **side effect** (the external call happens once). The window lies between the side
 effect's completion and the finalize's commit. One kind of effect can close it outright: a write to the database
 go-flywheel's own tables are in, completed in the same transaction (see
@@ -211,8 +239,8 @@ go-flywheel's own tables are in, completed in the same transaction (see
 
 **A worker performing a non-idempotent external operation must make it idempotent** — and the runtime
 hands you the key to do it. `Job.EffectKey(name)` returns `Job.ID + ":" + name`. It is the same on every
-attempt of the job: a retry after an error, a snooze, a reclaim after a crash, a forced retry and a replay
-all run the same job, so they all carry the same key. Use it as the idempotency key on the external
+attempt of the job: a retry after an error, a snooze, an interruption, a reclaim after a crash, a forced retry and a
+replay all run the same job, so they all carry the same key. Use it as the idempotency key on the external
 request, the conditional-write predicate, or the dedup check:
 
 - An idempotency key on the outbound request (most payment and messaging APIs accept one) — pass

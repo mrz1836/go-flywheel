@@ -220,8 +220,9 @@ type jobRunFinishRow struct {
 // back into a time with to_timestamp(bucket_start_unix) on PostgreSQL and
 // datetime(bucket_start_unix, 'unixepoch') on SQLite.
 //
-// Every counter is written, zero included, never left to the column's default.
-// Enqueued's comment says why its column alone has one.
+// Every counter is written, zero included, never left to the column's default. Only
+// the columns of Enqueued and Interrupted have one, because a release added each to
+// populated tables, which a NOT NULL column without a default refuses.
 //
 // An hour with no runs has no rows. Which hours the table speaks for — so that a
 // missing hour means "nothing ran" rather than "not rolled up yet" — is recorded
@@ -234,22 +235,21 @@ type jobStatsHourlyRow struct {
 	// Attempt outcome counters. Superseded attempts are counted only in
 	// Superseded and excluded from every other counter and from the durations:
 	// their outcome was never applied to the job.
-	Attempts   int64
-	Success    int64
-	Error      int64
-	Timeout    int64
-	Snooze     int64
-	Cancelled  int64
-	Crashed    int64
-	Superseded int64
+	Attempts    int64
+	Success     int64
+	Error       int64
+	Timeout     int64
+	Snooze      int64
+	Cancelled   int64
+	Crashed     int64
+	Interrupted int64
+	Superseded  int64
 	// Discarded counts the attempts that discarded their job — the job-level
 	// failures, as distinct from the retried errors.
 	Discarded int64
 	// Enqueued counts the jobs inserted in the hour, by the insert time their
 	// UUIDv7 ids carry: arrivals, to set against the attempts that finished. An
-	// hour that only received inserts has rows too. Its column is the one with a
-	// default, because a release added it to populated tables, which a NOT NULL
-	// column without a default refuses.
+	// hour that only received inserts has rows too.
 	Enqueued int64
 
 	// The success-duration distribution, over successful attempts only, so a burst

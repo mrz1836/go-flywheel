@@ -59,10 +59,11 @@ const (
 // hardcoded.
 const invocationBudget = 30 * time.Second
 
-// teardownMargin is reserved below invocationBudget so RunUntilIdle is cancelled
-// while the process still has time to finalize the attempt in flight, flush
-// logs, and return. A deadline set *at* the platform's own limit gets the
-// process killed mid-finalize instead.
+// teardownMargin is reserved below invocationBudget, so that the jobs still running
+// at the deadline are interrupted while the process has time to hand them back, flush
+// logs, and return. Five seconds are enough: a claim that the database doesn't answer
+// is given up two seconds after the deadline. A deadline set *at* the platform's own
+// limit gets the process killed instead, and each of those jobs waits for the lease sweep.
 const teardownMargin = 5 * time.Second
 
 // dbFile is the shared database both processes claim from.
@@ -277,7 +278,7 @@ func runBurstProcess(ctx context.Context, db flywheel.Executor, logger *slog.Log
 	}
 
 	// Reserve the teardown margin below the invocation's own budget, so the
-	// deadline fires while there is still time to finalize cleanly.
+	// deadline comes while there is still time to stop in good order.
 	budget, cancel := context.WithTimeout(ctx, invocationBudget-teardownMargin)
 	defer cancel()
 
@@ -292,9 +293,9 @@ func runBurstProcess(ctx context.Context, db flywheel.Executor, logger *slog.Log
 		return nil
 	case errors.Is(err, context.DeadlineExceeded):
 		// The budget was spent with work still outstanding. That is a normal
-		// outcome for a bounded invocation, not a failure. Jobs not yet claimed wait
-		// for the next invocation. One cut off while it ran has spent an attempt: it
-		// is retried, or discarded if that was its last.
+		// outcome for a bounded invocation, not a failure. The jobs that are left wait
+		// for the next one. So do those cut off while they ran: they are back in the
+		// queue, with no attempt spent.
 		logger.InfoContext(ctx, "invocation budget spent with work outstanding; exiting cleanly")
 		return nil
 	case errors.Is(err, context.Canceled):

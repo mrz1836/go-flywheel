@@ -421,6 +421,7 @@ begins on it:
 | Lease renewal, each heartbeat | `UPDATE jobs SET leased_until, updated_at` under the fence; on SQLite in a transaction, whose `BEGIN` waits for the file before the new expiry is computed | 1 | 3 (`BEGIN`, `UPDATE`, `COMMIT`) |
 | Progress, when it changed | `UPDATE job_runs SET progress, progress_at` by id | 1 | 1 |
 | Finalize | in one transaction: the stub's start, the job's state under the fence, the run row and its finish entry | 5 | 6 |
+| … of an attempt that a shutdown interrupted at its work | in the same transaction, first: the count of the job's earlier interruptions, from its own runs by `job_runs_job_attempt`. None for an attempt whose worker never started, or with `DriverOpts.MaxInterruptions` negative | +1 | +1 |
 | … with follow-ups | in the same transaction: one `INSERT … ON CONFLICT DO NOTHING RETURNING id` per chunk of `DriverOpts.FollowUpChunkSize` | +1 per chunk | +1 per chunk |
 | … of a job that something follows, or of a child | in the same transaction: [what the end of a job adds](#what-the-end-of-a-job-adds) | | |
 | `CompleteTx`, on the worker's transaction | in a savepoint: the job's state under the fence, the run row and its finish entry, with the follow-ups and what runs next as a finalize's | 4 (`SAVEPOINT`, `UPDATE`, `WITH`, `RELEASE`) | 5 (`SAVEPOINT`, `UPDATE`, `UPDATE`, `INSERT`, `RELEASE`) |
@@ -503,10 +504,11 @@ again: after 50 ms, then twice as long each time, up to a second. The finalize a
 `LeaseDuration` after the first failure, also while the runner stops. A try in line can take three waits for the file:
 the rest of the one it came into, and two more. So against a file that is never released, a finalize ends within a lease
 and three busy timeouts of its first failure, however many wait beside it. The stub, before which nothing has run, is
-not tried again later than a third of the lease after the claim, or once its context has ended. The worker is never
-called again. When a finalize is given up, the lease sweep recovers the job, which runs again. A renewal has its own
-retry ([Lease and heartbeat sizing](TUNING.md#lease-and-heartbeat-sizing)), and `CompleteTx` returns the error to the
-worker, whose transaction it is.
+not tried again later than a third of the lease after the claim, nor than a short while after the end of the run: a third
+of the lease as well, and at most five seconds. The worker is never called again. When a finalize is given up, the lease
+sweep recovers the job, which runs again. A renewal has its own retry ([Lease and heartbeat
+sizing](TUNING.md#lease-and-heartbeat-sizing)), and `CompleteTx` returns the error to the worker, whose transaction it
+is.
 
 **A finalize that lost to another transaction is sent again.** PostgreSQL can fail one with a deadlock (SQLSTATE 40P01),
 or, where `default_transaction_isolation` is stricter than `read committed`, with a serialization failure (40001). It has
@@ -1295,12 +1297,14 @@ internal/core/migrations/
 │   ├── 0001_baseline.sql
 │   ├── 0002_leader_election.sql
 │   ├── 0003_periodic_policies.sql
-│   └── 0004_continuations.sql
+│   ├── 0004_continuations.sql
+│   └── 0005_interrupted_attempts.sql
 └── sqlite/
     ├── 0001_baseline.sql
     ├── 0002_leader_election.sql
     ├── 0003_periodic_policies.sql
-    └── 0004_continuations.sql
+    ├── 0004_continuations.sql
+    └── 0005_interrupted_attempts.sql
 ```
 
 - **`0001_baseline.sql`** creates the fifteen tables the runtime had when the files began.
@@ -1313,6 +1317,8 @@ internal/core/migrations/
   and the job this one follows (`source_job_id`), and to `job_kinds` what a kind declares (`on_end`): see
   [What runs next](guides/what-runs-next.md). It converts what `barrier_kind` and `barrier_spec` of `jobs` held, and drops
   both.
+- **`0005_interrupted_attempts.sql`** adds `interrupted` to `job_stats_hourly`, the attempts of the hour that a shutdown
+  stopped, `NOT NULL` with a default of zero.
 
 What the files build is held to the expected catalogs generated from them (below).
 
@@ -1368,12 +1374,14 @@ internal/core/catalogs/
 │   ├── 0001_baseline.json
 │   ├── 0002_leader_election.json
 │   ├── 0003_periodic_policies.json
-│   └── 0004_continuations.json
+│   ├── 0004_continuations.json
+│   └── 0005_interrupted_attempts.json
 └── sqlite/
     ├── 0001_baseline.json
     ├── 0002_leader_election.json
     ├── 0003_periodic_policies.json
-    └── 0004_continuations.json
+    ├── 0004_continuations.json
+    └── 0005_interrupted_attempts.json
 ```
 
 Each lists the runtime's tables as the catalog reads them back once the files up to that one are applied: every column

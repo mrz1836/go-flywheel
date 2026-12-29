@@ -72,9 +72,9 @@ To test the jobs of your own program, see [Testing your jobs](guides/testing.md)
 | [Enqueueing](guides/enqueueing.md) | Insert options, tags and metadata, bulk enqueue, fairness between batches, and waiting on a job. Read it when you write a producer. |
 | [Enqueue cookbook](COOKBOOK.md) | Recipes for deduplication, joining a job in flight, side effects that must happen once, an undo, and a batch. Read it when you choose a unique key. |
 | [Database layers](DATABASE.md) | The executor every call takes, enqueueing inside your transaction, how writers share a SQLite file, using an ORM, and the schema files. Read it when you wire the database. |
-| [Workers and concurrency](guides/workers-and-concurrency.md) | Registering a worker, the ready-made ones, slots, claims, backoff, errors that are not retried, and draining. Read it when you write a worker or configure a runner. |
-| [Deploys and job kinds](guides/deploys-and-kinds.md) | Shipping a new kind, describing kinds, and worker defaults. Read it before a deploy that adds a worker. |
-| [Leases and cancellation](guides/leases-and-cancellation.md) | Crash recovery, the heartbeat, the fence, and stopping a running job. Read it when jobs run for longer than a few seconds. |
+| [Workers and concurrency](guides/workers-and-concurrency.md) | Registering a worker, the ready-made ones, slots, claims, backoff, errors that are not retried, and stopping a process without losing work. Read it when you write a worker or configure a runner. |
+| [Deploys and job kinds](guides/deploys-and-kinds.md) | What a deploy does to running jobs, shipping a new kind, describing kinds, and worker defaults. Read it before your first deploy, and before one that adds a worker. |
+| [Leases and cancellation](guides/leases-and-cancellation.md) | Crash recovery, the heartbeat, the fence, cancelling a running job, and what a worker does when it is told to stop. Read it when jobs run for longer than a few seconds. |
 | [Run output, progress, and logs](guides/run-output-and-logs.md) | What each attempt records, its limits, and how secrets are masked. Read it before you build a run table of your own. |
 | [What runs next](guides/what-runs-next.md) | Undoing a job that failed for good, going on when one succeeds or a whole batch is done, and hearing about failures. Read it when one job leads to others. |
 | [Periodic jobs](guides/periodic-jobs.md) | Declaring schedules, time zones and clock changes, pausing and triggering, overlap, and missed fires. Read it when work runs on a clock. |

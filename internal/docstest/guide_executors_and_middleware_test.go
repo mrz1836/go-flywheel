@@ -105,8 +105,8 @@ func executorsBoundedProcess(
 		return err
 	}
 
-	// Reserve teardown time: a deadline set at the platform's limit gets the
-	// process killed mid-finalize.
+	// Leave time to hand back the jobs still running. With a deadline at the
+	// platform's limit the process is killed first, and they wait for the sweep.
 	budget, cancel := context.WithTimeout(ctx, invocationBudget-teardownMargin)
 	defer cancel()
 

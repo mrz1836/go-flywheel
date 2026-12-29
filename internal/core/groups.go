@@ -220,16 +220,27 @@ func endedGroup(
 		if err != nil {
 			return EndedJob{}, err
 		}
-		run = runs[parent.ID]
+		var began bool
+		if run, began = runs[parent.ID]; !began && parent.State == string(StateDiscarded) {
+			// Its process died between the claim and the run stub. Only the sweep discards a
+			// job whose attempt has no run.
+			run.Outcome, run.Crashed = OutcomeCrashed, true
+		}
 	}
 	reason := ReasonSucceeded
 	switch JobState(parent.State) {
 	case StateCancelled:
 		reason = ReasonCancelled
 	case StateDiscarded:
-		reason = ReasonFailed
-		if run.Outcome == OutcomeCrashed {
-			reason = ReasonCrashed
+		switch {
+		case run.Crashed:
+			// The sweep ended the job. What its worker returned after that didn't, and a
+			// crash records no error.
+			reason, run.Class, run.Message = ReasonCrashed, "", ""
+		case run.Outcome == OutcomeInterrupted:
+			reason = ReasonInterrupted
+		default:
+			reason = ReasonFailed
 		}
 	}
 	e := endedJobOf(parent, run, reason)

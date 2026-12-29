@@ -477,10 +477,15 @@ one of three ways:
 - `runtime.drain_timeout` (or `serve --drain-timeout`, which overrides it) passes;
 - a second SIGINT or SIGTERM arrives.
 
-In the last two `serve` cancels the jobs still running, which kills their
-commands, records each as a failed attempt, and exits, within ten seconds at
-most. A cancelled job retries on its usual backoff, but one on its last attempt is
-discarded:
+In the last two `serve` interrupts the jobs still running, which kills their
+commands, and exits within ten seconds at most. **An interrupted job has not
+failed.** It goes back to the queue at once, with its attempts intact, for another
+`serve`, or for this one when it starts again, and its run reads `interrupted`.
+The command starts from the beginning then, so it must stand being
+stopped halfway. After [the first
+ten](../../docs/guides/workers-and-concurrency.md#how-often-an-interruption-is-free)
+each interruption spends an attempt, so a job longer than your `serve` ever runs
+still ends:
 
 ```yaml
 runtime:
@@ -546,8 +551,9 @@ sudo systemctl reload flywheel       # after a change to the config
 ```
 
 - `StateDirectory` makes `/var/lib/flywheel`, a place for the SQLite file that the user can write to.
-- `KillMode=mixed` sends the stop to `serve` alone, so the running commands can finish. systemd's default stops
-  them too.
+- `KillMode=mixed` sends the stop to `serve` alone, so the running commands can finish. systemd's default sends it
+  to them too. A command that ends on it by itself has then failed its attempt, or succeeded if it exits 0, and isn't
+  put back.
 - `TimeoutStopSec` is more than ten seconds above the drain timeout ([Stopping `serve`](#stopping-serve)).
 - The config, and each file that a secret names, belongs to the `flywheel` user, with mode `0600`.
 

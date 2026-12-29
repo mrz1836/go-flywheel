@@ -91,6 +91,22 @@ func TestApprovedInvoiceIsEmailed(t *testing.T) {
 
 // end snippet
 
+// snippet:test-a-stop
+func TestEmailInvoiceReturnsAnErrorWhenItIsStopped(t *testing.T) {
+	ctx, stop := context.WithCancelCause(t.Context())
+	worker := EmailInvoiceWorker{Send: func(ctx context.Context, _ int) error {
+		stop(flywheel.ErrInterrupted) // the process stops while the mail server answers
+		return ctx.Err()
+	}}
+
+	_, err := worker.Work(ctx, &flywheel.Job[EmailInvoice]{Args: EmailInvoice{InvoiceID: 42}})
+	if err == nil {
+		t.Error("want an error, so that the job goes back to the queue")
+	}
+}
+
+// end snippet
+
 // snippet:test-an-undo
 func TestStockIsReleasedWhenTheReservationFails(t *testing.T) {
 	db := flywheeltest.NewDB(t)
@@ -200,6 +216,38 @@ func TestNodeEmailsAnApprovedInvoice(t *testing.T) {
 	stop()
 	if err := <-stopped; err != nil {
 		t.Errorf("the node stopped with: %v", err)
+	}
+}
+
+// end snippet
+
+// snippet:interrupt-a-node
+func TestEmailInvoiceGoesBackWhenTheNodeStops(t *testing.T) {
+	db := flywheeltest.NewDB(t)
+	worker := EmailInvoiceWorker{Send: func(ctx context.Context, _ int) error {
+		<-ctx.Done() // the mail server doesn't answer
+		return ctx.Err()
+	}}
+	node, err := flywheel.NewNode(flywheel.NodeConfig{
+		Runners: []flywheel.RunnerConfig{RunnerConfig(db, worker)},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := ApproveInvoice(t.Context(), flywheel.NewClient(db), db, 42); err != nil {
+		t.Fatal(err)
+	}
+	job := flywheeltest.RequireEnqueued(t, db, EmailInvoice{InvoiceID: 42}, flywheel.InsertOpts{})
+
+	stopped := make(chan error, 1)
+	go func() { stopped <- node.Run(t.Context()) }()
+	flywheeltest.WaitForJobState(t, db, job.ID, flywheel.StateRunning, 10*time.Second)
+	node.Interrupt()
+	if err := <-stopped; err != nil {
+		t.Errorf("the node stopped with: %v", err)
+	}
+	if got := flywheeltest.StateOf(t, db, job.ID); got != flywheel.StateAvailable {
+		t.Errorf("the job is %s, want it available for another process", got)
 	}
 }
 

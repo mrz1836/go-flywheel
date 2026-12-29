@@ -41,7 +41,7 @@ sweep timing lands in the same recorder (without a `Node`, set it on each), then
 | `flywheel_queue_jobs{state}` | `flywheel.queue.jobs{state}` | gauge | How many jobs sit in each state? Every state but `succeeded`, which is history rather than queue (`Overview` counts it). |
 | `flywheel_jobs_claimed_total` | `flywheel.jobs.claimed` | counter | Total jobs claimed. |
 | `flywheel_jobs_started_total` | `flywheel.jobs.started` | counter | Attempts started, by kind and queue. |
-| `flywheel_jobs_finished_total{outcome}` | `flywheel.jobs.finished{outcome}` | counter | State-advancing finalizations by outcome. |
+| `flywheel_jobs_finished_total{outcome}` | `flywheel.jobs.finished{outcome}` | counter | State-advancing finalizations by outcome. `interrupted` counts the attempts that a shutdown stopped: some at each deploy are normal. |
 | `flywheel_jobs_errored_total{error_class}` | `flywheel.jobs.errored` | counter | Failed attempts, by kind and error class: is a failure the downstream's (`transient`, `timeout`) or the job's own (`permanent`, `validation`)? |
 | `flywheel_jobs_retried_total` | `flywheel.jobs.retried` | counter | Scheduled retries. |
 | `flywheel_jobs_superseded_total` | `flywheel.jobs.superseded` | counter | Attempts executed and discarded — the double-execution signal. |
@@ -90,6 +90,9 @@ lever is capacity:
   see the multi-queue note below. On SQLite, raise `Concurrency` instead: each runner's polls take a turn at the file,
   so another runner adds load where a slot adds none.
 
+**A short spike of the lag right after a deploy is not that.** A job that a stopping process handed back keeps its due
+time, so until it is claimed again its age includes the time it had already run.
+
 **Rising claim p99 (`flywheel_claim_duration_seconds`) with lag flat → contention.** The runners are
 keeping up, but each claim is getting slower — executors are contending for the same rows, or the
 database is loaded. Adding workers here makes it *worse*. The lever is to reduce contention:
@@ -120,12 +123,31 @@ returns the job to the pool. This is the runtime's only recovery path for work l
 process, and it is working as designed when it runs occasionally. It is a problem when it runs
 *constantly*.
 
+**When they expire at every deploy, read the log of a process that was replaced.** A `Node` hands back what it can't finish
+[before its platform kills it](guides/workers-and-concurrency.md#stopping-and-draining). A job that it had to leave waits up to
+two minutes for the sweep, and has spent an attempt. The log says why it was left:
+
+| In the log | Why |
+|---|---|
+| no `flywheel: node stopping` | The signal never reached `Run`, whose context must end on SIGTERM. A shell that starts your program may not pass the signal on |
+| `flywheel: node stopping`, and none of the last lines below | The process was killed before the node was done. That line has the `drain_timeout`: set it below what your platform allows, or allow more. `none` waits for as long as the jobs run, as `flywheel serve` does without [`runtime.drain_timeout`](../cmd/flywheel/README.md#stopping-serve) |
+| `flywheel: node drain timed out with jobs still in flight` (warn) | The runner `name` still had `in_flight` jobs. Their workers ignore their contexts, or are slow to return, or the database didn't take the record of their attempts. With 0, no job was running: the runner was still at a claim that the database had not answered |
+| `jobs: dispatch failed` (error) | An attempt couldn't be recorded, so its job wasn't handed back. Look at the database |
+
+The last line is one of three: `flywheel: node drained and stopped`, `flywheel: node stopped, with jobs left on their leases`
+with their number in `in_flight`, or `flywheel: node stopped with error`. Before it, `flywheel: node interrupting the jobs still
+running` is normal at a deploy: their time to finish was over. `flywheel jobs running` lists the jobs that were left, until the
+sweep takes them.
+
+`flywheel serve` keeps the time by itself, so its node never times out. When a job is still running ten seconds after it was
+interrupted, or can't be recorded, `serve` exits 1 with `jobs were still running after they were interrupted`.
+
 **How the sweep works.** The scheduler reclaims jobs in state `running` whose `leased_until` passed
 longer ago than the reclaim grace (`DriverOpts.ReclaimGrace`, 60 seconds by default), in bounded batches, on its
 sweep cadence (30 seconds by default). The stale run stub of each
 reclaimed attempt — the `job_runs` row committed before the worker body ran — is marked with outcome
-`crashed`, so a crash leaves an audit record rather than a hole. A crash spends the attempt it
-interrupted: a job whose crashed attempt was its last (`attempt >= max_attempts`), or, with
+`crashed`, so a crash leaves an audit record rather than a hole. A crash spends its
+attempt: a job whose crashed attempt was its last (`attempt >= max_attempts`), or, with
 `DriverOpts.MaxCrashes` set, whose crash was its `MaxCrashes`-th, is discarded rather than returned to
 the queue, and its stub records `job_state = 'discarded'` (`available` for a job that runs again).
 
@@ -213,7 +235,7 @@ the reclaim grace (`DriverOpts.ReclaimGrace`, 60 seconds by default).
 - **Runners keep the work they have.** Each attempt's heartbeat logs `jobs: lease renewal failed` (warn,
   with `job_id`, `run_id` and the error) and tries again after a quarter of the heartbeat interval, or a second
   if that is longer, with each try cut off before the next heartbeat is due. A paused or black-holed database
-  therefore fails the renewals quickly instead of hanging them. Workers are not interrupted.
+  therefore fails the renewals quickly instead of hanging them. Workers run on.
 - **Runners stop claiming.** Polls fail and back off (`RunnerConfig.MaxPollBackoff`, 30 seconds by
   default), so a recovering database is not hit ten times a second by every runner.
 - **The scheduler's sweep, ticks and maintenance fail** and log.
@@ -284,7 +306,7 @@ back and stable. For an unplanned outage you cannot pause anything: the grace is
 
 **Workers that must stop when their claim is gone.** `RunnerConfig.CancelOnLostClaim` cancels a worker's
 context with the cause `flywheel.ErrClaimLost` as soon as its renewal finds the claim reclaimed. It is off
-by default, because a worker interrupted between two side effects is a failure of its own. Turn it on only
+by default, because a worker stopped between two side effects is a failure of its own. Turn it on only
 for workers written to stop safely, and see [`CONTRACT.md`](CONTRACT.md).
 
 **Rehearse it before production.** Before you trust a new database, a new provider's failover, or a new
@@ -313,15 +335,20 @@ last attempt, discards the job, and its work is lost until it is replayed (`flyw
 `flywheel.RecentFailures` and `flywheel status` list what was discarded recently and why, and
 `job_runs.error_message` holds every attempt's error.
 
-**Log lines.** With `observers.NewSlog` wired as the runner's observer, a failure never waits for
-debug logging:
+**Log lines.** With `observers.NewSlog` wired as the runner's observer, neither a failure nor an interruption waits
+for debug logging:
 
 | Line | Level | Meaning |
 |---|---|---|
-| `flywheel: job attempt failed` | warn | an attempt failed and the job will retry — fields `job_id`, `run_id`, `kind`, `queue`, `outcome` (`error`, `timeout`, or `crashed`), `attempt`, `max_attempts`, `job_state` (`retryable`, or `available` for a crash), `error_class`, `error`, `duration` |
+| `flywheel: job attempt failed` | warn | an attempt failed and the job will retry — fields `job_id`, `run_id`, `kind`, `queue`, `outcome` (`error`, `timeout`, `crashed`, or `interrupted`), `attempt`, `max_attempts`, `job_state` (`retryable`, or `available` for a crash), `error_class`, `error`, `duration` |
 | `flywheel: job failed and was discarded` | error | the failure ended the job: its work is lost until it is replayed — the same fields, with `job_state` `discarded` |
+| `flywheel: job attempt interrupted by a shutdown` | info | the attempt's process stopped before it finished, and the job went back to the queue with its attempts intact — the same fields, with `job_state` `available` and no `error_class` |
 
-**A crash logs the same two lines, from the sweep.** A crashed attempt never returned, so the scheduler's
+**`interrupted` on one of the first two** means that the job had used up [its free
+interruptions](guides/workers-and-concurrency.md#how-often-an-interruption-is-free), so this one spent an attempt. The job takes longer than
+its processes live: split its work up, or give them more time to stop.
+
+**A crash logs the first two lines, from the sweep.** A crashed attempt never returned, so the scheduler's
 lease sweep logs it when it reclaims the job, just before its `flywheel: lease sweep completed` line, with
 `outcome` `crashed` and no `error_class`, `error`, or `duration`: there was no worker result to report.
 The `run_id` is the crashed run, empty when the process died before writing it. These lines need the
@@ -990,7 +1017,8 @@ flywheel nodes                                          # STATE draining, then d
 
 In code it is `RequestDrain`, recorded in the history (`ListAudit` with `AuditTargetNode` and the node's
 id). Within one heartbeat the node stops every runner's claims and reports `draining`; once its jobs in
-flight finish it reports `drained`. It keeps running — its health server answers, its Scheduler keeps
+flight finish it reports `drained`. It interrupts none of them, and waits however long they take: `DrainTimeout` counts
+only once you stop the process. The node keeps running — its health server answers, its Scheduler keeps
 ticking, and it keeps heartbeating — until you stop it. A stopped runner cannot restart, so a drained node
 takes work again only after a restart; until then its `AddRunner` refuses with `ErrNodeDraining`, and the
 runners the host added before the drain are drained with the rest. A drain already requested changes
@@ -1047,7 +1075,7 @@ seconds (`RunnerConfig.QueueStateRefresh`), and holds every other kind on that q
 [Not yet available](#not-yet-available).
 
 Attempts already running finish, on the bad code. To stop one, cancel its job (`flywheel jobs running`, then
-`flywheel jobs cancel <job-id>`): that interrupts the worker only on a runner with
+`flywheel jobs cancel <job-id>`): that stops the worker only on a runner with
 `RunnerConfig.CooperativeCancel` set, at its next heartbeat. Otherwise the worker runs on and only its result
 is discarded. A cancelled job doesn't run again by itself: retry it with `flywheel jobs retry <job-id> --force`
 once the fix is in.
@@ -1065,10 +1093,9 @@ In code it is `RequestDrain`; over HTTP, `POST /v1/nodes/{node}/drain`. The node
 heartbeat (`NodeConfig.RegistryInterval`) and reads `drained` when its last attempt returns. Only a node that
 sets `RegistryInterval` can be drained this way. `flywheel serve` registers no node: stop it with SIGTERM,
 which finishes the running jobs before the process exits. It waits for them without a limit unless
-`runtime.drain_timeout` sets one, after which it cancels them; a second SIGTERM does so at once. A cancelled job
-retries, or is discarded if that was its last attempt. Set the limit below
-the supervisor's own kill timeout, because a killed `serve` can leave its commands running
-([Stopping `serve`](../cmd/flywheel/README.md#stopping-serve)).
+`runtime.drain_timeout` sets one, after which it interrupts them; a second SIGTERM does so at once. An interrupted
+job goes back to the queue with its attempts intact. Set the limit below the supervisor's own kill timeout, because a
+killed `serve` can leave its commands running ([Stopping `serve`](../cmd/flywheel/README.md#stopping-serve)).
 
 A drained node's scheduler keeps ticking, on the bad build, until the process stops. If the fault is in a
 declared schedule, stop the process rather than leave it drained.
@@ -1175,7 +1202,7 @@ Over HTTP, `GET /v1/queues` and `GET /v1/periodics` list them, and `POST /v1/que
 them:
 
 - **`flywheel jobs running`** (`ListRunning`, `GET /v1/runs/running`) lists what is left. Cancel what can't
-  wait: the worker is interrupted only with `RunnerConfig.CooperativeCancel`, and the job then runs again only
+  wait: the worker is told to stop only with `RunnerConfig.CooperativeCancel`, and the job then runs again only
   when someone retries it with `--force`.
 - **An attempt whose process died counts as running until the sweep reclaims it,** about two minutes at the
   defaults: the lease, the reclaim grace, and the sweep interval. A scheduler must be running for that.
@@ -1519,8 +1546,9 @@ few minutes on a healthy fleet means renewals are slow: check the database's lat
 
 **How long a takeover takes** (the defaults: a 15 s lease, renewed and polled every 5 s):
 
-- **A clean stop** (SIGTERM, a deploy): the leader resigns as it stops, and a standby takes over at its
-  next poll, within 5 s.
+- **A clean stop** (SIGTERM, a deploy): the leader resigns as it stops, after its node's jobs, and a standby takes over
+  at its next poll, within 5 s. It has the time to resign also when a job has used all of the node's `DrainTimeout`. When a
+  component of the node has failed, the leader resigns at once and doesn't wait for the jobs.
 - **A crash** (SIGKILL, a lost host): the lease runs out, then the next poll takes it: within about 20 s.
   The new leader's first sweep follows on its own cadence (30 s by default), so a crashed worker's jobs are
   reclaimed up to that much later than with a scheduler that never moved.

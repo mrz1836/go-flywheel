@@ -15,6 +15,12 @@ func TestInspectSchemaReportsWhatThePreviousReleaseLacksPostgres(t *testing.T) {
 	previousReleaseGapSuite(t, newBarePostgres(t))
 }
 
+// TestInspectNamesTheIndexAnOlderReleaseLacksPostgres runs the check on PostgreSQL.
+func TestInspectNamesTheIndexAnOlderReleaseLacksPostgres(t *testing.T) {
+	t.Parallel()
+	olderReleaseGapSuite(t, newBarePostgres(t))
+}
+
 // TestSchedulerRefusesToStartWithoutThePausedAtColumnPostgres is the
 // deploy-order guard on PostgreSQL.
 func TestSchedulerRefusesToStartWithoutThePausedAtColumnPostgres(t *testing.T) {

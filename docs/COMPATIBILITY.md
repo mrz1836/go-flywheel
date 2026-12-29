@@ -246,6 +246,14 @@ BREAKING release notes, and without an announcement release.
   compiler names every place, in the files it builds. What it misses fails when it runs: a test that writes beside an open
   transaction on a SQLite database, or writes a row that breaks a foreign key.
 
+**Example: the release after v0.51.1.** It departed from the rule above: nothing names the places to look at. When the context
+of a bare `Runner` ends, the attempts it cuts off no longer fail, and their jobs go back to the queue. At its deadline, a
+worker's `ctx.Err()` became `context.Canceled`, where it was `context.DeadlineExceeded`. No setting brings either back: a
+negative `DriverOpts.MaxInterruptions` makes each interruption spend an attempt, and that is all. It was done in one release
+all the same, with [the upgrade guide](UPGRADING.md#from-v0511) and BREAKING release notes. The attempts that failed that way
+were lost work, with nothing wrong in the job, and a compatibility switch would have kept that as a choice. A `Node` changed
+with it: its [default](#changing-a-default) for `DrainTimeout`, which a negative value undoes.
+
 <br>
 
 ## Supported versions

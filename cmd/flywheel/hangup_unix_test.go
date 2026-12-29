@@ -140,7 +140,7 @@ func TestHangupInATerminalDrains(t *testing.T) {
 		assert.Equal(t, string(flywheel.StateSucceeded), job.State)
 		assert.Equal(t, 1, job.Attempt)
 	})
-	assert.Empty(t, linesWith(serve.log.String(), "cancelling the running jobs"))
+	assert.Empty(t, linesWith(serve.log.String(), "interrupting the running jobs"))
 	assert.Empty(t, linesWith(serve.log.String(), "config reload"))
 }
 

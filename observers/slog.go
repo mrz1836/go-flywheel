@@ -12,8 +12,12 @@ const (
 	// msgJobFinished is a routine finish: a success, a snooze, or a cancel.
 	msgJobFinished = "flywheel: job finished"
 
+	// msgJobInterrupted is an attempt that a shutdown stopped: its job went back
+	// to the queue, and no attempt was spent.
+	msgJobInterrupted = "flywheel: job attempt interrupted by a shutdown"
+
 	// msgJobAttemptFailed is a failed attempt that did not end the job: it
-	// will retry.
+	// will retry. An interruption that spent an attempt is one.
 	msgJobAttemptFailed = "flywheel: job attempt failed"
 
 	// msgJobDiscarded is a failed attempt that ended the job: its work is
@@ -28,9 +32,9 @@ const (
 //
 // What an operator must see without turning debug on logs above that: a failed
 // attempt at warn, a job a failure discarded at error, a superseded attempt at
-// warn, and a sweep that reclaimed leases at info. A crashed attempt the sweep
-// reclaimed is a failed attempt too, logged by OnSweep at warn, or at error when
-// the crash discarded its job.
+// warn, and an attempt that a shutdown interrupted and a sweep that reclaimed
+// leases at info. A crashed attempt the sweep reclaimed is a failed attempt too,
+// logged by OnSweep at warn, or at error when the crash discarded its job.
 type SlogObserver struct {
 	logger *slog.Logger
 	level  slog.Level
@@ -83,6 +87,12 @@ func (s *SlogObserver) OnStart(ctx context.Context, ev flywheel.JobEvent) {
 // against the budget, and the job's resulting state, so an operator reading
 // info-level logs sees what failed and why. The error text is logged as the
 // worker returned it, so keep secrets out of worker errors.
+//
+// An attempt that a shutdown interrupted is no failure while its job goes back to
+// the queue for free: it logs at info as "flywheel: job attempt interrupted by a
+// shutdown", so that a job which every deploy stops shows. Once an interruption
+// spends an attempt, it logs as a failed attempt does, with outcome interrupted
+// and no error class.
 func (s *SlogObserver) OnFinish(ctx context.Context, ev flywheel.FinishEvent) {
 	attrs := []slog.Attr{
 		slog.String("job_id", ev.JobID),
@@ -111,13 +121,18 @@ func (s *SlogObserver) OnFinish(ctx context.Context, ev flywheel.FinishEvent) {
 
 // finishLevel returns the level and message of a finished attempt: error for a
 // job the attempt discarded, warn for any other failed attempt (an error, a
-// timeout, or a crash), and the configured level for a routine finish.
+// timeout, a crash, or an interruption that spent the attempt), info for an
+// interruption that did not, and the configured level for a routine finish.
 func (s *SlogObserver) finishLevel(ev flywheel.FinishEvent) (slog.Level, string) {
 	switch {
 	case ev.State == flywheel.StateDiscarded:
 		return slog.LevelError, msgJobDiscarded
 	case ev.Outcome == flywheel.OutcomeError, ev.Outcome == flywheel.OutcomeTimeout, ev.Outcome == flywheel.OutcomeCrashed:
 		return slog.LevelWarn, msgJobAttemptFailed
+	case ev.Outcome == flywheel.OutcomeInterrupted && ev.State == flywheel.StateRetryable:
+		return slog.LevelWarn, msgJobAttemptFailed
+	case ev.Outcome == flywheel.OutcomeInterrupted:
+		return slog.LevelInfo, msgJobInterrupted
 	}
 
 	return s.level, msgJobFinished

@@ -158,6 +158,25 @@ func TestMetricsObserverOnFinishErrorAlsoCountsErrored(t *testing.T) {
 	assert.Equal(t, "error", dur.tags[TagOutcome])
 }
 
+// TestMetricsObserverInterruptedFinishIsNotErrored proves an attempt that a
+// shutdown interrupted counts as finished, under its own outcome, and in no
+// error series, though it carries an error: it has no class.
+func TestMetricsObserverInterruptedFinishIsNotErrored(t *testing.T) {
+	t.Parallel()
+	rec := &fakeRecorder{}
+	NewMetrics(rec).OnFinish(context.Background(), flywheel.FinishEvent{
+		JobEvent: flywheel.JobEvent{Kind: "k", Queue: "q"},
+		Outcome:  flywheel.OutcomeInterrupted,
+		Err:      errors.New("jobs: attempt interrupted by a shutdown: signal: killed"),
+		State:    flywheel.StateAvailable,
+		Duration: 2 * time.Second,
+	})
+
+	require.Len(t, rec.calls, 3, "the finished count, and the worker and finalize histograms")
+	finished := rec.only(t, "count", MetricJobsFinished)
+	assert.Equal(t, map[string]string{TagKind: "k", TagQueue: "q", TagOutcome: "interrupted"}, finished.tags)
+}
+
 func TestMetricsObserverOnRetryCountsByKindAndErrorClass(t *testing.T) {
 	t.Parallel()
 	rec := &fakeRecorder{}
@@ -178,7 +197,7 @@ func TestMetricsObserverOnRetryCountsByKindAndErrorClass(t *testing.T) {
 // mapping, including what it deliberately omits: the discarded outcome is not a
 // label. A supersede is a supersede whatever the attempt would have recorded,
 // and slicing by outcome would split the one series an operator alerts on into
-// five that each look small.
+// six that each look small.
 func TestMetricsObserverOnSupersedeCountsByKindAndQueue(t *testing.T) {
 	t.Parallel()
 	rec := &fakeRecorder{}

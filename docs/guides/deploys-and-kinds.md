@@ -5,16 +5,31 @@
 
 # Deploys and job kinds
 
-What happens to a job of a kind only some of your runners know, how to ship a release that adds one, and how
-a worker describes its kind and declares the defaults its jobs are enqueued with.
+What a deploy does to the jobs that are running, what happens to a job of a kind only some of your runners know, how to
+ship a release that adds one, and how a worker describes its kind and declares the defaults its jobs are enqueued with.
 
 <br>
 
 ## Contents
 
+- [Jobs that are running at a deploy](#jobs-that-are-running-at-a-deploy)
 - [Rolling deploys and new job kinds](#rolling-deploys-and-new-job-kinds)
 - [Describing kinds](#describing-kinds)
 - [Worker defaults](#worker-defaults)
+
+<br>
+
+## Jobs that are running at a deploy
+
+**A deploy fails no job whose worker [stops when it is told to](leases-and-cancellation.md#what-a-worker-should-return).** The
+old process gives its running jobs a while to finish, and hands the others back with their attempts intact. Any process can
+run those at once, the new release's included. [Stopping and draining](workers-and-concurrency.md#stopping-and-draining) says
+how long the jobs have, and how to give them more.
+
+- **A longer job starts again on every deploy that meets it,** unless its worker saves what is done. The next attempt may run
+  on the other release, so both must be able to read what was saved.
+- **The first ten interruptions of a job cost no attempt** ([how to change that](workers-and-concurrency.md#how-often-an-interruption-is-free)).
+  One deploy can take more than one of them, when the process that claims the job next is about to be replaced too.
 
 <br>
 

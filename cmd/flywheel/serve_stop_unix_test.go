@@ -27,6 +27,8 @@ import (
 type stoppable struct {
 	db    *database
 	jobID string
+	// job is the job before serve started.
+	job flywheel.JobView
 	// signals is unbuffered, so a send returns once serve has taken the signal.
 	signals chan os.Signal
 	// finish makes the command exit 0.
@@ -59,8 +61,11 @@ func startStoppable(t *testing.T, drain time.Duration) *stoppable {
 	id, err := flywheel.Enqueue(t.Context(), flywheel.NewClient(db.ex), workers.ExecKind, args, flywheel.InsertOpts{})
 	require.NoError(t, err)
 
+	job, err := flywheel.FindJob(t.Context(), db.ex, id)
+	require.NoError(t, err)
+
 	s := &stoppable{
-		db: db, jobID: id, signals: make(chan os.Signal), dead: make(chan struct{}), done: make(chan error, 1),
+		db: db, jobID: id, job: job, signals: make(chan os.Signal), dead: make(chan struct{}), done: make(chan error, 1),
 		finish: func() { require.NoError(t, os.WriteFile(finish, []byte("exit\n"), 0o600)) },
 	}
 	go func() {
@@ -100,10 +105,10 @@ func startStoppable(t *testing.T, drain time.Duration) *stoppable {
 	return s
 }
 
-// awaitReturn waits for serve to return, and asserts the command was already
-// dead and its attempt recorded in state: a command serve left running would
-// overlap the retry another process gives it.
-func (s *stoppable) awaitReturn(t *testing.T, state flywheel.JobState) {
+// awaitReturn waits for serve to return, and asserts the command was already dead and its
+// one attempt recorded with outcome, its job in state: a command serve left running would
+// overlap the next attempt, which another process may begin at once. It returns the job.
+func (s *stoppable) awaitReturn(t *testing.T, outcome flywheel.RunOutcome, state flywheel.JobState) flywheel.JobView {
 	t.Helper()
 	select {
 	case err := <-s.done:
@@ -119,6 +124,20 @@ func (s *stoppable) awaitReturn(t *testing.T, state flywheel.JobState) {
 	case <-time.After(reloadWait):
 		require.FailNow(t, "the command outlived serve")
 	}
+	assert.Equal(t, 1, job.Attempt)
+	run, _, err := flywheel.LatestRun(t.Context(), s.db.ex, s.jobID)
+	require.NoError(t, err)
+	assert.Equal(t, string(outcome), run.Outcome)
+	return job
+}
+
+// awaitHandBack is awaitReturn for a job that serve stopped: it is back in the queue, due
+// as it was, with its attempts intact.
+func (s *stoppable) awaitHandBack(t *testing.T) {
+	t.Helper()
+	job := s.awaitReturn(t, flywheel.OutcomeInterrupted, flywheel.StateAvailable)
+	assert.Equal(t, s.job.MaxAttempts-s.job.Attempt, job.MaxAttempts-job.Attempt, "no attempt is spent")
+	assert.True(t, s.job.ScheduledAt.Equal(job.ScheduledAt), "it keeps its place")
 }
 
 // signal sends serve a signal and waits for it to be taken.
@@ -138,27 +157,27 @@ func TestServeFinishesTheRunningJobOnOneSignal(t *testing.T) {
 	s := startStoppable(t, 0)
 	s.signal(t, syscall.SIGTERM)
 	s.finish()
-	s.awaitReturn(t, flywheel.StateSucceeded)
+	s.awaitReturn(t, flywheel.OutcomeSuccess, flywheel.StateSucceeded)
 }
 
-// TestServeCancelsTheRunningJobAtTheDrainTimeout proves runtime.drain_timeout
-// ends the drain by killing what still runs, and that serve returns only once
-// the kill and the attempt's record are done.
-func TestServeCancelsTheRunningJobAtTheDrainTimeout(t *testing.T) {
+// TestServeHandsBackACommandItStopped proves runtime.drain_timeout ends the drain by
+// killing what still runs, that the job goes back to the queue, and that serve returns only
+// once the kill and the attempt's record are done.
+func TestServeHandsBackACommandItStopped(t *testing.T) {
 	t.Parallel()
 	s := startStoppable(t, 50*time.Millisecond)
 	s.signal(t, syscall.SIGTERM)
-	s.awaitReturn(t, flywheel.StateRetryable)
+	s.awaitHandBack(t)
 }
 
-// TestServeCancelsTheRunningJobOnASecondSignal proves a second signal ends a
+// TestServeHandsBackTheRunningJobOnASecondSignal proves a second signal ends a
 // drain that has no limit.
-func TestServeCancelsTheRunningJobOnASecondSignal(t *testing.T) {
+func TestServeHandsBackTheRunningJobOnASecondSignal(t *testing.T) {
 	t.Parallel()
 	s := startStoppable(t, 0)
 	s.signal(t, syscall.SIGINT)
 	s.signal(t, syscall.SIGINT)
-	s.awaitReturn(t, flywheel.StateRetryable)
+	s.awaitHandBack(t)
 }
 
 // serveChildEnv holds the config path for a test process that is to be the
@@ -177,9 +196,9 @@ func TestServeChild(t *testing.T) {
 }
 
 // TestServeProcessStopsOnTwoSignals proves, on a real process, that the first
-// SIGINT says a second one cancels the running jobs and cancels nothing, though
+// SIGINT says a second one interrupts the running jobs and interrupts nothing, though
 // main handles the same signal, and that the second makes the process exit 0 with
-// the command dead and the reason on the job's run.
+// the command dead and the job back in the queue.
 func TestServeProcessStopsOnTwoSignals(t *testing.T) {
 	t.Parallel()
 	config := writeConfigFile(t, "db: "+sqliteFile(t)+"\n")
@@ -203,20 +222,20 @@ func TestServeProcessStopsOnTwoSignals(t *testing.T) {
 	require.NoError(t, err)
 
 	require.NoError(t, serve.cmd.Process.Signal(syscall.SIGINT))
-	serve.awaitLog(t, "a second SIGINT or SIGTERM cancels them")
-	assert.NotContains(t, serve.log.String(), "cancelling the running jobs")
+	serve.awaitLog(t, "a second SIGINT or SIGTERM interrupts them")
+	assert.NotContains(t, serve.log.String(), "interrupting the running jobs")
 	view, err := runRoot(t.Context(), "--config", config, "jobs", "inspect", strings.TrimSpace(id))
 	require.NoError(t, err)
-	assert.NotContains(t, view, errServeStopping.Error(), "the first signal cancels nothing")
+	assert.NotContains(t, view, "interrupted", "the first signal stops nothing")
 
 	require.NoError(t, serve.cmd.Process.Signal(syscall.SIGINT))
-	serve.awaitLog(t, "cancelling the running jobs")
+	serve.awaitLog(t, "interrupting the running jobs")
 	_, err = io.Copy(io.Discard, command)
 	require.NoError(t, err, "the command is dead")
 	require.NoError(t, serve.cmd.Wait(), "serve exits 0")
 	view, err = runRoot(t.Context(), "--config", config, "jobs", "inspect", strings.TrimSpace(id))
 	require.NoError(t, err)
-	assert.Contains(t, view, errServeStopping.Error())
+	assert.Contains(t, view, flywheel.ErrInterrupted.Error())
 }
 
 // TestShippedPlistDrainsBeforeItsKill proves the LaunchAgent the repository
@@ -233,5 +252,5 @@ func TestShippedPlistDrainsBeforeItsKill(t *testing.T) {
 	require.NotNil(t, exit)
 	seconds, err := strconv.Atoi(exit[1])
 	require.NoError(t, err)
-	assert.Less(t, limit+cancelGrace, time.Duration(seconds)*time.Second)
+	assert.Less(t, limit+exitGrace, time.Duration(seconds)*time.Second)
 }

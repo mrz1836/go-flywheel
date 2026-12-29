@@ -52,7 +52,7 @@ func TestStateAndOutcomeColors(t *testing.T) {
 	for outcome, want := range map[flywheel.RunOutcome]sgr{
 		flywheel.OutcomeStarted: sgrCyan, flywheel.OutcomeSuccess: sgrGreen, flywheel.OutcomeError: sgrRed,
 		flywheel.OutcomeTimeout: sgrRed, flywheel.OutcomeCrashed: sgrRed, flywheel.OutcomeCancelled: sgrFaint,
-		flywheel.OutcomeSnooze: "", "unknown": "",
+		flywheel.OutcomeSnooze: "", flywheel.OutcomeInterrupted: "", "unknown": "",
 	} {
 		assert.Equal(t, want, outcomeColor(outcome), outcome)
 	}

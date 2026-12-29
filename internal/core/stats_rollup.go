@@ -83,8 +83,8 @@ var ErrStatsNotRolledUp = errors.New("flywheel: stats window is not covered by h
 type runAgg struct {
 	Kind, Queue string
 
-	Attempts, Success, Error, Timeout, Snooze, Cancelled, Crashed int64
-	Superseded, Discarded                                         int64
+	Attempts, Success, Error, Timeout, Snooze, Cancelled, Crashed, Interrupted int64
+	Superseded, Discarded                                                      int64
 	// Enqueued is the jobs inserted in the window, by their ids (see
 	// countEnqueued); a group can hold inserts and no finished run.
 	Enqueued int64
@@ -116,6 +116,7 @@ func (a *runAgg) merge(other *runAgg) {
 	a.Snooze += other.Snooze
 	a.Cancelled += other.Cancelled
 	a.Crashed += other.Crashed
+	a.Interrupted += other.Interrupted
 	a.Superseded += other.Superseded
 	a.Discarded += other.Discarded
 	a.Enqueued += other.Enqueued
@@ -405,6 +406,9 @@ func countEnqueued(
 // counter and no duration or wait distribution. Durations are successful runs
 // only.
 //
+// A run that a shutdown interrupted counts as an attempt and as interrupted, and is no
+// failure. When it spent its job's last attempt, the job is discarded, and counts so.
+//
 // A run the lease sweep reclaimed is counted as the crash it was when it
 // finished, whatever its row says now: outcome crashed, or a superseded row that
 // carries a job state — a superseded finalize writes none, so only the sweep can
@@ -439,6 +443,8 @@ func (a *runAgg) observe(
 		a.Cancelled++
 	case OutcomeCrashed:
 		a.Crashed++
+	case OutcomeInterrupted:
+		a.Interrupted++
 	}
 	if jobState != nil && *jobState == string(StateDiscarded) {
 		a.Discarded++
@@ -519,6 +525,7 @@ func rowFromAgg(bucket time.Time, a *runAgg, rolledAt time.Time) jobStatsHourlyR
 		Snooze:          a.Snooze,
 		Cancelled:       a.Cancelled,
 		Crashed:         a.Crashed,
+		Interrupted:     a.Interrupted,
 		Superseded:      a.Superseded,
 		Discarded:       a.Discarded,
 		Enqueued:        a.Enqueued,
@@ -630,8 +637,8 @@ type rollupTable struct {
 }
 
 // The two hourly rollup tables. Every column outside the key is overwritten,
-// enqueued included: its column default exists only for the release that added
-// it to populated tables, and the upsert always writes it.
+// enqueued and interrupted included: their column defaults exist only for the
+// releases that added them to populated tables, and the upsert always writes them.
 //
 //nolint:gochecknoglobals // fixed column lists
 var (
@@ -642,7 +649,7 @@ var (
 			"attempts", "success", "error", "timeout", "snooze", "cancelled", "crashed", "superseded", "discarded",
 			"enqueued", "dur_count", "dur_sum_ms", "dur_max_ms", "dur_p50_ms", "dur_p95_ms", "dur_p99_ms", "dur_hist",
 			"slowest_run_id", "wait_count", "wait_sum_ms", "wait_max_ms", "wait_p95_ms", "wait_hist",
-			"cost_micros_sum", "hist_version", "rolled_at",
+			"cost_micros_sum", "hist_version", "rolled_at", "interrupted",
 		},
 	}
 	errorGroupHourlyTable = rollupTable{
@@ -704,7 +711,7 @@ func statsHourlyArgs(rows []jobStatsHourlyRow) []any {
 			r.Attempts, r.Success, r.Error, r.Timeout, r.Snooze, r.Cancelled, r.Crashed, r.Superseded, r.Discarded,
 			r.Enqueued, r.DurCount, r.DurSumMs, r.DurMaxMs, r.DurP50Ms, r.DurP95Ms, r.DurP99Ms, jsonOrNull(r.DurHist),
 			stringOrNull(r.SlowestRunID), r.WaitCount, r.WaitSumMs, r.WaitMaxMs, r.WaitP95Ms, jsonOrNull(r.WaitHist),
-			r.CostMicrosSum, r.HistVersion, r.RolledAt)
+			r.CostMicrosSum, r.HistVersion, r.RolledAt, r.Interrupted)
 	}
 	return args
 }
