@@ -365,7 +365,7 @@ no more than that either.
 | Field | What it says |
 |---|---|
 | `JobID`, `Kind`, `Queue` | which job it follows. For children it is their parent, and for a batch the batch's own row, of the kind `flywheel:batch` |
-| `State`, `Reason`, `EndedAt` | how that job ended, and when. The reason is `succeeded`, `failed`, `cancelled`, `crashed`, or `interrupted`: a shutdown stopped its last attempt, after it had been handed back `DriverOpts.MaxInterruptions` times |
+| `State`, `Reason`, `EndedAt` | how that job ended, and when. The reason is `succeeded`, `failed`, `cancelled`, `crashed`, or `interrupted`: a shutdown stopped its last attempt, and [no interruption was free](workers-and-concurrency.md#how-often-an-interruption-is-free) any more |
 | `Attempt`, `RunID`, `ErrorClass`, `Error` | its last attempt, and the first 512 bytes of the error it recorded. A crash records none |
 | `AttemptMayRun` | that its worker may still be running, since a cancel or the lease sweep ended it. For a group, that any worker of it may |
 | `Children` | how many children ended in each state, when it follows their end, and nil otherwise |

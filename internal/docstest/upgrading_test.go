@@ -46,6 +46,64 @@ func TestUpgradingSnippetsRun(t *testing.T) {
 	require.Len(t, result.FollowUps, 1)
 }
 
+// TestUpgradingStopSnippetsRun ends the run of a runner under a job with one attempt. The
+// worker that returns its context's error has the job handed back, and the one that says it
+// must not start again has it discarded. A node that waits for every job is a valid one.
+func TestUpgradingStopSnippetsRun(t *testing.T) {
+	t.Parallel()
+	for state, returns := range map[flywheel.JobState]func(context.Context) (flywheel.Result, error){
+		flywheel.StateAvailable: upgradedStopEarly,
+		flywheel.StateDiscarded: func(ctx context.Context) (flywheel.Result, error) { return upgradedNeverAgain(ctx, ctx.Err()) },
+	} {
+		db := flywheeltest.NewDB(t)
+		ctx, stop := context.WithCancel(t.Context())
+		defer stop()
+		reg := flywheel.NewRegistry()
+		flywheel.Register(reg, upgradeWorker{kind: "send", work: func(ctx context.Context, _ *flywheel.Job[struct{}]) (flywheel.Result, error) {
+			stop()
+			<-ctx.Done()
+			return returns(ctx)
+		}})
+		cfg := flywheel.RunnerConfig{DB: db, Registry: reg, Queues: []string{"default"}}
+		require.NoError(t, upgradedWaitingNode([]flywheel.RunnerConfig{cfg}))
+		runner, err := flywheel.NewRunner(cfg)
+		require.NoError(t, err)
+		id, err := flywheel.Enqueue(t.Context(), flywheel.NewClient(db), "send", []byte(`{}`), flywheel.InsertOpts{MaxAttempts: 1})
+		require.NoError(t, err)
+		require.ErrorIs(t, runner.Run(ctx), context.Canceled)
+		assert.Equal(t, state, flywheeltest.StateOf(t, db, id))
+	}
+}
+
+func upgradedWaitingNode(runners []flywheel.RunnerConfig) error {
+	// snippet:wait-for-every-job
+	node, err := flywheel.NewNode(flywheel.NodeConfig{
+		Runners:      runners,
+		DrainTimeout: -1, // or 110 * time.Second, where the platform kills the process after 120
+	})
+	// end snippet
+	_ = node
+	return err
+}
+
+func upgradedStopEarly(ctx context.Context) (flywheel.Result, error) {
+	// snippet:stop-early
+	if err := ctx.Err(); err != nil {
+		return flywheel.Result{}, err // the work isn't finished
+	}
+	// end snippet
+	return flywheel.Result{}, nil
+}
+
+func upgradedNeverAgain(ctx context.Context, err error) (flywheel.Result, error) {
+	// snippet:never-again
+	if errors.Is(context.Cause(ctx), flywheel.ErrInterrupted) {
+		return flywheel.Result{}, flywheel.Permanent(err) // discards the job
+	}
+	// end snippet
+	return flywheel.Result{}, err
+}
+
 // TestUpgradingContinuationSnippetsRun runs a report that splits into two pages, and the
 // job after them, which reads what both returned.
 func TestUpgradingContinuationSnippetsRun(t *testing.T) {

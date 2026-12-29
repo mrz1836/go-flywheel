@@ -15,8 +15,13 @@ func newCrashPostgresUUID(t *testing.T) (flywheel.Executor, string) {
 	t.Helper()
 	db, dsn := newCrashPostgres(t)
 	for _, column := range [][2]string{
-		{"jobs", "id"}, {"jobs", "parent_job_id"}, {"jobs", "source_job_id"}, {"jobs", "lease_token"},
-		{"job_runs", "id"}, {"job_runs", "job_id"}, {"job_run_finishes", "run_id"},
+		{"jobs", "id"},
+		{"jobs", "parent_job_id"},
+		{"jobs", "source_job_id"},
+		{"jobs", "lease_token"},
+		{"job_runs", "id"},
+		{"job_runs", "job_id"},
+		{"job_run_finishes", "run_id"},
 	} {
 		_, err := db.Exec(t.Context(), `ALTER TABLE `+column[0]+` ALTER COLUMN `+column[1]+` TYPE uuid USING `+column[1]+`::uuid`)
 		require.NoError(t, err)

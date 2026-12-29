@@ -46,8 +46,8 @@ discarded again. `ResetAttempts` raises `max_attempts`: to `attempt + Budget`, o
 when `Budget` is zero. With `Budget` zero the grant is the job's current `max_attempts`, which is its original
 budget only if it never snoozed and no shutdown interrupted it: each of those raised it by one. Set `Budget` to
 grant an exact number. `attempt` is never lowered: it is the `job_runs(job_id, attempt)` audit key, so the replay's
-runs continue the sequence rather than colliding with the recorded failures. No retry or replay renews the times a
-shutdown may interrupt the job for free, which are counted over its life (`DriverOpts.MaxInterruptions`).
+runs continue the sequence rather than colliding with the recorded failures. No retry or replay renews a job's [free
+interruptions](workers-and-concurrency.md#how-often-an-interruption-is-free), which are counted over its life.
 
 **Replaying children ends their group again.** When the last of them has ended, [what follows them](what-runs-next.md) is
 enqueued once more, and it sees how all the children stand then. A replay in several batches can end the group once per

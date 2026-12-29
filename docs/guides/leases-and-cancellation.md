@@ -129,7 +129,7 @@ discarded when its worker returns, and the job is never retried or re-claimed. W
 stops is the runner's choice.
 
 **By default the worker runs on.** The heartbeat notices the lost claim within one interval and stops
-renewing, and the worker keeps going until it returns or reaches its timeout. Interrupting a worker
+renewing, and the worker keeps going until it returns or reaches its timeout. Stopping a worker
 mid-side-effect is a failure mode of its own, and the fence discards its result either way, so this is the
 right default for a worker that cannot stop cleanly mid-step.
 
@@ -205,6 +205,10 @@ them meet, the first one counts.
 The context also ends once `Run` returns, and in the [test helpers](testing.md) after each attempt. That matters only to a
 goroutine that a worker started and left behind.
 
+**Compare a cause with `errors.Is`, not with `==`.** When the context you gave a runner of your own ended for a cause that you
+named (`context.WithCancelCause`), or for a signal (`signal.NotifyContext`), the worker's cause wraps that too, beside
+`ErrInterrupted`.
+
 ### What a worker should return
 
 **An error, and never `nil`, when it stops early.** `ctx.Err()` will do. A worker that sees its context end and returns
@@ -232,20 +236,19 @@ func (w ExportWorker) Work(ctx context.Context, job *flywheel.Job[ExportArgs]) (
 Most workers don't need to ask for the cause. A worker that passes its context to what it calls, and returns the error
 it gets back, is right in all four cases.
 
-**After an interruption, any error counts as one.** A command that was killed says `signal: killed`, and a connection
-that was cut has a text of its own, so the error needn't wrap the context's. What a worker says about the job itself still
-counts: a returned `Cancel`, `Snooze`, `Permanent` or `ErrValidation`, and a panic. A worker that finishes all the same is
-recorded as succeeded. The contract has [the whole order](../CONTRACT.md#the-order-of-verdicts).
+**Save what is done.** The next attempt starts from the beginning, unless the worker keeps its place as this one does.
+`savedPage`, `writeAndSave` and `discard` are methods of your own, over a table of your own with a row for each `job.ID`. An
+interruption then costs one page, and [the first ten](workers-and-concurrency.md#how-often-an-interruption-is-free) of a job
+no attempt.
 
-**Return soon.** A job is handed back only once its worker has returned, so that no second copy runs beside the first. A
-`Node` waits for that for the last part of its `DrainTimeout`, about eight seconds by default. A worker that is still
-running when its process exits is recovered as after a crash: its attempt is spent, and the job waits for its lease, the
-grace and the next sweep.
+**Once a worker is interrupted, whatever error it returns is recorded as the interruption.** A command that was killed says
+`signal: killed`, and a connection that was cut has a text of its own, so the error needn't wrap the context's. What a worker
+says about the job itself still counts: a returned `Cancel`, `Snooze`, `Permanent` or `ErrValidation`, and a panic. A worker
+that finishes all the same is recorded as succeeded. The contract has [the whole
+order](../CONTRACT.md#the-order-of-verdicts).
 
-**Save what is done.** The next attempt starts from the beginning, unless the worker keeps its place as the one above
-does. An interrupted job is handed back for free up to `DriverOpts.MaxInterruptions` times, 10 by default. After that each
-interruption spends an attempt, so a job that takes longer than your processes live ends as `discarded`, for the reason
-`interrupted`.
+**Return soon.** A job is handed back only once its worker has returned, and a node waits for that [for a few
+seconds](workers-and-concurrency.md#stopping-and-draining).
 
 <br>
 

@@ -21,19 +21,15 @@ ship a release that adds one, and how a worker describes its kind and declares t
 
 ## Jobs that are running at a deploy
 
-**A deploy fails no job whose worker honors its context.** A `Node` that is asked to stop claims nothing more, and gives
-its running jobs about 17 seconds to finish. It interrupts the ones still running then, and hands them back with their
-attempts intact. Any other process can run them at once, the new release's included. [Stopping and
-draining](workers-and-concurrency.md#stopping-and-draining) has the settings, and what common platforms allow.
+**A deploy fails no job whose worker [stops when it is told to](leases-and-cancellation.md#what-a-worker-should-return).** The
+old process gives its running jobs a while to finish, and hands the others back with their attempts intact. Any process can
+run those at once, the new release's included. [Stopping and draining](workers-and-concurrency.md#stopping-and-draining) says
+how long the jobs have, and how to give them more.
 
-- **A job longer than that starts again on every deploy that meets it.** [Have its worker save what is
-  done](leases-and-cancellation.md#what-a-worker-should-return), or give the process more time to stop. The next attempt
-  may run on the other release, so both must be able to read what was saved.
-- **It is free ten times.** After `DriverOpts.MaxInterruptions` of them, an interruption spends an attempt. A job that is
-  handed back while the whole fleet is being replaced can be claimed by another process that is about to stop, and be
-  interrupted more than once in one deploy.
-- **A worker that ignores its context can't be handed back.** Its job is recovered as after a crash, once its process is
-  gone.
+- **A longer job starts again on every deploy that meets it,** unless its worker saves what is done. The next attempt may run
+  on the other release, so both must be able to read what was saved.
+- **The first ten interruptions of a job cost no attempt** ([how to change that](workers-and-concurrency.md#how-often-an-interruption-is-free)).
+  One deploy can take more than one of them, when the process that claims the job next is about to be replaced too.
 
 <br>
 

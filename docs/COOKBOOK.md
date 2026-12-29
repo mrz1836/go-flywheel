@@ -295,9 +295,10 @@ and started and finished times maintained by hand beside the job. The runtime al
 
 ## 5a. Make an external call happen once — `Job.EffectKey`
 
-A worker killed after its external call returns and before its finalize commits runs again, and calls again.
-Key the call on something that survives the retry: `Job.EffectKey(name)`, which is `Job.ID + ":" + name`. It
-is the same on every attempt of the job, including a reclaim after a crash, a forced retry and a replay.
+A worker that is killed after its external call returns and before its finalize commits runs again, and calls again. So does
+one that a deploy stops between the call and its return. Key the call on something that survives the retry:
+`Job.EffectKey(name)`, which is `Job.ID + ":" + name`. It is the same on every attempt of the job, including one after a
+crash or an interruption, a forced retry and a replay.
 
 ```go
 func (w *ChargeWorker) Work(ctx context.Context, job *flywheel.Job[ChargeInvoice]) (flywheel.Result, error) {

@@ -292,31 +292,30 @@ that returns a class for it wins, and a timeout still reads as `timeout`.
 ### A node
 
 **End the context you gave `Run`, and the node stops in good order.** Pass it a context that ends on SIGTERM
-(`signal.NotifyContext`). When it ends, `Run`:
+(`signal.NotifyContext`). The jobs then have 25 seconds in all (`NodeConfig.DrainTimeout`):
 
-1. stops the claims of every runner, those added with `AddRunner` included, and gives the running jobs time to finish;
-2. interrupts the ones still running when only `InterruptGrace` is left of `DrainTimeout`. Their workers' contexts end,
-   for the cause `flywheel.ErrInterrupted`, and a job whose worker then returns an error goes back to the queue at once,
-   with its attempts intact, for another process to run;
-3. stops the scheduler, the health server and the rest once the last job is recorded, or `DrainTimeout` has passed, and
-   returns.
+1. The node claims nothing more, for any of its runners, and the running jobs may finish. It is gone as soon as they have.
+2. About 17 seconds in, it interrupts the jobs still running, which leaves them the last 8 (`InterruptGrace`) to stop. Their
+   workers' contexts end, for the cause `flywheel.ErrInterrupted`, and a job whose worker then returns an error goes back to
+   the queue at once, with its attempts intact, for another process to run.
+3. After the jobs, the rest of the node gets at least one second, so `Run` can end up to a second after `DrainTimeout`. The
+   scheduler gives up its [lead](scheduler-and-retention.md#one-leader-however-many-schedulers) in it.
 
-**By default the jobs have 25 seconds:** about 17 to finish in, and 8 for the ones that don't to stop and be
-recorded. A node with nothing running stops at once, unless its database doesn't answer
-([below](#a-stop-while-the-database-doesnt-answer)). If your jobs are longer and your platform waits longer, say so:
+**If your jobs take longer, give them the time:** set `DrainTimeout` to your longest job plus ten seconds, and what your
+platform allows a few seconds above that.
 
 <!-- snippet:drain-timeout -->
 ```go
 node, err := flywheel.NewNode(flywheel.NodeConfig{
     Runners:      runners,
-    DrainTimeout: 110 * time.Second, // in all: the platform kills the process after 120
+    DrainTimeout: 110 * time.Second, // for jobs of up to 100, where the platform kills the process after 120
     // InterruptGrace, the last part of it, is a third of DrainTimeout, and at most ten seconds.
 })
 ```
 
-**Set `DrainTimeout` a few seconds below what your platform allows** between its stop signal and its kill. A process that
-is killed records nothing: its jobs wait for the [lease sweep](leases-and-cancellation.md#leases-the-heartbeat-and-the-fence),
-and each has spent an attempt. These are common limits, and every one of them can be configured:
+The platform's limit is the time between its stop signal and its kill. A process that is killed records nothing: its jobs
+wait for the [lease sweep](leases-and-cancellation.md#leases-the-heartbeat-and-the-fence), and each has spent an attempt.
+These are common limits, and every one of them can be configured:
 
 | Where the process runs | Killed after, by default | `DrainTimeout` |
 |---|---|---|
@@ -325,58 +324,58 @@ and each has spent an attempt. These are common limits, and every one of them ca
 | systemd | 90 s (`TimeoutStopSec`) | up to 80 s |
 | `docker stop` | 10 s | 7 s, or allow it more time |
 
-The few seconds are for what comes after the jobs. The scheduler, which gives up its
-[lead](scheduler-and-retention.md#one-leader-however-many-schedulers), and the rest have at least a second to stop in, so
-`Run` can take about a second more than `DrainTimeout` when the jobs have used all of it. Then your program has its own
-things to close.
-
 **On Kubernetes, a `preStop` hook uses the same 30 seconds.** With one that sleeps for 10, only 20 are left when SIGTERM
 comes. Set `DrainTimeout` to 15 seconds then, or raise `terminationGracePeriodSeconds` by what the hook takes.
 
-**A worker that honors its context needs no change.** Pass the context to what the worker calls, and return the error that
-comes back. A worker that sees its context end and returns `nil` is recorded as succeeded, and the rest of its work is
-never done ([What a worker should return](leases-and-cancellation.md#what-a-worker-should-return)).
+**A worker passes its context to what it calls, and returns the error that comes back.** One that returns no error when it is
+stopped has [lost the rest of its work](leases-and-cancellation.md#what-a-worker-should-return).
 
-**A worker that ignores its context keeps its job.** `Run` returns without it when `DrainTimeout` has passed, and logs a
-warning for each runner with the number of jobs it left in flight. Such a job is not handed back, since a second copy
-would run beside the first. Once the process is gone, it is recovered as after a crash.
+**A worker that ignores its context can't be handed back.** A second copy of its job would run beside the first. `Run`
+returns without it when `DrainTimeout` has passed, and the log says [how many jobs were
+left](../RUNBOOK.md#symptom-leases-keep-expiring). Once the process is gone they are recovered as after a crash.
 
 **On a second signal, call `Interrupt`.** It is for a person at a terminal, say, who has waited long enough: the running
-jobs are interrupted at once. `Run` still returns only once they are recorded, inside the same `DrainTimeout`:
+jobs are interrupted at once.
 
 <!-- snippet:second-signal -->
 ```go
+ctx, drain := context.WithCancel(context.Background())
+defer drain()
 signals := make(chan os.Signal, 2)
 signal.Notify(signals, syscall.SIGINT, syscall.SIGTERM)
 defer signal.Stop(signals)
 go func() {
     <-signals
-    drain() // the first signal: ends ctx, and the running jobs may finish
+    drain() // the first signal ends ctx: the running jobs may finish
     <-signals
-    node.Interrupt() // the second: they are handed back now
+    signal.Stop(signals) // a third one ends the process
+    node.Interrupt()     // the second: the running jobs are handed back now
 }()
 return node.Run(ctx)
 ```
 
-`Interrupt` is safe at any time and from any goroutine, and it stays in force: on a node whose context is live it makes
-`Run` stop and return, and before `Run` it keeps the node from starting.
+`Run` still returns only once they are recorded, inside the same `DrainTimeout`. With a negative one it goes on waiting for a
+worker that ignores its context, which is what the third signal is for. `Interrupt` is safe at any time and from any
+goroutine, and it stays in force: on a node whose context is live it makes `Run` stop and return, and before `Run` it keeps
+the node from starting.
 
 **A component that fails stops the node as `Interrupt` does.** When the health server can't listen, for instance, the
 running jobs are interrupted and handed back, and `Run` returns the error. The scheduler and the health server don't
 wait for the jobs then: a standby can lead at once, and `/readyz` stops answering. One that fails while the node is
 already stopping doesn't cut that short: the jobs keep the time they have, and `Run` returns the error at the end.
 
-**Two settings turn the interruption off, in part or altogether:**
+**Two settings change when the jobs are interrupted:**
 
 - `DrainTimeout: -1` waits for the running jobs, however long they take. Their leases are renewed meanwhile. Use it where
   nothing kills the process.
-- `InterruptGrace: -1` interrupts only as `DrainTimeout` passes, and `Run` doesn't wait for the jobs after it. It is for
-  workers that must not be asked to stop early. A job that is still running then is recovered as after a crash, unless
-  its worker returns before the process exits.
+- `InterruptGrace` is the last part of `DrainTimeout`, and `NewNode` refuses one that is longer. `-1` interrupts only as
+  `DrainTimeout` passes, and `Run` doesn't wait for the jobs after it. It is for workers that must not be asked to stop
+  early. A job that is still running then is recovered as after a crash, unless its worker returns, and the attempt is
+  recorded, before the process exits.
 
 <a name="a-stop-while-the-database-doesnt-answer"></a>**A stop while the database doesn't answer takes longer, also with
 nothing running.** A claim that a runner has sent may have taken a job, so the stop waits for it as for a job. It gives a
-claim up five seconds after the jobs are interrupted: 22 seconds into a stop at the defaults, and five after `Interrupt`.
+claim up two seconds after the jobs are interrupted: 19 seconds into a stop at the defaults, and two after `Interrupt`.
 With `DrainTimeout: -1` it waits until the database answers. The attempts that ended meanwhile can't be recorded either,
 so their jobs are recovered as after a crash.
 
@@ -385,38 +384,71 @@ drain](nodes-and-queues.md#nodes-and-queue-pause) interrupt nothing, since the p
 that adds a job kind has one more thing to get right: see
 [Rolling deploys and new job kinds](deploys-and-kinds.md#rolling-deploys-and-new-job-kinds).
 
-### A runner of your own
+### How often an interruption is free
 
-**Drain is explicit.** `Stop` and `Drain` are safe before `Run`, concurrently with it, and after it
-returns:
+**The first ten interruptions of a job cost no attempt.** They are counted over its life. After that each one spends an
+attempt, as a failure does, so a job that takes longer than your processes live ends as `discarded`, for the reason
+`interrupted`. An attempt that was stopped before its worker started is always free, and doesn't count.
 
-<!-- snippet:drain -->
+`DriverOpts.MaxInterruptions` is another number, and a negative one lets every interruption spend an attempt. Set it on the
+driver that the runner has. On PostgreSQL:
+
+<!-- snippet:max-interruptions -->
 ```go
-runner.Stop()          // claim nothing further; non-blocking, idempotent, final
-n := runner.InFlight() // how many jobs are executing right now
-
-ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-defer cancel()
-if err := runner.Drain(ctx); err != nil {
-    if timeout, ok := errors.AsType[*flywheel.DrainTimeoutError](err); ok {
-        slog.Warn("drain timed out", "in_flight", timeout.InFlight)
-    }
-}
+driver := flywheel.NewPostgresDriverWithOptions(db, flywheel.DriverOpts{MaxInterruptions: 3})
 ```
 
-`Stop` bounds *when the next claim is issued*, not what happens to a claim already in flight: a batch
-that came back from `Dequeue` after `Stop` landed is already leased, so it is dispatched rather than
-stranded until the sweep, and `Drain` waits for it too.
+On SQLite:
 
-**`Drain` does not cancel in-flight work.** It stops claims, then waits. Set `DefaultTimeout`, or a timeout per
-kind or job, to bound an attempt that would hold the drain open. When `Drain` times out, the jobs still running
-keep their leases; if the process then exits, the lease sweep recovers them as it does after a crash.
+<!-- snippet:max-interruptions-sqlite -->
+```go
+driver, err := flywheel.NewSQLiteDriverWithOptions(db, flywheel.SQLiteOpts{
+    DriverOpts: flywheel.DriverOpts{MaxInterruptions: 3},
+})
+```
 
-**Ending the runner's context interrupts its workers.** When the context you give `Run` or `RunUntilIdle` ends, by a
-cancel or by its deadline, so does every worker's. A worker that returns an error then has not failed: its job goes back
-to the queue at once, with its attempts intact ([When a worker's context
-ends](leases-and-cancellation.md#when-a-workers-context-ends)). So call `Drain` first, end the context when it times
-out, and wait for `Run` to return: that is what a `Node` does.
+### A runner of your own
+
+**Ending the runner's context interrupts its jobs at once.** They are handed back as a node's are. To let them finish first,
+give the runner a context of its own, drain it when the signal comes, and end that context last. That is what a `Node` does:
+
+<!-- snippet:stop-a-runner -->
+```go
+runCtx, interruptJobs := context.WithCancel(context.Background())
+defer interruptJobs()
+ended := make(chan error, 1)
+go func() { ended <- runner.Run(runCtx) }()
+
+select {
+case err := <-ended:
+    return err // it couldn't start: the schema is outdated, say
+case <-signalCtx.Done(): // from signal.NotifyContext
+}
+
+// Claim nothing more, and give the running jobs 20 seconds to finish.
+drainCtx, cancelDrain := context.WithTimeout(context.Background(), 20*time.Second)
+defer cancelDrain()
+if err := runner.Drain(drainCtx); err != nil {
+    slog.Warn("interrupting the jobs still running", "error", err) // the error says how many
+}
+
+interruptJobs() // the jobs that are left go back to the queue
+if err := <-ended; !errors.Is(err, context.Canceled) {
+    return err
+}
+return nil // every attempt is recorded
+```
+
+`Run` returns only then, so wait for it. A worker that ignores its context keeps it waiting, and so does a database that
+doesn't answer, for up to two seconds.
+
+**`Drain` claims nothing more, waits, and cancels nothing.** When it times out, its `*DrainTimeoutError` counts the jobs still
+running in `InFlight`. `Stop` does only the first part, without waiting. It decides when the last claim is sent, and not what
+becomes of one on its way: the jobs that one brings are leased already, so they are run, and `Drain` waits for them too. Both
+are safe before `Run`, beside it and after it.
+
+**A runner that was given a deadline** is for a process with a time limit: see [the bounded
+process](executors-and-middleware.md#running-one-registry-across-two-executors).
 
 **A stopped `Runner` cannot be restarted.** If your process outlives a single invocation (a Lambda on a warm
 container, a bounded drain driven by an external scheduler), build a `Runner` per invocation rather than

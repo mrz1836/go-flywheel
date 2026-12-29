@@ -119,9 +119,9 @@ again for about one `LeaseDuration` too, under the same fence, and doesn't call 
 **A result that cannot be stored does not run the work again.** It is refused the same way every time: a follow-up
 fan-out over `DriverOpts.FollowUpLimit`, an `OnChildrenEnd` with no children, a follow-up or a continuation with
 invalid tags, metadata or args, or an output JSON cannot encode. So a successful attempt that returns one is
-discarded, with the reason on its run, and none of its follow-ups is enqueued. An attempt that failed, snoozed or
-was cancelled keeps its own outcome. An output over `DriverOpts.MaxOutputBytes` is not refused: a marker with its
-size and first bytes is stored in its place.
+discarded, with the reason on its run, and none of its follow-ups is enqueued. An attempt that failed, snoozed, was
+cancelled or was interrupted keeps its own outcome. An output over `DriverOpts.MaxOutputBytes` is not refused: a
+marker with its size and first bytes is stored in its place.
 
 <a name="the-order-of-verdicts"></a>**A worker's verdict is explicit, and its order is fixed.** A worker steers its job by what
 it returns. In order of precedence: a job cancelled under the attempt; `Result.Cancel`; `Result.Snooze`; a returned
@@ -239,8 +239,8 @@ go-flywheel's own tables are in, completed in the same transaction (see
 
 **A worker performing a non-idempotent external operation must make it idempotent** — and the runtime
 hands you the key to do it. `Job.EffectKey(name)` returns `Job.ID + ":" + name`. It is the same on every
-attempt of the job: a retry after an error, a snooze, a reclaim after a crash, a forced retry and a replay
-all run the same job, so they all carry the same key. Use it as the idempotency key on the external
+attempt of the job: a retry after an error, a snooze, an interruption, a reclaim after a crash, a forced retry and a
+replay all run the same job, so they all carry the same key. Use it as the idempotency key on the external
 request, the conditional-write predicate, or the dedup check:
 
 - An idempotency key on the outbound request (most payment and messaging APIs accept one) — pass

@@ -288,6 +288,8 @@ queue](deploys-and-kinds.md#worker-defaults) needs no option here.
 
 A timeout only ends the worker's context. A worker that ignores it and returns no error succeeds, however long it took.
 
+For what it does when its process stops, see [When the process stops](#when-the-process-stops).
+
 ### When the job ends in another state
 
 `Require` says what the attempt did, and what that did to the job. This is what the test above prints if it wants
@@ -732,6 +734,62 @@ func TestNodeEmailsAnApprovedInvoice(t *testing.T) {
 
 The last argument is how long to wait at most, in real time. Make it generous: it only matters when the test fails. For
 everything else, an [`Env`](#run-one-job) is faster, and waits for nothing.
+
+### When the process stops
+
+A worker that is stopped before it is done [must return an
+error](leases-and-cancellation.md#what-a-worker-should-return). `Interrupt` stops a node at once, without the wait of a real
+stop, and the job goes back to the queue:
+
+<!-- snippet:interrupt-a-node -->
+```go
+func TestEmailInvoiceGoesBackWhenTheNodeStops(t *testing.T) {
+    db := flywheeltest.NewDB(t)
+    worker := EmailInvoiceWorker{Send: func(ctx context.Context, _ int) error {
+        <-ctx.Done() // the mail server doesn't answer
+        return ctx.Err()
+    }}
+    node, err := flywheel.NewNode(flywheel.NodeConfig{
+        Runners: []flywheel.RunnerConfig{RunnerConfig(db, worker)},
+    })
+    if err != nil {
+        t.Fatal(err)
+    }
+    if err := ApproveInvoice(t.Context(), flywheel.NewClient(db), db, 42); err != nil {
+        t.Fatal(err)
+    }
+    job := flywheeltest.RequireEnqueued(t, db, EmailInvoice{InvoiceID: 42}, flywheel.InsertOpts{})
+
+    stopped := make(chan error, 1)
+    go func() { stopped <- node.Run(t.Context()) }()
+    flywheeltest.WaitForJobState(t, db, job.ID, flywheel.StateRunning, 10*time.Second)
+    node.Interrupt()
+    if err := <-stopped; err != nil {
+        t.Errorf("the node stopped with: %v", err)
+    }
+    if got := flywheeltest.StateOf(t, db, job.ID); got != flywheel.StateAvailable {
+        t.Errorf("the job is %s, want it available for another process", got)
+    }
+}
+```
+
+To try the worker alone, call it with a context that has ended for that cause:
+
+<!-- snippet:test-a-stop -->
+```go
+func TestEmailInvoiceReturnsAnErrorWhenItIsStopped(t *testing.T) {
+    ctx, stop := context.WithCancelCause(t.Context())
+    worker := EmailInvoiceWorker{Send: func(ctx context.Context, _ int) error {
+        stop(flywheel.ErrInterrupted) // the process stops while the mail server answers
+        return ctx.Err()
+    }}
+
+    _, err := worker.Work(ctx, &flywheel.Job[EmailInvoice]{Args: EmailInvoice{InvoiceID: 42}})
+    if err == nil {
+        t.Error("want an error, so that the job goes back to the queue")
+    }
+}
+```
 
 The [package documentation](https://pkg.go.dev/github.com/mrz1836/go-flywheel/flywheeltest) has every helper, and
 [`examples/sqlite-quickstart`](../../examples/sqlite-quickstart) is a small program with a test of its job.

@@ -88,8 +88,8 @@ can store is capped, and a cut record says so:
   follow-up's args or metadata is stored as U+FFFD, on both databases, so a stray byte in a command's
   output does not cost the run its record. The same goes for captured log lines and progress. A kind, a
   queue or an executor class is never altered: a follow-up or continuation that names such a one is refused.
-- **An output that cannot be stored at all**, such as one JSON cannot encode. A failed, snoozed or
-  cancelled attempt keeps its outcome without the output, and its error says why. A successful one is
+- **An output that cannot be stored at all**, such as one JSON cannot encode. A failed, snoozed, cancelled or
+  interrupted attempt keeps its outcome without the output, and its error says why. A successful one is
   discarded with the reason, since a retry would return the same output.
 
 **The lifetime of `job_runs.id`, so you can decide your FK's `ON DELETE`:**

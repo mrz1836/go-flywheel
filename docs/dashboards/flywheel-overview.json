@@ -263,7 +263,7 @@
                 "type": "prometheus",
                 "uid": "${DS_PROMETHEUS}"
             },
-            "description": "Queue lag: how long the oldest ready job has been claimable. A growing value is the canonical under-capacity signal.",
+            "description": "Queue lag: how long the oldest ready job has been claimable. A growing value is the canonical under-capacity signal. A short spike right after a deploy is not one: a job that a stopping process handed back keeps its due time.",
             "fieldConfig": {
                 "defaults": {
                     "thresholds": {

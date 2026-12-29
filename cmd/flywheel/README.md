@@ -482,8 +482,10 @@ commands, and exits within ten seconds at most. **An interrupted job has not
 failed.** It goes back to the queue at once, with its attempts intact, for another
 `serve`, or for this one when it starts again, and its run reads `interrupted`.
 The command starts from the beginning then, so it must stand being
-stopped halfway. A job is handed back like this ten times; after that each
-interruption spends an attempt, so a job longer than your `serve` ever runs still ends:
+stopped halfway. After [the first
+ten](../../docs/guides/workers-and-concurrency.md#how-often-an-interruption-is-free)
+each interruption spends an attempt, so a job longer than your `serve` ever runs
+still ends:
 
 ```yaml
 runtime:

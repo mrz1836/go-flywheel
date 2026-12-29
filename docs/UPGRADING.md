@@ -12,10 +12,177 @@ you run, or a later one.
 
 ## Contents
 
+- [From v0.51.1](#from-v0511)
 - [From v0.51.0](#from-v0510)
 - [From v0.50.0](#from-v0500)
 - [From v0.49.0](#from-v0490)
 - [From v0.47.0 or earlier](#from-v0470-or-earlier)
+
+<br>
+
+## From v0.51.1
+
+A process that stops now hands the jobs it can't finish back to the queue, and that spends none of their attempts. If
+`flywheel serve` is all you run, you most likely have nothing to do: it migrates the database itself, and
+[hands its jobs back too](#serve-puts-the-jobs-it-stops-back). Otherwise, in this order:
+
+1. [Migrate the database](#one-new-column). The old release runs on it as well.
+2. Look for [workers that return `nil`](#a-worker-that-stops-early-returns-an-error) when their context ends.
+3. Choose a [`DrainTimeout`](#a-node-stops-within-25-seconds).
+4. Adjust [your alerts and dashboards](#what-you-see-of-a-stopped-job).
+5. Deploy.
+
+The compiler names none of these places, nor these, which fewer programs have:
+
+| You | Read |
+|---|---|
+| set `MaxAttempts: 1` so that a job never runs twice | [One attempt is no longer one start](#one-attempt-is-no-longer-one-start) |
+| run a `Runner` without a `Node` | [A runner of your own](#a-runner-of-your-own) |
+| have a `Driver` that writes `Finalize` itself | [A `Driver` of your own records an interruption](#a-driver-of-your-own-records-an-interruption) |
+
+### One new column
+
+Schema version 5, `0005_interrupted_attempts.sql`, adds `interrupted` to `job_stats_hourly`, with a default of zero. [Migrate
+the database](INTEGRATING.md#upgrading-an-existing-database) before the deploy, as always. Until then a `Scheduler` with
+`StatsRollupInterval` set refuses to start, with `ErrSchemaOutdated`, and `Stats` can't read the rollups.
+
+Both releases can run on the migrated database during the deploy. Two things to know:
+
+- **v0.51.1 stops as it did.** The jobs that its processes can't finish when you replace them spend an attempt one last time.
+- **v0.51.1 runs a job that was handed back like any other,** and shows its run as `interrupted`. If its scheduler still
+  leads, it counts such an attempt in `attempts` alone. `RebuildStats` from the new release, or `flywheel stats rebuild`,
+  corrects those hours.
+
+### A worker that stops early returns an error
+
+A node without a `DrainTimeout` used to stop without ending its workers' contexts. Now it ends those of the jobs that don't
+finish in time. A worker that then returns `nil` has succeeded, as it always had, and the rest of its work is never done.
+
+Before:
+
+```go
+if ctx.Err() != nil {
+    return flywheel.Result{}, nil
+}
+```
+
+After:
+
+<!-- snippet:stop-early -->
+```go
+if err := ctx.Err(); err != nil {
+    return flywheel.Result{}, err // the work isn't finished
+}
+```
+
+The job then starts again from the beginning, unless its worker
+[keeps its place](guides/leases-and-cancellation.md#what-a-worker-should-return).
+
+### A node stops within 25 seconds
+
+`NodeConfig.DrainTimeout` left at zero used to wait for the running jobs, however long they took. It now means 25 seconds, so
+that a node is gone before the kill that platforms commonly send after 30. The jobs have about 17 of them to finish in.
+
+**Who should look:**
+
+- **Your jobs run longer than that, and the process had the time to finish them.** Set `DrainTimeout` a few seconds below
+  what your platform allows ([common limits](guides/workers-and-concurrency.md#a-node)). Where nothing kills the process, a
+  negative value waits as zero did.
+- **A worker of yours ignores its context.** `Run` now returns while it still works. Once the process has exited, its job is
+  recovered as after a crash, and has spent an attempt. Have the worker check its context, or wait for it as below.
+- **You have set `DrainTimeout`.** The running jobs were cancelled when it had passed. They are now interrupted earlier: a
+  third of `DrainTimeout` before its end, or ten seconds if that is less. To keep the old finishing time, raise it by that
+  much.
+- **You call `RemoveRunner`.** The default doesn't bound it, but a positive `DrainTimeout` does, as before. If you set one
+  now, a removal can return a `*DrainTimeoutError`.
+
+Before:
+
+```go
+node, err := flywheel.NewNode(flywheel.NodeConfig{Runners: runners})
+```
+
+After, to go on waiting for every job:
+
+<!-- snippet:wait-for-every-job -->
+```go
+node, err := flywheel.NewNode(flywheel.NodeConfig{
+    Runners:      runners,
+    DrainTimeout: -1, // or 110 * time.Second, where the platform kills the process after 120
+})
+```
+
+### What you see of a stopped job
+
+- **An outcome and a reason are new.** `RunOutcome` has `interrupted`, and `EndReason` too, for a job whose last attempt an
+  interruption spent. Give both a case in a `switch`.
+- **What follows the children of a job that the lease sweep discarded is told `crashed`,** also when its worker returned
+  late or had never started. It was told `failed` then.
+- **It counts in `flywheel_jobs_finished_total{outcome="interrupted"}`.** It is no longer in `flywheel_jobs_errored_total`, nor,
+  while it is free, in `flywheel_jobs_retried_total`. An alert on every outcome but `success` should leave it out.
+- **The lag can jump at a deploy.** A job that was handed back keeps its due time. Until it is claimed again,
+  `flywheel_queue_oldest_ready_seconds` includes the time it had run, and so does the queue wait of its next attempt. Have the
+  alert wait a few minutes.
+- **[The Grafana dashboard](dashboards/README.md) shows the interruptions** beside the errors and the retries. Import it again.
+- **The operator API** has `interrupted` among the outcomes of its statistics, and among the reasons a job ended for. A client
+  generated from its document, with a closed list of reasons, has to be generated again.
+
+| Log line | What changed |
+|---|---|
+| `flywheel: job attempt interrupted by a shutdown` | New, at info, from `observers.NewSlog`. Such an attempt logged `flywheel: job attempt failed`, or `flywheel: job failed and was discarded` |
+| `flywheel: node stopping` | New, at info, when a stop begins, with `in_flight` and `drain_timeout` |
+| `flywheel: node interrupting the jobs still running` | New, at info: the jobs' time to finish is over. `in_flight` says how many there are |
+| `flywheel: node drain timed out with jobs still in flight` | It came with every drain that ran out of time. Now it is only for what is left at the end: a worker that hasn't returned, or a database that doesn't answer |
+| `flywheel: node stopped, with jobs left on their leases` | New, at info: the last line of a node after such a drain, with `in_flight`. It was `flywheel: node drained and stopped`, which now means that no job was left |
+| `flywheel: node interrupted before it started; it runs nothing` | New, at info: `Interrupt` was called before `Run` |
+| `jobs: dispatch failed` | Also for an attempt that couldn't be recorded as the run ended, which nothing reported |
+| `flywheel serve: stopping, waiting for the running jobs; a second SIGINT or SIGTERM interrupts them` | Ended in `cancels them` |
+| `flywheel serve: interrupting the running jobs` | Was `flywheel serve: cancelling the running jobs` |
+
+### One attempt is no longer one start
+
+A job with `MaxAttempts: 1` whose worker returned an error when it was stopped was discarded. It now goes back to the queue,
+and runs again. One whose worker ignores its context, or whose process is killed, is discarded by the lease sweep, as before.
+Where a job must not start twice, say so in the worker, at the place where it returns the error:
+
+<!-- snippet:never-again -->
+```go
+if errors.Is(context.Cause(ctx), flywheel.ErrInterrupted) {
+    return flywheel.Result{}, flywheel.Permanent(err) // discards the job
+}
+```
+
+To have every interruption spend an attempt, whatever the job, set
+[`MaxInterruptions`](guides/workers-and-concurrency.md#how-often-an-interruption-is-free) to a negative value.
+
+### A runner of your own
+
+When the context that you give `Run` or `RunUntilIdle` ends, the jobs still running are interrupted in the same way. Each used
+to fail: it spent an attempt, and waited for a retry or was discarded.
+
+- **At the deadline of that context, a worker's `ctx.Err()` is `context.Canceled`,** where it was `context.DeadlineExceeded`.
+  Code of yours in a worker or a middleware that asks for it reads `context.Cause(ctx)` instead: `flywheel.ErrInterrupted`
+  is the end of the run, and `context.DeadlineExceeded` still the job's own timeout. `ctx.Deadline()` hasn't changed.
+- **A cause of your own is wrapped,** if you gave that context one with `context.WithCancelCause`. `errors.Is` still finds it in
+  `context.Cause(ctx)`, and a comparison with `==` no longer does. So it is with the signal that `signal.NotifyContext` names.
+- **The two calls can return up to two seconds after the context has ended,** when the database doesn't answer. Leave room for
+  that before the kill of your platform.
+- **A test that ends the context of a runner** finds its job `available` and the run `interrupted`, where it found
+  `retryable`, and `error` or `timeout`.
+
+### `serve` puts the jobs it stops back
+
+The jobs that `flywheel serve` stops, when `runtime.drain_timeout` passes or on a second signal, used to fail. They now go
+back to the queue, and their commands start again from the beginning. Their runs say `jobs: attempt interrupted by a
+shutdown: …`, where they said `flywheel serve stopped before the job finished: …`. Without `runtime.drain_timeout` it still
+waits without a limit.
+
+### A `Driver` of your own records an interruption
+
+A `Driver` that wraps a built-in one and calls its `Finalize` has nothing to do. One that writes it itself is given such an
+attempt with an error that `errors.Is` matches to `flywheel.ErrInterrupted`. When the result asks for no snooze and no cancel,
+record the outcome `interrupted`, make the job `available` with its `scheduled_at` as it is, clear the lease, and raise
+`max_attempts` by one, as for a snooze. Bound how often you do that for one job, or one that every deploy stops never ends.
 
 <br>
 
@@ -913,6 +1080,6 @@ job's `InsertOpts.Timeout` nor the runner's `DefaultTimeout` sets one. For a slo
 
 #### A second signal stops `serve`
 
-The first SIGINT or SIGTERM still waits for running jobs. A second one now cancels them; a cancelled job is retried
-unless that was its last attempt. `runtime.drain_timeout`, or `serve --drain-timeout`, does the same after a limit;
-unset, the wait has none.
+The first SIGINT or SIGTERM still waits for running jobs. A second one now stops them, and [they go back to the
+queue](#serve-puts-the-jobs-it-stops-back). `runtime.drain_timeout`, or `serve --drain-timeout`, does the same after a
+limit; unset, the wait has none.

@@ -71,7 +71,8 @@ return node.Run(ctx)
 ```
 
 **The bounded process** builds a bare `Runner`, on a driver and registry of its own, and drains under a deadline
-that reserves a teardown margin below its own budget:
+that reserves a teardown margin below its own budget. Five seconds are enough: the jobs that the deadline cuts off are
+handed back in it, and a claim that the database doesn't answer is given up after two.
 
 <!-- snippet:bounded-process -->
 ```go
@@ -83,8 +84,8 @@ if err != nil {
     return err
 }
 
-// Reserve teardown time: a deadline set at the platform's limit gets the
-// process killed mid-finalize.
+// Leave time to hand back the jobs still running. With a deadline at the
+// platform's limit the process is killed first, and they wait for the sweep.
 budget, cancel := context.WithTimeout(ctx, invocationBudget-teardownMargin)
 defer cancel()
 
@@ -116,10 +117,10 @@ error then has not failed: its attempt is recorded as `interrupted`, not as a `t
 queue at once, in its old place and with its attempts intact. `RunUntilIdle` returns once that is recorded, and the next
 invocation takes the job.
 
-- **A job longer than every invocation still ends.** It is handed back for free up to `DriverOpts.MaxInterruptions`
-  times, 10 by default. After that each interruption spends an attempt.
-- **A worker that ignores its context holds `RunUntilIdle` past the deadline.** One that sees it end should
-  [return an error, never `nil`](leases-and-cancellation.md#what-a-worker-should-return).
+- **A job longer than every invocation still ends:** after [the first ten](workers-and-concurrency.md#how-often-an-interruption-is-free), each
+  interruption spends an attempt.
+- **A worker that ignores its context holds `RunUntilIdle` past the deadline.** Have it [stop with an
+  error](leases-and-cancellation.md#what-a-worker-should-return).
 - **To let running jobs finish instead,** call `runner.Stop()` while there is still time for them: the runner claims
   nothing more, and `RunUntilIdle` returns `ErrRunnerStopped` once they are done.
 

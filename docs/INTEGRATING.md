@@ -436,7 +436,7 @@ once when it ends (by its finalize, or by the lease sweep if its process died).
 |---|---|
 | `id`, `job_id`, `attempt` | the attempt; `(job_id, attempt)` is unique |
 | `kind`, `queue` | the job's, recorded on the attempt; `''` on a row an older release wrote |
-| `outcome` | `started`, `success`, `error`, `timeout`, `snooze`, `cancelled`, `crashed`, `interrupted`. An `interrupted` attempt is one that its process's shutdown stopped before it finished. It is no failure: its job goes back to the queue at once, up to `DriverOpts.MaxInterruptions` times (10 by default), after which an interruption spends an attempt. One whose worker never started is always free, and has a `duration_ms` of 0 |
+| `outcome` | `started`, `success`, `error`, `timeout`, `snooze`, `cancelled`, `crashed`, `interrupted`. An `interrupted` attempt is one that its process's shutdown stopped before it finished. It is no failure: its job goes back to the queue at once, and [the first ten](guides/workers-and-concurrency.md#how-often-an-interruption-is-free) cost no attempt. One whose worker never started is always free, and has a `duration_ms` of 0 |
 | `executor_class`, `executor_id` | which pool and which process ran it |
 | `started_at`, `finished_at` | in UTC; `finished_at` is NULL while running and written once |
 | `duration_ms` | start to finalize; NULL while running and for `crashed` |

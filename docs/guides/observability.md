@@ -37,8 +37,11 @@ The [`observers/`](../../observers) package has adapters for it:
   observer is passed to the scheduler. An attempt that a shutdown interrupted logs at info.
   `observers.NewMulti(...)` fans events out to several observers at once.
 
-A `Node` logs its own stop to `NodeConfig.Logger`: how many jobs it interrupts, at info, and how many it had to leave
-running, at warn ([the lines](../RUNBOOK.md#symptom-leases-keep-expiring)).
+**While a process stops, an observer is still told of each attempt.** The context of `OnFinish`, `OnRetry` and `OnSupersede`
+doesn't end with the run, so what an observer sends with it isn't cut off. A `Node` logs its own stop to `NodeConfig.Logger`,
+from `flywheel: node stopping` to its last line, and [the runbook](../RUNBOOK.md#symptom-leases-keep-expiring) says what each
+line tells. A runner logs an attempt that couldn't be recorded at error, as `jobs: dispatch failed`: the job waits for the
+lease sweep.
 
 The runner logs what no event covers to `RunnerConfig.Logger`. Six lines to know, each at warn:
 
@@ -167,9 +170,10 @@ it still led during an upgrade: it counted such attempts in `Attempts` alone. `f
 table.
 
 **A deploy doesn't look like an incident.** An attempt that its process's shutdown stopped before it finished counts in
-`Attempts` and `Outcomes.Interrupted`. It is in no retry count and no error group, and raises no anomaly, since the job
-didn't fail: it goes back to the queue at once. A job is handed back like that up to `DriverOpts.MaxInterruptions` times
-(10 by default). After that an interruption spends an attempt, and one that spends the last counts in `Discarded`.
+`Attempts` and `Outcomes.Interrupted`. It is in no error group and raises no anomaly, since the job didn't fail: it goes back
+to the queue at once. Once a job has used up [its free interruptions](workers-and-concurrency.md#how-often-an-interruption-is-free), one
+spends an attempt. The observer then gets `OnRetry`, so `flywheel_jobs_retried_total` counts it, with an empty `error_class`,
+though `Retries` of the stats never does. One that spends the last attempt counts in `Discarded`.
 
 **A queue's depth over time.** `QueueDepths` is this instant. Set `SchedulerConfig.QueueSampleInterval`
 (a minute is typical) and the scheduler samples every queue's depth into `job_queue_samples`, keeping
