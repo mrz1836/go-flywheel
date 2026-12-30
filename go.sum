@@ -31,8 +31,8 @@ github.com/jackc/puddle/v2 v2.2.4 h1:N6Mz6EGB9DL0bz3OEfxJ7eoOpjRHnnjpOh+G8kbLoG8
 github.com/jackc/puddle/v2 v2.2.4/go.mod h1:vriiEXHvEE654aYKXXjOvZM39qJ0q+azkZFrfEOc3H4=
 github.com/mattn/go-isatty v0.0.24 h1:tGZZoVgT/KiqK1c8ocVLeDS8BSWMRd47J3Lbz7vsReI=
 github.com/mattn/go-isatty v0.0.24/go.mod h1:nMCL3Zebbrt45jsMDgnfIwz6ydEQApk5oEI3HqDio6A=
-github.com/mrz1836/go-foundation v0.16.0 h1:Go2MQQ5u7ZgBVTIUBg+XZ2y5BFHNFZcZlVQDchfomWc=
-github.com/mrz1836/go-foundation v0.16.0/go.mod h1:qNxzUsDO1yHrx9y+5vysJ1j90F+McWf7c8HvnUqzG18=
+github.com/mrz1836/go-foundation v0.17.0 h1:LrBu049b5v2PI4/LXZCAekt12b/hUt4c2MLoHRPIeb0=
+github.com/mrz1836/go-foundation v0.17.0/go.mod h1:Td6XflMNb9O0WaQAmemL2dxgOXReBnPVCCaz6JdGKd8=
 github.com/mrz1836/go-selfupdate v0.1.8 h1:E/xElk/BJVp0Y1KTJzaztSdVX/eaZdFv0dViZqAURBo=
 github.com/mrz1836/go-selfupdate v0.1.8/go.mod h1:k3xpASWnOANv+f3o0w13u7ej68EJ7rniCH7kU1tikns=
 github.com/ncruces/go-strftime v1.2.2 h1:EljmgLkZ6IyiDMzRD5fhgaHsXaZyoa7ZTI06o9RXrLI=
