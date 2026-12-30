@@ -891,7 +891,8 @@ func (s *soak) conclude(ctx context.Context, report *Report, drainSeconds float6
 	}
 	wl := s.producer.workload()
 	wl.Discovered, wl.Attempts = c.discovered, attempts
-	wl.Succeeded, wl.Discarded, wl.Cancelled = c.tracker.succeeded, c.tracker.discarded, c.tracker.cancelled
+	wl.Succeeded, wl.Discarded = c.tracker.succeeded, c.tracker.discarded
+	wl.Cancelled, wl.Expired = c.tracker.cancelled, c.tracker.expired
 	wl.DrainSeconds = drainSeconds
 	c.mu.Unlock()
 
@@ -937,9 +938,9 @@ func (s *soak) conclude(ctx context.Context, report *Report, drainSeconds float6
 	report.Enqueued = wl.Enqueued
 	if report.Duration > 0 {
 		report.EnqueueThroughput = float64(wl.Enqueued) / report.Duration.Seconds()
-		report.DrainThroughput = float64(wl.Succeeded+wl.Discarded+wl.Cancelled) / report.Duration.Seconds()
+		report.DrainThroughput = float64(wl.Succeeded+wl.Discarded+wl.Cancelled+wl.Expired) / report.Duration.Seconds()
 	}
-	report.Drained, report.Discarded = wl.Succeeded, wl.Discarded+wl.Cancelled
+	report.Drained, report.Discarded = wl.Succeeded, wl.Discarded+wl.Cancelled+wl.Expired
 	report.Storage = samples
 	report.PeakRSS = s.h.peakRSS()
 	report.PeakXactAge, report.PeakLockWaits, report.LongestLockWait = s.h.samples.peaks()
@@ -1180,7 +1181,7 @@ func (c *soakChecker) pass(ctx context.Context) error {
 	c.tracker.pruneRetired(time.Now().Add(-(c.window + 2*c.s.cfg.CheckInterval)))
 	line := fmt.Sprintf("soak: check: %d jobs followed (%d found through their attempts), %d finished, %d lost, "+
 		"%d unverifiable, %d overlaps, %d pending", len(c.tracker.live), c.discovered,
-		c.tracker.succeeded+c.tracker.discarded+c.tracker.cancelled, len(c.tracker.lost),
+		c.tracker.succeeded+c.tracker.discarded+c.tracker.cancelled+c.tracker.expired, len(c.tracker.lost),
 		len(c.tracker.unverifiable), len(c.overlaps), c.pending)
 	c.mu.Unlock()
 	c.s.logf("%s", line)

@@ -52,6 +52,10 @@ type jobRow struct {
 	// SourceJobID is the job this one was enqueued to follow, nil for a job that follows
 	// none. jobs_source is its index.
 	SourceJobID *string
+	// ExpiresAt is when the job stops being worth starting, nil for never. No attempt
+	// starts at or after it; one that is running then is left alone. jobs_expiring is its
+	// index.
+	ExpiresAt *time.Time
 	// DeletedAt is when the job was soft-deleted, nil while it is live. Only the
 	// reads that reach deleted jobs, and the locks of the single-job controls,
 	// select it.

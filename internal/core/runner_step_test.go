@@ -834,7 +834,7 @@ func nextDueSuite(t *testing.T, open dbOpener) {
 	t.Run("jobs a claim passes over", func(t *testing.T) {
 		t.Parallel()
 		e := newStepEnv(t, open(t))
-		for _, state := range []JobState{StateRunning, StateSucceeded, StateCancelled, StateDiscarded, StatePaused} {
+		for _, state := range append(TerminalStates(), StateRunning, StatePaused) {
 			stepSetState(t, e.db, e.enqueue(t, InsertOpts{}), state)
 			requireNone(t, e, nil, string(state))
 		}

@@ -362,10 +362,7 @@ func jobReadsSQLSuite(t *testing.T, open dbOpener) {
 	f := seedReadsFixture(t, db, now)
 	ctx := fixedClockCtx(now)
 	unknown := mintIDAt(now)
-	allStates := []JobState{
-		StateAvailable, StateRunning, StateRetryable, StateScheduled, StatePaused,
-		StateSucceeded, StateCancelled, StateDiscarded,
-	}
+	allStates := append(NonTerminalStates(), TerminalStates()...)
 
 	t.Run("soft_deleted_jobs_are_left_out", func(t *testing.T) {
 		for _, key := range []string{"CD", "RD", "FD"} {
@@ -1019,7 +1016,7 @@ func jobReadStatementSuite(t *testing.T, open dbOpener) {
 	if dialectOf(db) == DialectPostgres {
 		estimate = []string{"SELECT", "EXPLAIN"}
 	}
-	terminal := []JobState{StateSucceeded, StateCancelled, StateDiscarded}
+	terminal := TerminalStates()
 
 	for _, c := range []struct {
 		name string
@@ -1030,7 +1027,7 @@ func jobReadStatementSuite(t *testing.T, open dbOpener) {
 		{"QueryJobs, finished: a page per state", func() error {
 			_, err := QueryJobs(ctx, db, JobQuery{Sort: JobSortFinished, States: terminal})
 			return err
-		}, selects(3)},
+		}, selects(len(terminal))},
 		{"CountJobs under the cap", func() error { _, err := CountJobs(ctx, db, JobQuery{}); return err }, selects(1)},
 		{"CountJobs past the cap", func() error {
 			_, err := CountJobsWithOptions(ctx, db, JobQuery{}, CountOpts{Cap: 2})
@@ -1074,7 +1071,7 @@ func jobReadStatementSuite(t *testing.T, open dbOpener) {
 		{"ListFinished: a page per state", func() error {
 			_, err := ListFinished(ctx, db, ListFinishedParams{})
 			return err
-		}, selects(3)},
+		}, selects(len(terminal))},
 		{"SlowRuns", func() error { _, err := SlowRuns(ctx, db, SlowRunsParams{}); return err }, selects(1)},
 		// Three grouped counts, and the oldest ready job of each of the two
 		// queues with one.

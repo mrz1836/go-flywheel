@@ -609,12 +609,13 @@ func maintenanceStatementSuite(t *testing.T, open dbOpener) {
 
 	_, err = RetentionStatus(ctx, db, time.Hour, []RetentionRule{{State: StateDiscarded, MaxAge: 2 * time.Hour}})
 	require.NoError(t, err)
-	status := cat([]string{"SELECT"}, parentType, []string{"SELECT", "SELECT", "SELECT", "SELECT", "SELECT", "SELECT"})
+	perState := slices.Repeat([]string{"SELECT"}, len(TerminalStates()))
+	status := cat([]string{"SELECT"}, parentType, []string{"SELECT", "SELECT"}, perState, []string{"SELECT"})
 	if pg {
 		status = uncompiled(status...)
 	}
 	assert.Equal(t, status, log.take(),
-		"RetentionStatus: the progress read; the rule's oldest and count; the default's three oldest and count")
+		"RetentionStatus: the progress read; the rule's oldest and count; the default's oldest of each state, and count")
 
 	_, err = Enqueue(ctx, NewClient(db), "count.kind", []byte(`{}`), InsertOpts{})
 	require.NoError(t, err)

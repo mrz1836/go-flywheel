@@ -71,7 +71,7 @@ func TestCLIJobsRetryHelpExplainsBothFlags(t *testing.T) {
 	help := strings.Join(strings.Fields(out), " ")
 	for _, want := range []string{
 		"A waiting, failed, or paused job returns to available.",
-		"A terminal job (succeeded, cancelled, discarded) needs --force.",
+		"A terminal job (succeeded, cancelled, discarded, expired) needs --force.",
 		"A cancelled job whose attempt still runs is refused until that attempt returns.",
 		"A running job is refused: wait for it to finish, or pass --allow-running to re-queue it while its " +
 			"current attempt keeps running; that attempt's result is then discarded, and the work runs twice.",

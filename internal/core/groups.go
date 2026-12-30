@@ -231,6 +231,8 @@ func endedGroup(
 	switch JobState(parent.State) {
 	case StateCancelled:
 		reason = ReasonCancelled
+	case StateExpired:
+		reason = ReasonExpired
 	case StateDiscarded:
 		switch {
 		case run.Crashed:
@@ -245,7 +247,8 @@ func endedGroup(
 	}
 	e := endedJobOf(parent, run, reason)
 	e.AttemptMayRun = reason != ReasonSucceeded && (run.Outcome == OutcomeStarted || run.Outcome == OutcomeCrashed)
-	if e.AttemptMayRun || children[StateCancelled]+children[StateDiscarded] == 0 {
+	failed := unsuccessfulStates()
+	if e.AttemptMayRun || !slices.ContainsFunc(failed, func(s JobState) bool { return children[s] > 0 }) {
 		return e, nil
 	}
 	a := sqlArgs{vals: []any{parent.ID}}
@@ -254,7 +257,7 @@ func endedGroup(
 		other = " AND r.id <> " + a.bind(ending)
 	}
 	var one int
-	switch err := ex.QueryRow(ctx, fmt.Sprintf(childAttemptMayRunSQL, other), a.vals...).Scan(&one); {
+	switch err := ex.QueryRow(ctx, fmt.Sprintf(childAttemptMayRunSQL, statesSQL(stateStrings(failed)), other), a.vals...).Scan(&one); {
 	case errors.Is(err, sql.ErrNoRows):
 	case err != nil:
 		return EndedJob{}, fmt.Errorf("jobs: look for a child's attempt that may run: %w", err)
@@ -489,12 +492,12 @@ const (
 	// scans the table when its statistics say that the table holds little else.
 	lockLiveChildrenSQL = `SELECT count(*) FROM (SELECT 1 FROM jobs WHERE parent_job_id = $1 AND state || '' IN %s ` +
 		`AND deleted_at IS NULL ORDER BY id` + lockToUpdate + `) AS live`
-	// childAttemptMayRunSQL finds a child of $1 that was cancelled or discarded and whose
-	// last attempt has not returned, as far as its run says. %s leaves out a run that is
-	// about to be recorded.
+	// childAttemptMayRunSQL finds a child of $1 that ended without success, in one of the
+	// states %[1]s, and whose last attempt has not returned, as far as its run says. %[2]s
+	// leaves out a run that is about to be recorded.
 	childAttemptMayRunSQL = `SELECT 1 FROM jobs JOIN job_runs AS r ON r.job_id = jobs.id AND r.attempt = jobs.attempt ` +
-		`WHERE jobs.parent_job_id = $1 AND jobs.state IN ('cancelled', 'discarded') AND jobs.deleted_at IS NULL ` +
-		`AND r.outcome IN ('started', 'crashed')%s LIMIT 1`
+		`WHERE jobs.parent_job_id = $1 AND jobs.state IN %[1]s AND jobs.deleted_at IS NULL ` +
+		`AND r.outcome IN ('started', 'crashed')%[2]s LIMIT 1`
 	// groupKeyHoldersSQL reads which job's child holds each of some unique keys (%s). A
 	// holder that is soft-deleted counts as no child, as everywhere in a group.
 	groupKeyHoldersSQL = `SELECT unique_key, parent_job_id FROM jobs WHERE unique_key IN %s AND deleted_at IS NULL`

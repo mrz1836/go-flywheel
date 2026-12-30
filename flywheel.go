@@ -414,6 +414,7 @@ const (
 	PeriodicUpserted         = core.PeriodicUpserted
 	ReasonCancelled          = core.ReasonCancelled
 	ReasonCrashed            = core.ReasonCrashed
+	ReasonExpired            = core.ReasonExpired
 	ReasonFailed             = core.ReasonFailed
 	ReasonInterrupted        = core.ReasonInterrupted
 	ReasonSucceeded          = core.ReasonSucceeded
@@ -428,6 +429,7 @@ const (
 	StateAvailable           = core.StateAvailable
 	StateCancelled           = core.StateCancelled
 	StateDiscarded           = core.StateDiscarded
+	StateExpired             = core.StateExpired
 	StatePaused              = core.StatePaused
 	StateRetryable           = core.StateRetryable
 	StateRunning             = core.StateRunning

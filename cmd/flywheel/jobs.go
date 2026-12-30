@@ -601,11 +601,11 @@ func newJobsRetryCmd(configPath *string) *cobra.Command {
 		Use:   "retry <job-id>",
 		Short: "Return a job to available so it runs again",
 		Long: `A waiting, failed, or paused job returns to available. A terminal job
-(succeeded, cancelled, discarded) needs --force. A cancelled job whose attempt
-still runs is refused until that attempt returns. A running job is refused:
-wait for it to finish, or pass --allow-running to re-queue it while its current
-attempt keeps running; that attempt's result is then discarded, and the work
-runs twice.`,
+(succeeded, cancelled, discarded, expired) needs --force. A cancelled job whose
+attempt still runs is refused until that attempt returns. A running job is
+refused: wait for it to finish, or pass --allow-running to re-queue it while its
+current attempt keeps running; that attempt's result is then discarded, and the
+work runs twice.`,
 		Args: cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			opts := flywheel.RetryOpts{Force: force, AllowRunning: allowRunning}

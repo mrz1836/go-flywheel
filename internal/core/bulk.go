@@ -21,7 +21,7 @@ const (
 	// BulkRetry returns an available, retryable, scheduled, or paused job, and
 	// with Retry.Force a terminal one, to available, as RetryJobWithOptions does.
 	BulkRetry BulkAction = "retry"
-	// BulkDelete soft-deletes a succeeded, cancelled, or discarded job, as
+	// BulkDelete soft-deletes a succeeded, cancelled, discarded, or expired job, as
 	// DeleteJob does: RestoreJob brings one back, and PurgeJob erases one.
 	BulkDelete BulkAction = "delete"
 	// BulkReschedule moves an available, retryable, scheduled, or paused job's
@@ -45,7 +45,7 @@ const (
 	// too: a cancel fences a running attempt without stopping it, and retrying
 	// the job would start a second attempt beside the first.
 	BulkSkipRunning BulkSkipReason = "running"
-	// BulkSkipTerminal is a succeeded, cancelled, or discarded job an action that
+	// BulkSkipTerminal is a succeeded, cancelled, discarded, or expired job an action that
 	// needs a live job left alone: a retry without Retry.Force, a cancel, a
 	// reschedule, a pause, or a resume. A forced retry leaves the row that stands for a
 	// batch (BatchKind) too.

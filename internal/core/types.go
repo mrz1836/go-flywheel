@@ -78,13 +78,18 @@ const (
 	StateSucceeded JobState = "succeeded"
 	StateCancelled JobState = "cancelled"
 	StateDiscarded JobState = "discarded"
+	// StateExpired is a job that was still waiting to start at its expiry, so that no
+	// attempt of it starts any more. It is a finished state, and no failure of the job's
+	// worker: the job may never have run. One that did run had an attempt that failed, or
+	// that was snoozed, interrupted or lost, and expired while it waited for the next.
+	StateExpired JobState = "expired"
 )
 
 // Valid reports whether s is a recognized JobState.
 func (s JobState) Valid() bool {
 	switch s {
 	case StateAvailable, StateRunning, StateRetryable, StateScheduled, StatePaused,
-		StateSucceeded, StateCancelled, StateDiscarded:
+		StateSucceeded, StateCancelled, StateDiscarded, StateExpired:
 		return true
 	default:
 		return false
@@ -383,10 +388,10 @@ type Result struct {
 	// The job and its children are a group, and it ends once: with the last child still
 	// pending, in the transaction that ends it, whether that is a finalize, a cancel or
 	// the lease sweep. EndSuccess holds when every child succeeded, and EndFailure when
-	// one was cancelled or discarded. All of the job's children count, those of an earlier
-	// run included. A child whose UniqueKey a job outside the group holds is not inserted,
-	// and is not waited for: EndedJob.Skipped counts those, and when they are all there
-	// is, the group ends with the job itself, as a success.
+	// one was cancelled, was discarded or expired. All of the job's children count, those
+	// of an earlier run included. A child whose UniqueKey a job outside the group holds is
+	// not inserted, and is not waited for: EndedJob.Skipped counts those, and when they are
+	// all there is, the group ends with the job itself, as a success.
 	//
 	// A cancelled child counts as ended at the cancel, so a continuation can start while
 	// that child's worker is still running (EndedJob.AttemptMayRun). A group can end more

@@ -48,7 +48,7 @@ type RetentionConfig struct {
 
 // RetentionRule keeps the finished jobs it matches for MaxAge after they
 // finalized, in place of RetentionConfig.Jobs. It names a kind, a terminal
-// state (succeeded, cancelled, or discarded), or both; an empty Kind matches
+// state (succeeded, cancelled, discarded, or expired), or both; an empty Kind matches
 // every kind and an empty State every terminal state.
 type RetentionRule struct {
 	// Kind is the job kind the rule matches.
@@ -69,14 +69,14 @@ var (
 			"the jobs it matches, and Jobs is what turns retention on",
 	)
 	errRetentionRuleTarget   = errors.New("names neither a kind nor a state")
-	errRetentionRuleState    = errors.New("state must be succeeded, cancelled, or discarded")
+	errRetentionRuleState    = errors.New("state must be succeeded, cancelled, discarded, or expired")
 	errRetentionRuleMaxAge   = errors.New("max_age must be greater than zero")
 	errRetentionRuleRepeated = errors.New("repeats the kind and state of an earlier rule")
 )
 
 // terminalStates are the states a finished job ends in, the ones a rule may
 // name.
-var terminalStates = map[string]bool{"succeeded": true, "cancelled": true, "discarded": true}
+var terminalStates = map[string]bool{"succeeded": true, "cancelled": true, "discarded": true, "expired": true}
 
 // configured reports whether any retention setting is present.
 func (r *RetentionConfig) configured() bool {

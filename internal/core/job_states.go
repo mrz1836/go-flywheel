@@ -6,7 +6,7 @@ import (
 )
 
 // NonTerminalStates returns the job states from which a job may still progress.
-// The terminal states (succeeded, cancelled, discarded) are excluded. A host
+// The terminal states (succeeded, cancelled, discarded, expired) are excluded. A host
 // uses it to scope "still in flight" queries without re-deriving the runtime's
 // state vocabulary. paused is included — a held job is still in flight, waiting
 // on a resume rather than on a runner.
@@ -39,10 +39,10 @@ func liveStatesSQL() string {
 }
 
 // TerminalStates returns the job states a job can no longer progress from
-// (succeeded, cancelled, discarded). A host uses it to scope "finished" queries
+// (succeeded, cancelled, discarded, expired). A host uses it to scope "finished" queries
 // — e.g. retention — without re-deriving the runtime's state vocabulary.
 func TerminalStates() []JobState {
-	return []JobState{StateSucceeded, StateCancelled, StateDiscarded}
+	return []JobState{StateSucceeded, StateCancelled, StateDiscarded, StateExpired}
 }
 
 // terminalStateStrings returns TerminalStates as strings, the values a state IN
@@ -51,17 +51,16 @@ func terminalStateStrings() []string {
 	return stateStrings(TerminalStates())
 }
 
-// isTerminalStateString reports whether a persisted state string is one of the
-// terminal states (succeeded, cancelled, discarded). It is the string-keyed twin
-// of TerminalStates, used to fold a grouped count without allocating a set per
-// call.
+// unsuccessfulStates returns the terminal states but succeeded: how a job ends whose
+// work was not done, a failure to what follows it (EndFailure).
+func unsuccessfulStates() []JobState {
+	return slices.DeleteFunc(TerminalStates(), func(s JobState) bool { return s == StateSucceeded })
+}
+
+// isTerminalStateString reports whether a persisted state string is one of
+// TerminalStates. Every finalize asks it, and it allocates nothing.
 func isTerminalStateString(s string) bool {
-	switch JobState(s) {
-	case StateSucceeded, StateCancelled, StateDiscarded:
-		return true
-	default:
-		return false
-	}
+	return slices.Contains(TerminalStates(), JobState(s))
 }
 
 // claimableStates are the job states Dequeue may claim from, and PauseByParent and a bulk

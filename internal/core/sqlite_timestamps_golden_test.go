@@ -290,6 +290,19 @@ func TestSQLiteTimestampsGolden(t *testing.T) {
 		},
 	)
 
+	// A job's expiry is the time it is given.
+	expiringID := insert("idle", goldenArgs{}, core.InsertOpts{})
+	_, err = db.Exec(t.Context(), `UPDATE jobs SET expires_at = $1 WHERE id = $2`, hostNow.UTC(), expiringID)
+	require.NoError(t, err)
+	pin("after an expiry",
+		goldenRow{
+			"jobs", "expires_at", "id = $1",
+			[]any{expiringID},
+			"2026-03-08 14:45:00.987654321+00:00", "",
+			"the time the job is given",
+		},
+	)
+
 	// A periodic definition upserted at +4s, fired by a tick at +94s (its first
 	// fire is due at +64s), then paused at +95s.
 	const slug = "golden-report"
@@ -586,5 +599,5 @@ func assertEveryTimeColumnCovered(t *testing.T, db core.Executor, covered map[st
 		require.NoError(t, rows.Err())
 		require.NoError(t, rows.Close())
 	}
-	assert.Equal(t, 37, total, "the runtime's tables carry 37 time columns")
+	assert.Equal(t, 38, total, "the runtime's tables carry 38 time columns")
 }

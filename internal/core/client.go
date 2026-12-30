@@ -249,11 +249,11 @@ func rowDueAt(row *jobRow, now time.Time) bool {
 // insertJobColumns is the column list of a jobs insert, in insertArgs' order.
 const insertJobColumns = `id, created_at, updated_at, metadata, kind, queue, args, priority, state, attempt, ` +
 	`max_attempts, timeout_ms, scheduled_at, unique_key, unique_active_key, parent_job_id, executor_class, tags, ` +
-	`on_end, source_job_id`
+	`on_end, source_job_id, expires_at`
 
 // insertJobColumnCount is the number of columns in insertJobColumns: the values
 // one row binds.
-const insertJobColumnCount = 20
+const insertJobColumnCount = 21
 
 // insertJobSQL is the one statement a single insert runs on SQLite, and
 // insertJobPostgresSQL the one it runs on PostgreSQL.
@@ -307,7 +307,7 @@ func insertArgs(row *jobRow) []any {
 		row.ID, row.CreatedAt, row.UpdatedAt, string(row.Metadata), row.Kind, row.Queue, string(row.Args),
 		row.Priority, row.State, row.Attempt, row.MaxAttempts, row.TimeoutMs, row.ScheduledAt,
 		row.UniqueKey, row.UniqueActiveKey, row.ParentJobID, row.ExecutorClass, string(row.Tags),
-		jsonOrNull(row.OnEnd), row.SourceJobID,
+		jsonOrNull(row.OnEnd), row.SourceJobID, row.ExpiresAt,
 	}
 }
 

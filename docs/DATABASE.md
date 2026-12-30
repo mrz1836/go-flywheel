@@ -365,7 +365,7 @@ INSERT INTO jobs (...) VALUES (...), (...), ... ON CONFLICT DO NOTHING RETURNING
 The ids it returns are the rows that landed. A row that collides — with an existing job, or with a row
 earlier in the same statement — is skipped and returns nothing, so a chunk costs one statement, plus one
 read naming the holders only when a row collided and `BatchOpts.SkipDuplicates` is not set. Each row binds
-20 values, well inside the 24 the chunk maxima (2,730 rows on PostgreSQL, 1,365 on SQLite) are sized for.
+21 values, well inside the 24 the chunk maxima (2,730 rows on PostgreSQL, 1,365 on SQLite) are sized for.
 
 **On PostgreSQL a call writes its rows in the order of their keys,** whatever order the items came in: first the items
 without a key, then those that have only a `UniqueActiveKey`, by it, and then the rest, by their `UniqueKey`. A transaction
@@ -1298,13 +1298,15 @@ internal/core/migrations/
 │   ├── 0002_leader_election.sql
 │   ├── 0003_periodic_policies.sql
 │   ├── 0004_continuations.sql
-│   └── 0005_interrupted_attempts.sql
+│   ├── 0005_interrupted_attempts.sql
+│   └── 0006_job_expiry.sql
 └── sqlite/
     ├── 0001_baseline.sql
     ├── 0002_leader_election.sql
     ├── 0003_periodic_policies.sql
     ├── 0004_continuations.sql
-    └── 0005_interrupted_attempts.sql
+    ├── 0005_interrupted_attempts.sql
+    └── 0006_job_expiry.sql
 ```
 
 - **`0001_baseline.sql`** creates the fifteen tables the runtime had when the files began.
@@ -1319,6 +1321,9 @@ internal/core/migrations/
   both.
 - **`0005_interrupted_attempts.sql`** adds `interrupted` to `job_stats_hourly`, the attempts of the hour that a shutdown
   stopped, `NOT NULL` with a default of zero.
+- **`0006_job_expiry.sql`** adds to `jobs` when a job stops being worth starting (`expires_at`), and to `job_kinds` the
+  default a kind gives its jobs for it (`expires_in_ms`). Both are nullable, and `NULL` is no expiry. The index
+  `jobs_expiring` holds the waiting jobs that have one, so a database whose jobs have none writes nothing to it.
 
 What the files build is held to the expected catalogs generated from them (below).
 
@@ -1375,13 +1380,15 @@ internal/core/catalogs/
 │   ├── 0002_leader_election.json
 │   ├── 0003_periodic_policies.json
 │   ├── 0004_continuations.json
-│   └── 0005_interrupted_attempts.json
+│   ├── 0005_interrupted_attempts.json
+│   └── 0006_job_expiry.json
 └── sqlite/
     ├── 0001_baseline.json
     ├── 0002_leader_election.json
     ├── 0003_periodic_policies.json
     ├── 0004_continuations.json
-    └── 0005_interrupted_attempts.json
+    ├── 0005_interrupted_attempts.json
+    └── 0006_job_expiry.json
 ```
 
 Each lists the runtime's tables as the catalog reads them back once the files up to that one are applied: every column

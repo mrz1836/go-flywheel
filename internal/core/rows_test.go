@@ -74,7 +74,7 @@ func jobRowDest(r *jobRow) []any {
 		&r.ID, &r.CreatedAt, &r.UpdatedAt, (*[]byte)(&r.Metadata), &r.Kind, &r.Queue, (*[]byte)(&r.Args),
 		&r.Priority, &r.State, &r.Attempt, &r.MaxAttempts, &r.TimeoutMs, &r.ScheduledAt,
 		&r.UniqueKey, &r.UniqueActiveKey, &r.ParentJobID, &r.ExecutorClass, (*[]byte)(&r.Tags),
-		(*[]byte)(&r.OnEnd), &r.SourceJobID, &r.LeasedUntil, &r.LeaseToken, &r.FinalizedAt, (*[]byte)(&r.OnChildrenEnd),
+		(*[]byte)(&r.OnEnd), &r.SourceJobID, &r.ExpiresAt, &r.LeasedUntil, &r.LeaseToken, &r.FinalizedAt, (*[]byte)(&r.OnChildrenEnd),
 	}
 }
 
@@ -175,7 +175,7 @@ func createJob(ctx context.Context, ex Executor, row *jobRow) error {
 	if row.ScheduledAt.IsZero() {
 		row.ScheduledAt = now
 	}
-	_, err := withSQLiteTimes(ex).Exec(ctx, `INSERT INTO jobs (`+allJobColumns+`) VALUES (`+placeholderList(24)+`)`,
+	_, err := withSQLiteTimes(ex).Exec(ctx, `INSERT INTO jobs (`+allJobColumns+`) VALUES (`+placeholderList(25)+`)`,
 		jobRowArgs(row)...)
 	return err
 }

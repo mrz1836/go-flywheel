@@ -67,7 +67,7 @@ func stateColor(state flywheel.JobState) sgr {
 		return sgrMagenta
 	case flywheel.StateSucceeded:
 		return sgrGreen
-	case flywheel.StateCancelled:
+	case flywheel.StateCancelled, flywheel.StateExpired:
 		return sgrFaint
 	case flywheel.StateDiscarded:
 		return sgrRed

@@ -11,6 +11,7 @@ import (
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
+	flywheel "github.com/mrz1836/go-flywheel"
 )
 
 // The attempt ledger lives in a schema of its own beside the run's: the same
@@ -213,8 +214,8 @@ func (r *ledgerReader) unresolvedOrphans(ctx context.Context, orphans []soakAtte
 		WHERE NOT EXISTS (
 			SELECT 1 FROM `+r.schema+`.attempts a WHERE a.job_id = o.job_id AND a.started_at > o.started_at)
 		  AND NOT EXISTS (
-			SELECT 1 FROM jobs j WHERE j.id = o.job_id AND j.state IN ('succeeded', 'discarded', 'cancelled'))`,
-		jobs, starts).Scan(&n)
+			SELECT 1 FROM jobs j WHERE j.id = o.job_id AND j.state = ANY($3))`,
+		jobs, starts, flywheel.TerminalStates()).Scan(&n)
 	if err != nil {
 		return 0, fmt.Errorf("loadtest: count unresolved orphans: %w", err)
 	}

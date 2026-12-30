@@ -7,6 +7,7 @@ job_nodes_heartbeat	CREATE INDEX job_nodes_heartbeat ON job_nodes (heartbeat_at)
 job_queue_samples_time	CREATE INDEX job_queue_samples_time ON job_queue_samples (sampled_at)
 job_run_logs_job	CREATE INDEX job_run_logs_job ON job_run_logs (job_id)
 job_runs_job_attempt	CREATE UNIQUE INDEX job_runs_job_attempt ON job_runs (job_id, attempt)
+jobs_expiring	CREATE INDEX jobs_expiring ON jobs (expires_at) WHERE expires_at IS NOT NULL AND state IN ('available', 'retryable', 'scheduled', 'paused') AND deleted_at IS NULL
 jobs_finished	CREATE INDEX jobs_finished ON jobs (state, finalized_at, id) WHERE finalized_at IS NOT NULL
 jobs_parent_state	CREATE INDEX jobs_parent_state ON jobs (parent_job_id, state) WHERE parent_job_id IS NOT NULL AND deleted_at IS NULL
 jobs_ready	CREATE INDEX jobs_ready ON jobs (queue, priority, scheduled_at) WHERE state IN ('available', 'retryable', 'scheduled') AND deleted_at IS NULL

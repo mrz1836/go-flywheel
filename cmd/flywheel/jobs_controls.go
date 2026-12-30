@@ -108,10 +108,10 @@ func newJobsDeleteCmd(configPath *string) *cobra.Command {
 	cmd := &cobra.Command{
 		Use:   "delete <job-id>",
 		Short: "Delete a finished job, which jobs restore undoes; --purge erases it for good",
-		Long: `A succeeded, cancelled, or discarded job is deleted: it leaves every list and
-count of jobs, and its unique keys are freed. Its data stays in the database,
-args and run output included, until retention or a purge removes it, and
-"flywheel jobs restore" brings it back.
+		Long: `A succeeded, cancelled, discarded, or expired job is deleted: it leaves every
+list and count of jobs, and its unique keys are freed. Its data stays in the
+database, args and run output included, until retention or a purge removes it,
+and "flywheel jobs restore" brings it back.
 
 With --purge the job is erased at once, deleted before or not, with its runs and
 their captured log lines. It cannot be undone. Use it to erase data.

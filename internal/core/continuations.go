@@ -33,7 +33,7 @@ const (
 	// EndSuccess follows a job that succeeded.
 	EndSuccess EndCondition = "success"
 	// EndFailure follows a job that ended in any other way: it was discarded, by an
-	// error or a crash, or cancelled.
+	// error or a crash, or cancelled, or it expired.
 	EndFailure EndCondition = "failure"
 	// EndAny follows a job however it ended.
 	EndAny EndCondition = "any"
@@ -72,6 +72,9 @@ const (
 	// ReasonInterrupted is a last attempt that a shutdown stopped, of a job that had been
 	// interrupted DriverOpts.MaxInterruptions times before.
 	ReasonInterrupted EndReason = "interrupted"
+	// ReasonExpired is a job that was still waiting to start at its expiry. An attempt may
+	// have run before that: EndedJob.RunID, ErrorClass and Error say how the last one went.
+	ReasonExpired EndReason = "expired"
 )
 
 // Continuation is a job the runtime enqueues when something ends, in the transaction

@@ -364,7 +364,7 @@ func (h *Harness) replayAndReconverge(ctx context.Context) error {
 		return err
 	}
 	rep.SucceededAfterReplay = after[string(flywheel.StateSucceeded)]
-	rep.DiscardedAfterReplay = after[string(flywheel.StateDiscarded)] + after[string(flywheel.StateCancelled)]
+	rep.DiscardedAfterReplay = endedUnsuccessfully(after)
 
 	overBudget, err := h.maxRunsOverBudget(ctx)
 	if err != nil {
@@ -560,7 +560,7 @@ func (h *Harness) collect(ctx context.Context, report *Report) error {
 		return err
 	}
 	report.Drained = counts[string(flywheel.StateSucceeded)]
-	report.Discarded = counts[string(flywheel.StateDiscarded)] + counts[string(flywheel.StateCancelled)]
+	report.Discarded = endedUnsuccessfully(counts)
 	h.noteAdmission(report)
 
 	// The replay phase's outcome, recorded by drive while the runners were up. On a
@@ -807,6 +807,18 @@ func (h *Harness) stateCounts(ctx context.Context) (map[string]int64, error) {
 		return nil, fmt.Errorf("loadtest: count jobs by state: %w", err)
 	}
 	return out, nil
+}
+
+// endedUnsuccessfully is how many of the jobs in counts, by state, finished in any state
+// but succeeded.
+func endedUnsuccessfully(counts map[string]int64) int64 {
+	var n int64
+	for _, state := range flywheel.TerminalStates() {
+		if state != flywheel.StateSucceeded {
+			n += counts[string(state)]
+		}
+	}
+	return n
 }
 
 // supersededCount counts the row residue a supersede leaves behind: a run row

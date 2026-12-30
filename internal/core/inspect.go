@@ -241,7 +241,7 @@ type FinishedCursor struct {
 // ListFinishedParams scopes a ListFinished page. The zero value lists the 50
 // most recently finished jobs in every terminal state.
 type ListFinishedParams struct {
-	// States restricts the page to some terminal states; empty means all three.
+	// States restricts the page to some terminal states; empty means every one.
 	// A non-terminal state is rejected with ErrValidation; a repeated one counts
 	// once.
 	States []JobState
@@ -264,7 +264,7 @@ type ListFinishedParams struct {
 //
 // It runs one LIMIT n range scan per requested state on the jobs_finished index,
 // whose (state, finalized_at, id) key hands each scan its rows already in page
-// order, and merges the per-state pages in Go. That is three short index scans
+// order, and merges the per-state pages in Go. That is a short index scan a state
 // instead of one scan of every terminal job sorted by finalization, which is what
 // a single "state IN (...) ORDER BY finalized_at" has to do.
 //

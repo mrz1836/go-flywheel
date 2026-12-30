@@ -74,8 +74,8 @@ type RetentionOpts struct {
 type RetentionRule struct {
 	// Kind is the job kind the rule matches; empty matches every kind.
 	Kind string
-	// State is the terminal state the rule matches (succeeded, cancelled, or
-	// discarded); empty matches every terminal state. A live state is a
+	// State is the terminal state the rule matches (succeeded, cancelled, discarded, or
+	// expired); empty matches every terminal state. A live state is a
 	// *ValidationError.
 	State JobState
 	// MaxAge is how long the jobs the rule matches are kept after finalizing.
@@ -95,7 +95,7 @@ func validateRetentionRules(rules []RetentionRule) error {
 		field := fmt.Sprintf("rules[%d]", i)
 		switch {
 		case r.State != "" && !isTerminalStateString(string(r.State)):
-			return newValidationError(field+".state", "must be succeeded, cancelled, or discarded")
+			return newValidationError(field+".state", "must be succeeded, cancelled, discarded, or expired")
 		case r.MaxAge <= 0:
 			return newValidationError(field+".max_age", "must be positive")
 		case r.Kind == "" && r.State == "":
@@ -188,7 +188,7 @@ func (o RetentionOpts) batchSize() int {
 }
 
 // DeleteFinishedJobs hard-deletes terminal jobs (succeeded, cancelled,
-// discarded) finalized before olderThan, together with their job_runs audit
+// discarded, expired) finalized before olderThan, together with their job_runs audit
 // rows and their runs' captured lines, and reports how many jobs were removed. It is DeleteFinishedJobsWithOptions
 // with default options.
 //
@@ -253,8 +253,8 @@ func DeleteFinishedJobs(ctx context.Context, db Executor, olderThan time.Time) (
 //
 // Batches advance a cursor over the primary key rather than ordering by
 // finalized_at. The index jobs_finished carries finalized_at, but behind state:
-// ordering by it across the three terminal states is a merge of
-// three ranges, and the primary-key walk is the cheaper plan — at 1M
+// ordering by it across the terminal states is a merge of
+// a range for each, and the primary-key walk is the cheaper plan — at 1M
 // terminal jobs the planner picks it for a first batch, a mid-pass batch, and a
 // steady-state batch alike, at about 20 buffers each (docs/BENCHMARKS.md).
 //

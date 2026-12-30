@@ -31,7 +31,7 @@ type BatchProgress struct {
 	// Total is the number of children (or, in ProgressByKind, jobs of the kind).
 	Total int `json:"total"`
 	// Terminal is the number of children that can no longer progress (succeeded,
-	// cancelled, discarded); Pending is Total - Terminal, and includes running and
+	// cancelled, discarded, expired); Pending is Total - Terminal, and includes running and
 	// paused. A batch is complete when Pending is zero.
 	Terminal int `json:"terminal"`
 	Pending  int `json:"pending"`
@@ -298,7 +298,7 @@ func foldStateCounts(bp *BatchProgress, counts map[string]int) {
 type ChildOutput struct {
 	JobID string `json:"job_id"`
 	// State is the child's state when read: from ChildOutputs, its final state,
-	// succeeded, cancelled, or discarded.
+	// succeeded, cancelled, discarded, or expired.
 	State JobState `json:"state"`
 	// Attempt is the attempt number of the recorded run this output came from. It is
 	// zero for a child that never ran (a child cancelled before it was claimed has a

@@ -157,7 +157,7 @@ func ResumeJob(ctx context.Context, db Executor, id string) error {
 		})
 }
 
-// DeleteJob soft-deletes one finished job — succeeded, cancelled, or discarded:
+// DeleteJob soft-deletes one finished job — succeeded, cancelled, discarded, or expired:
 // it sets deleted_at, and the job leaves every read of jobs, every count of
 // them, and every control but RestoreJob and PurgeJob, all of which report it as
 // not found or pass it by. RestoreJob undoes it.
@@ -294,7 +294,7 @@ func RestoreJob(ctx context.Context, db Executor, id string) error {
 		})
 }
 
-// PurgeJob removes one finished job — succeeded, cancelled, or discarded — from
+// PurgeJob removes one finished job — succeeded, cancelled, discarded, or expired — from
 // the database at once, soft-deleted or not, with everything the runtime stored
 // for it: its args, its runs with their outputs and errors, their captured log
 // lines, and their finish-log entries, in the order DeleteFinishedJobs deletes
@@ -482,7 +482,7 @@ type RetryOpts struct {
 // finalization. It is the operator action behind a "retry now".
 //
 // It is state-guarded to the same standard as CancelJob: a job that has already
-// reached a terminal state (succeeded, cancelled, discarded) is left exactly as it
+// reached a terminal state (succeeded, cancelled, discarded, expired) is left exactly as it
 // is and ErrJobTerminal is returned, so a retry can never silently re-run finished
 // work and clear the outcome that recorded it. A running job is left exactly as it
 // is too, with its lease, and ErrJobRunning is returned: re-queueing it would let a
@@ -750,8 +750,8 @@ func applyRetryBudget(upd map[string]any, opts RetryOpts) {
 // running, since a cancel fences an attempt's result and does not wait for its worker
 // to stop: EndedJob.AttemptMayRun tells it so.
 //
-// A job that has already reached a terminal state (succeeded, cancelled, or
-// discarded) is left exactly as it is and ErrJobTerminal is returned: cancelling
+// A job that has already reached a terminal state (succeeded, cancelled, discarded, or
+// expired) is left exactly as it is and ErrJobTerminal is returned: cancelling
 // must never overwrite a recorded outcome or its finalized_at stamp. It returns
 // ErrJobNotFound when no live job has the id.
 //

@@ -43,6 +43,7 @@ func TestEnumWireValuesAreStable(t *testing.T) {
 	assert.Equal(t, "cancelled", string(ReasonCancelled))
 	assert.Equal(t, "crashed", string(ReasonCrashed))
 	assert.Equal(t, "interrupted", string(ReasonInterrupted))
+	assert.Equal(t, "expired", string(ReasonExpired))
 }
 
 // TestPausedIsNonTerminalButNotClaimable pins the one category the state machine

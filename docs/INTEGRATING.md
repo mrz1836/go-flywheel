@@ -206,8 +206,9 @@ a live database give your tool's connection the lock timeout you give your own m
 leave the timeout to you on purpose: a `SET` in a file would override yours. The columns that
 `0003_periodic_policies.sql` adds to `job_periodics` and `0005_interrupted_attempts.sql` to `job_stats_hourly` carry
 constant defaults, which PostgreSQL 11 and later apply from the catalog without rewriting the table, so the lock is held
-only while each statement runs, once it has it. Apply the files before step 3: the index `jobs_source` is on a column
-that `0004_continuations.sql` adds.
+only while each statement runs, once it has it. The two that `0006_job_expiry.sql` adds are nullable, with no default. Apply
+the files before step 3: the indexes `jobs_source` and `jobs_expiring` are on columns that `0004_continuations.sql` and
+`0006_job_expiry.sql` add.
 
 **3. Install the storage parameters and the indexes at deploy**, from your install or deploy path:
 
@@ -343,7 +344,7 @@ later release starts.
 On a library-owned install:
 
 ```bash
-flywheel doctor # schema: up to date · version: 5 · differences: none · indexes: in sync · …
+flywheel doctor # schema: up to date · version: 6 · differences: none · indexes: in sync · …
 ```
 
 On a host-owned one, the parity check of step 4 above: empty gaps, index drift and storage drift, and no

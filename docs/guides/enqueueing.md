@@ -221,8 +221,8 @@ items, and gives you one id to follow, cancel and replay them by, and a job that
 finalize transaction, which holds the job's row lock, so its size is capped. The follow-ups are inserted in
 chunks of `DriverOpts.FollowUpChunkSize` (500 by default), and at most `DriverOpts.FollowUpLimit` (10,000 by
 default) are allowed. A larger fan-out enqueues nothing and discards the job with `ErrFollowUpLimit`;
-`CompleteTx` returns that error to the worker instead. A `FollowUpChunkSize` over what one insert can bind (3,276
-jobs on PostgreSQL, 1,638 on SQLite) reads as that maximum.
+`CompleteTx` returns that error to the worker instead. A `FollowUpChunkSize` over what one insert can bind (3,120
+jobs on PostgreSQL, 1,560 on SQLite) reads as that maximum.
 
 **For more children than that,** have the worker return some and insert the rest itself, with `InsertMany` before it returns,
 each with `Parent: &job.ID` in its `Opts`. They are its children too, so what `OnChildrenEnd` names waits for them all.

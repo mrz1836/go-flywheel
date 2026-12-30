@@ -151,11 +151,12 @@ type SoakWorkload struct {
 	Discovered int64 `json:"discovered"`
 	// Attempts is the rows in the attempt ledger at the end of the run.
 	Attempts int64 `json:"attempts"`
-	// Succeeded, Discarded and Cancelled count the tracked jobs the checker saw
-	// reach each terminal state.
+	// Succeeded, Discarded, Cancelled and Expired count the tracked jobs the checker
+	// saw reach each terminal state.
 	Succeeded int64 `json:"succeeded"`
 	Discarded int64 `json:"discarded"`
 	Cancelled int64 `json:"cancelled"`
+	Expired   int64 `json:"expired"`
 	// ProducerErrors counts enqueues that failed, most of them during faults.
 	ProducerErrors int64 `json:"producer_errors"`
 	// DrainSeconds is how long the queue took to empty after the producers
@@ -720,8 +721,8 @@ func WriteSoakSummary(w io.Writer, r Report) error {
 	p("- **Enqueued:** %d jobs (%s), and %d more the runtime created (children, continuations, "+
 		"periodic fires).\n", wl.Enqueued, formatCounts(wl.BySource), wl.Discovered)
 	p("- **Behaviors:** %s.\n", formatCounts(wl.ByBehavior))
-	p("- **Seen terminal:** %d succeeded, %d discarded, %d cancelled; %d attempts in the ledger.\n",
-		wl.Succeeded, wl.Discarded, wl.Cancelled, wl.Attempts)
+	p("- **Seen terminal:** %d succeeded, %d discarded, %d cancelled, %d expired; %d attempts in the ledger.\n",
+		wl.Succeeded, wl.Discarded, wl.Cancelled, wl.Expired, wl.Attempts)
 	tx := s.Transactions
 	p("- **Transactional enqueues:** %d committed, %d rolled back on purpose, %d failed before COMMIT, %d "+
 		"with an ambiguous COMMIT, %d inconsistent.\n", tx.Committed, tx.RolledBack, tx.Failed, tx.Ambiguous,

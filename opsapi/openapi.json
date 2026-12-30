@@ -96,6 +96,7 @@
                             "succeeded",
                             "cancelled",
                             "discarded",
+                            "expired",
                             ""
                         ],
                         "type": "string"
@@ -403,16 +404,17 @@
                             "succeeded",
                             "cancelled",
                             "discarded",
+                            "expired",
                             ""
                         ],
                         "type": "string"
                     },
                     "pending": {
-                        "description": "Terminal is the number of children that can no longer progress (succeeded, cancelled, discarded); Pending is Total - Terminal, and includes running and paused. A batch is complete when Pending is zero.",
+                        "description": "Terminal is the number of children that can no longer progress (succeeded, cancelled, discarded, expired); Pending is Total - Terminal, and includes running and paused. A batch is complete when Pending is zero.",
                         "type": "integer"
                     },
                     "terminal": {
-                        "description": "Terminal is the number of children that can no longer progress (succeeded, cancelled, discarded); Pending is Total - Terminal, and includes running and paused. A batch is complete when Pending is zero.",
+                        "description": "Terminal is the number of children that can no longer progress (succeeded, cancelled, discarded, expired); Pending is Total - Terminal, and includes running and paused. A batch is complete when Pending is zero.",
                         "type": "integer"
                     },
                     "total": {
@@ -608,7 +610,8 @@
                                 "paused",
                                 "succeeded",
                                 "cancelled",
-                                "discarded"
+                                "discarded",
+                                "expired"
                             ],
                             "type": "string"
                         },
@@ -931,6 +934,7 @@
                             "cancelled",
                             "crashed",
                             "interrupted",
+                            "expired",
                             ""
                         ],
                         "type": "string"
@@ -953,6 +957,7 @@
                             "succeeded",
                             "cancelled",
                             "discarded",
+                            "expired",
                             ""
                         ],
                         "type": "string"
@@ -2293,7 +2298,8 @@
                             "paused",
                             "succeeded",
                             "cancelled",
-                            "discarded"
+                            "discarded",
+                            "expired"
                         ],
                         "type": "string"
                     }
@@ -2576,7 +2582,8 @@
                                 "paused",
                                 "succeeded",
                                 "cancelled",
-                                "discarded"
+                                "discarded",
+                                "expired"
                             ],
                             "type": "string"
                         },
@@ -2640,7 +2647,8 @@
                             "paused",
                             "succeeded",
                             "cancelled",
-                            "discarded"
+                            "discarded",
+                            "expired"
                         ],
                         "type": "string"
                     }
@@ -4274,7 +4282,8 @@
                                     "paused",
                                     "succeeded",
                                     "cancelled",
-                                    "discarded"
+                                    "discarded",
+                                    "expired"
                                 ],
                                 "type": "string"
                             },
@@ -4579,7 +4588,8 @@
                                     "paused",
                                     "succeeded",
                                     "cancelled",
-                                    "discarded"
+                                    "discarded",
+                                    "expired"
                                 ],
                                 "type": "string"
                             },
@@ -4863,7 +4873,8 @@
                                     "paused",
                                     "succeeded",
                                     "cancelled",
-                                    "discarded"
+                                    "discarded",
+                                    "expired"
                                 ],
                                 "type": "string"
                             },
@@ -5216,7 +5227,8 @@
                                     "paused",
                                     "succeeded",
                                     "cancelled",
-                                    "discarded"
+                                    "discarded",
+                                    "expired"
                                 ],
                                 "type": "string"
                             },
@@ -5469,7 +5481,7 @@
         },
         "/v1/jobs/{id}": {
             "delete": {
-                "description": "Soft-deletes one finished job — succeeded, cancelled, or discarded: it sets deleted_at, and the job leaves every read of jobs, every count of them, and every control but RestoreJob and PurgeJob, all of which report it as not found or pass it by. RestoreJob undoes it.",
+                "description": "Soft-deletes one finished job — succeeded, cancelled, discarded, or expired: it sets deleted_at, and the job leaves every read of jobs, every count of them, and every control but RestoreJob and PurgeJob, all of which report it as not found or pass it by. RestoreJob undoes it.",
                 "operationId": "deleteJob",
                 "parameters": [
                     {
@@ -5758,7 +5770,8 @@
                                     "paused",
                                     "succeeded",
                                     "cancelled",
-                                    "discarded"
+                                    "discarded",
+                                    "expired"
                                 ],
                                 "type": "string"
                             },
@@ -9006,7 +9019,7 @@
                 "operationId": "listFinished",
                 "parameters": [
                     {
-                        "description": "States restricts the page to some terminal states; empty means all three. A non-terminal state is rejected with ErrValidation; a repeated one counts once. Repeat the parameter, one value each.",
+                        "description": "States restricts the page to some terminal states; empty means every one. A non-terminal state is rejected with ErrValidation; a repeated one counts once. Repeat the parameter, one value each.",
                         "explode": true,
                         "in": "query",
                         "name": "states",
@@ -9020,7 +9033,8 @@
                                     "paused",
                                     "succeeded",
                                     "cancelled",
-                                    "discarded"
+                                    "discarded",
+                                    "expired"
                                 ],
                                 "type": "string"
                             },

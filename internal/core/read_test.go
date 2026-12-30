@@ -214,7 +214,7 @@ func TestNonTerminalStatesExcludesTerminal(t *testing.T) {
 	for _, s := range states {
 		set[s] = true
 	}
-	for _, terminal := range []JobState{StateSucceeded, StateCancelled, StateDiscarded} {
+	for _, terminal := range TerminalStates() {
 		assert.False(t, set[terminal], "terminal state %q must not be non-terminal", terminal)
 	}
 	for _, active := range []JobState{StateAvailable, StateRunning, StateRetryable, StateScheduled} {
@@ -253,7 +253,7 @@ func fullJobRow() jobRow {
 	at := time.Date(2026, 6, 19, 12, 0, 0, 0, time.UTC)
 	ptr := func(s string) *string { return &s }
 	timeout := 30_000
-	leased, finalized := at.Add(2*time.Minute), at.Add(3*time.Minute)
+	leased, finalized, expires := at.Add(2*time.Minute), at.Add(3*time.Minute), at.Add(5*time.Minute)
 	return jobRow{
 		ID:              "job-full",
 		CreatedAt:       at,
@@ -278,6 +278,7 @@ func fullJobRow() jobRow {
 		OnEnd:           jsonText(`{"own":[{"on":"any","kind":"after.kind"}]}`),
 		OnChildrenEnd:   jsonText(`{"next":[{"on":"any","kind":"after.kind"}]}`),
 		SourceJobID:     ptr("source-1"),
+		ExpiresAt:       &expires,
 		Tags:            jsonText(`["a","b"]`),
 	}
 }
@@ -338,7 +339,7 @@ func TestJobViewReadsNeverLoadArgs(t *testing.T) {
 		_, err = ListFinished(ctx, db, ListFinishedParams{})
 		require.NoError(t, err)
 	})
-	require.Len(t, reads, 5, "FindJob, ListJobs, and one ListFinished page per terminal state")
+	require.Len(t, reads, 2+len(TerminalStates()), "FindJob, ListJobs, and one ListFinished page per terminal state")
 	for _, stmt := range reads {
 		assert.NotContains(t, stmt, "*", stmt)
 		for _, col := range []string{"args", "metadata", "on_end", "on_children_end"} {

@@ -117,6 +117,7 @@ func seedQueueHealthOnTwoQueues(t *testing.T, db Executor, now time.Time) {
 	seed("mail-paused", "mail", StatePaused, now.Add(-time.Minute))
 	seed("mail-cancelled", "mail", StateCancelled, now.Add(-time.Hour))
 	seed("mail-discarded", "mail", StateDiscarded, now.Add(-time.Hour))
+	seed("mail-expired", "mail", StateExpired, now.Add(-time.Hour))
 	seed("mail-done", "mail", StateSucceeded, now.Add(-time.Hour))
 
 	seed("bulk-ready-1", "bulk", StateAvailable, now.Add(-20*time.Minute))
@@ -133,6 +134,8 @@ func seedQueueHealthOnTwoQueues(t *testing.T, db Executor, now time.Time) {
 	seed("bulk-cancelled-2", "bulk", StateCancelled, now.Add(-time.Hour))
 	seed("bulk-discarded-1", "bulk", StateDiscarded, now.Add(-time.Hour))
 	seed("bulk-discarded-2", "bulk", StateDiscarded, now.Add(-time.Hour))
+	seed("bulk-expired-1", "bulk", StateExpired, now.Add(-time.Hour))
+	seed("bulk-expired-2", "bulk", StateExpired, now.Add(-time.Hour))
 	seed("bulk-done", "bulk", StateSucceeded, now.Add(-time.Hour))
 }
 

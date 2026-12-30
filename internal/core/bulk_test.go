@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"reflect"
+	"slices"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -414,7 +415,7 @@ func bulkSkipCases() []bulkSkipCase {
 		return map[JobState]BulkSkipReason{
 			StateAvailable: waiting, StateRetryable: waiting, StateScheduled: waiting, StatePaused: paused,
 			StateRunning:   BulkSkipRunning,
-			StateSucceeded: terminal, StateCancelled: terminal, StateDiscarded: terminal,
+			StateSucceeded: terminal, StateCancelled: terminal, StateDiscarded: terminal, StateExpired: terminal,
 		}
 	}
 	at := bulkDay.Add(48 * time.Hour)
@@ -431,10 +432,7 @@ func bulkSkipCases() []bulkSkipCase {
 
 // everyState is every job state, in the order the skip table seeds them.
 func everyState() []JobState {
-	return []JobState{
-		StateAvailable, StateRetryable, StateScheduled, StatePaused, StateRunning,
-		StateSucceeded, StateCancelled, StateDiscarded,
-	}
+	return slices.Concat(waitingStates(), []JobState{StateRunning}, TerminalStates())
 }
 
 // assertBulkChanged asserts the job a bulk action changed from before ended as

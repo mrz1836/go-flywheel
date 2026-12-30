@@ -5,6 +5,7 @@ import (
 	"testing"
 	"time"
 
+	flywheel "github.com/mrz1836/go-flywheel"
 	"github.com/mrz1836/go-flywheel/config"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -131,4 +132,23 @@ func TestJobsConfig_DecodesRetentionFromJSON(t *testing.T) {
 		},
 		Audit: 400 * day,
 	}, j.Retention)
+}
+
+// TestEveryFinishedStateIsHandled holds the states a rule may name to the runtime's own
+// list, which this package doesn't import.
+func TestEveryFinishedStateIsHandled(t *testing.T) {
+	t.Parallel()
+	validate := func(state flywheel.JobState) error {
+		return configured(config.RetentionConfig{
+			Jobs: time.Hour, Rules: []config.RetentionRule{{State: string(state), MaxAge: time.Hour}},
+		}).Validate()
+	}
+	for _, state := range flywheel.NonTerminalStates() {
+		require.Error(t, validate(state), state)
+	}
+	refusal := validate(flywheel.StateRunning).Error()
+	for _, state := range flywheel.TerminalStates() {
+		require.NoError(t, validate(state), state)
+		assert.Contains(t, refusal, string(state), "the refusal of a live state names the ones a rule may have")
+	}
 }

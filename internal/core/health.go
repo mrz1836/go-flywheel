@@ -183,7 +183,7 @@ func queueScopeSQL(a *sqlArgs, queues []string) string {
 // queueHealthStates is every job state SampleQueueHealth counts: all of them but
 // succeeded.
 func queueHealthStates() []string {
-	return stateStrings(append(NonTerminalStates(), StateCancelled, StateDiscarded))
+	return stateStrings(append(NonTerminalStates(), unsuccessfulStates()...))
 }
 
 // FailureView is one recently discarded job paired with the error from its final

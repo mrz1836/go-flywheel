@@ -497,7 +497,7 @@ var errPeriodicNoSchedule = errors.New("jobs: periodic has no schedule")
 var ErrPeriodicNotFound = errors.New("flywheel: periodic not found")
 
 // ErrJobTerminal is returned when an operator action targets a job that has
-// already reached a terminal state (succeeded, cancelled, discarded). The
+// already reached a terminal state (succeeded, cancelled, discarded, expired). The
 // runtime refuses the write rather than overwriting a recorded outcome and its
 // finalized_at stamp. A bulk Replay whose States name StateSucceeded without
 // Force is refused with it too: re-running succeeded work must be deliberate.

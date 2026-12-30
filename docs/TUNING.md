@@ -293,7 +293,7 @@ is how many missed buckets one fire enqueues after downtime, and how late a `Cat
   52,230 jobs/s against single-row `Enqueue`'s 9,897 — a 5.3× speedup from cutting 100,000 statements to
   100.
 - **The default chunk of 1,000 is where the curve knees.** Doubling to 2,000 buys only 1.4 % (the round
-  trips are no longer the bottleneck), and 1,000 × 20 columns = 20,000 bind parameters sits well inside
+  trips are no longer the bottleneck), and 1,000 × 21 columns = 21,000 bind parameters sits well inside
   PostgreSQL's 65,535 ceiling — the chunk maxima are sized for 24 columns a row — so a future column
   addition cannot push a default-configured caller over it. Leave it at 1,000 unless you have measured a reason not to.
 
@@ -316,8 +316,8 @@ fails at depth: it binds one parameter per row, and PostgreSQL rejects a stateme
   batch.** A larger `BatchSize`, `SweepBatchSize` or `RetentionBatchSize` reads as 5,000, which keeps every
   statement under both databases' bind limits. A retention pass capped by `RetentionMaxBatches` therefore
   deletes at most 5,000 jobs for each batch it is allowed.
-- **`DriverOpts.FollowUpChunkSize` defaults to 500** and stops at what one insert can bind: 3,276 jobs
-  on PostgreSQL, 1,638 on SQLite. A larger value reads as that maximum.
+- **`DriverOpts.FollowUpChunkSize` defaults to 500** and stops at what one insert can bind: 3,120 jobs
+  on PostgreSQL, 1,560 on SQLite. A larger value reads as that maximum.
 - **`DriverOpts.FollowUpLimit` caps the follow-ups of one result,** 10,000 by default, because they are inserted in the
   finalize's transaction. It doesn't cap a [group](guides/what-runs-next.md#groups), which may have any number of children.
 
@@ -354,7 +354,7 @@ not keep pace (two passes in two minutes).
   count points at the scale factor, and it is the setting with a mechanism that plainly applies here.
 - **`fillfactor` does not enable HOT updates on this table** — the common belief that it does is false
   here. A HOT update needs no index-relevant column to change, but `state` sits in the *predicate* of
-  three partial indexes (`jobs_ready`, `jobs_unique_active_key`, `jobs_running_leased`) and is a key of
+  four partial indexes (`jobs_ready`, `jobs_unique_active_key`, `jobs_running_leased`, `jobs_expiring`) and is a key of
   four more (`jobs_state`, `jobs_finished`, `jobs_parent_state`, `jobs_source`), so every state transition is non-HOT
   whatever the fillfactor is. What fillfactor buys is same-page placement for the new tuple version.
 - **The cost is real: WAL per job rose 54 %** (7.0 → 10.8 KB) under tuning, because vacuuming more often
