@@ -46,6 +46,7 @@ var metricHelp = map[string]string{
 	MetricJobsErrored:      "Total worker attempts that finished with a classified error.",
 	MetricJobsRetried:      "Total worker attempts scheduled for a retry.",
 	MetricJobsSuperseded:   "Total worker attempts whose outcome was discarded because their claim was lost.",
+	MetricJobsExpired:      "Total jobs that were still waiting at their expiry, by kind and queue.",
 	MetricJobDuration:      "Worker attempt duration in seconds.",
 	MetricClaimDuration:    "Claim round-trip duration in seconds.",
 	MetricFinalizeDuration: "Finalize (outcome persistence) duration in seconds.",

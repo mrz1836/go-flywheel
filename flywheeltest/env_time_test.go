@@ -11,6 +11,7 @@ import (
 	flywheel "github.com/mrz1836/go-flywheel"
 	"github.com/mrz1836/go-flywheel/flywheeltest"
 	"github.com/mrz1836/go-flywheel/internal/stmthook"
+	"github.com/mrz1836/go-flywheel/observers"
 	"github.com/mrz1836/go-foundation/clock"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -835,4 +836,211 @@ func TestAFailedRuntimeEndsTheCall(t *testing.T) {
 			assert.Equal(t, strings.ReplaceAll(tc.want, "ID", id), got)
 		})
 	}
+}
+
+// giveUpAt gives a job an expiry.
+func giveUpAt(t *testing.T, db flywheel.Executor, id string, at time.Time) {
+	t.Helper()
+	text := any(at)
+	if d, ok := db.(flywheel.DialectProvider); ok && d.Dialect() == flywheel.DialectSQLite {
+		text = at.UTC().Format("2006-01-02 15:04:05.999999999+00:00")
+	}
+	exec(t, db, `UPDATE jobs SET expires_at = $1 WHERE id = $2`, text, id)
+}
+
+// apology is a job that follows one that was given up.
+var apology = []flywheel.Continuation{{On: flywheel.EndFailure, Kind: "send_receipt", Args: sendReceipt{OrderID: 9}}}
+
+// TestExpiredJobsEndInTheEnv proves an Env ends the jobs that expire, as a scheduler does,
+// without one, and runs what follows them at that time.
+func TestExpiredJobsEndInTheEnv(t *testing.T) {
+	t.Parallel()
+	expiredJobsEndInTheEnv(t, func(t *testing.T) flywheel.Executor { t.Helper(); return flywheeltest.NewDB(t) })
+}
+
+func expiredJobsEndInTheEnv(t *testing.T, open func(*testing.T) flywheel.Executor) {
+	t.Helper()
+	// enqueue inserts a job due d after the start that an apology follows, with an expiry.
+	enqueue := func(t *testing.T, env *flywheeltest.Env, db flywheel.Executor, due, expiry time.Duration) string {
+		t.Helper()
+		opts := in(due)
+		opts.OnEnd = apology
+		id, err := flywheel.Insert(env.Context(), flywheel.NewClient(db), sendReceipt{OrderID: 1}, opts)
+		require.NoError(t, err)
+		giveUpAt(t, db, id, testStart().Add(expiry))
+		return id
+	}
+
+	t.Run("RunDue", func(t *testing.T) {
+		t.Parallel()
+		db := open(t)
+		log := &logTB{TB: t}
+		env := newEnv(log, db, succeed)
+		late, inTime := enqueue(t, env, db, 0, 0), enqueue(t, env, db, 0, time.Microsecond)
+		assert.ElementsMatch(t, []string{"9", "1"}, strings.Fields(orders(t, env.RunDue())))
+		assert.Equal(t, []string{lines("RunDue ended 1 job that had expired:", "    send_receipt (1)")}, log.lines)
+		assert.Equal(t, flywheel.StateExpired, flywheeltest.StateOf(t, db, late), "its time was over")
+		assert.Equal(t, flywheel.StateSucceeded, flywheeltest.StateOf(t, db, inTime))
+		assert.Equal(t, testStart(), env.Now())
+		assert.Empty(t, env.RunDue())
+	})
+
+	t.Run("Advance", func(t *testing.T) {
+		t.Parallel()
+		db := open(t)
+		var d diary
+		env := newEnv(t, db, d.work(succeed))
+		expiring := []string{enqueue(t, env, db, time.Hour, 20*time.Minute), enqueue(t, env, db, 0, 40*time.Minute), enqueue(t, env, db, 2*time.Hour, 90*time.Minute)}
+		require.NoError(t, flywheel.PauseJob(env.Context(), db, expiring[1]))
+		assert.Equal(t, "9 9", orders(t, env.Advance(time.Hour)))
+		assert.Equal(t, []string{"03-02 09:20 UTC", "03-02 09:40 UTC"}, d.ran, "each at the expiry, the paused job's too")
+		assert.Equal(t, testStart().Add(time.Hour), env.Now())
+		for i, want := range []flywheel.JobState{flywheel.StateExpired, flywheel.StateExpired, flywheel.StateAvailable} {
+			assert.Equal(t, want, flywheeltest.StateOf(t, db, expiring[i]))
+		}
+	})
+
+	// Drain moves to the time a job of its runner's expires, as it does to the time one is due.
+	// A job it can't run gives it nowhere to go.
+	t.Run("Drain", func(t *testing.T) {
+		t.Parallel()
+		db := open(t)
+		log := &logTB{TB: t}
+		env := newEnv(log, db, succeed)
+		expiring, paused := enqueue(t, env, db, time.Hour, 20*time.Minute), enqueue(t, env, db, 0, 24*time.Hour)
+		require.NoError(t, flywheel.PauseJob(env.Context(), db, paused))
+		assert.Equal(t, "9", orders(t, env.Drain()))
+		assert.Equal(t, flywheel.StateExpired, flywheeltest.StateOf(t, db, expiring))
+		assert.Equal(t, testStart().Add(20*time.Minute), env.Now(), "it stays at the last thing it had to do")
+		assert.Equal(t, flywheel.StatePaused, flywheeltest.StateOf(t, db, paused))
+		assert.Equal(t, []string{
+			lines("Drain ended 1 job that had expired:", "    send_receipt (1)"),
+			lines("Drain left 1 unfinished job, which this runner can't run:", "    send_receipt  jobs: job "+paused+" is paused"),
+		}, log.lines)
+	})
+
+	// A fire that expires when the next one is due is over by then, and doesn't cost it.
+	t.Run("a schedule that skips while its last job is live", func(t *testing.T) {
+		t.Parallel()
+		db := open(t)
+		env := newTimeEnv(t, db, testStart(), succeed, receipts("hourly", func(spec *flywheel.PeriodicSpec) {
+			spec.Every, spec.Overlap, spec.Queue = time.Hour, flywheel.OverlapSkip, "reports" // which nobody here serves
+		}))
+		env.Advance(time.Hour)
+		fired := func() []string {
+			var ids []string
+			for _, job := range flywheeltest.Enqueued[sendReceipt](t, db) {
+				ids = append(ids, job.ID)
+			}
+			return ids
+		}
+		first := fired()
+		require.Len(t, first, 1)
+		giveUpAt(t, db, first[0], testStart().Add(2*time.Hour))
+		env.Advance(time.Hour)
+		assert.Equal(t, flywheel.StateExpired, flywheeltest.StateOf(t, db, first[0]))
+		assert.Len(t, fired(), 2)
+	})
+
+	// In production the scheduler ends them, so it is its hook and its observer that see it.
+	t.Run("with a scheduler", func(t *testing.T) {
+		t.Parallel()
+		for _, alone := range []bool{false, true} {
+			db := open(t)
+			hook := func(name string) *flywheel.Client {
+				return flywheel.NewClientWithOptions(db, flywheel.ClientOpts{
+					InsertHook: func(context.Context, flywheel.InsertInfo) map[string]any { return map[string]any{"by": name} },
+				})
+			}
+			var heard []string
+			hears := func(name string) flywheel.Observer {
+				return &expiryObserver{Observer: observers.NewMulti(), heard: func(ev flywheel.ExpireEvent) {
+					heard = append(heard, fmt.Sprintf("%s: %d", name, len(ev.Jobs)))
+				}}
+			}
+			cfg := flywheeltest.Config{Runner: runnerConfig(db, succeed), Start: testStart()}
+			cfg.Runner.Client, cfg.Runner.Observer = hook("runner"), hears("runner")
+			by := "runner"
+			if !alone {
+				by = "scheduler"
+				cfg.Scheduler = &flywheel.SchedulerConfig{DB: db, Client: hook(by), Observer: hears(by)}
+			}
+			env := flywheeltest.New(t, cfg)
+			enqueue(t, env, db, 0, 0)
+			got := env.RunDue()
+			require.Len(t, got, 1, "what follows it")
+			assert.Equal(t, []string{by + ": 1"}, heard)
+			assert.Contains(t, string(got[0].Job.Metadata), `"by"`)
+			assert.Contains(t, string(got[0].Job.Metadata), by)
+		}
+	})
+
+	// A scheduler on another database ends that one's jobs, and the runner's are ended too.
+	t.Run("with a scheduler elsewhere", func(t *testing.T) {
+		t.Parallel()
+		db, other := open(t), open(t)
+		env := flywheeltest.New(t, flywheeltest.Config{
+			Runner: runnerConfig(db, succeed), Start: testStart(),
+			Scheduler: &flywheel.SchedulerConfig{DB: other, Client: flywheel.NewClient(other)},
+		})
+		here, there := enqueue(t, env, db, 0, 0), enqueue(t, env, other, 0, 0)
+		assert.Len(t, env.RunDue(), 1)
+		assert.Equal(t, flywheel.StateExpired, flywheeltest.StateOf(t, db, here))
+		assert.Equal(t, flywheel.StateExpired, flywheeltest.StateOf(t, other, there))
+	})
+
+	t.Run("RunJob", func(t *testing.T) {
+		t.Parallel()
+		db := open(t)
+		id := enqueue(t, newEnv(t, db, succeed), db, 0, 0)
+		assert.Equal(t, "jobs: job "+id+" expired at 2026-03-02 09:00:00 UTC", failure(t, runJob(db, id)))
+		assert.Equal(t, flywheel.StateAvailable, flywheeltest.StateOf(t, db, id), "it leaves the job as it is")
+	})
+}
+
+// expiryObserver is an Observer that hears of the jobs that expired.
+type expiryObserver struct {
+	flywheel.Observer
+
+	heard func(ev flywheel.ExpireEvent)
+}
+
+func (o *expiryObserver) OnExpire(_ context.Context, ev flywheel.ExpireEvent) { o.heard(ev) }
+
+// TestAdvanceCountsTheMomentsJobsExpire proves that a moment at which jobs expire and none
+// runs is a step, and pins what a call that has made too many of them says.
+func TestAdvanceCountsTheMomentsJobsExpire(t *testing.T) {
+	t.Parallel()
+	enqueued := func(t *testing.T, tb testing.TB, n int) *flywheeltest.Env {
+		t.Helper()
+		db := flywheeltest.NewDB(t)
+		for i := range n {
+			id := enqueueAt(t, db, testStart(), flywheel.InsertOpts{Queue: "reports"})
+			giveUpAt(t, db, id, testStart().Add(time.Duration(i+1)*time.Minute))
+		}
+		return limited(t, newEnv(tb, db, succeed))
+	}
+	assert.Empty(t, enqueued(t, t, 19).Advance(time.Hour))
+	assert.Equal(t, lines(
+		"Advance stopped after 20 moments when no job ran, with more to do",
+		"  jobs expired at 20 of them",
+		"  advance in smaller steps, or give the test fewer jobs that expire at times of their own",
+	), failure(t, func(tb testing.TB) { enqueued(t, tb, 21).Advance(time.Hour) }))
+}
+
+// TestAnExpiredJobThatCantBeEnded pins the message for a job that has expired and that a pass
+// can't end. No call goes round and round it. SQLite compares times as text, and this one is
+// not in UTC.
+func TestAnExpiredJobThatCantBeEnded(t *testing.T) {
+	t.Parallel()
+	db := flywheeltest.NewDB(t)
+	newEnv(t, db, succeed).RunDue() // converts what an earlier release stored, once
+	id := enqueueAt(t, db, testStart(), flywheel.InsertOpts{})
+	exec(t, db, `UPDATE jobs SET expires_at = '2026-03-02 17:30:00+09:00' WHERE id = $1`, id)
+	// Its text sorts after the clock's, so a claim takes it: hold it back.
+	require.NoError(t, flywheel.PauseJob(t.Context(), db, id))
+	assert.Equal(t, lines(
+		"RunDue can't go on: job "+id+" (send_receipt) expired at 2026-03-02 08:30:00 UTC, and can't be ended",
+		"  most likely its expires_at is not stored in UTC, and SQLite compares times as text",
+	), failure(t, func(tb testing.TB) { newEnv(tb, db, succeed).RunDue() }))
 }

@@ -307,10 +307,12 @@ func (d *sqliteDriver) Dequeue(
 // on the same transaction:
 //
 //	SELECT <claimedColumns> FROM jobs
-//	WHERE state IN ('available', 'retryable', 'scheduled') AND scheduled_at <= $1 AND queue IN ($2,…)
+//	WHERE state IN ('available', 'retryable', 'scheduled') AND scheduled_at <= $1
+//	  AND CASE WHEN expires_at <= $2 THEN 1 ELSE 0 END <> 1 AND queue IN ($3,…)
 //	  [AND executor_class IN ($n,$m)] AND deleted_at IS NULL
 //	ORDER BY priority, scheduled_at LIMIT <limit>
 //
+// $1 and $2 are the same now: SQLite's placeholders are positional, so each use binds it.
 // The class pair (the runner's class, and the empty class a job any class may run
 // carries) is bound. The limit, the runtime's own number, is written into the text,
 // and so are the claimable states: SQLite uses a partial index only for a query that
@@ -325,6 +327,7 @@ func selectClaimable(
 	var a sqlArgs
 	where := "state IN " + statesSQL(claimableStates) +
 		" AND scheduled_at <= " + a.bind(now) +
+		" AND " + unexpiredSQL(a.bind(now)) +
 		" AND queue IN " + a.bindList(queues)
 	if !claimAny {
 		where += " AND executor_class IN " + a.bindList([]string{string(class), ""})

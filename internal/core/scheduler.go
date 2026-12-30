@@ -18,9 +18,9 @@ const (
 	defaultRetentionInterval = time.Hour
 )
 
-// Scheduler enqueues jobs from periodic definitions and reclaims stuck jobs. With
-// SchedulerConfig.Periodics set it also applies the definitions the host declares
-// and keeps them present.
+// Scheduler enqueues jobs from periodic definitions, reclaims stuck jobs, and ends the ones
+// that are still waiting at their expiry. With SchedulerConfig.Periodics set it also applies
+// the definitions the host declares and keeps them present.
 type Scheduler struct {
 	db                   Executor
 	client               *Client
@@ -30,6 +30,7 @@ type Scheduler struct {
 	backfillCap          int
 	tickInterval         time.Duration
 	sweepInterval        time.Duration
+	expiryInterval       time.Duration // zero when the expiry pass is off
 	retentionMaxAge      time.Duration
 	auditRetention       time.Duration
 	retentionInterval    time.Duration
@@ -83,16 +84,16 @@ type Scheduler struct {
 // the cadence and backfill knobs default when left zero.
 type SchedulerConfig struct {
 	// DB is the database the Scheduler reads periodic definitions from and runs
-	// the stuck-lease sweep against. It must be able to begin a transaction (a
-	// Beginner, such as a wrapped pool): NewScheduler refuses a
-	// transaction with a *ValidationError naming DB.
+	// the stuck-lease sweep and the expiry pass against. It must be able to begin a
+	// transaction (a Beginner, such as a wrapped pool): NewScheduler refuses a transaction
+	// with a *ValidationError naming DB.
 	DB Executor
 	// Client is the producer the Scheduler enqueues periodic jobs through. One
 	// built with ClientOpts.Registry gives each fire its kind's Defaults under
 	// the periodic's queue. Its ClientOpts.InsertHook stamps each fire, and also
 	// the continuations of the jobs the lease sweep discards, which it reaches through
-	// the context the Scheduler passes to Driver.Sweep; they take their kinds' Defaults
-	// from the same Registry.
+	// the context the Scheduler passes to Driver.Sweep, and those of the jobs that expire;
+	// they take their kinds' Defaults from the same Registry.
 	Client *Client
 	// Driver is the seam the lease sweep runs through. Nil selects a default one
 	// for DB's dialect, which nothing else can see.
@@ -108,7 +109,7 @@ type SchedulerConfig struct {
 	// clause and needs none), so a Scheduler that picked its own implementation
 	// would be choosing a dialect it was never told.
 	Driver Driver
-	// Logger logs tick and sweep failures, the re-creation of a declared
+	// Logger logs tick, sweep and expiry pass failures, the re-creation of a declared
 	// periodic that went missing, and a declared periodic that a start or
 	// ReplacePeriodics finds paused. Optional; defaults to slog.Default().
 	Logger *slog.Logger
@@ -116,7 +117,9 @@ type SchedulerConfig struct {
 	// timing joins the same telemetry stream as claims and finalizes. Optional;
 	// defaults to a no-op, or, in a Node, to NodeConfig.Observer. Pass the same
 	// Observer instance the runners hold, so one recorder accumulates every series —
-	// a MetricsObserver here is what records flywheel_sweep_duration_seconds.
+	// a MetricsObserver here is what records flywheel_sweep_duration_seconds. One that is an
+	// ExpiryObserver too receives an ExpireEvent for each batch of expired jobs an expiry
+	// pass ended.
 	Observer Observer
 	// BackfillCap bounds how many missed buckets a due definition with
 	// CatchUpMissed enqueues at once when its PeriodicSpec.MaxCatchUp is zero:
@@ -130,6 +133,13 @@ type SchedulerConfig struct {
 	// SweepInterval is the cadence of the stuck-lease reclaim sweep. Optional;
 	// defaults to 30 seconds.
 	SweepInterval time.Duration
+	// ExpiryInterval is the cadence at which the jobs that still wait past their expiry are
+	// ended, with what follows them. No runner starts such a job, whatever this is; until the
+	// pass it reads as waiting, and holds its UniqueActiveKey and its group open. Zero selects
+	// five seconds; a pass with nothing to end is one read of an index that holds only the
+	// waiting jobs that have an expiry. A negative value turns the pass off: then only
+	// ExpireJobs ends them, and a Runner's RunUntilIdle.
+	ExpiryInterval time.Duration
 	// RetentionMaxAge enables the retention sweep: terminal jobs (and their
 	// job_runs) finalized longer ago than this are hard-deleted. Zero (the
 	// default) disables retention entirely — no surprise deletes for an embedded
@@ -332,10 +342,10 @@ type SchedulerConfig struct {
 	// The leader holds a lease, a row of job_leaders timed by the database's
 	// clock, and renews it every LeaderRenewInterval; the others stand by and
 	// try to take it every LeaderPollInterval. Only the leader runs what Run
-	// drives: the periodic tick, the lease sweep, retention, the queue-health
-	// pulse, the stats rollup, the queue samples, and the reconcile pass.
+	// drives: the periodic tick, the lease sweep, the expiry pass, retention, the
+	// queue-health pulse, the stats rollup, the queue samples, and the reconcile pass.
 	// Every Scheduler still applies its declared Periodics on start, and Tick,
-	// Sweep, PruneRetention, RollupStats, ReconcilePeriodics, ReplacePeriodics and
+	// Sweep, ExpireJobs, PruneRetention, RollupStats, ReconcilePeriodics, ReplacePeriodics and
 	// SampleHealth act whether or not it leads.
 	//
 	// The leader stands down at its own deadline, a lease less one renewal
@@ -364,9 +374,9 @@ type SchedulerConfig struct {
 	LeaderPollInterval time.Duration
 	// Wakeups is the hub the Scheduler wakes runners through: for each periodic
 	// fire due now, once its insert commits, and for the jobs each sweep batch
-	// returns to available, once the batch commits. Nil wakes nothing, unless
-	// Client has a hub of its own, which a fire then uses; a hub on the context
-	// a tick or a sweep is called with wins. See Wakeups.
+	// returns to available and the continuations a sweep or an expiry pass enqueues, once the
+	// batch commits. Nil wakes nothing, unless Client has a hub of its own, which a fire then
+	// uses; a hub on the context a tick or a sweep is called with wins. See Wakeups.
 	Wakeups *Wakeups
 }
 
@@ -408,8 +418,8 @@ func driverForDialect(dialect string, db Executor) (Driver, error) {
 // errors. A nil Driver selects the default one for DB's dialect, whose own
 // refusals it returns: ErrSQLitePragma for a SQLite connection the driver cannot
 // run on, and ErrUnsupportedDialect. The Scheduler begins transactions of its own on cfg.DB
-// and on its Driver's executor (each fire's history, the lease sweep), so both
-// must be able to begin one: an executor on a transaction is refused with a
+// and on its Driver's executor (each fire's history, the expiry pass, the lease sweep), so
+// both must be able to begin one: an executor on a transaction is refused with a
 // *ValidationError naming DB, or Driver.
 func NewScheduler(cfg SchedulerConfig) (*Scheduler, error) {
 	switch {
@@ -445,6 +455,7 @@ func NewScheduler(cfg SchedulerConfig) (*Scheduler, error) {
 		backfillCap:       cfg.BackfillCap,
 		tickInterval:      cfg.TickInterval,
 		sweepInterval:     cfg.SweepInterval,
+		expiryInterval:    resolveInterval(cfg.ExpiryInterval, defaultExpiryInterval),
 		retentionMaxAge:   cfg.RetentionMaxAge,
 		auditRetention:    cfg.AuditRetention,
 		retentionInterval: cfg.RetentionInterval,
@@ -624,10 +635,11 @@ func (a *activity) tick(ctx context.Context, logger *slog.Logger) {
 // Run ticks periodic definitions and runs the stuck-lease sweep until ctx is
 // cancelled. The sweep runs on a 30-second cadence — frequent enough that a
 // crashed executor's jobs come back promptly, cheap enough to be a single
-// indexed scan. When retention is enabled (RetentionMaxAge > 0) it also runs a
-// retention sweep on its own cadence, when HealthSampleInterval is set it logs a
-// queue-health pulse on that cadence, and when QueueSampleInterval is set it
-// samples every queue's depth on that one.
+// indexed scan. Every five seconds (ExpiryInterval) it ends the jobs that still wait past
+// their expiry, which is one read of an index when there is none. When retention is enabled
+// (RetentionMaxAge > 0) it also runs a retention sweep on its own cadence, when
+// HealthSampleInterval is set it logs a queue-health pulse on that cadence, and when
+// QueueSampleInterval is set it samples every queue's depth on that one.
 //
 // With Periodics declared, Run first applies them, before any activity starts, so
 // the first tick already sees them; then the reconcile activity keeps them
@@ -663,8 +675,8 @@ func (a *activity) tick(ctx context.Context, logger *slog.Logger) {
 //
 // Run returns only when ctx is cancelled, and waits for any in-flight pass
 // before returning. That wait is bounded by one batch rather than one backlog —
-// which is true only because the sweep and the retention prune are batched, and
-// is what makes a Node's DrainTimeout a meaningful bound on shutdown.
+// which is true only because the sweep, the expiry pass and the retention prune are
+// batched, and is what makes a Node's DrainTimeout a meaningful bound on shutdown.
 //
 // The one early return is a schema older than the binary: before starting any
 // activity, Run checks that the tables its sweep writes, job_periodics (which its
@@ -736,6 +748,11 @@ func (s *Scheduler) activities() []*activity {
 		{name: "periodic", interval: s.tickInterval, run: s.tickOnce, scope: leaderOnly},
 		{name: "sweep", interval: s.sweepInterval, run: s.sweepOnce, scope: leaderOnly},
 	}
+	if s.expiryInterval > 0 {
+		acts = append(acts, &activity{
+			name: "expiry", interval: s.expiryInterval, run: s.expireOnce, scope: leaderOnly,
+		})
+	}
 	if s.retentionEnabled() {
 		acts = append(acts, &activity{
 			name: "retention", interval: s.retentionInterval, run: s.pruneOnce, scope: leaderOnly,
@@ -785,6 +802,13 @@ func (s *Scheduler) tickOnce(ctx context.Context) {
 func (s *Scheduler) sweepOnce(ctx context.Context) {
 	if _, err := s.Sweep(ctx); err != nil {
 		s.logMaintenanceError(ctx, "jobs: lease sweep failed", err)
+	}
+}
+
+// expireOnce ends the jobs that wait past their expiry once.
+func (s *Scheduler) expireOnce(ctx context.Context) {
+	if _, err := s.ExpireJobs(ctx); err != nil {
+		s.logMaintenanceError(ctx, "jobs: expiry pass failed", err)
 	}
 }
 
@@ -876,11 +900,11 @@ func onlyStopped(err error) bool {
 }
 
 // SampleHealth reads a QueueHealth gauge snapshot through the Scheduler's
-// database. It parallels Tick, Sweep, and PruneRetention so the heartbeat cadence
-// is testable directly, and lets a host reuse the Scheduler's db handle as the
-// sampler behind a `/metrics` endpoint. With SchedulerConfig.HealthQueues set,
-// it reads only those queues, so gauges sampled through it are scoped as the
-// pulse is. It reads whether or not this Scheduler leads.
+// database. It parallels Tick, Sweep, ExpireJobs, and PruneRetention so the heartbeat cadence
+// is testable directly, and lets a host reuse the Scheduler's db handle as the sampler behind
+// a `/metrics` endpoint. With SchedulerConfig.HealthQueues set, it reads only those queues, so
+// gauges sampled through it are scoped as the pulse is. It reads whether or not this Scheduler
+// leads.
 func (s *Scheduler) SampleHealth(ctx context.Context) (QueueHealth, error) {
 	return SampleQueueHealthWithOptions(ctx, s.db, QueueHealthOpts{Queues: s.healthQueues})
 }
@@ -1014,6 +1038,25 @@ func (s *Scheduler) Sweep(ctx context.Context) (int, error) {
 		return 0, err
 	}
 	return sweepLeases(ctx, s.driver, s.client, s.wakeups, s.observer, s.logger)
+}
+
+// ExpireJobs ends the jobs that still wait past their expiry, once, and returns how many. A
+// runner never starts one, and until such a pass it reads as waiting. It runs the same pass as
+// ExpireJobsWithOptions, whose documentation says what the end of a job writes, with the
+// Scheduler's Client, Observer and Wakeups.
+//
+// It ends jobs whether or not this Scheduler leads: the election gates only the expiry activity
+// Run drives, every ExpiryInterval. Two passes take disjoint batches.
+func (s *Scheduler) ExpireJobs(ctx context.Context) (int, error) {
+	return s.expire(ctx, s.observer)
+}
+
+// expire is ExpireJobs with the Observer that hears of it.
+func (s *Scheduler) expire(ctx context.Context, observer Observer) (int, error) {
+	if err := ensureUTCTimes(ctx, ctx, s.db, s.logger); err != nil {
+		return 0, err
+	}
+	return expireAll(ctx, ctx, maintenanceContext(ctx, s.client, s.wakeups, s.logger), s.db, 0, observer)
 }
 
 // PruneRetention hard-deletes terminal jobs (and their job_runs and captured

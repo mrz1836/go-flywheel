@@ -73,7 +73,8 @@ const (
 	// so no runner picks it up, and it stays held until a resume returns it to
 	// available. It is the one state that is neither claimable nor terminal — a
 	// paused batch is unfinished work, so it keeps RunUntilIdle polling, but no
-	// claim will ever advance it. See PauseByParent/ResumeByParent.
+	// claim will ever advance it. A pause doesn't stop a job's expiry: at that it is
+	// ended, held or not. See PauseByParent/ResumeByParent.
 	StatePaused    JobState = "paused"
 	StateSucceeded JobState = "succeeded"
 	StateCancelled JobState = "cancelled"
@@ -386,12 +387,12 @@ type Result struct {
 	// set, or the result is refused with ErrNoChildren, and is read of a success alone.
 	//
 	// The job and its children are a group, and it ends once: with the last child still
-	// pending, in the transaction that ends it, whether that is a finalize, a cancel or
-	// the lease sweep. EndSuccess holds when every child succeeded, and EndFailure when
-	// one was cancelled, was discarded or expired. All of the job's children count, those
-	// of an earlier run included. A child whose UniqueKey a job outside the group holds is
-	// not inserted, and is not waited for: EndedJob.Skipped counts those, and when they are
-	// all there is, the group ends with the job itself, as a success.
+	// pending, in the transaction that ends it, whether that is a finalize, a cancel, the
+	// lease sweep or the expiry pass. EndSuccess holds when every child succeeded, and
+	// EndFailure when one was cancelled, was discarded or expired. All of the job's children
+	// count, those of an earlier run included. A child whose UniqueKey a job outside the group
+	// holds is not inserted, and is not waited for: EndedJob.Skipped counts those, and when
+	// they are all there is, the group ends with the job itself, as a success.
 	//
 	// A cancelled child counts as ended at the cancel, so a continuation can start while
 	// that child's worker is still running (EndedJob.AttemptMayRun). A group can end more

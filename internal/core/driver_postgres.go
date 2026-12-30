@@ -122,7 +122,9 @@ RETURNING jobs.id, jobs.state, jobs.kind, jobs.queue, jobs.attempt, jobs.max_att
 //	WITH claimed AS (
 //	    SELECT id FROM jobs
 //	    WHERE state IN ('available', 'retryable', 'scheduled') AND deleted_at IS NULL
-//	      AND scheduled_at <= COALESCE($1::timestamptz, now()) AND queue IN ($2,…)
+//	      AND scheduled_at <= COALESCE($1::timestamptz, now())
+//	      AND CASE WHEN expires_at <= COALESCE($1::timestamptz, now()) THEN 1 ELSE 0 END <> 1
+//	      AND queue IN ($2,…)
 //	      [AND (executor_class = $n OR executor_class = '')]
 //	    ORDER BY priority, scheduled_at LIMIT $n FOR NO KEY UPDATE SKIP LOCKED)
 //	UPDATE jobs SET state = 'running', attempt = attempt + 1,
@@ -130,11 +132,15 @@ RETURNING jobs.id, jobs.state, jobs.kind, jobs.queue, jobs.attempt, jobs.max_att
 //	    lease_token = $n, updated_at = COALESCE($1::timestamptz, now())
 //	FROM claimed WHERE jobs.id = claimed.id RETURNING <claimedColumns>
 //
-// The database's clock decides when a job is due and when its lease ends: $1
-// and the lease's expiry bind NULL, unless the context carries a clock of its
-// own, whose reading they bind instead (dbClock). The queues bind one
+// The database's clock decides when a job is due, whether it has expired, and when
+// its lease ends: $1 and the lease's expiry bind NULL, unless the context carries a
+// clock of its own, whose reading they bind instead (dbClock). The queues bind one
 // placeholder each, which is what lets the planner walk jobs_ready
-// (docs/DATABASE.md), and now's placeholder is written for both of its uses.
+// (docs/DATABASE.md), and now's placeholder is written for each of its uses.
+//
+// The expiry is a filter on the rows the walk visits (unexpiredSQL), and in no index of the
+// claim's. So a claim reads past the expired jobs at the front of its queue, until the
+// expiry pass has ended them (expireDue).
 //
 // A change to what it claims is a change to selectClaimable and canClaimSQL too.
 func (d *postgresDriver) Dequeue(
@@ -161,6 +167,7 @@ WITH claimed AS (
     WHERE state IN ('available', 'retryable', 'scheduled')
       AND deleted_at IS NULL
       AND scheduled_at <= %[1]s
+      AND %[8]s
       AND queue IN %[2]s
       %[3]s
     ORDER BY priority, scheduled_at
@@ -171,7 +178,8 @@ UPDATE jobs
 SET state = 'running', attempt = attempt + 1, leased_until = %[5]s, lease_token = %[6]s, updated_at = %[1]s
 FROM claimed
 WHERE jobs.id = claimed.id
-RETURNING %[7]s`, at, queueIn, classFilter, a.bind(limit), a.nowPlus(c, lease), a.bind(token), claimedColumns(DialectPostgres))
+RETURNING %[7]s`, at, queueIn, classFilter, a.bind(limit), a.nowPlus(c, lease), a.bind(token), claimedColumns(DialectPostgres),
+		unexpiredSQL(at))
 
 	ex := withSQLiteTimes(d.db)
 	rows, err := ex.Query(ctx, sql, a.vals...)

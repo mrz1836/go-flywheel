@@ -66,17 +66,29 @@ func otherClockMessage(call string, jobs int, first, now time.Time) string {
 // discardedMessage shows how many jobs of each kind a call discarded because the
 // runner has no worker for it.
 func discardedMessage(call string, jobs int, kinds map[string]int) string {
-	text := []string{fmt.Sprintf("%s discarded %s that this runner has no worker for, after RunnerConfig.UnknownKindGrace:",
-		call, counted(jobs, "job"))}
+	return fmt.Sprintf("%s discarded %s that this runner has no worker for, after RunnerConfig.UnknownKindGrace:",
+		call, counted(jobs, "job")) + byKind(kinds)
+}
+
+// expiredMessage shows how many jobs of each kind a call ended because their expiry had
+// passed.
+func expiredMessage(call string, kinds map[string]int) string {
+	return fmt.Sprintf("%s ended %s that had expired:", call, counted(total(kinds), "job")) + byKind(kinds)
+}
+
+// byKind shows a number of jobs for each kind, one to a line.
+func byKind(kinds map[string]int) string {
+	var text strings.Builder
 	for _, kind := range slices.Sorted(maps.Keys(kinds)) {
-		text = append(text, fmt.Sprintf("    %s (%d)", kind, kinds[kind]))
+		fmt.Fprintf(&text, "\n    %s (%d)", kind, kinds[kind])
 	}
-	return strings.Join(text, "\n")
+	return text.String()
 }
 
 // tooMuchMessage says that a call has done all that one call may, with more to do,
 // and names what most of it was: attempts of a kind, attempts that ran nothing for
-// want of a worker, or moments when no job ran though a schedule was due.
+// want of a worker, or moments when no job ran, though a schedule was due or jobs
+// expired.
 func (p *progress) tooMuchMessage() string {
 	ran, unknown := map[string]int{}, map[string]int{}
 	nothing := 0
@@ -98,6 +110,9 @@ func (p *progress) tooMuchMessage() string {
 	text := fmt.Sprintf("%s stopped after %s, with more to do\n  ", p.call, done)
 
 	switch worked := len(p.attempts) - nothing; {
+	case p.idle > max(nothing, worked) && p.expiring > total(p.due):
+		return text + fmt.Sprintf("jobs expired at %d of them", p.expiring) +
+			"\n  advance in smaller steps, or give the test fewer jobs that expire at times of their own"
 	case p.idle > max(nothing, worked):
 		slug := mostOf(p.due)
 		return text + fmt.Sprintf("the schedule %q was due at %d of them", slug, p.due[slug]) +
@@ -133,7 +148,8 @@ func mostOf(counts map[string]int) string {
 }
 
 // stuckMessage says what has been due since a time that is not after now, though the
-// runner claims nothing, and the likely causes. None shows in the row itself.
+// runner claims nothing, or what expired then and is still waiting, and the likely
+// causes. None shows in the row itself.
 func (e *Env) stuckMessage(p *progress, left leftover, since time.Time) string {
 	if left.what == "" {
 		left.what = "something"
@@ -145,8 +161,11 @@ func (e *Env) stuckMessage(p *progress, left leftover, since time.Time) string {
 	if e.cfg.Driver != nil && left.column == "scheduled_at" {
 		why = "RunnerConfig.Driver passes it over, or " + why
 	}
-	return fmt.Sprintf("%s can't go on: %s has been due since %s, and doesn't run\n  most likely %s",
-		p.call, left.what, showTime(since), why)
+	what := "has been due since " + showTime(since) + ", and doesn't run"
+	if left.column == "expires_at" {
+		what = "expired at " + showTime(since) + ", and can't be ended"
+	}
+	return fmt.Sprintf("%s can't go on: %s %s\n  most likely %s", p.call, left.what, what, why)
 }
 
 // notFiredMessage says that a tick failed for these schedules.

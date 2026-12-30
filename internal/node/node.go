@@ -62,9 +62,9 @@ type NodeConfig struct {
 	// Scheduler and no runner runs the Scheduler alone: the process that does a
 	// deployment's scheduling and maintenance while other nodes run the jobs.
 	Runners []core.RunnerConfig
-	// Scheduler, when non-nil, runs periodic ticks plus the stuck-lease sweep,
-	// and applies the periodic definitions its Periodics declare and keeps them
-	// present. Schedulers on one database elect a leader that does the work
+	// Scheduler, when non-nil, runs periodic ticks plus the stuck-lease sweep, ends the
+	// jobs that expire, and applies the periodic definitions its Periodics declare and
+	// keeps them present. Schedulers on one database elect a leader that does the work
 	// (SchedulerConfig.Election), so every node may run one; inside a
 	// registering Node it campaigns under the node's id, and ListNodes marks the
 	// node that leads. Leave it nil on a pure worker node.
@@ -76,10 +76,10 @@ type NodeConfig struct {
 	Logger *slog.Logger
 	// Observer is the Node's telemetry observer: it fills the Observer of every
 	// runner config in Runners, of every one AddRunner adds, and of Scheduler,
-	// that leaves it nil, so one recorder sees each attempt and each sweep. A
-	// component that sets its own keeps it, and reports to that one alone: the
-	// two are never combined, so nothing is counted twice (observers.NewMulti
-	// reports to several). Nil fills nothing.
+	// that leaves it nil, so one recorder sees each attempt, each sweep and each job
+	// that expired. A component that sets its own keeps it, and reports to that one
+	// alone: the two are never combined, so nothing is counted twice
+	// (observers.NewMulti reports to several). Nil fills nothing.
 	Observer core.Observer
 	// DrainTimeout is how long Run takes to stop, in all: from the end of its context, a
 	// call of Interrupt or the failure of a component until Run returns. Zero selects 25
@@ -99,8 +99,8 @@ type NodeConfig struct {
 	// stopped. The Scheduler, the health server and a registering node's row come after the
 	// jobs. They have what is left of DrainTimeout, and at least a second, so with jobs that
 	// use all of it Run takes about a second more. That is seldom needed: the Scheduler's
-	// part is short, since the lease sweep and the retention prune both work in bounded
-	// transactions.
+	// part is short, since the lease sweep, the expiry pass and the retention prune all work
+	// in bounded transactions.
 	//
 	// A claim that a runner has sent is waited for as a job is, since it may have taken one.
 	// It is over in a moment, unless the database doesn't answer. Then it is given up two

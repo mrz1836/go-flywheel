@@ -149,7 +149,7 @@ type transitionPath struct {
 // reasonOf is why a job ended that a path moved to to, unless it crashed.
 func reasonOf(to JobState) EndReason {
 	return map[JobState]EndReason{
-		StateSucceeded: ReasonSucceeded, StateDiscarded: ReasonFailed, StateCancelled: ReasonCancelled,
+		StateSucceeded: ReasonSucceeded, StateDiscarded: ReasonFailed, StateCancelled: ReasonCancelled, StateExpired: ReasonExpired,
 	}[to]
 }
 
@@ -293,6 +293,15 @@ func transitionPaths() []transitionPath {
 			func(ctx context.Context, e *moveEnv) (int, error) {
 				res, err := CancelByParent(ctx, e.db, e.parent, ScopeOpts{BatchSize: 2})
 				return res.Batches, err
+			}),
+		batchControlPath("an expiry pass", StatePaused, StateExpired,
+			func(ctx context.Context, e *moveEnv) (int, error) {
+				if _, err := withSQLiteTimes(e.db).Exec(ctx, `UPDATE jobs SET expires_at = $1 WHERE kind = 'move.child'`,
+					time.Now().Add(-time.Minute)); err != nil {
+					return 0, err
+				}
+				n, err := ExpireJobsWithOptions(ctx, e.db, ExpireOpts{BatchSize: 2})
+				return (n + 1) / 2, err
 			}),
 		batchControlPath("a bulk cancel", StateRetryable, StateCancelled, bulk(BulkSpec{Action: BulkCancel})),
 		jobControlPath("a retry of a waiting job", StateRetryable, StateAvailable, RetryJob),

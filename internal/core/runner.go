@@ -281,7 +281,9 @@ type RunnerConfig struct {
 	// warning. It has no effect without a Limiter.
 	LimiterStarvationInterval time.Duration
 	// Observer, when set, receives lifecycle events (claim/start/finish/retry) for
-	// metrics or tracing. Optional; a nil Observer installs an internal no-op.
+	// metrics or tracing. Optional; a nil Observer installs an internal no-op. One that is
+	// an ExpiryObserver also receives an ExpireEvent for each batch of expired jobs that
+	// RunUntilIdle ended.
 	Observer Observer
 	// Middleware wraps every attempt of a registered kind, outermost first: the
 	// first entry runs first and returns last, and the last one calls the
@@ -655,6 +657,11 @@ func (r *Runner) Run(ctx context.Context) error { return r.run(ctx, false) }
 // the error wraps ctx's. A process that is killed at a fixed time gives ctx a deadline a few
 // seconds before that, for the workers to return and for a claim on its way (see Run).
 //
+// A job that expires never starts, so it would keep RunUntilIdle waiting where no Scheduler
+// ends it. RunUntilIdle ends such jobs itself, on whatever queue, as ExpireJobs does, and runs
+// what follows them. It reports them to RunnerConfig.Observer when that is an
+// ExpiryObserver. Run leaves them to a Scheduler.
+//
 // A job of a kind this Runner does not register is not terminal until
 // RunnerConfig.UnknownKindGrace has passed since its enqueue: it is deferred,
 // not discarded, for a runner that does register it. A queue holding one keeps
@@ -881,6 +888,28 @@ func (r *Runner) idle(
 				return true, stop
 			}
 			return false, nil
+		}
+		if pending > 0 {
+			// One that has expired is claimed by nobody, and without a Scheduler nobody else
+			// ends it. What follows it may be claimable at once, so the loop goes on without
+			// a wait.
+			expired, expiryErr := r.expire(ctx, loopCtx, r.cfg.Observer)
+			if expiryErr == nil && expired > 0 {
+				pending, expiryErr = r.pendingCount(ctx)
+			}
+			if expiryErr != nil {
+				if loopCtx.Err() != nil {
+					return true, r.ended(ctx, untilIdle)
+				}
+				if stop := r.onPollError(ctx, loopCtx, backoff, untilIdle, expiryErr); stop != nil {
+					return true, stop
+				}
+				return false, nil
+			}
+			if expired > 0 && pending > 0 {
+				backoff.reset()
+				return false, nil
+			}
 		}
 		backoff.reset()
 		if pending == 0 {

@@ -94,7 +94,11 @@ func softDeleteInventory() map[string]softDeleteHandling {
 		"sweep.go crashStaleStubs": {
 			unscoped: "the job ids come from the reclaim, which already left soft-deleted jobs out",
 		},
-		"finalize.go finalizeFenceSQL": {filters: true},
+		"expiry.go anyExpired":          {filters: true},
+		"expiry.go endExpiredPostgres":  {filters: true},
+		"expiry.go endExpiredSQLite #1": {filters: true},
+		"expiry.go endExpiredSQLite #2": {filters: true},
+		"finalize.go finalizeFenceSQL":  {filters: true},
 		"driver.go insertRunStubSQL": {
 			unscoped: "a job soft-deleted while it was claimed still has its attempt recorded; only a missing row, or a lost claim, has none",
 		},
@@ -179,7 +183,9 @@ func softDeleteInventory() map[string]softDeleteHandling {
 		"retention_status.go retentionOldest": {
 			unscoped: "it reports what a retention pass would delete, which includes soft-deleted jobs",
 		},
-		"runner_step.go NextDue":              {filters: true},
+		"runner_step.go NextDue #1":           {filters: true},
+		"runner_step.go NextDue #2":           {filters: true},
+		"runner_step.go NextExpiry":           {filters: true},
 		"runner_step.go Runner.claimByID #1":  {filters: true},
 		"runner_step.go Runner.claimByID #2":  {filters: true},
 		"runner_step.go Runner.whyNotClaimed": {filters: true},

@@ -777,10 +777,12 @@ func (h *Harness) startRunners(ctx context.Context) error {
 		// The same MetricsObserver the runners hold, so the sweep's duration lands
 		// in the one recorder /metrics renders. Nil (no-op) when /metrics is off.
 		Observer: h.schedulerObserver(),
-		// Only the sweep is wanted. The periodic tick is pushed far out rather
-		// than disabled because there is no way to disable it, and a run that
-		// installs no periodic definitions has nothing for it to find anyway; the
-		// interval keeps it from costing a query per second regardless.
+		// Only the sweep is wanted, and the expiry pass at its default interval: no
+		// job of a run expires, so that is what a deployment pays that uses none of
+		// it. The periodic tick is pushed far out rather than disabled because there
+		// is no way to disable it, and a run that installs no periodic definitions
+		// has nothing for it to find anyway; the interval keeps it from costing a
+		// query per second regardless.
 		TickInterval:  time.Hour,
 		SweepInterval: sweepInterval,
 		// Retention is off unless the run asked for it, exactly as it is for a

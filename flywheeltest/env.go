@@ -39,8 +39,9 @@ type Config struct {
 	// test has any. New writes its Periodics to the database, as the scheduler does
 	// when it starts, and Env.RunDue and Env.Advance fire them. One that is in the
 	// database already keeps its next fire, which another clock may have set. The
-	// scheduler's other work, such as retention, doesn't run. A nil Logger becomes
-	// the test's output here too.
+	// scheduler's other work, such as retention, doesn't run, but for one thing: it ends the
+	// jobs that expire, so its Client's InsertHook and its Observer see that. A test without
+	// a Scheduler has the runner end them. A nil Logger becomes the test's output here too.
 	Scheduler *core.SchedulerConfig
 	// Start is the first reading of the Env's clock, rounded up to the microsecond,
 	// the smallest step PostgreSQL stores. A cron expression that names no zone is read
@@ -175,8 +176,8 @@ func (e *Env) Now() time.Time { return e.clock.Now(e.ctx) }
 // test: see Attempt.Require.
 //
 // The job must be one the runner could claim now. When it is not due yet, or
-// finished, paused, on a queue the runner doesn't serve, or not there, the test
-// fails with the reason.
+// finished, paused, past its expiry, on a queue the runner doesn't serve, or not there, the
+// test fails with the reason.
 func (e *Env) RunJob(id string) Attempt {
 	e.t.Helper()
 	e.followRealTime()

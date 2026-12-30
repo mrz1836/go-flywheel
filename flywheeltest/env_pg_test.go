@@ -92,6 +92,11 @@ func TestDrainReportsPausedJobsPostgres(t *testing.T) {
 	drainReportsPausedJobs(t, flywheeltest.NewPostgresIsolatedDB(t))
 }
 
+func TestExpiredJobsEndInTheEnvPostgres(t *testing.T) {
+	t.Parallel()
+	expiredJobsEndInTheEnv(t, func(t *testing.T) flywheel.Executor { t.Helper(); return flywheeltest.NewPostgresIsolatedDB(t) })
+}
+
 func TestTheClockHintPostgres(t *testing.T) {
 	t.Parallel()
 	theClockHint(t, flywheeltest.NewPostgresIsolatedDB(t))

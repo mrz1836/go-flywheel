@@ -32,6 +32,12 @@ type Driver interface {
 	// the empty wildcard. A claimed job has its state advanced to running and its
 	// attempt incremented.
 	//
+	// A job is ready when its scheduled_at has come and its expires_at, if it has one, has
+	// not. The built-in drivers check both by the database's clock on PostgreSQL. So must a
+	// Driver of the host's own, since nothing after the claim looks at the expiry: one that
+	// leaves the check out starts jobs that have expired, until the Scheduler's expiry pass
+	// has ended them, and where no Scheduler runs, always.
+	//
 	// The Runner calls it, and InsertRunStub, on a context that ends a short while after
 	// the one the Runner was run with, two seconds at most: a claim that the database has
 	// committed is then answered, and its jobs are handed back rather than left on a lease.

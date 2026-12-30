@@ -224,9 +224,9 @@ const (
 const maxConnections = 90
 
 // schedulerConnections is the scheduler pool's size: one connection per
-// maintenance activity that can be in flight at once — the periodic tick and
-// the lease sweep — so neither queues behind the other.
-const schedulerConnections = 2
+// maintenance activity that can be in flight at once — the periodic tick, the
+// lease sweep and the expiry pass — so none queues behind another.
+const schedulerConnections = 3
 
 // overheadConnections is what the run needs beyond the work pool: the admin pool
 // that owns CREATE/DROP SCHEMA (2), the probe pool the sampler and the

@@ -93,10 +93,7 @@ func sweepLeases(
 	// The call is marked, so on PostgreSQL a built-in driver judges expiry, and
 	// stamps the reclaim, by the database's now() rather than start. On SQLite it
 	// stamps the reclaim by the clock once it has the file.
-	sweepCtx := withStepLogger(withDefaultWakeups(withInsertClient(reportCtx, client), wakeups), log)
-	if client != nil {
-		sweepCtx = withKindRegistry(sweepCtx, client.registry)
-	}
+	sweepCtx := maintenanceContext(reportCtx, client, wakeups, log)
 	n, err := driver.Sweep(withRuntimeCall(sweepCtx, &runtimeCall{}), start)
 	duration := processNow(ctx).Sub(start)
 	if observer == nil {
@@ -111,6 +108,17 @@ func sweepLeases(
 	}
 	observer.OnSweep(ctx, SweepEvent{Duration: duration, Reclaimed: n, Discarded: discarded, Jobs: jobs})
 	return n, err
+}
+
+// maintenanceContext returns ctx carrying what a pass that ends jobs enqueues their
+// continuations with: client's insert hook, which stamps them, and its registry, which gives
+// them their kinds' defaults; the hub ctx carries already, or else wakeups, which they wake;
+// and log, which is told what was left out of one.
+func maintenanceContext(ctx context.Context, client *Client, wakeups *Wakeups, log *slog.Logger) context.Context {
+	if client != nil {
+		ctx = withKindRegistry(withInsertClient(ctx, client), client.registry)
+	}
+	return withStepLogger(withDefaultWakeups(ctx, wakeups), log)
 }
 
 // reclaimFunc is one dialect's expired-lease batch: it selects up to limit jobs

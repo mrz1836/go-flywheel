@@ -741,8 +741,8 @@ func (b *continuationBuilder) matching(
 // the job, then j's queue, priority and class, and the runtime's max attempts.
 //
 // It never fails, because the row is written in the transaction that ends j: a
-// refusal would undo that end, and the lease sweep would meet the same one at every
-// pass. What a hook or the defaults add and can't be stored is left out, with a
+// refusal would undo that end, and the lease sweep or the expiry pass would meet the same
+// one every time. What a hook or the defaults add and can't be stored is left out, with a
 // warning.
 func (b *continuationBuilder) row(ctx context.Context, e storedContinuation, j followedJob, ended json.RawMessage) jobRow {
 	stored := e
@@ -798,7 +798,7 @@ func (b *continuationBuilder) row(ctx context.Context, e storedContinuation, j f
 
 // hookedStamp is stampRow for the row of a continuation or a follow-up. A panic of hook's is
 // returned as a *hookPanicError: the job behind the row has ended, or its work is done, and
-// nothing its host's code does may undo that, or stop the finalize or the sweep that records
+// nothing its host's code does may undo that, or stop the finalize or the pass that records
 // it. Without a hook, what can panic is a value of meta's that encodes itself, which is an
 // error of its own.
 func hookedStamp(

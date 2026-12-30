@@ -101,6 +101,7 @@ func TestMetricsMatchObserverEvents(t *testing.T) {
 	ctx := context.Background()
 	obs.OnSweep(ctx, flywheel.SweepEvent{Duration: 3 * time.Millisecond, Reclaimed: 2, Discarded: 1})
 	obs.OnSupersede(ctx, flywheel.SupersedeEvent{JobEvent: flywheel.JobEvent{Kind: "ok", Queue: "default"}})
+	obs.OnExpire(ctx, flywheel.ExpireEvent{Jobs: []flywheel.ExpiredJob{{Kind: "ok", Queue: "default"}, {Kind: "late", Queue: "mail"}}})
 	for _, r := range []observers.MetricsRecorder{mem, rec} {
 		r.Observe("host_render_seconds", 0.25, map[string]string{"kind": "ok"})
 		r.Gauge("host_pool_size", 7, nil)
@@ -231,6 +232,7 @@ func TestEveryObserverMetricHasAnOpenTelemetryName(t *testing.T) {
 	m.OnRetry(ctx, flywheel.RetryEvent{JobEvent: ev, ErrorClass: flywheel.ErrorTransient})
 	m.OnSupersede(ctx, flywheel.SupersedeEvent{JobEvent: ev})
 	m.OnSweep(ctx, flywheel.SweepEvent{})
+	m.OnExpire(ctx, flywheel.ExpireEvent{Jobs: []flywheel.ExpiredJob{{Kind: "k", Queue: "q"}}})
 	snap := mem.Snapshot()
 
 	counters := map[string]bool{}

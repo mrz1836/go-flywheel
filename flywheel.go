@@ -164,6 +164,10 @@ type (
 	ErrorGroupsParams     = core.ErrorGroupsParams
 	ErrorGroupsResult     = core.ErrorGroupsResult
 	ExecutorClass         = core.ExecutorClass
+	ExpireEvent           = core.ExpireEvent
+	ExpireOpts            = core.ExpireOpts
+	ExpiredJob            = core.ExpiredJob
+	ExpiryObserver        = core.ExpiryObserver
 	FailureView           = core.FailureView
 	FakeHTTPDoer          = httpfake.FakeHTTPDoer
 	FinalizeOutcome       = core.FinalizeOutcome
@@ -577,6 +581,14 @@ func ErrorFingerprint(kind string, class ErrorClass, message string) string {
 
 func ErrorGroups(ctx context.Context, db Executor, p ErrorGroupsParams) (ErrorGroupsResult, error) {
 	return core.ErrorGroups(ctx, db, p)
+}
+
+func ExpireJobs(ctx context.Context, db Executor) (int, error) {
+	return core.ExpireJobs(ctx, db)
+}
+
+func ExpireJobsWithOptions(ctx context.Context, db Executor, opts ExpireOpts) (int, error) {
+	return core.ExpireJobsWithOptions(ctx, db, opts)
 }
 
 func ExplorerIndexSet(dialect string) ([]Index, error) {

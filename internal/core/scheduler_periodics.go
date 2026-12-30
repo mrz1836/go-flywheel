@@ -32,7 +32,7 @@ func (s *Scheduler) configurePeriodics(cfg SchedulerConfig) error {
 		return fmt.Errorf("jobs: scheduler config: %w", err)
 	}
 	s.periodics = periodics
-	s.reconcileInterval = resolveReconcileInterval(cfg.ReconcileInterval)
+	s.reconcileInterval = resolveInterval(cfg.ReconcileInterval, defaultReconcileInterval)
 	return nil
 }
 
@@ -60,15 +60,15 @@ func copyPeriodics(name string, specs []PeriodicSpec) ([]PeriodicSpec, error) {
 	return periodics, nil
 }
 
-// resolveReconcileInterval resolves SchedulerConfig.ReconcileInterval: an
-// explicit positive value as given, zero to the one-minute default, and a
-// negative value to zero, which turns the reconcile pass off.
-func resolveReconcileInterval(d time.Duration) time.Duration {
+// resolveInterval resolves the interval of a pass that is on unless it is turned off, such as
+// SchedulerConfig.ReconcileInterval: an explicit positive value as given, zero to def, and a
+// negative value to zero, which turns the pass off.
+func resolveInterval(d, def time.Duration) time.Duration {
 	switch {
 	case d < 0:
 		return 0
 	case d == 0:
-		return defaultReconcileInterval
+		return def
 	default:
 		return d
 	}

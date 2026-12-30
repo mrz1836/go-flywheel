@@ -26,8 +26,11 @@ func NewMulti(obs ...flywheel.Observer) *Multi {
 	return &Multi{observers: obs}
 }
 
-// Compile-time proof Multi satisfies flywheel.Observer.
-var _ flywheel.Observer = (*Multi)(nil)
+// Compile-time proof Multi satisfies flywheel.Observer, and passes the optional OnExpire on.
+var (
+	_ flywheel.Observer       = (*Multi)(nil)
+	_ flywheel.ExpiryObserver = (*Multi)(nil)
+)
 
 // OnClaim delivers the claim event to every child in order.
 func (m *Multi) OnClaim(ctx context.Context, ev flywheel.ClaimEvent) {
@@ -68,5 +71,15 @@ func (m *Multi) OnSupersede(ctx context.Context, ev flywheel.SupersedeEvent) {
 func (m *Multi) OnSweep(ctx context.Context, ev flywheel.SweepEvent) {
 	for _, o := range m.observers {
 		o.OnSweep(ctx, ev)
+	}
+}
+
+// OnExpire delivers the expiry event, in order, to every child that is a
+// flywheel.ExpiryObserver.
+func (m *Multi) OnExpire(ctx context.Context, ev flywheel.ExpireEvent) {
+	for _, o := range m.observers {
+		if e, ok := o.(flywheel.ExpiryObserver); ok {
+			e.OnExpire(ctx, ev)
+		}
 	}
 }

@@ -32,9 +32,10 @@ const (
 //
 // What an operator must see without turning debug on logs above that: a failed
 // attempt at warn, a job a failure discarded at error, a superseded attempt at
-// warn, and an attempt that a shutdown interrupted and a sweep that reclaimed
-// leases at info. A crashed attempt the sweep reclaimed is a failed attempt too,
-// logged by OnSweep at warn, or at error when the crash discarded its job.
+// warn, and an attempt that a shutdown interrupted, a sweep that reclaimed
+// leases and a batch of expired jobs that a pass ended at info. A crashed attempt
+// the sweep reclaimed is a failed attempt too, logged by OnSweep at warn, or at
+// error when the crash discarded its job.
 type SlogObserver struct {
 	logger *slog.Logger
 	level  slog.Level
@@ -50,8 +51,11 @@ func NewSlog(logger *slog.Logger) *SlogObserver {
 	return &SlogObserver{logger: logger, level: slog.LevelDebug}
 }
 
-// Compile-time proof SlogObserver satisfies flywheel.Observer.
-var _ flywheel.Observer = (*SlogObserver)(nil)
+// Compile-time proof SlogObserver satisfies flywheel.Observer, and hears of expired jobs.
+var (
+	_ flywheel.Observer       = (*SlogObserver)(nil)
+	_ flywheel.ExpiryObserver = (*SlogObserver)(nil)
+)
 
 // OnClaim logs a claimed batch.
 func (s *SlogObserver) OnClaim(ctx context.Context, ev flywheel.ClaimEvent) {
@@ -183,6 +187,30 @@ func (s *SlogObserver) OnSweep(ctx context.Context, ev flywheel.SweepEvent) {
 	s.logger.LogAttrs(
 		ctx, level, "flywheel: lease sweep completed",
 		slog.Int("reclaimed", ev.Reclaimed),
+		slog.Duration("duration", ev.Duration),
+	)
+}
+
+// OnExpire logs a batch of expired jobs that a pass ended: each job at the configured level
+// (debug), since an outage can leave thousands, then the batch at info, with how many there
+// were. A pass that ends more than a batch logs that line more than once. It is no failure of
+// theirs, and nothing at warn: a job that is given an expiry is meant to be dropped when its
+// time is over.
+func (s *SlogObserver) OnExpire(ctx context.Context, ev flywheel.ExpireEvent) {
+	for _, job := range ev.Jobs {
+		s.logger.LogAttrs(
+			ctx, s.level, "flywheel: job expired",
+			slog.String("job_id", job.JobID),
+			slog.String("kind", job.Kind),
+			slog.String("queue", job.Queue),
+			slog.Int("attempt", job.Attempt),
+			slog.String("from_state", string(job.From)),
+			slog.Time("expires_at", job.ExpiresAt),
+		)
+	}
+	s.logger.LogAttrs(
+		ctx, slog.LevelInfo, "flywheel: expired jobs ended",
+		slog.Int("expired", len(ev.Jobs)),
 		slog.Duration("duration", ev.Duration),
 	)
 }

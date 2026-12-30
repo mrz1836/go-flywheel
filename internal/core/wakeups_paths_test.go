@@ -88,6 +88,13 @@ func declareWakeGroup(ctx context.Context, t *testing.T, env *wakePathEnv) {
 	env.id = queryStringList(t, env.db, `SELECT id FROM jobs WHERE parent_job_id = $1 AND queue = 'kids'`, env.parent)[0]
 }
 
+// expireWakeGroup is declareWakeGroup with the child past its expiry.
+func expireWakeGroup(ctx context.Context, t *testing.T, env *wakePathEnv) {
+	t.Helper()
+	declareWakeGroup(ctx, t, env)
+	setExpiry(t, env.db, env.id, time.Now().Add(-time.Minute))
+}
+
 // expireLease claims a job on queue and moves its lease into the past, so the
 // next sweep reclaims it; lastAttempt also spends its attempts, so the sweep
 // discards it.
@@ -239,6 +246,21 @@ func wakePaths() []wakePath {
 			act: func(ctx context.Context, t *testing.T, env *wakePathEnv) {
 				s := newSchedulerCfg(t, SchedulerConfig{DB: env.db, Client: NewClient(env.db), Driver: env.driver, Wakeups: env.hub})
 				_, err := s.Sweep(ctx)
+				require.NoError(t, err)
+			},
+		},
+		{
+			name: "an expired job's continuation", queue: "cont", wake: true, setup: expireWakeGroup,
+			act: func(ctx context.Context, t *testing.T, env *wakePathEnv) {
+				_, err := ExpireJobs(env.hubCtx(ctx), env.db)
+				require.NoError(t, err)
+			},
+		},
+		{
+			name: "a scheduler's expiry pass", queue: "cont", wake: true, setup: expireWakeGroup,
+			act: func(ctx context.Context, t *testing.T, env *wakePathEnv) {
+				s := newSchedulerCfg(t, SchedulerConfig{DB: env.db, Client: NewClient(env.db), Driver: env.driver, Wakeups: env.hub})
+				_, err := s.ExpireJobs(ctx)
 				require.NoError(t, err)
 			},
 		},

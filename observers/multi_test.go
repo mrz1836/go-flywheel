@@ -60,6 +60,20 @@ func TestMultiFansEveryEventToAllInOrder(t *testing.T) {
 	}, sink, "each event reaches both children, parent order preserved")
 }
 
+// TestMultiForwardsAnExpiryToWhoHasIt proves Multi passes the optional event on to the
+// children that take it, in order, and past the ones that don't.
+func TestMultiForwardsAnExpiryToWhoHasIt(t *testing.T) {
+	t.Parallel()
+	var mu sync.Mutex
+	var sink []string
+	child := func(name string) orderObs { return orderObs{name: name, mu: &mu, sink: &sink} }
+	var o flywheel.Observer = NewMulti(expiryObs{child("a")}, child("b"), NewMulti(expiryObs{child("c")}))
+	hears, ok := o.(flywheel.ExpiryObserver)
+	require.True(t, ok)
+	hears.OnExpire(context.Background(), expiredBatch())
+	assert.Equal(t, []string{"a:expire j-code", "c:expire j-code"}, sink)
+}
+
 func TestMultiWithNoObserversIsANoOp(t *testing.T) {
 	t.Parallel()
 	m := NewMulti()
@@ -71,6 +85,7 @@ func TestMultiWithNoObserversIsANoOp(t *testing.T) {
 		m.OnRetry(ctx, flywheel.RetryEvent{})
 		m.OnSupersede(ctx, flywheel.SupersedeEvent{})
 		m.OnSweep(ctx, flywheel.SweepEvent{})
+		m.OnExpire(ctx, flywheel.ExpireEvent{})
 	}, "an empty Multi swallows every event without panicking")
 }
 
