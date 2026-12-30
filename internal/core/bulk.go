@@ -945,6 +945,10 @@ func (r *bulkRun) lockCandidates(ctx context.Context, ex Executor, ids []string)
 // on the action's source states, and under a forced retry never puts a second
 // live job on a key nor a cancelled job whose attempt still runs back to
 // available.
+//
+// The selection's conditions stand on the rows the update changes, and not in a subquery
+// that names them, for which PostgreSQL joins jobs with itself. How it finds the rows is
+// still its choice by the statistics.
 func (r *bulkRun) write(
 	ctx context.Context, ex Executor, change []bulkCandidate, slots []string, now dbClock, readQueues bool,
 ) ([]changedJob, error) {
@@ -953,8 +957,7 @@ func (r *bulkRun) write(
 		ids[i] = c.ID
 	}
 	return updateJobs(ctx, ex, r.updates(slots, now), func(a *sqlArgs) string {
-		guard := "id IN (SELECT jobs.id FROM jobs WHERE " + strings.Join(r.candidateConds(a, ids), " AND ") +
-			" AND jobs.deleted_at IS NULL) AND state IN " + a.bindList(r.sources)
+		guard := strings.Join(r.candidateConds(a, ids), " AND ") + " AND state IN " + a.bindList(r.sources)
 		if r.forced() {
 			guard += " AND NOT " + activeKeyHeld("jobs") + " AND NOT " + cancelledAttemptStillRuns("jobs")
 		}

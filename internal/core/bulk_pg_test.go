@@ -3,7 +3,12 @@
 package core
 
 import (
+	"fmt"
+	"strings"
 	"testing"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 // TestBulkNeverMatchesAJobAboveMaxIDPostgres runs the id-ceiling suite on
@@ -64,5 +69,59 @@ func TestBulkAppliesTheErrorTextFilterPostgres(t *testing.T) {
 			seedLatestRunFixture(t, db)
 			assertBulkActsOnWhatQueryJobsLists(t, db, q)
 		})
+	}
+}
+
+// TestBulkUpdateReadsTheTableOncePostgres proves that the update of a bulk batch joins jobs
+// with nothing, whatever the planner has been told of the table: never analyzed, as a new
+// or a restored one is, or analyzed while nothing waited. PostgreSQL takes the waiting
+// jobs for one row or two then, and would answer a join of jobs with itself by reading them
+// all again for each of them.
+func TestBulkUpdateReadsTheTableOncePostgres(t *testing.T) {
+	t.Parallel()
+	const waiting = 300
+	for _, when := range []string{statsNever, statsQuiet, statsLive} {
+		for _, byIDs := range []bool{false, true} {
+			t.Run(fmt.Sprintf("analyzed %s, IDs=%t", when, byIDs), func(t *testing.T) {
+				t.Parallel()
+				onBothIDTypes(t, func(t *testing.T, open dbOpener) {
+					t.Helper()
+					db, ctx := open(t), t.Context()
+					mustExec(t, db, `ALTER TABLE jobs SET (autovacuum_enabled = false)`)
+					seedPlainJobs(t, db, 2*waiting, "succeeded", "NULL")
+					if when == statsQuiet {
+						mustExec(t, db, `ANALYZE jobs`)
+					}
+					seedPlainJobs(t, db, waiting, "available", "NULL")
+					if when == statsLive {
+						mustExec(t, db, `ANALYZE jobs`)
+					}
+					spec := BulkSpec{Action: BulkCancel, BatchSize: 100, Query: JobQuery{Queues: []string{"elsewhere"}}}
+					if byIDs {
+						ids, err := queryStrings(ctx, db, `SELECT id FROM jobs WHERE state = 'available'`)
+						require.NoError(t, err)
+						spec.IDs, spec.Query = ids, JobQuery{}
+					}
+					log := logBinds(t, db)
+					res, err := BulkJobs(ctx, db, spec)
+					require.NoError(t, err)
+					require.EqualValues(t, waiting, res.Changed)
+					updates := 0
+					for _, s := range log.take() {
+						if !strings.HasPrefix(s.query, "UPDATE jobs") {
+							continue
+						}
+						updates++
+						lines, err := queryStrings(ctx, db, inlineSQL(`EXPLAIN (COSTS OFF) `+s.query, s.args))
+						require.NoError(t, err)
+						plan := strings.Join(lines, "\n")
+						for _, second := range []string{"Join", "Nested Loop", "SubPlan"} {
+							assert.NotContains(t, plan, second, plan)
+						}
+					}
+					assert.GreaterOrEqual(t, updates, waiting/spec.BatchSize)
+				})
+			})
+		}
 	}
 }
