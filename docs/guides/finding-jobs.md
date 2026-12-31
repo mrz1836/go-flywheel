@@ -41,6 +41,8 @@ for _, job := range page.Items { // each a JobView, its metadata, and its latest
   priority and attempt ranges, and created, scheduled, and finalized windows. The created window is applied to
   the UUIDv7 id, so the primary key serves it. On PostgreSQL, `ArgsContains` and `MetadataContains` find jobs
   whose args or metadata contain a JSON object, within a created window of at most seven days.
+- **[Expired jobs](expiring-jobs.md)** have the state `expired`, once a scheduler has ended them. Until then a job past its
+  expiry has the state it waits in, and its `JobView.ExpiresAt` tells.
 - **Deleted jobs** never match, unless `Deleted` is set, which lists those alone (see
   [Changing one job](job-controls.md#changing-one-job)).
 - **Filters on the latest attempt:** `ErrorClasses`, `Fingerprint`, and `ErrorContains` match a job by

@@ -70,6 +70,7 @@ To test the jobs of your own program, see [Testing your jobs](guides/testing.md)
 | Page | What it covers, and when to read it |
 |---|---|
 | [Enqueueing](guides/enqueueing.md) | Insert options, tags and metadata, bulk enqueue, fairness between batches, and waiting on a job. Read it when you write a producer. |
+| [Jobs that expire](guides/expiring-jobs.md) | Dropping work that comes too late: an expiry for a job or a kind, what follows an expired job, schedules after an outage, and bringing a job back. Read it when a job is worthless late. |
 | [Enqueue cookbook](COOKBOOK.md) | Recipes for deduplication, joining a job in flight, side effects that must happen once, an undo, and a batch. Read it when you choose a unique key. |
 | [Database layers](DATABASE.md) | The executor every call takes, enqueueing inside your transaction, how writers share a SQLite file, using an ORM, and the schema files. Read it when you wire the database. |
 | [Workers and concurrency](guides/workers-and-concurrency.md) | Registering a worker, the ready-made ones, slots, claims, backoff, errors that are not retried, and stopping a process without losing work. Read it when you write a worker or configure a runner. |

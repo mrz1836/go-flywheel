@@ -293,8 +293,8 @@ is how many missed buckets one fire enqueues after downtime, and how late a `Cat
   52,230 jobs/s against single-row `Enqueue`'s 9,897 — a 5.3× speedup from cutting 100,000 statements to
   100.
 - **The default chunk of 1,000 is where the curve knees.** Doubling to 2,000 buys only 1.4 % (the round
-  trips are no longer the bottleneck), and 1,000 × 22 values = 22,000 bind parameters sits well inside
-  PostgreSQL's 65,535 ceiling — the chunk maxima are sized for 24 values a row — so a future column
+  trips are no longer the bottleneck), and 1,000 × 20 values = 20,000 bind parameters, or 22,000 for jobs with an
+  expiry, sit well inside PostgreSQL's 65,535 ceiling — the chunk maxima are sized for 24 values a row — so a future column
   addition cannot push a default-configured caller over it. Leave it at 1,000 unless you have measured a reason not to.
 
 <br>
@@ -312,7 +312,7 @@ fails at depth: it binds one parameter per row, and PostgreSQL rejects a stateme
   backlog cleared faster. On SQLite a batch holds the whole file, and every claim, renewal and finalize waits for it.
   Bound the first retention prune against an old database with `RetentionMaxBatches` so it does not run unboundedly
   ([Bounded retention](RUNBOOK.md#bounded-retention)).
-- **The sweep, retention, the parent-scoped controls, replay and `BulkJobs` take at most 5,000 jobs a
+- **The sweep, the expiry pass, retention, the parent-scoped controls, replay and `BulkJobs` take at most 5,000 jobs a
   batch.** A larger `BatchSize`, `SweepBatchSize` or `RetentionBatchSize` reads as 5,000, which keeps every
   statement under both databases' bind limits. A retention pass capped by `RetentionMaxBatches` therefore
   deletes at most 5,000 jobs for each batch it is allowed.
@@ -336,6 +336,25 @@ bounds the width, and none needs to.
   ended since can't be cleaned up, and every end reads past them.
 - **Keep the outputs small.** A continuation that calls `ChildOutputs` reads all of them into memory. For a very wide group,
   have the children write what they made to a table of your own, and read that.
+
+<br>
+
+## Jobs that expire
+
+What there is to set is how soon after its [expiry](guides/expiring-jobs.md) a job is ended. That it never starts late rests on
+the claim, whatever you set.
+
+- **`SchedulerConfig.ExpiryInterval` (5 s): how long an expired job can still hold something up.** Until the pass, what follows
+  it isn't enqueued, its batch stays open, and it counts as ready. A pass with nothing to end is one read of an index, so a
+  shorter interval costs little. A negative value turns the pass off, for a host that calls `ExpireJobs` itself.
+- **Many jobs that expire at one moment slow the claims for a few seconds.** A claim reads past the expired ones at the front
+  of its queue until the pass has ended them, 1,000 to a transaction. If you enqueue a large batch with one `ExpiresAt`,
+  spread it, or give the batch a queue of its own.
+- **A job without an expiry costs nothing more** ([measured](BENCHMARKS.md#jobs-that-expire)). One with an expiry has an entry
+  in `jobs_expiring` while it waits: one more index write at its insert, and one at each retry.
+- **Expiries cap the lag, and can hide a shortage of slots.** The lag climbs to about the time the jobs have to start in, and
+  stays there: the rest is dropped. When `flywheel_jobs_expired_total` rises day after day, add slots
+  ([the runbook](RUNBOOK.md#symptom-jobs-end-without-running)).
 
 <br>
 
@@ -403,7 +422,7 @@ and autovacuum ran at least three times on `jobs` in the final third.
    `job_run_logs`, so retention drops a whole partition instead of deleting rows. All three already order by
    time: run ids are UUIDv7, and `job_run_finishes` is keyed `(finished_at, run_id)`.
 5. **`jobs` stays unpartitioned either way.** Live and finished jobs share it, and its partial indexes rely
-   on that: `jobs_ready`, `jobs_unique_active_key` and `jobs_running_leased` select live rows from the
+   on that: `jobs_ready`, `jobs_unique_active_key`, `jobs_running_leased` and `jobs_expiring` select live rows from the
    same table the finished ones sit in, and a unique index on a partitioned table must include the partition
    key, which would split a job's identity across partitions.
 
@@ -419,7 +438,7 @@ them. No longer run, and none against a managed database, is recorded, so measur
 `jobs_explore_queue`, `jobs_explore_state`, and, on PostgreSQL, `jobs_explore_tags`. None is installed by
 default, because an index on `jobs` is paid on every write, not only on the reads it serves.
 
-- **Every transition writes every index.** `state` sits in the predicate or the key of seven runtime
+- **Every transition writes every index.** `state` sits in the predicate or the key of eight runtime
   indexes, so no update of a `jobs` row is HOT (see above): each claim and each finalize writes a new
   tuple version and an entry in every index on the table. A B-tree explorer index adds an entry per
   transition; the GIN tags index adds entries only for the jobs that carry tags.

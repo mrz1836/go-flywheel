@@ -22,13 +22,15 @@ to turn on retention and choose its windows, and the queue-health line it can lo
 
 ## Maintenance activities
 
-The `Scheduler` runs up to seven maintenance activities, each on its own goroutine and its own
-cadence. Two always run, the reconcile runs unless you turn it off, and the rest run when you turn them on:
+The `Scheduler` runs up to eight maintenance activities, each on its own goroutine and its own
+cadence. Two always run, the expiry pass and the reconcile run unless you turn them off, and the rest run when you turn them
+on:
 
 | Activity | Cadence | Turned on by |
 |---|---|---|
 | The [periodic](periodic-jobs.md) tick | `TickInterval` (1 s) | always |
 | The lease sweep | `SweepInterval` (30 s) | always |
+| The expiry pass, which ends [jobs that expired](expiring-jobs.md#how-an-expired-job-ends) | `ExpiryInterval` (5 s) | always, unless `ExpiryInterval` is negative |
 | The [retention](#retention) prune | `RetentionInterval` (1 h) | `RetentionMaxAge` or `AuditRetention` |
 | The [queue-health heartbeat](#the-queue-health-heartbeat) | `HealthSampleInterval` | `HealthSampleInterval` |
 | The hourly [stats rollup](observability.md#stats-by-queue-queue-history-and-error-groups) | `StatsRollupInterval` | `StatsRollupInterval` |
@@ -41,6 +43,9 @@ longer than its interval is logged at warn, as `jobs: maintenance pass took long
 it took. One is a slow pass; one after another means the interval is too short for your deployment. Each activity's
 first pass runs one interval after the scheduler starts, so a scheduler that restarts more often than that never runs
 it.
+
+The expiry pass costs a database without such jobs next to nothing: one read of an index that holds only the waiting jobs
+with an expiry. No `Driver` sees it.
 
 <!-- snippet:node-scheduler -->
 ```go
@@ -59,9 +64,10 @@ node, err := flywheel.NewNode(flywheel.NodeConfig{
 Left nil, `Driver` is a default one for the database's dialect, in a `RunnerConfig` and in a `SchedulerConfig`
 alike. When yours has options or a wrapper, pass the **same instance** to both. The lease sweep is a database
 operation like any other: if you wrap your driver for metrics or tracing, the wrapper only sees the sweep when it
-is the wrapper you passed here. Give a wrapper an `Unwrap() flywheel.Driver` method that returns the driver inside it.
-Without one, the runtime can't see that driver: `CompleteTx` applies the default `DriverOpts` limits instead of yours,
-and a PostgreSQL driver built on a transaction, which could never commit a claim, isn't refused.
+is the wrapper you passed here. Give a wrapper an `Unwrap() flywheel.Driver`
+method that returns the driver inside it. Without one, the runtime can't see that driver: `CompleteTx` applies the default
+`DriverOpts` limits instead of yours, and a PostgreSQL driver built on a transaction, which could never commit a claim, isn't
+refused.
 
 The runner can call `InsertRunStub` or `Finalize` more than once for an attempt: on SQLite when the file was busy, and on
 PostgreSQL when the write lost to another transaction. So a wrapper may return an error whose `Code()` says `SQLITE_BUSY`,
@@ -115,9 +121,10 @@ view, err := flywheel.SchedulerLeader(ctx, db) // who leads, under which fence, 
 `LeaderLease` must be more than twice `LeaderRenewInterval`, or `NewScheduler` refuses the config.
 `SchedulerLeader` returns `ErrNoLeader` on a database no scheduler has led.
 
-`Tick`, `Sweep`, `PruneRetention`, `RollupStats`, `ReconcilePeriodics`, `ReplacePeriodics` and `SampleHealth` still act
-when you call them yourself, leader or not. To sweep without a scheduler at hand, from a maintenance command say, call
-`flywheel.Sweep(ctx, db)`, or `SweepWithOptions` with the driver, client and observer your runners and scheduler use.
+`Tick`, `Sweep`, `ExpireJobs`, `PruneRetention`, `RollupStats`, `ReconcilePeriodics`, `ReplacePeriodics` and `SampleHealth`
+still act when you call them yourself, leader or not. To sweep without a scheduler at hand, from a maintenance command say,
+call `flywheel.Sweep(ctx, db)`, or `SweepWithOptions` with the driver, client and observer your runners and scheduler use. To
+end the jobs that expired, call [`flywheel.ExpireJobs`](expiring-jobs.md#without-a-scheduler).
 
 **One scheduler by construction?** `Election: flywheel.ElectionSole` suits a supervised process with a
 database of its own: on start it takes the lease even from a live holder, so a restart after a crash leads
@@ -135,8 +142,8 @@ migrate before you deploy. [`docs/CONTRACT.md`](../CONTRACT.md) states the guara
 
 ## Everything is bounded
 
-The lease sweep and the retention prune work in bounded batches, one transaction per batch, looping until the
-backlog is drained. A batch is 1,000 jobs by default and 5,000 at most: a larger size reads as 5,000, and zero or
+The lease sweep, the expiry pass and the retention prune work in bounded batches, one transaction per batch, looping until
+the backlog is drained. A batch is 1,000 jobs by default and 5,000 at most: a larger size reads as 5,000, and zero or
 less as the default.
 
 <!-- snippet:batch-sizes -->
@@ -152,8 +159,8 @@ cfg := flywheel.SchedulerConfig{
 
 `RetentionMaxBatches` bounds how much a single scheduled prune does, which makes its duty cycle
 predictable when the backlog is months deep: a pass deletes at most `RetentionMaxBatches` × `RetentionBatchSize`
-jobs, not counting the ones it [keeps for a continuation](#retention). The sweep has no equivalent ceiling on purpose: an
-unpruned row is only storage, while an unreclaimed lease is stalled work.
+jobs, not counting the ones it [keeps for a continuation](#retention). The other two have no such ceiling on purpose: an
+unpruned row is only storage, while an unreclaimed lease is stalled work, and an expired job holds up what follows it.
 
 A cancelled pass reports the rows it committed alongside the context error — the completed batches are
 not rolled back — so treat a non-nil error as "partial progress", not "nothing happened".
@@ -237,7 +244,7 @@ does not own. Within each batch the runs' finish-log entries and captured log li
 the runs, and the runs before their jobs, which is contractual rather than incidental: under an
 `ON DELETE CASCADE` the reverse order lets the cascade do the work silently.
 
-Only terminal jobs are ever removed — succeeded, cancelled, discarded, and only those finalized before
+Only terminal jobs are ever removed — succeeded, cancelled, discarded, expired — and only those finalized before
 the cutoff. Pending and running work is never touched, whatever its age. A job deleted with `DeleteJob` goes by
 the same window, counted from when it finished, not from when it was deleted: `RestoreJob` works until then, and
 without retention a deleted job's row stays for good. A job's runs go with it, and so

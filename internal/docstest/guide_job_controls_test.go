@@ -181,7 +181,7 @@ func controlsStopUndos(ctx context.Context, db flywheel.Executor, mistake time.T
 	}
 	stop := flywheel.BulkSpec{Action: flywheel.BulkCancel}
 	for _, undo := range page.Items {
-		stop.IDs = append(stop.IDs, undo.ID) // undo.SourceJobID is the job it would undo
+		stop.IDs = append(stop.IDs, undo.ID) // GetJob has the job it would undo, as SourceJobID
 	}
 	res, err := flywheel.BulkJobs(ctx, db, stop) // then ResumeQueue
 	// end snippet

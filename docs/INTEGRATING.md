@@ -326,7 +326,8 @@ During a rolling deploy both releases run against the migrated database, on Post
 of the previous release never reads or writes what the release added, so it keeps working; turn on a feature that writes
 something new once the deploy has replaced the previous release's processes. A schedule's overlap and
 catch-up policies, for one, take effect once every scheduler runs the release that brings them: a
-scheduler of the previous release that leads meanwhile fires every schedule as `allow` and `missed`.
+scheduler of the previous release that leads meanwhile fires every schedule as `allow` and `missed`. The first
+[expiry](UPGRADING.md#no-expiry-before-every-process-is-replaced) waits until then too.
 
 **The upgrade from v0.50.0 or older can't be rolled out this way.** Stop every process of the old release first
 ([the upgrade guide](UPGRADING.md#stop-everything-then-migrate)).
@@ -356,11 +357,32 @@ Deploy the previous release's binaries: they run unchanged against the migrated 
 write what the release added. Nothing needs to be dropped. An older binary that runs `Migrate` accepts a
 recorded version it doesn't carry, since a later release's schema only adds to its own.
 
+- **Before you go back to a release that doesn't know [expiries](UPGRADING.md#no-expiry-before-every-process-is-replaced),**
+  stop giving jobs one, and let those that have one end. Then clear out the jobs that are `expired`, as below.
 - **There is no such way back to v0.50.0 or older.** Those releases would end jobs without enqueueing what follows them.
   Restore the backup you made before that upgrade
   ([how to make one](UPGRADING.md#stop-everything-then-migrate), on SQLite too).
 - **On SQLite, a release that stored times in the clock's zone** reads the UTC ones hours off. Let the queue drain before
   you go back to it, or restore the file from before the upgrade.
+
+**Clear out the expired jobs before you go back.** The older release takes `expired` for a state that isn't finished. Its prune
+never removes such a job, its `WaitForJob` waits on it for ever, and what follows the children of one is never enqueued. So do
+this while the newer release still runs:
+
+```bash
+flywheel jobs ls --state expired      # which they are
+flywheel jobs retry <job-id> --force  # for each that should run after all
+# Delete the rest, and no other job:
+flywheel prune --older-than 3650d --rule state=expired,keep=1s --ignore-stats-rollup
+flywheel jobs ls --state expired      # none is left
+```
+
+- **A job that is still listed is [still needed](guides/job-controls.md#a-job-that-is-still-needed),** by its group or by what
+  follows it. Let those finish, and prune again.
+- **`--ignore-stats-rollup` deletes them at once.** Without it the ones that expired in the last hour or so stay. With it, the
+  runs that they had are missing from the [stats](#turning-the-stats-on) of the hours that aren't counted yet.
+- **In Go,** a [replay](guides/expiring-jobs.md#bringing-a-job-back) takes them by their state, and so does a
+  [`BulkDelete`](guides/job-controls.md#bulk-controls-by-filter).
 
 <br>
 
@@ -399,7 +421,8 @@ and the anomaly log with it. Schedulers on one database elect a leader, and only
 every Scheduler may have the rollup on; with `Election: ElectionOff` a duplicate is harmless (every pass
 replaces whole hours, idempotently, serialized per hour) but wasted. A host with its own maintenance loop
 can call `Scheduler.RollupStats(ctx)` instead of the activity. One that needs the lease sweep alone, without
-building a Scheduler, calls `SweepWithOptions` with its runners' driver.
+building a Scheduler, calls `SweepWithOptions` with its runners' driver, and for the end of expired jobs
+`ExpireJobsWithOptions`.
 
 <br>
 
@@ -420,11 +443,18 @@ building a Scheduler, calls `SweepWithOptions` with its runners' driver.
 **`jobs`** — one row per job. Stable for SQL: `id`, `kind`, `queue`, `state`, `attempt`, `max_attempts`,
 `priority`, `executor_class`, `parent_job_id`, `source_job_id` (the job this one
 [follows](guides/what-runs-next.md), `NULL` for most), `created_at` (enqueue time), `scheduled_at` (claimable at;
-moves on retry and snooze), `finalized_at` (set once, on reaching a terminal state), `updated_at` (moves on
+moves on retry and snooze), `expires_at` (no attempt starts at or after it; `NULL` for a job that never
+[expires](guides/expiring-jobs.md)), `finalized_at` (set once, on reaching a terminal state), `updated_at` (moves on
 every transition, *on every lease renewal*, and on a finished parent when a child ends and something is to follow —
 a liveness signal, not a start time), `deleted_at` (set while the job is deleted, `NULL` otherwise: say
 `deleted_at IS NULL` to read live jobs).
 
+- **`state` is one of nine.** `available`, `scheduled` and `retryable` wait for a runner, `paused` for a resume, and
+  `running` is at work. `succeeded`, `cancelled`, `discarded` and `expired` are finished, and stay so unless somebody retries
+  the job. In Go, `flywheel.TerminalStates()` and `NonTerminalStates()` have the two lists. In SQL that asks whether a job
+  has finished, `finalized_at IS NOT NULL` needs no list.
+- **A job past its `expires_at` that still reads as waiting** is about to be ended by the scheduler. Nothing starts it any
+  more.
 - **A row of the kind `flywheel:batch` is no work.** It stands for a [batch](guides/what-runs-next.md#batches), as the
   parent of its items, and is `succeeded` from its insert on, without a run. Leave it out where you count work done.
 - **`on_end` and `on_children_end` are internal:** what follows the job, and what follows its children. Read them through
@@ -482,7 +512,7 @@ under `(unknown)`.
 | `dur_p50_ms`, `dur_p95_ms`, `dur_p99_ms` | estimated within a few percent, never above the max |
 | `wait_count`, `wait_sum_ms`, `wait_max_ms`, `wait_p95_ms` | queue wait, over non-superseded attempts |
 | `cost_micros_sum` | summed `Result.CostMicros` |
-| `enqueued` | jobs inserted in the hour, counted by the insert time in their UUIDv7 ids, soft-deleted ones included; 0 in an hour rolled before the column existed, until `RebuildStats` re-rolls it |
+| `enqueued` | jobs inserted in the hour, counted by the insert time in their UUIDv7 ids, soft-deleted ones included, and those that [expired](guides/expiring-jobs.md), which without an attempt are in no other column; 0 in an hour rolled before the column existed, until `RebuildStats` re-rolls it |
 | `slowest_run_id` | the slowest successful attempt of the hour |
 | `dur_hist`, `wait_hist`, `hist_version` | sparse `[[bucket, count], …]` histograms; `HistogramBounds(hist_version)` gives the bounds |
 
@@ -523,7 +553,7 @@ made the change, and never updated. Rows outlive the jobs and schedules they nam
 | `action` | `retried`, `replayed`, `cancelled`, `paused`, `resumed`, `deleted`, `restored`, `purged`, `rescheduled` or `reprioritized` on a job; `paused`, `resumed`, `activated`, `deactivated`, `deleted`, `triggered` or `fires_skipped` on a schedule; `paused`, `resumed` or `limits_set` on a queue; `limits_set` on a limiter; or `drain_requested` on a node |
 | `actor_type`, `actor_id` | who ran the control: `user`, `agent`, or `system` (a control called with no actor), and the host's id for them |
 | `reason`, `source`, `request_id` | why they ran it, the channel they used (`cli` from the CLI), and the request it came from; `''` when absent |
-| `details` | a JSON object: `from_state` on every job entry; the retry options (`force`, `allow_running`, `reset_attempts`, `budget`, `delay_ms`) on `retried` and `replayed`; `was_running` on `cancelled`; `kind` and `state` on `deleted`, `restored` and `purged`, with the `unique_key` and `unique_active_key` a `deleted` job had and the `deleted_at` of a `restored` one; `from` and `to`, the old and new time in UTC or priority, on `rescheduled` and `reprioritized`; `via` (`parent`, `replay` or `bulk`) on the entries a batched control wrote, with `parent_job_id` for `parent` and `operation_id` for `bulk`; `job_id`, the job the run enqueued, on `triggered`; `from` and `to`, the next fire before and after in UTC, on `fires_skipped`; `from` and `to`, the limit before and after, on `limits_set`; `{}` on every other entry |
+| `details` | a JSON object: `from_state` on every job entry; the retry options (`force`, `allow_running`, `reset_attempts`, `budget`, `delay_ms`) on `retried` and `replayed`; `was_running` on `cancelled`; `kind` and `state` on `deleted`, `restored` and `purged`, with the `unique_key` and `unique_active_key` a `deleted` job had and the `deleted_at` of a `restored` one; `from` and `to`, the old and new time in UTC or priority, on `rescheduled` and `reprioritized`; `cleared_expiry`, the [expiry](guides/expiring-jobs.md#bringing-a-job-back) in UTC that a `retried` or `rescheduled` job had and lost; `via` (`parent`, `replay` or `bulk`) on the entries a batched control wrote, with `parent_job_id` for `parent` and `operation_id` for `bulk`; `job_id`, the job the run enqueued, on `triggered`; `from` and `to`, the next fire before and after in UTC, on `fires_skipped`; `from` and `to`, the limit before and after, on `limits_set`; `{}` on every other entry |
 
 **`job_kinds`** — the published kind catalog: one row per kind `PublishKinds` has published, upserted
 by each publish and never deleted, so a kind no release registers any more keeps its row with an old
@@ -533,7 +563,7 @@ by each publish and never deleted, so a kind no release registers any more keeps
 |---|---|
 | `kind` | the kind; the primary key |
 | `description`, `args_schema`, `example_args` | what the worker declares: `''` and NULL when it declares nothing |
-| `queue`, `priority`, `max_attempts`, `timeout_ms`, `executor_class` | what an insert of the kind defaults to; `timeout_ms` is NULL when there is no timeout |
+| `queue`, `priority`, `max_attempts`, `timeout_ms`, `expires_in_ms`, `executor_class` | what an insert of the kind defaults to; `timeout_ms` is NULL when there is no timeout, and `expires_in_ms`, how long after it is due a job may still [start](guides/expiring-jobs.md), when its jobs don't expire |
 | `validates_args`, `custom_backoff`, `classifies_errors` | whether the worker implements `ArgsValidator`, `Retryable`, and `Classifier` |
 | `on_end` | what follows the kind's jobs ([a kind's own list](guides/what-runs-next.md#a-kinds-own-list)), as the JSON of `KindInfo.OnEnd`; NULL for nothing |
 | `published_by` | the last publisher: `PublishKindsOpts.Publisher`, else the process's `host:pid` |
@@ -687,7 +717,8 @@ return as `JobRunView.Progress` with `ProgressAt`.
 **`QueueDepths(ctx, db)`** — per queue: ready now, scheduled ahead, running, paused, and the oldest ready
 job's age (the lag). The same access paths as `SampleQueueHealth`, the whole-queue gauge snapshot behind
 `/metrics`, which counts every state but `succeeded`: succeeded jobs are most of a retained table, and a
-sample that counted them would read it all on every scrape.
+sample that counted them would read it all on every scrape. Both count a job past its [expiry](guides/expiring-jobs.md) as
+ready until the scheduler has ended it.
 
 **`CountActiveByKind(ctx, db)`** — in-flight jobs per (kind, queue, state), non-terminal states only, on
 `jobs_state`. This, not a `GROUP BY kind` over all of `jobs`, is the per-kind backlog read.
@@ -718,7 +749,8 @@ as if it ran.
 
 **`WaitForJob(ctx, db, id)`** — blocks until one job reaches a terminal state and returns its `JobView`:
 one primary-key read at once, then every 500 ms doubling to 5 s. `ctx` is the only bound; at the deadline
-it returns the last view and an error naming the state the job was still in. A missing job returns
+it returns the last view and an error naming the state the job was still in. A job that [expired](guides/expiring-jobs.md) ends
+the wait once it is ended, which takes a Scheduler or `ExpireJobs`. A missing job returns
 `ErrJobNotFound` at once. `WaitForJobWithOptions` takes `WaitOpts{PollInterval, MaxPollInterval, States}`.
 Wait on the primary, or the executor the job was written through: a lagging replica reads a job enqueued
 (or named by a collision) a moment ago as missing, and the wait returns `ErrJobNotFound` for work that
@@ -732,8 +764,8 @@ terminal state on `jobs_finished`, merged in Go. Page with `Before: &FinishedCur
 the previous page's last job. A state listed twice is read once.
 
 **`RecentFailures(ctx, db, RecentFailuresParams{Since, Limit})`** — discarded jobs with the error of the
-attempt that discarded them; also on `jobs_finished`. It reads only the columns it reports, and only each
-job's own final attempt — no args, outputs, or error payloads.
+attempt that discarded them; also on `jobs_finished`. An expired job is none of them. It reads only the columns it reports,
+and only each job's own final attempt — no args, outputs, or error payloads.
 
 **`ListJobs(ctx, db, ListJobsParams{State, Kind, Queue, BeforeID, Limit})`** — jobs newest first *by id*.
 Ids are UUIDv7, so id order is insertion order and the primary key serves the page; `BeforeID` pages it.
@@ -982,8 +1014,8 @@ throughput, failure rate, and wait need no summing on your side.
 `Enqueued` counts the jobs inserted in the window, by the insert time their UUIDv7 ids carry rather than
 `created_at` (which a fixed or simulated clock can stamp with another time), soft-deleted jobs included:
 the arrivals to set against the attempts that finished. Of a batch, its items count, and its own row doesn't. A
-queue whose `Enqueued` outruns its `Attempts`, hour after hour, is falling behind. A job inserted with an id of your own counts in the hour its id's
-leading 48 bits name.
+queue whose `Enqueued` outruns its `Attempts`, hour after hour, is falling behind, or its jobs
+[expire](guides/expiring-jobs.md). A job inserted with an id of your own counts in the hour its id's leading 48 bits name.
 
 It is a hybrid read. Whole hours the rollups cover — `[Coverage.RolledFrom, Coverage.RolledThrough)`, the
 range `job_stats_progress` records — come from `job_stats_hourly`; the rest — the hours past the rollup's
@@ -1084,7 +1116,7 @@ that transaction, writes its record there and needs no hook.
 
 **`ListKinds(ctx, db)`** — every kind of the published catalog, sorted by kind, as `KindRecord` values:
 the `KindInfo` a process's `PublishKinds` wrote (the description, args schema and example, the queue,
-priority, attempts, and timeout an insert of the kind defaults to, what follows its jobs, and which optional
+priority, attempts, timeout, and expiry an insert of the kind defaults to, what follows its jobs, and which optional
 interfaces its worker implements), its last publisher, and when it was first and last published. It is one ordered read
 of `job_kinds`, a table as small as your list of kinds. Against a database without the table it fails,
 naming it. A process that holds the registry reads the same catalog, live, from `Registry.Kinds`.
@@ -1629,6 +1661,14 @@ ORDER BY r.started_at NULLS LAST LIMIT 100;
 ```sql
 SELECT id, kind, state, created_at FROM jobs
 WHERE source_job_id = $1 AND deleted_at IS NULL ORDER BY id;
+```
+
+**Jobs that [expired](guides/expiring-jobs.md) in the last day, PostgreSQL.** The end of one leaves no run to count:
+
+```sql
+SELECT kind, queue, count(*) AS expired FROM jobs
+WHERE state = 'expired' AND finalized_at >= now() - interval '1 day' AND deleted_at IS NULL
+GROUP BY kind, queue ORDER BY expired DESC;
 ```
 
 **Runs that finished in a window,** through the finish log:

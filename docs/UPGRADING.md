@@ -12,11 +12,98 @@ you run, or a later one.
 
 ## Contents
 
+- [From v0.52.0](#from-v0520)
 - [From v0.51.1](#from-v0511)
 - [From v0.51.0](#from-v0510)
 - [From v0.50.0](#from-v0500)
 - [From v0.49.0](#from-v0490)
 - [From v0.47.0 or earlier](#from-v0470-or-earlier)
+
+<br>
+
+## From v0.52.0
+
+A job can now have [an expiry](guides/expiring-jobs.md), after which it isn't started any more. If you give none, there is
+nothing to do but to [migrate the database](INTEGRATING.md#upgrading-an-existing-database) before the deploy, as always. If you
+want to use expiries, the order matters:
+
+1. Migrate the database. The old release runs on it as well.
+2. Replace every process of the old release.
+3. [Give the first job an expiry](#no-expiry-before-every-process-is-replaced) in a later deploy.
+
+The compiler names none of the places that may need a change:
+
+| You | Read |
+|---|---|
+| list the finished states, in SQL or in code, or have a `switch` over a job's state or the reason it ended for | [A fourth finished state](#a-fourth-finished-state) |
+| give a kind an `ExpiresIn` | [A kind's expiry needs the registry](#a-kinds-expiry-needs-the-registry) |
+| have a `Driver` that writes `Dequeue` itself | [A `Driver` of your own leaves out expired jobs](#a-driver-of-your-own-leaves-out-expired-jobs) |
+| have an `Observer` that wraps another | Give it the method `OnExpire` too, and pass the event on ([Observability](guides/observability.md#observers-health-and-metrics)). Otherwise the inner one doesn't hear of expired jobs |
+
+### No expiry before every process is replaced
+
+Schema version 6, `0006_job_expiry.sql`, adds `expires_at` to `jobs` and `expires_in_ms` to `job_kinds`, both nullable. Until
+`jobs` has its column, a `Runner`, a `Scheduler` and a `Node` of the new release refuse to start, with `ErrSchemaOutdated`.
+There is also one more index, `jobs_expiring`. `Migrate` builds it, and where your own tool migrates, `InstallIndexes` does.
+
+v0.52.0 runs on the migrated database as before, but it doesn't know what an expiry is:
+
+- **Its runners start a job that has expired,** however late it is.
+- **It takes `expired` for a state that isn't finished.** Its `WaitForJob` goes on waiting for such a job, its `Progress`
+  counts it as pending, and its retention keeps it.
+
+So leave `ExpiresAt` and `ExpiresIn` out of the deploy that brings this release, in the `Defaults` of your workers too, and add
+them in the next one. [Going back](INTEGRATING.md#rolling-back) has the same condition, and the expired jobs have to go first.
+
+### A fourth finished state
+
+`expired` joins `succeeded`, `cancelled` and `discarded`. No job has it before you give one an expiry.
+
+- **In SQL of your own,** add it wherever you list the finished states. `finalized_at IS NOT NULL` asks the same without a
+  list.
+- **In Go,** use `flywheel.TerminalStates()`, or add `flywheel.StateExpired`. The reason in `job.Ended()` is
+  `flywheel.ReasonExpired`.
+- **What follows a failure follows an expired job too,** so an alert on every failure hears of each one. Look at the reason to
+  [leave them out](guides/expiring-jobs.md#how-an-expired-job-ends).
+- **The operator API** has `expired` among the states and the reasons, and `expires_at` on a job. A client generated from its
+  document, with a closed list of either, has to be generated again.
+
+### A kind's expiry needs the registry
+
+`ExpiresIn` in a worker's `Defaults` works as its other defaults do: only on an insert that knows the worker's registry, such
+as one through a `Client` with `ClientOpts.Registry` ([Worker defaults](guides/deploys-and-kinds.md#worker-defaults)). Jobs
+that any other client inserts never expire. A Scheduler's `Client` needs it for the fires of its schedules.
+
+### A `Driver` of your own leaves out expired jobs
+
+One that wraps a built-in driver, and calls its `Dequeue`, has nothing to do. One that claims by itself has to leave out a job
+whose `expires_at` has come, since nothing after the claim looks at it. Add this to the claim's conditions, with the time
+that you compare `scheduled_at` with:
+
+```sql
+AND CASE WHEN expires_at <= now() THEN 1 ELSE 0 END <> 1
+```
+
+[Why it is a `CASE`](DATABASE.md#what-a-claim-reads).
+
+### What else is different
+
+- **`DriverOpts.FollowUpChunkSize` stops at 2,978** on PostgreSQL and at 1,560 on SQLite, where it was 3,276 and 1,638. A
+  larger value reads as that maximum.
+- **A scheduler looks for expired jobs every five seconds.** That is one read of an index, which is empty while no waiting job
+  has an expiry. `SchedulerConfig.ExpiryInterval` sets another pace, and a negative one turns it off.
+- **An insert whose `UniqueActiveKey` is held asks whether the job that holds it has expired.** The read that names the holder
+  says so, so an `Insert`, an `Enqueue` or a `TriggerPeriodic` sends no more statements than before. One read more goes out
+  where nobody asked for that name, or for others beside it: when a schedule with `OverlapSkip` leaves a fire out, for a chunk
+  of `InsertMany` that skips rows for keys of both kinds, or with `SkipDuplicates`, and when an `InsertBatch` is refused.
+- **When that read fails, so does the insert.** An `Insert` with a `UniqueActiveKey`, or an `InsertBatch` with such an item,
+  returned `ErrAlreadyEnqueued` with an empty `ExistingID` then. Now it returns the read's error, which isn't
+  `ErrAlreadyEnqueued`: the job that holds the key may have expired, and nothing was enqueued. For a `UniqueKey` alone it is as
+  it was.
+- **`EndedJob.AttemptMayRun` is true in one case more:** for a job that was cancelled while it waited, after the lease sweep or a
+  retry with `AllowRunning` had put it back beside its old worker. It was false. An undo that waits when it is true, as
+  [the guide's does](guides/what-runs-next.md#undo-a-job-that-failed-for-good), now waits there too.
+- **[The Grafana dashboard](dashboards/README.md) shows the expired jobs** by kind. Import it again.
 
 <br>
 

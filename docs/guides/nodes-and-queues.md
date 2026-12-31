@@ -62,7 +62,8 @@ well, end its context: [Stopping and draining](workers-and-concurrency.md#stoppi
 **Pausing a queue across the fleet.** `PauseQueue(ctx, db, queue)` holds a queue for every Runner: each
 reads the paused set once per `RunnerConfig.QueueStateRefresh` (five seconds by default), before it
 reserves a slot or asks its limiter, and leaves a paused queue out of its claims. Attempts already running
-finish, the queue's jobs keep their states, and `ResumeQueue` lets them be claimed again. Each pause and
+finish, the queue's jobs keep their states, and `ResumeQueue` lets them be claimed again. A job that
+[expires](expiring-jobs.md#pausing-and-keeping-a-job) meanwhile is ended all the same. Each pause and
 resume records who ran it and why:
 
 <!-- snippet:pause-queue -->

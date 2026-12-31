@@ -41,8 +41,8 @@ if err != nil {
     return err
 }
 
-// The sweep's metrics come from the Scheduler, so give it the same observer. In a
-// Node, NodeConfig.Observer sets it on every runner and the scheduler at once.
+// The metrics of the sweep and of expired jobs come from the Scheduler, so give it the
+// same observer. In a Node, NodeConfig.Observer sets it on every runner and the scheduler at once.
 scheduler, err := flywheel.NewScheduler(flywheel.SchedulerConfig{
     DB: db, Client: client, Driver: driver, Observer: observer,
 })
@@ -125,6 +125,7 @@ over. The [runbook](../docs/RUNBOOK.md#reading-the-metrics) says what each one t
 | `flywheel.jobs.errored` | `{attempt}` | counter | `flywheel_jobs_errored_total` |
 | `flywheel.jobs.retried` | `{attempt}` | counter | `flywheel_jobs_retried_total` |
 | `flywheel.jobs.superseded` | `{attempt}` | counter | `flywheel_jobs_superseded_total` |
+| `flywheel.jobs.expired` | `{job}` | counter | `flywheel_jobs_expired_total` |
 | `flywheel.sweep.reclaimed` | `{job}` | counter | `flywheel_sweep_reclaimed_total` |
 | `flywheel.sweep.discarded` | `{job}` | counter | `flywheel_sweep_discarded_total` |
 | `flywheel.job.duration` | `s` | histogram | `flywheel_job_duration_seconds` |

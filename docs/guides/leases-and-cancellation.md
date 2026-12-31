@@ -26,7 +26,8 @@ attempt was the job's last (`attempt >= max_attempts`) the sweep discards the jo
 takes its process down on every attempt ends after `max_attempts` crashes rather than looping. To bound
 crashes on their own, set `DriverOpts.MaxCrashes`: the sweep then also discards a job on its `MaxCrashes`-th
 crash, counted over the job's life, however many attempts it has left. A job it discards has failed, so
-[what follows a failure](what-runs-next.md), an undo for instance, is enqueued though the process is gone.
+[what follows a failure](what-runs-next.md), an undo for instance, is enqueued though the process is gone. And a job whose
+[expiry](expiring-jobs.md) has passed isn't started again, whatever attempts it has left.
 
 The sweep reports each job it reclaimed in `SweepEvent.Jobs`, the slog observer logs each crashed attempt as it logs
 any failed one, and `MetricsObserver` counts the jobs each pass discarded in `flywheel_sweep_discarded_total`.

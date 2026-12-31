@@ -216,7 +216,7 @@ On SQLite, begin the transaction [on `db`](docs/DATABASE.md#enqueueing-in-your-t
 <br>
 
 - **Keep a `Scheduler`** on at least one node, as above. Without one, the jobs of a crashed process stay stuck. It also
-  runs your [schedules](docs/guides/periodic-jobs.md).
+  runs your [schedules](docs/guides/periodic-jobs.md), and ends the jobs that [expire](docs/guides/expiring-jobs.md).
 - **Turn on retention.** Finished jobs are kept until you set `RetentionMaxAge`
   ([Retention](docs/guides/scheduler-and-retention.md#retention)).
 - **Make side effects safe to repeat.** A process can die after the work is done and before that is recorded, so a
@@ -269,7 +269,7 @@ A job on your transaction exists only if it commits.
 <img src=".github/IMAGES/icon-retry.svg" alt="" width="36" height="36">
 
 **[Retries and timeouts](docs/guides/workers-and-concurrency.md)**<br>
-Backoff with jitter, and a time limit per job or kind.
+Backoff with jitter, time limits, and an expiry for work that is worthless late.
 
 </td>
 <td width="33%" valign="top">
@@ -340,6 +340,7 @@ Prometheus, OpenTelemetry, and stats in SQL.
 - **Batches** — `InsertBatch` inserts many jobs, and one that runs after them all, in your transaction, and gives you one id to follow, cancel or replay them by ([Start a batch](docs/guides/what-runs-next.md#start-a-batch-from-anywhere))
 - **Waiting on a job** — `WaitForJob` blocks until a job finishes, bounded by your context ([Enqueueing](docs/guides/enqueueing.md#waiting-on-a-job))
 - **Priorities, delays, tags and metadata** — set per insert; an insert hook can stamp every job ([Enqueueing](docs/guides/enqueueing.md))
+- **Jobs that expire** — a job, or every job of a kind, says how late it may start. After an outage the stale ones are dropped instead of run, and a job of yours can follow each ([Jobs that expire](docs/guides/expiring-jobs.md))
 
 **Run**
 
@@ -350,7 +351,7 @@ Prometheus, OpenTelemetry, and stats in SQL.
 - **Retries and timeouts** — exponential backoff with jitter, per-job and per-kind timeouts, and errors that discard, snooze or cancel a job ([What an error does](docs/guides/workers-and-concurrency.md#what-an-error-does-to-a-job))
 - **Crash recovery** — a heartbeat holds each job's lease, and the jobs of a dead process are reclaimed ([Leases and cancellation](docs/guides/leases-and-cancellation.md))
 - **Safe side effects** — `CompleteTx` commits a worker's writes and its job's completion together, and `Job.EffectKey` is an idempotency key that survives retries ([Cookbook](docs/COOKBOOK.md#5a-make-an-external-call-happen-once--jobeffectkey))
-- **Self-describing kinds** — a worker declares its default queue, retries, timeout and what follows its jobs, documents its arguments, and can refuse bad ones at enqueue; a rolling deploy defers a kind the old release lacks ([Deploys and job kinds](docs/guides/deploys-and-kinds.md))
+- **Self-describing kinds** — a worker declares its jobs' default queue, retries, timeout and expiry, and what follows them, documents its arguments, and can refuse bad ones at enqueue; a rolling deploy defers a kind the old release lacks ([Deploys and job kinds](docs/guides/deploys-and-kinds.md))
 - **What runs next** — a job names the one that undoes it when it fails for good, or goes on when it succeeds, and a worker can split its work into child jobs and name what follows them all. It is enqueued in the transaction that ends the job, also when its process was killed ([What runs next](docs/guides/what-runs-next.md))
 - **Schedules** — cron or interval schedules declared in code and changed without a restart, with overlap and catch-up policies; a daily cron runs once a day through clock changes, and any number of schedulers elect one leader ([Periodic jobs](docs/guides/periodic-jobs.md))
 - **Routing and limits** — executor classes route jobs to pools of processes, and rate and concurrency limiters, in process or shared through the database, hold work back before it is claimed ([Executors](docs/guides/executors-and-middleware.md), [Limits](docs/guides/limits-and-admission.md))
@@ -459,6 +460,7 @@ From a developer laptop that also ran the database, PostgreSQL 17. The first two
 **Build**
 
 - [Enqueueing](docs/guides/enqueueing.md)
+- [Jobs that expire](docs/guides/expiring-jobs.md)
 - [Cookbook](docs/COOKBOOK.md)
 - [Workers and concurrency](docs/guides/workers-and-concurrency.md)
 - [Deploys and job kinds](docs/guides/deploys-and-kinds.md)

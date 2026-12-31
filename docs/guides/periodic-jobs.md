@@ -149,7 +149,7 @@ no unique key, so two triggers enqueue two jobs; it inserts through the client, 
 `InsertHook` sees `InsertSourcePeriodic` and the slug, as for a scheduled fire; and it leaves the pause
 and the next fire alone. The job, its history entry, and one `triggered` entry in the control history,
 naming the job, commit together. A definition with `OverlapSkip` (below) is the exception: its run
-carries the schedule's unique active key, so while a fire is live the trigger is refused with an
+carries the schedule's unique active key, so while a fire is live, and has not expired, the trigger is refused with an
 `*AlreadyEnqueuedError` naming that fire (`errors.Is(err, flywheel.ErrAlreadyEnqueued)`), and nothing is
 written. `flywheel schedule trigger` prints the live job's id.
 
@@ -249,7 +249,7 @@ spec := flywheel.PeriodicSpec{
 
 | Field | Values | Default | What it does |
 |---|---|---|---|
-| `Overlap` | `OverlapAllow`, `OverlapSkip` | `OverlapAllow` | `OverlapSkip` skips a bucket that comes due while an earlier fire of the definition is live (available, scheduled, running, retryable, or paused), and moves on to the next fire. |
+| `Overlap` | `OverlapAllow`, `OverlapSkip` | `OverlapAllow` | `OverlapSkip` skips a bucket that comes due while an earlier fire of the definition is live (available, scheduled, running, retryable, or paused), and moves on to the next fire. A fire past its [expiry](expiring-jobs.md) doesn't count: the bucket takes its place. |
 | `CatchUp` | `CatchUpMissed`, `CatchUpLatest`, `CatchUpNone` | `CatchUpMissed` | Which missed buckets fire when the definition is next due: the most recent ones, up to `MaxCatchUp`; only the newest; or the newest only while it is barely late. |
 | `MaxCatchUp` | 0 to 1,000 | 0: `SchedulerConfig.BackfillCap` (10) | The most missed buckets `CatchUpMissed` fires at once, each due at its own time. Refused with the other catch-up policies, which fire one bucket at most. |
 
@@ -267,6 +267,11 @@ Which to pick:
 | syncs with another system (pull inventory every 15 minutes) | `OverlapSkip` | `CatchUpLatest` | The newest run fetches everything since the last; a replayed one fetches the same data again. |
 | does per-bucket work (roll up each hour) | `OverlapAllow` | `CatchUpMissed`, `MaxCatchUp` as long as your longest outage | Each bucket is its own unit of work, so every missed one must run, and two may run at once. |
 
+**The policies decide what is enqueued, not how late it runs.** The 09:00 summary is enqueued on time and still sent at 14:00
+when it is the runners that were down, or its queue was paused. To drop a fire that comes too late, give its kind an
+`ExpiresIn` ([Schedules of jobs that expire](expiring-jobs.md#schedules)). It counts from the bucket's time. With
+`CatchUpLatest` it also says how late the newest missed bucket may still run, which `CatchUpNone` fixes at about a minute.
+
 **`OverlapSkip` holds a key, not a lock.** Each fire carries the unique active key `flywheel:periodic:`
 plus the slug, beside its bucket key, so the database's unique index refuses a second live fire, across
 however many schedulers tick the definition, with no read. A bucket it refuses moves the cursor on like
@@ -277,7 +282,7 @@ from the key: fires enqueued before a definition switched to `OverlapSkip` carry
 after the switch does not wait for them; the follow-ups and continuations of a fire's job
 carry none either; and with `CatchUpMissed` a catch-up enqueues only the oldest bucket it would replay and
 skips the later ones, also when that fire has already finished, so pair `OverlapSkip` with `CatchUpLatest`
-to fire the newest.
+to fire the newest. Buckets that have expired by then are enqueued and ended on the way to the first with time left.
 
 **`CatchUpNone` fires on time, and only on time.** A tick sees a bucket a moment after it comes due, and
 a restart or a leader takeover delays that tick further, so "barely late" is a grace: the longest of one
@@ -306,4 +311,4 @@ before the columns existed reads as `OverlapAllow` and `CatchUpMissed`.
 
 ---
 
-**Next: [Executors and middleware](executors-and-middleware.md)** · [All documentation](../README.md) · Related: [The scheduler and retention](scheduler-and-retention.md), [The local daemon](local-daemon.md), [Deploys and job kinds](deploys-and-kinds.md)
+**Next: [Executors and middleware](executors-and-middleware.md)** · [All documentation](../README.md) · Related: [The scheduler and retention](scheduler-and-retention.md), [Jobs that expire](expiring-jobs.md), [The local daemon](local-daemon.md)

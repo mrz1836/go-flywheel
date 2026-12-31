@@ -49,6 +49,9 @@ grant an exact number. `attempt` is never lowered: it is the `job_runs(job_id, a
 runs continue the sequence rather than colliding with the recorded failures. No retry or replay renews a job's [free
 interruptions](workers-and-concurrency.md#how-often-an-interruption-is-free), which are counted over its life.
 
+**It clears an [expiry](expiring-jobs.md#bringing-a-job-back) that would stop the job again:** one that has passed, or that is
+not after the job's new due time. With `Stagger` that is each job's own.
+
 **Replaying children ends their group again.** When the last of them has ended, [what follows them](what-runs-next.md) is
 enqueued once more, and it sees how all the children stand then. A replay in several batches can end the group once per
 batch, when one batch has finished before the next one starts. To have one end, raise `BatchSize` until one batch holds them
@@ -59,7 +62,8 @@ all, or [pause the queue](nodes-and-queues.md#nodes-and-queue-pause) first.
 ## What a replay leaves alone
 
 **Empty `States` replays discarded jobs only.** To run a parent's children again after a `CancelByParent`, name
-`StateCancelled`. Naming `StateSucceeded` requires `Force`, and is refused with `ErrJobTerminal` without it.
+`StateCancelled`, and to run [expired jobs](expiring-jobs.md#bringing-a-job-back) after all, `StateExpired`. Naming
+`StateSucceeded` requires `Force`, and is refused with `ErrJobTerminal` without it.
 
 **A replay must be bounded.** A `Replay` with neither `Kinds` nor `FailedSince` is refused with `ErrReplayUnbounded`, so no
 call replays every discarded job in the database by accident.
@@ -69,8 +73,8 @@ call replays every discarded job in the database by accident.
 
 **A replay never touches a job whose attempt still runs.** A `States` that names `running` is refused before any
 write with a `*ValidationError` on `states`, whatever `AllowRunning` says. So is a set `IfState`, on `if_state`:
-a replay chooses its jobs with `States`. With `States` naming `cancelled`, a job cancelled while its attempt
-still runs is left cancelled and counted in `SkippedRunning`, so the replay never starts a second attempt beside
+a replay chooses its jobs with `States`. With `States` naming `cancelled` or `expired`, a job that ended so while an attempt
+of it still runs is left as it is and counted in `SkippedRunning`, so the replay never starts a second attempt beside
 the first.
 
 **A replay never puts two live jobs on one `UniqueActiveKey` at a time.** A replayed job whose key
@@ -115,7 +119,7 @@ the failures of a kind:
 ```sql
 SELECT failed.id, undo.kind, undo.state FROM jobs AS failed
 JOIN jobs AS undo ON CAST(undo.source_job_id AS text) = CAST(failed.id AS text)
-WHERE failed.kind = 'charge_invoice' AND failed.state IN ('discarded', 'cancelled')
+WHERE failed.kind = 'charge_invoice' AND failed.state IN ('discarded', 'cancelled', 'expired')
   AND failed.deleted_at IS NULL AND undo.deleted_at IS NULL
 ORDER BY failed.id;
 ```
