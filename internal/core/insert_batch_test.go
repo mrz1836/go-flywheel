@@ -58,6 +58,140 @@ func TestInsertBatchRefusesACollision(t *testing.T) {
 	batchCollisionSuite(t, sqliteOpener)
 }
 
+func TestInsertBatchLandsOnceItsActiveKeyIsFree(t *testing.T) {
+	t.Parallel()
+	freedBatchKeySuite(t, sqliteOpener)
+}
+
+// freedBatchKeySuite has the holder of an item's active key end between the insert that met it
+// and a read that asks who it is. Nobody is in the way of the batch any more, so it lands, on a
+// pool and in a caller's transaction.
+func freedBatchKeySuite(t *testing.T, open dbOpener) {
+	t.Helper()
+	// The holder ends on another connection. On SQLite nobody else can write while the batch's
+	// transaction is open, so there it ends on that one, and again once it has rolled back.
+	finish := func(ctx context.Context, conn Executor) error {
+		_, err := conn.Exec(ctx, `UPDATE jobs SET state = 'cancelled' WHERE kind = 'holder'`)
+		return err
+	}
+	pass := func(ctx context.Context, conn Executor) error {
+		_, err := expireDue(ctx, conn, expiryScope{})
+		return err
+	}
+	for name, tc := range map[string]struct {
+		hold func(t *testing.T, db *testDB) string
+		end  func(ctx context.Context, conn Executor) error
+		from int // the first read before which it ends
+		want JobState
+	}{
+		"a pass ends it":                       {hold: expiredHolder, end: pass, from: 1, want: StateExpired},
+		"it finishes":                          {hold: keyHolderForGood, end: finish, from: 1, want: StateCancelled},
+		"it finishes after the batch gave way": {hold: keyHolderForGood, end: finish, from: 2, want: StateCancelled},
+	} {
+		for _, onTx := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s, in a transaction: %t", name, onTx), func(t *testing.T) {
+				t.Parallel()
+				db := open(t)
+				holder := tc.hold(t, db)
+				session := db.session()
+				reads := 0
+				hookStatements(t, session, stmtHook{before: func(ctx context.Context, query string, _ []any) error {
+					if !holderRead(query) {
+						return nil
+					}
+					if reads++; reads < tc.from {
+						return nil
+					}
+					if dialectOf(db) == DialectSQLite {
+						return tc.end(ctx, stmtConn(ctx))
+					}
+					return tc.end(ctx, db)
+				}})
+				spec := BatchSpec{Items: leaves(3), OnEnd: []Continuation{next(EndAny, "after")}, UniqueKey: "batch"}
+				spec.Items[1].Opts = InsertOpts{UniqueKey: "own", UniqueActiveKey: periodicActiveKey("report")}
+				var tx TxExecutor
+				if onTx {
+					tx = beginTx(t, session)
+					spec.Exec = tx
+				}
+				res, err := InsertBatch(t.Context(), NewClient(session), spec)
+				require.NoError(t, err)
+				if onTx {
+					require.NoError(t, tx.Commit(t.Context()))
+				}
+				assert.Equal(t, 2, reads, "one in the batch's transaction, and one to find it free")
+				assert.Equal(t, 3, res.Inserted)
+				assert.Equal(t, make([]string, 3), res.ExistingIDs)
+				assert.EqualValues(t, 3, countRows(t, db, "jobs WHERE parent_job_id = $1", res.BatchID))
+				assert.EqualValues(t, 5, countRows(t, db, "jobs"), "the holder, the batch and its items, once")
+				assert.Equal(t, string(tc.want), jobState(t, db, holder))
+			})
+		}
+	}
+
+	t.Run("it changes hands at each turn", func(t *testing.T) {
+		t.Parallel()
+		db := open(t)
+		session := db.session()
+		begun, reads := 0, 0
+		hookStatements(t, session, stmtHook{before: func(ctx context.Context, query string, _ []any) error {
+			switch {
+			case query == "BEGIN":
+				begun++
+				keyHolderForGood(t, db)
+			case holderRead(query):
+				if reads++; reads%2 == 0 { // the batch has rolled back
+					return finish(ctx, db)
+				}
+			}
+			return nil
+		}})
+		items := leaves(3)
+		items[1].Opts.UniqueActiveKey = periodicActiveKey("report")
+		res, err := InsertBatch(t.Context(), NewClient(session), BatchSpec{Items: items})
+		requireHolder(t, err, "", periodicActiveKey("report"))
+		assertNoBatch(t, res, 3)
+		assert.Equal(t, 1+maxKeyTurns, begun, "it doesn't go on for ever")
+		assert.EqualValues(t, begun, countRows(t, db, "jobs"))
+	})
+}
+
+// keyHolderForGood is keyHolder with a job that never expires.
+func keyHolderForGood(t *testing.T, db *testDB) string {
+	t.Helper()
+	return keyHolder(t, db, nil)
+}
+
+func TestARefusedInsertBatchIsRefusedAtOnce(t *testing.T) {
+	t.Parallel()
+	refusedAtOnceSuite(t, sqliteOpener)
+}
+
+// refusedAtOnceSuite counts the statements of a batch that can't land: its transaction, and the
+// read that names the holders. For an active key there is one more in the transaction, which
+// asks whether the holder has expired.
+func refusedAtOnceSuite(t *testing.T, open dbOpener) {
+	t.Helper()
+	db := open(t)
+	c := NewClient(db)
+	_, err := Enqueue(t.Context(), c, "holder", nil, InsertOpts{UniqueKey: "unique", UniqueActiveKey: "active"})
+	require.NoError(t, err)
+	log := logBinds(t, db)
+	for name, tc := range map[string]struct {
+		key  string
+		opts InsertOpts
+		want []string
+	}{
+		"the batch's key":      {key: "unique", want: []string{"BEGIN", "INSERT", "ROLLBACK", "SELECT"}},
+		"an item's unique key": {opts: InsertOpts{UniqueKey: "unique"}, want: []string{"BEGIN", "INSERT", "INSERT", "ROLLBACK", "SELECT"}},
+		"an item's active key": {opts: InsertOpts{UniqueActiveKey: "active"}, want: []string{"BEGIN", "INSERT", "INSERT", "SELECT", "ROLLBACK", "SELECT"}},
+	} {
+		_, err := InsertBatch(t.Context(), c, BatchSpec{UniqueKey: tc.key, Items: []BatchItem{{Kind: "leaf", Opts: tc.opts}}})
+		require.ErrorIs(t, err, ErrAlreadyEnqueued, name)
+		assert.Equal(t, tc.want, verbsOf(log.take()), name)
+	}
+}
+
 // batchCollisionSuite inserts batches of which a key is held, on a pool and in a caller's
 // transaction, and checks that nothing lands, that every holder is named, and that the
 // batch lands once the keys are free.
@@ -145,26 +279,24 @@ func batchCollisionSuite(t *testing.T, open dbOpener) {
 		}
 	}
 
-	t.Run("the holder let go of the key since", func(t *testing.T) {
+	t.Run("the holder of a unique key is deleted since", func(t *testing.T) {
 		t.Parallel()
 		db := open(t)
 		ctx := t.Context()
-		holder, err := Enqueue(ctx, NewClient(db), "holder", []byte(`{}`), InsertOpts{UniqueActiveKey: "a1"})
+		holder, err := Enqueue(ctx, NewClient(db), "holder", []byte(`{}`), InsertOpts{UniqueKey: "u1"})
 		require.NoError(t, err)
-		// The holder ends between the insert that met it and the read that looks for it.
+		// The holder goes between the insert that met it and the read that looks for it.
 		hookStatements(t, db, stmtHook{before: func(ctx context.Context, query string, _ []any) error {
-			if !strings.HasPrefix(query, "SELECT id, unique_key") {
+			if !holderRead(query) {
 				return nil
 			}
-			_, err := stmtConn(ctx).Exec(ctx, `UPDATE jobs SET state = 'cancelled' WHERE id = $1`, holder)
+			_, err := stmtConn(ctx).Exec(ctx, `DELETE FROM jobs WHERE id = $1`, holder)
 			return err
 		}})
 		items := leaves(3)
-		items[1].Opts.UniqueActiveKey = "a1"
+		items[1].Opts.UniqueKey = "u1"
 		res, err := InsertBatch(ctx, NewClient(db), BatchSpec{Items: items})
-		var held *AlreadyEnqueuedError
-		require.ErrorAs(t, err, &held)
-		assert.Equal(t, AlreadyEnqueuedError{Key: "a1"}, *held)
+		requireHolder(t, err, "", "u1")
 		assertNoBatch(t, res, 3)
 		assert.Equal(t, make([]string, 3), res.ExistingIDs)
 	})

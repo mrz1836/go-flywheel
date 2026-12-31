@@ -791,13 +791,17 @@
                 "type": "object"
             },
             "ContinuationView": {
-                "description": "One Continuation as a job's row stores it, with what its kind's Defaults filled in then. A field that is absent is decided when the job ends: by the kind's Defaults, then by the job it follows, or for the last three by the runtime's defaults.",
+                "description": "One Continuation as a job's row stores it, with what its kind's Defaults filled in then. A field that is absent is decided when the job ends: by the kind's Defaults, then by the job it follows, or for the last four by the runtime's defaults.",
                 "properties": {
                     "args": {
                         "description": "Args is the args as stored, which GetJobOpts.MaxArgsBytes does not bound. Absent means that the args of the job it follows are passed on."
                     },
                     "executor_class": {
                         "type": "string"
+                    },
+                    "expires_in_ms": {
+                        "format": "int64",
+                        "type": "integer"
                     },
                     "from_kind": {
                         "description": "FromKind is true for an entry of JobDetail.OnEnd that the job's kind declares (Defaults), rather than whoever inserted the job.",
@@ -1223,6 +1227,11 @@
                     },
                     "executor_class": {
                         "description": "ExecutorClass is the routing label the job was enqueued with; empty is the AnyClass wildcard.",
+                        "type": "string"
+                    },
+                    "expires_at": {
+                        "description": "ExpiresAt is when the job stops being worth starting (InsertOpts.ExpiresAt); nil when it never does. It stays on a job that started in time, or that expired.",
+                        "format": "date-time",
                         "type": "string"
                     },
                     "finalized_at": {
@@ -1787,6 +1796,11 @@
                     "example_args": {},
                     "executor_class": {
                         "type": "string"
+                    },
+                    "expires_in_ms": {
+                        "description": "its Defaults' ExpiresIn, how long after it is due a job may still start; 0 when it declares none",
+                        "format": "int64",
+                        "type": "integer"
                     },
                     "first_published_at": {
                         "format": "date-time",

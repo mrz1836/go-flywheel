@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"slices"
 	"strings"
+	"time"
 )
 
 // Describer is an optional worker interface: a one-line, human-readable
@@ -48,10 +49,11 @@ type KindInfo struct {
 	Description      string          `json:"description,omitempty"`
 	ArgsSchema       json.RawMessage `json:"args_schema,omitempty"`
 	ExampleArgs      json.RawMessage `json:"example_args,omitempty"`
-	Queue            string          `json:"queue"`                // its Defaults' queue, else "default"
-	Priority         int             `json:"priority"`             // its Defaults' priority, else 100
-	MaxAttempts      int             `json:"max_attempts"`         // its Defaults' max attempts, else 25
-	TimeoutMs        int             `json:"timeout_ms,omitempty"` // its Defaults' timeout, else its Timeouter's; 0 leaves the runner's
+	Queue            string          `json:"queue"`                   // its Defaults' queue, else "default"
+	Priority         int             `json:"priority"`                // its Defaults' priority, else 100
+	MaxAttempts      int             `json:"max_attempts"`            // its Defaults' max attempts, else 25
+	TimeoutMs        int             `json:"timeout_ms,omitempty"`    // its Defaults' timeout, else its Timeouter's; 0 leaves the runner's
+	ExpiresInMs      int64           `json:"expires_in_ms,omitempty"` // its Defaults' ExpiresIn, how long after it is due a job may still start; 0 when it declares none
 	ExecutorClass    ExecutorClass   `json:"executor_class,omitempty"`
 	ValidatesArgs    bool            `json:"validates_args"`    // implements ArgsValidator
 	CustomBackoff    bool            `json:"custom_backoff"`    // implements Retryable
@@ -162,6 +164,7 @@ func describeKind[A Args](kind string, w Worker[A], d *kindDefaults) KindInfo {
 		if d.timeout > 0 {
 			info.TimeoutMs = int(d.timeout.Milliseconds())
 		}
+		info.ExpiresInMs = roundUp(d.expiresIn, time.Millisecond).Milliseconds()
 	}
 	if to, ok := any(w).(Timeouter); ok && info.TimeoutMs == 0 {
 		if timeout := to.Timeout(); timeout > 0 {

@@ -658,9 +658,13 @@ func (r *Runner) Run(ctx context.Context) error { return r.run(ctx, false) }
 // seconds before that, for the workers to return and for a claim on its way (see Run).
 //
 // A job that expires never starts, so it would keep RunUntilIdle waiting where no Scheduler
-// ends it. RunUntilIdle ends such jobs itself, on whatever queue, as ExpireJobs does, and runs
-// what follows them. It reports them to RunnerConfig.Observer when that is an
-// ExpiryObserver. Run leaves them to a Scheduler.
+// ends it. RunUntilIdle ends such jobs itself, on whatever queue, as ExpireJobs does. It
+// reports them to RunnerConfig.Observer when that is an ExpiryObserver. Run leaves them to a
+// Scheduler.
+//
+// What follows an expired job is on that job's queue, unless the Continuation or its kind's
+// Defaults name another. RunUntilIdle runs it when that is one of RunnerConfig.Queues, and
+// otherwise waits until somebody else has, as for any job that isn't its own to run.
 //
 // A job of a kind this Runner does not register is not terminal until
 // RunnerConfig.UnknownKindGrace has passed since its enqueue: it is deferred,

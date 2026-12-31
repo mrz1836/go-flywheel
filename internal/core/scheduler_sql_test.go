@@ -669,8 +669,8 @@ func schedulerStatementSuite(t *testing.T, open dbOpener) {
 	log.take()
 	_, err = s.Tick(at(6 * time.Minute))
 	require.NoError(t, err)
-	assert.Equal(t, []string{"SELECT", "INSERT", "UPDATE"}, log.take(),
-		"a tick whose bucket meets a live fire of an OverlapSkip schedule: the cursor alone, with no read of the fire")
+	assert.Equal(t, []string{"SELECT", "INSERT", "SELECT", "UPDATE"}, log.take(),
+		"a tick whose bucket meets a live fire of an OverlapSkip schedule: whether that has expired, and the cursor")
 	_, err = TriggerPeriodic(at(6*time.Minute), NewClient(db), skip.Slug)
 	require.ErrorIs(t, err, ErrAlreadyEnqueued)
 	assert.Equal(t, []string{"BEGIN", "SELECT", "INSERT", "SELECT", "ROLLBACK"}, log.take(),

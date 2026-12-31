@@ -244,11 +244,16 @@ type ExpiryObserver interface {
 	// than once, and one that finds none, as most do, not at all. Nothing is reported for a
 	// batch that rolled back. No attempt of these jobs is in progress, so none of the
 	// per-attempt events reports their end.
+	//
+	// A fire of a schedule with OverlapSkip ends the one before it when that has expired, and
+	// the Scheduler reports that too, as a batch of one. Nobody hears of a job that another
+	// insert ended because it held the UniqueActiveKey of the new one
+	// (InsertOpts.UniqueActiveKey), a TriggerPeriodic's among them: a Client has no Observer.
 	OnExpire(ctx context.Context, ev ExpireEvent)
 }
 
-// ExpireEvent reports one batch of expired jobs that an expiry pass ended, in one
-// transaction. A pass that ends more reports several.
+// ExpireEvent reports one batch of expired jobs that an expiry pass, or a fire of a schedule,
+// ended in one transaction. A pass that ends more reports several.
 type ExpireEvent struct {
 	// Duration is how long the batch took to end, with every time it was run again because
 	// PostgreSQL failed it for the sake of another transaction.
@@ -259,7 +264,8 @@ type ExpireEvent struct {
 	Jobs []ExpiredJob
 }
 
-// ExpiredJob is one job an expiry pass ended: it was still waiting to start at its expiry.
+// ExpiredJob is one job that expired: it was still waiting to start at its expiry, and has
+// been ended.
 type ExpiredJob struct {
 	JobID string
 	Kind  string

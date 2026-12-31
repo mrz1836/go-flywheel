@@ -294,7 +294,7 @@ func assertJobViewProjectionIsComplete(t *testing.T, db Executor) {
 	v := reflect.ValueOf(fixture)
 	for i := range v.NumField() {
 		name := v.Type().Field(i).Name
-		if name == "DeletedAt" {
+		if name == "DeletedAt" || name == "ExpiresIn" { // deleted jobs aren't read, and no column holds the other
 			continue
 		}
 		require.Falsef(t, v.Field(i).IsZero(), "fullJobRow leaves %s zero; set it so the projection test covers it", name)

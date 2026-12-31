@@ -38,6 +38,9 @@ type JobDetail struct {
 	// TimeoutMs is the job's own execution timeout in milliseconds; nil when it
 	// has none and the worker's or the runner's applies.
 	TimeoutMs *int `json:"timeout_ms,omitempty"`
+	// ExpiresAt is when the job stops being worth starting (InsertOpts.ExpiresAt); nil when
+	// it never does. It stays on a job that started in time, or that expired.
+	ExpiresAt *time.Time `json:"expires_at,omitempty"`
 	// LeasedUntil is when the running attempt's lease expires; nil when no
 	// attempt holds the job.
 	LeasedUntil *time.Time `json:"leased_until,omitempty"`
@@ -64,7 +67,7 @@ type JobDetail struct {
 
 // ContinuationView is one Continuation as a job's row stores it, with what its kind's
 // Defaults filled in then. A field that is absent is decided when the job ends: by the
-// kind's Defaults, then by the job it follows, or for the last three by the runtime's
+// kind's Defaults, then by the job it follows, or for the last four by the runtime's
 // defaults.
 type ContinuationView struct {
 	On   EndCondition `json:"on"`
@@ -77,6 +80,7 @@ type ContinuationView struct {
 	ExecutorClass ExecutorClass   `json:"executor_class,omitempty"`
 	MaxAttempts   int             `json:"max_attempts,omitempty"`
 	TimeoutMs     int             `json:"timeout_ms,omitempty"`
+	ExpiresInMs   int64           `json:"expires_in_ms,omitempty"`
 	Tags          []string        `json:"tags,omitempty"`
 	// FromKind is true for an entry of JobDetail.OnEnd that the job's kind declares
 	// (Defaults), rather than whoever inserted the job.
@@ -119,7 +123,7 @@ func GetJobWithOptions(ctx context.Context, db Executor, id string, opts GetJobO
 	ex := withSQLiteTimes(db)
 	var a sqlArgs
 	length := argsLengthSQL(dialectOf(ex))
-	query := "SELECT " + jobViewSelect + ", metadata, unique_key, unique_active_key, timeout_ms, leased_until, " +
+	query := "SELECT " + jobViewSelect + ", metadata, unique_key, unique_active_key, timeout_ms, expires_at, leased_until, " +
 		"on_end, on_children_end, source_job_id, " + length + " AS args_bytes, "
 	if bound < 0 {
 		query += "args"
@@ -160,12 +164,12 @@ type jobDetailRow struct {
 }
 
 // jobDetailDest returns where GetJob's row scans to, in its select list's order: the
-// JobView's columns, then the metadata, the unique keys, the timeout, the lease, what
+// JobView's columns, then the metadata, the unique keys, the timeout, the expiry, the lease, what
 // follows it and what it follows, the args' length and the args. Each JSON column scans
 // as the bytes stored, nil when NULL or, for args, not selected.
 func jobDetailDest(r *jobDetailRow) []any {
 	return append(jobViewDest(&r.Job), (*[]byte)(&r.Job.Metadata), &r.Job.UniqueKey, &r.Job.UniqueActiveKey,
-		&r.Job.TimeoutMs, &r.Job.LeasedUntil, (*[]byte)(&r.Job.OnEnd), (*[]byte)(&r.Job.OnChildrenEnd),
+		&r.Job.TimeoutMs, &r.Job.ExpiresAt, &r.Job.LeasedUntil, (*[]byte)(&r.Job.OnEnd), (*[]byte)(&r.Job.OnChildrenEnd),
 		&r.Job.SourceJobID, &r.ArgsBytes, (*[]byte)(&r.Job.Args))
 }
 
@@ -194,6 +198,7 @@ func jobDetailFromRow(row jobDetailRow, bound int) JobDetail {
 		UniqueKey:       deref(job.UniqueKey),
 		UniqueActiveKey: deref(job.UniqueActiveKey),
 		TimeoutMs:       job.TimeoutMs,
+		ExpiresAt:       job.ExpiresAt,
 		LeasedUntil:     job.LeasedUntil,
 	}
 	if !detail.ArgsOmitted && len(job.Args) > 0 {
@@ -233,7 +238,8 @@ func continuationViews(list []storedContinuation) []ContinuationView {
 	for i, e := range list {
 		views[i] = ContinuationView{
 			On: e.On, Kind: e.Kind, Args: slices.Clone(e.Args), Queue: e.Queue, Priority: e.Priority,
-			ExecutorClass: ExecutorClass(e.ExecutorClass), MaxAttempts: e.MaxAttempts, TimeoutMs: e.TimeoutMs, Tags: slices.Clone(e.Tags),
+			ExecutorClass: ExecutorClass(e.ExecutorClass), MaxAttempts: e.MaxAttempts, TimeoutMs: e.TimeoutMs,
+			ExpiresInMs: e.ExpiresInMs, Tags: slices.Clone(e.Tags),
 		}
 	}
 	return views

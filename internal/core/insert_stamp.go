@@ -64,7 +64,8 @@ const (
 	// its finalize.
 	InsertSourceFollowUp InsertSource = "follow_up"
 	// InsertSourceContinuation is a Continuation, inserted by whatever ended the job it
-	// follows: a finalize, the lease sweep, the expiry pass, or a cancel.
+	// follows: a finalize, the lease sweep, the expiry pass, a cancel, or an insert that
+	// needed the UniqueActiveKey of a job that had expired.
 	InsertSourceContinuation InsertSource = "continuation"
 )
 
@@ -95,7 +96,8 @@ type InsertInfo struct {
 // MetadataKeyTraceParent or MetadataKeyTraceState replaces it.
 //
 // It is called once per row, before the row is built, on every insert through
-// the Client whose ClientOpts carries it; through RunnerConfig.Client, on the
+// the Client whose ClientOpts carries it, and on the continuations of an expired job that such
+// an insert ends for its UniqueActiveKey; through RunnerConfig.Client, on the
 // follow-ups and continuations that Runner's finalizes insert, and the continuations of the
 // jobs that expire while RunUntilIdle drains; and through SchedulerConfig.Client, on periodic
 // fires and the continuations the lease sweep and the expiry pass insert. A continuation
@@ -111,7 +113,7 @@ type InsertInfo struct {
 // returned. When the hook panics, a follow-up and a continuation are both inserted
 // without it, with a warning, so a finished job's work stands; on any other insert, a
 // periodic fire included, nothing recovers the panic. The hook may run inside the
-// transaction of a finalize, a sweep batch or an expiry batch, so it must not block,
+// transaction of a finalize, a sweep batch or the end of expired jobs, so it must not block,
 // and it may be called from several finalizes at once. It may read ctx: the caller's on a
 // Client insert, and in a finalize the context the Runner finalizes on, which
 // carries the finishing job's request id.
@@ -315,14 +317,13 @@ func metadataJSON(requestID string, inherited traceContext, caller, hooked map[s
 	return jsonText(out), nil
 }
 
-// insertOrigin is where a Client insert came from, for its hook.
+// insertOrigin is where a Client insert came from, for its hook, and who hears of what it ends.
 type insertOrigin struct {
 	source       InsertSource
 	periodicSlug string
-	// dueNow marks a row due now by construction, whatever its scheduled_at
-	// reads against this process's clock: a manual periodic run, due at the
-	// database's now.
-	dueNow bool
+	// observer hears of the expired jobs that the insert ends for its active key, when it is
+	// an ExpiryObserver: the Scheduler's, for a fire. A Client has none.
+	observer Observer
 }
 
 // insertClientKey carries a Client on the context a Runner finalizes on, or a

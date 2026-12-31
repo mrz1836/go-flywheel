@@ -47,13 +47,18 @@ type EnqueuedJob[A core.Args] struct {
 // An option left zero in want is not checked. To check that one is zero, look at
 // the job this returns. The others are compared with the job as it is now. Since
 // the insert, a retry, a snooze or a job control may have changed MaxAttempts,
-// Priority or ScheduleAt, so check those three before the job runs.
+// Priority, ScheduleAt, ExpiresAt or ExpiresIn, so check those before the job runs.
 //
 //   - Queue, Priority, MaxAttempts, ExecutorClass, UniqueKey, UniqueActiveKey
 //     and Parent must be equal.
 //   - Timeout is compared in whole milliseconds, as it is stored. A negative one
 //     wants a job without a timeout, as it does in an insert.
-//   - ScheduleAt is compared to the microsecond.
+//   - ScheduleAt and ExpiresAt are compared to the microsecond. ExpiresIn is compared
+//     with the time from when the job is due to its expiry, whichever of the two options
+//     the insert was given. That may be longer by a tenth, or by a second when that is
+//     more: on PostgreSQL a job without a ScheduleAt is due from the start of its
+//     transaction, and its ExpiresIn counts from the insert. A negative one wants a job
+//     that never expires.
 //   - Tags must all be on the job, which may have more.
 //   - Metadata must all be in the job's metadata, each key with an equal value.
 //     The job may have more keys.

@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -223,9 +224,18 @@ func TestInsertArgsFitTheChunkCeiling(t *testing.T) {
 		Queue: "q", Priority: 1, MaxAttempts: 2, Timeout: time.Second, ExecutorClass: "x",
 		ScheduleAt: &later, Parent: &parent, UniqueKey: "uk", UniqueActiveKey: "uak",
 	})
-	args := insertArgs(&row)
-	assert.Equal(t, strings.Count(insertJobSQL, "$"), len(args))
-	assert.LessOrEqual(t, len(args), jobRowColumns)
+	for _, d := range supportedDialects {
+		for _, expiry := range []bool{false, true} {
+			now := dbClock{postgres: d == string(DialectPostgres)}
+			bound, query := insertArgsOn(&row, now, expiry), insertJobSQLFor(now, expiry)
+			assert.Len(t, bound, insertJobBinds(Dialect(d), expiry), d)
+			assert.Equal(t, strings.Count(query, "$"), len(bound), d)
+			assert.Contains(t, query, "$"+strconv.Itoa(len(bound)), d)
+			assert.LessOrEqual(t, len(bound), jobRowColumns, d)
+		}
+	}
+	assert.Equal(t, 2_978, DriverOpts{FollowUpChunkSize: 1 << 20}.followUpChunkSize(DialectPostgres), "as DriverOpts says")
+	assert.Equal(t, 1_560, DriverOpts{FollowUpChunkSize: 1 << 20}.followUpChunkSize(DialectSQLite))
 }
 
 // chunkSizeMix builds n rows whose fate does not depend on where the chunk

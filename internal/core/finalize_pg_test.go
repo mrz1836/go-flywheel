@@ -5,7 +5,7 @@ package core
 import "testing"
 
 // TestFinalizeChunksLargeFollowUpFanOutPostgres proves on PostgreSQL that a
-// 5000-child fan-out is enqueued and counted exactly. 5000 rows × 21 columns
+// 5000-child fan-out is enqueued and counted exactly. 5000 rows × 20 values
 // exceed Postgres's 65535 bind-parameter ceiling in a single INSERT, so a
 // finalize that succeeds can only have chunked them.
 func TestFinalizeChunksLargeFollowUpFanOutPostgres(t *testing.T) {

@@ -60,11 +60,11 @@ func queryStringList(t testing.TB, ex Executor, query string, args ...any) []str
 }
 
 // allJobColumns are every column of jobs a jobRow holds, in the order
-// jobRowDest scans them: the columns an insert writes (insertJobColumns), then
-// the four a claim and a finalize write. The runtime itself never
+// jobRowDest scans them: the columns an insert writes (insertJobColumns, and the
+// expiry), then the four a claim and a finalize write. The runtime itself never
 // reads a whole job, so this is the one column list the tests keep of their
 // own.
-const allJobColumns = insertJobColumns + `, leased_until, lease_token, finalized_at, on_children_end`
+const allJobColumns = insertJobColumns + `, expires_at, leased_until, lease_token, finalized_at, on_children_end`
 
 // jobRowDest returns where a row selected as allJobColumns scans to: r's
 // fields, in the list's order. An id scans into a string, so a uuid id reads as
@@ -80,7 +80,7 @@ func jobRowDest(r *jobRow) []any {
 
 // jobRowArgs lists r's fields in allJobColumns' order.
 func jobRowArgs(r *jobRow) []any {
-	return append(insertArgs(r), r.LeasedUntil, r.LeaseToken, r.FinalizedAt, r.OnChildrenEnd)
+	return append(insertArgs(r), r.ExpiresAt, r.LeasedUntil, r.LeaseToken, r.FinalizedAt, r.OnChildrenEnd)
 }
 
 // findJob reads job id unless it is soft-deleted. A missing job is

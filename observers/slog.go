@@ -33,7 +33,7 @@ const (
 // What an operator must see without turning debug on logs above that: a failed
 // attempt at warn, a job a failure discarded at error, a superseded attempt at
 // warn, and an attempt that a shutdown interrupted, a sweep that reclaimed
-// leases and a batch of expired jobs that a pass ended at info. A crashed attempt
+// leases and a batch of expired jobs that were ended at info. A crashed attempt
 // the sweep reclaimed is a failed attempt too, logged by OnSweep at warn, or at
 // error when the crash discarded its job.
 type SlogObserver struct {
@@ -191,7 +191,7 @@ func (s *SlogObserver) OnSweep(ctx context.Context, ev flywheel.SweepEvent) {
 	)
 }
 
-// OnExpire logs a batch of expired jobs that a pass ended: each job at the configured level
+// OnExpire logs a batch of expired jobs that were ended: each job at the configured level
 // (debug), since an outage can leave thousands, then the batch at info, with how many there
 // were. A pass that ends more than a batch logs that line more than once. It is no failure of
 // theirs, and nothing at warn: a job that is given an expiry is meant to be dropped when its

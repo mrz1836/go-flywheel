@@ -197,28 +197,37 @@ func queryEach(ctx context.Context, ex Executor, query string, args []any, each 
 // COALESCE($n::timestamptz, now()) (dbClock), so a NULL bound there is the
 // database's now().
 func writeValueRows(b *strings.Builder, rows, cols int, stamped ...int) {
-	var digits [20]byte
-	p := 0
 	for r := range rows {
 		if r > 0 {
 			b.WriteString(", ")
 		}
 		b.WriteByte('(')
-		for c := range cols {
-			if c > 0 {
-				b.WriteString(", ")
-			}
-			p++
-			wrap := slices.Contains(stamped, c)
-			if wrap {
-				b.WriteString("COALESCE(")
-			}
-			b.WriteByte('$')
-			b.Write(strconv.AppendInt(digits[:0], int64(p), 10))
-			if wrap {
-				b.WriteString("::timestamptz, now())")
-			}
-		}
+		writeValues(b, r*cols, cols, stamped...)
 		b.WriteByte(')')
 	}
+}
+
+// writeValues writes the placeholders of one row of writeValueRows, without its parentheses:
+// cols of them, after the first ones that the statement has bound already.
+func writeValues(b *strings.Builder, first, cols int, stamped ...int) {
+	for c := range cols {
+		if c > 0 {
+			b.WriteString(", ")
+		}
+		wrap := slices.Contains(stamped, c)
+		if wrap {
+			b.WriteString("COALESCE(")
+		}
+		writePlaceholder(b, first+c+1)
+		if wrap {
+			b.WriteString("::timestamptz, now())")
+		}
+	}
+}
+
+// writePlaceholder writes the placeholder of the nth value a statement binds.
+func writePlaceholder(b *strings.Builder, n int) {
+	var digits [20]byte
+	b.WriteByte('$')
+	b.Write(strconv.AppendInt(digits[:0], int64(n), 10))
 }

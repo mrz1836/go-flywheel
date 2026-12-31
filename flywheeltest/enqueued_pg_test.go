@@ -6,6 +6,7 @@ import (
 	"context"
 	"errors"
 	"testing"
+	"time"
 
 	flywheel "github.com/mrz1836/go-flywheel"
 	"github.com/mrz1836/go-flywheel/flywheeltest"
@@ -26,6 +27,25 @@ func TestRequireEnqueuedInOpenTransactionPostgres(t *testing.T) {
 func TestRequireEnqueuedComparesEachOptionPostgres(t *testing.T) {
 	t.Parallel()
 	checkEachOption(t, flywheeltest.NewPostgresIsolatedDB(t))
+}
+
+// TestRequireEnqueuedAllowsForTheTransactionPostgres enqueues a job a while into a
+// transaction. It is due from the start of that, and its expiry counts from the insert, so the
+// time between the two is longer than what the insert was given.
+func TestRequireEnqueuedAllowsForTheTransactionPostgres(t *testing.T) {
+	t.Parallel()
+	db := flywheeltest.NewPostgresIsolatedDB(t)
+	tx := begin(t, db)
+	_, err := tx.Exec(t.Context(), `SELECT pg_sleep(0.1)`)
+	require.NoError(t, err)
+	args := sendReceipt{OrderID: 42}
+	insert(t, tx, args, flywheel.InsertOpts{ExpiresIn: time.Second})
+	job := flywheeltest.RequireEnqueued(t, tx, args, flywheel.InsertOpts{ExpiresIn: time.Second})
+	assert.Greater(t, job.ExpiresAt.Sub(job.ScheduledAt), 1100*time.Millisecond)
+	message := failure(t, func(tb testing.TB) {
+		flywheeltest.RequireEnqueued(tb, tx, args, flywheel.InsertOpts{ExpiresIn: 2 * time.Second})
+	})
+	assert.Contains(t, message, "want 2s")
 }
 
 // TestEnqueuedInsertOptionsAreAllComparedPostgres is the twin of

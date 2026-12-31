@@ -23,7 +23,8 @@ type QueueHealth struct {
 	CountsByState map[string]int64 `json:"counts_by_state"`
 	// Ready is the number of jobs claimable right now: a claimable state
 	// (available, retryable, scheduled) whose scheduled_at is at or before the
-	// sample instant.
+	// sample instant. A job past its expiry counts until a pass ends it, though
+	// nothing claims it.
 	Ready int64 `json:"ready"`
 	// InFlight is the number of running jobs (claimed, not yet finalized).
 	InFlight int64 `json:"inflight"`

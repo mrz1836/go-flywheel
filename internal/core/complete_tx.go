@@ -210,8 +210,7 @@ func (c *txCompletion) write(ctx context.Context, tx Executor, result Result, fi
 	opts := driverOptsOf(r.cfg.Driver)
 	ctx = r.stepContext(ctx)
 	plan := planFinalize(c.raw, result, nil, finishedAt)
-	clk := clockAt(ctx, tx, finishedAt)
-	clk.statement = true
+	clk := clockAt(ctx, tx, finishedAt).ofStatement()
 	durationMs := int(finishedAt.Sub(c.started).Milliseconds())
 
 	finishedOn := finishedAt

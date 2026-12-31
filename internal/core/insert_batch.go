@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"slices"
 	"strings"
 
@@ -82,9 +83,12 @@ type BatchSpec struct {
 // failed. The error is an *AlreadyEnqueuedError. It names the holder of the batch's key,
 // or else that of the first item whose key is held, and BatchResult.ExistingIDs names the
 // holder for every item. A caller's transaction stays usable, under the terms of
-// InsertOpts.Exec. Two items that share a key, or an item that has the batch's, are refused
-// with a *ValidationError before anything is written, and so is whatever Insert would refuse
-// in an item, with the item's index.
+// InsertOpts.Exec. A job past its expiry doesn't hold a UniqueActiveKey, and when it can't be
+// read whether the holder of an item's is one, that failure is the error.
+//
+// Two items that share a key, or an item that has the batch's, are refused with a
+// *ValidationError before anything is written, and so is whatever Insert would refuse in an
+// item, with the item's index.
 //
 // Each item takes its kind's Defaults and has its kind's own OnEnd list, as with any other
 // insert through c. The InsertHook runs for the batch's own row and for each item.
@@ -116,14 +120,27 @@ func InsertBatch(ctx context.Context, c *Client, spec BatchSpec) (BatchResult, e
 		again = isDeadlock
 	}
 	ctx = withDefaultWakeups(ctx, c.wakeups)
-	err = rerunBatch(again, func() error {
-		return inTx(ctx, ex, func(ex Executor) error { return b.insert(ctx, ex) })
-	})
-	switch {
-	case errors.Is(err, errKeyHeld):
-		existing, collision := b.holders(ctx, ex)
-		return BatchResult{IDs: make([]string, len(b.opts)), ExistingIDs: existing}, collision
-	case err != nil:
+	for turn := 0; ; turn++ {
+		err = rerunBatch(again, func() error {
+			return inTx(ctx, ex, func(ex Executor) error { return b.insert(ctx, c, ex) })
+		})
+		if !errors.Is(err, errKeyHeld) {
+			break
+		}
+		existing, collision, unread := b.holders(ctx, ex)
+		free := b.active && collision.ExistingID == ""
+		if free && unread != nil {
+			err = unread // so nothing says that a job holds the key
+			break
+		}
+		if !free || turn == maxKeyTurns {
+			return BatchResult{IDs: make([]string, len(b.opts)), ExistingIDs: existing}, collision
+		}
+		// The job that held the active key has ended since, or has expired. The batch is rolled
+		// back, and holds nothing that somebody waits for, so it is made again, as a single
+		// insert is.
+	}
+	if err != nil {
 		return BatchResult{}, fmt.Errorf("jobs: insert batch: %w", err)
 	}
 	res := BatchResult{
@@ -150,11 +167,12 @@ type newBatch struct {
 	opts   []InsertOpts // each item's, its kind's defaults filled in
 	stamps []stamp
 
-	// What the last insert did: the items' rows, the statements that wrote them, and the key
-	// it met held.
+	// What the last insert did: the items' rows, the statements that wrote them, the key it
+	// met held, and whether the item it met that with has an active key.
 	rows   []jobRow
 	chunks int
 	held   string
+	active bool
 }
 
 // prepareBatch checks spec and stamps its rows, and writes nothing. What can be refused
@@ -255,9 +273,9 @@ func checkBatchItem(item BatchItem, keys, activeKeys map[string]string) error {
 //
 // The clock is read here, once the transaction has begun: on SQLite another process may have
 // had the file until then.
-func (b *newBatch) insert(ctx context.Context, ex Executor) error {
+func (b *newBatch) insert(ctx context.Context, c *Client, ex Executor) error {
 	now := clockOf(ctx, ex)
-	b.rows, b.chunks, b.held = make([]jobRow, len(b.items)), 0, b.key
+	b.rows, b.chunks, b.held, b.active = make([]jobRow, len(b.items)), 0, b.key, false
 	var key *string
 	if b.key != "" {
 		key = &b.key
@@ -277,14 +295,15 @@ func (b *newBatch) insert(ctx context.Context, ex Executor) error {
 	}
 	rows, _ := inKeyOrder(b.rows, dialectOf(ex))
 	for chunk := range slices.Chunk(rows, chunkSizeFor(dialectOf(ex), 0)) {
-		landed, err := conflictInsertChunk(ctx, ex, chunk)
-		if err != nil {
-			return err
+		inserted, err := c.insertChunk(ctx, ex, chunk)
+		if err = cmp.Or(err, inserted.unread); err != nil {
+			return err // a row that was skipped for want of the read might have landed
 		}
 		b.chunks++
 		for i := range chunk {
-			if _, ok := landed[chunk[i].ID]; !ok {
+			if _, ok := inserted.landed[chunk[i].ID]; !ok {
 				_, b.held = keyHolders{}.holderOf(deref(chunk[i].UniqueKey), deref(chunk[i].UniqueActiveKey))
+				b.active = chunk[i].UniqueActiveKey != nil
 				return errKeyHeld
 			}
 		}
@@ -379,10 +398,16 @@ func insertBatchSQL(d Dialect) string {
 // and the error for a batch that was refused: the holder of the batch's own key, or else the
 // first item's. It reads on ex, once what the batch wrote is rolled back. When the read finds
 // none, the key has been let go of since, and the error names the key alone. A read that
-// fails leaves out what it would have named, as everywhere: the batch was refused either way.
-func (b *newBatch) holders(ctx context.Context, ex Executor) ([]string, *AlreadyEnqueuedError) {
-	existing := make([]string, len(b.opts))
-	collision := &AlreadyEnqueuedError{Key: b.held}
+// fails is unread, and leaves out what it would have named.
+//
+// A job that holds an active key past its expiry is left out, since the batch would end it. It
+// is there because the batch was refused before it came to that item, or because the end of the
+// job was rolled back with the rest.
+func (b *newBatch) holders(
+	ctx context.Context, ex Executor,
+) (existing []string, collision *AlreadyEnqueuedError, unread error) {
+	existing = make([]string, len(b.opts))
+	collision = &AlreadyEnqueuedError{Key: b.held}
 	size := chunkSizeFor(dialectOf(ex), 0)
 	for start := 0; start < len(b.opts); start += size {
 		var keys, activeKeys []string
@@ -395,8 +420,9 @@ func (b *newBatch) holders(ctx context.Context, ex Executor) ([]string, *Already
 		}
 		h, err := readKeyHolders(ctx, ex, keys, activeKeys)
 		if err != nil {
-			break
+			return existing, collision, err
 		}
+		maps.DeleteFunc(h.byActiveKey, func(_, id string) bool { return h.expired[id] })
 		if start == 0 {
 			if id := h.byKey[b.key]; id != "" {
 				collision.ExistingID, collision.Key = id, b.key
@@ -410,5 +436,5 @@ func (b *newBatch) holders(ctx context.Context, ex Executor) ([]string, *Already
 			}
 		}
 	}
-	return existing, collision
+	return existing, collision, nil
 }

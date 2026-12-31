@@ -13,9 +13,10 @@ import (
 )
 
 // A job that still waits at its expiry (jobs.expires_at) never starts: the claims leave it
-// out (postgresDriver.Dequeue, selectClaimable, claimByID). Its end is written by a pass:
-// the leading Scheduler's, every few seconds, or ExpireJobs. Everything that ends one goes
-// through expireDue.
+// out (postgresDriver.Dequeue, selectClaimable, claimByID). Its end is written by a pass, the
+// leading Scheduler's every few seconds, a RunUntilIdle's or ExpireJobs, and by an insert that
+// needs the UniqueActiveKey it holds (Client.endHolders). Everything that ends one goes through
+// expireDue.
 
 const (
 	// defaultExpiryInterval is the cadence of the expiry pass when
@@ -31,16 +32,16 @@ const (
 var errExpireNeedsDB = errors.New("jobs: expiry pass requires a database")
 
 // ExpireOpts configures an ExpireJobsWithOptions call. The zero value ends the jobs in
-// batches of 1,000, reports to no observer, and leaves the continuations it enqueues
-// unstamped, which is what ExpireJobs does.
+// batches of 1,000, reports to no observer, and has no Client, which is what ExpireJobs does.
 type ExpireOpts struct {
 	// BatchSize is the number of jobs per transaction: zero or negative selects 1,000, and
 	// above 5,000 reads 5,000.
 	BatchSize int
 	// Client is the producer whose ClientOpts.InsertHook stamps the continuations of the
 	// jobs that expired, and whose ClientOpts.Registry gives them their kinds' Defaults, as
-	// SchedulerConfig.Client does. Without one they are enqueued unstamped, so set it when
-	// the runners' and the Scheduler's Clients have a hook.
+	// SchedulerConfig.Client does. Without one there is neither: they are unstamped and take
+	// the runtime's defaults for what they leave out, and the OnEnd that only a job's kind
+	// declares may be missing (Defaults). So set it to the Scheduler's.
 	Client *Client
 	// Observer receives an ExpireEvent for each batch, once it has committed, as
 	// SchedulerConfig.Observer does. One that is no ExpiryObserver hears nothing. Optional.
@@ -50,7 +51,8 @@ type ExpireOpts struct {
 // ExpireJobs ends every job that still waits though its expiry has passed, once, and
 // returns how many: what a Scheduler does on its ExpiryInterval, for a host that has none
 // to hand, such as a maintenance command. It is ExpireJobsWithOptions with the zero
-// ExpireOpts, so a host whose Clients have an InsertHook calls that instead.
+// ExpireOpts, so it has no Client, and what it enqueues has no InsertHook's stamp and no
+// kind's Defaults (ExpireOpts.Client). A host whose Clients have either calls that instead.
 func ExpireJobs(ctx context.Context, db Executor) (int, error) {
 	return ExpireJobsWithOptions(ctx, db, ExpireOpts{})
 }
@@ -63,9 +65,11 @@ func ExpireJobs(ctx context.Context, db Executor) (int, error) {
 // It ends an available, retryable, scheduled or paused job, on whatever queue, paused or
 // not, and never a running one. The job is then expired and finalized, and its
 // UniqueActiveKey is free. In the same transaction, what follows the job is enqueued, and
-// what follows its group if it was the last one in it. Both see a failure. What is enqueued
-// due now wakes the hub on ctx (WithWakeups), when there is one. No run is recorded, since
-// nothing ran, and nothing is written to the control history.
+// what follows its group if it was the last one in it. Both see a failure. The call runs
+// neither: each waits for a runner of its queue, which is that of the job it follows unless
+// the Continuation or its kind names another. What is enqueued due now wakes the hub on ctx
+// (WithWakeups), when there is one. No run is recorded, since nothing ran, and nothing is
+// written to the control history.
 //
 // db must be able to begin a transaction, since each batch runs in its own: a transaction is
 // refused with a *ValidationError naming DB. On SQLite the first call on a database handle
@@ -124,14 +128,20 @@ func expireAll(ctx, stop, work context.Context, db Executor, batchSize int, obse
 			return ended, err
 		}
 		ended += len(batch)
-		if o, ok := observer.(ExpiryObserver); ok && len(batch) > 0 {
-			o.OnExpire(ctx, ExpireEvent{Duration: processNow(ctx).Sub(start), Jobs: batch})
-		}
+		reportExpired(ctx, observer, processNow(ctx).Sub(start), batch)
 		// A short batch is the last. Another pass beside this one may hold more, and ends
 		// them itself.
 		if len(batch) < size {
 			return ended, nil
 		}
+	}
+}
+
+// reportExpired tells observer of batch, the jobs that one transaction ended in took and that
+// has committed, if it is an ExpiryObserver and there are any.
+func reportExpired(ctx context.Context, observer Observer, took time.Duration, batch []ExpiredJob) {
+	if o, ok := observer.(ExpiryObserver); ok && len(batch) > 0 {
+		o.OnExpire(ctx, ExpireEvent{Duration: took, Jobs: batch})
 	}
 }
 
@@ -208,7 +218,9 @@ func expiredRowDest(r *expiredRow) []any {
 // their end sets off (afterTransitions), and returns them, the one that expired first ahead.
 // It is one transaction on ex, or a savepoint when ex is a transaction already. When now is
 // past an expiry is decided inside it, by the database's clock on PostgreSQL and on SQLite by
-// the process's, read once the transaction has the file.
+// the process's, read once the transaction has the file. The database's is the start of the
+// statement and not of the transaction, which may be an old one of the caller's: the claims
+// of other connections have moved on.
 func expireDue(ctx context.Context, ex Executor, scope expiryScope) ([]ExpiredJob, error) {
 	if scope.Limit <= 0 {
 		scope.Limit = defaultExpiryBatchSize
@@ -252,36 +264,39 @@ func expireDue(ctx context.Context, ex Executor, scope expiryScope) ([]ExpiredJo
 //
 //	WITH due AS (
 //	    SELECT id, state AS waited FROM jobs
-//	    WHERE expires_at <= COALESCE($1::timestamptz, now())
+//	    WHERE expires_at <= COALESCE($1::timestamptz, statement_timestamp())
 //	      AND state IN ('available', 'retryable', 'scheduled', 'paused') AND deleted_at IS NULL [AND id IN ($2,…)]
 //	    ORDER BY expires_at LIMIT $n FOR NO KEY UPDATE SKIP LOCKED)
-//	UPDATE jobs SET state = 'expired', finalized_at = COALESCE($1::timestamptz, now()), updated_at = …
+//	UPDATE jobs SET state = 'expired', finalized_at = COALESCE($1::timestamptz, statement_timestamp()), updated_at = …
 //	FROM due WHERE jobs.id = due.id RETURNING …
 //
 // A job that a claim or a control holds is passed over: whoever holds it decides. And the
 // lock reads a row again that changed since the statement began, with the whole condition, so
 // one that was claimed, cancelled or given another expiry meanwhile is left out.
+//
+// The jobs that a scope names are waited for instead, since their caller has to know what
+// becomes of them, and locked in the order of their ids, as the controls lock.
 func endExpiredPostgres(ctx context.Context, ex Executor, scope expiryScope) ([]expiredRow, error) {
 	var a sqlArgs
-	at := a.now(clockOf(ctx, ex))
-	among := ""
+	at := a.now(clockOf(ctx, ex).ofStatement())
+	among, order, held := "", "expires_at", " SKIP LOCKED"
 	if len(scope.JobIDs) > 0 {
-		among = " AND id IN " + a.bindList(scope.JobIDs)
+		among, order, held = " AND id IN "+a.bindList(scope.JobIDs), "id", ""
 	}
 	return queryAll(ctx, ex, expiredRowDest, fmt.Sprintf(`
 WITH due AS (
     SELECT id, state AS waited FROM jobs
     WHERE %[1]s AND deleted_at IS NULL%[2]s
-    ORDER BY expires_at
+    ORDER BY %[6]s
     LIMIT %[3]s
-    FOR NO KEY UPDATE SKIP LOCKED
+    FOR NO KEY UPDATE%[7]s
 )
 UPDATE jobs
 SET state = 'expired', finalized_at = %[4]s, updated_at = %[4]s
 FROM due
 WHERE jobs.id = due.id
 RETURNING jobs.id, jobs.kind, jobs.queue, jobs.attempt, due.waited, jobs.expires_at, jobs.parent_job_id, %[5]s`,
-		pastExpirySQL(DialectPostgres, at), among, a.bind(scope.Limit), at, hasNextSQL), a.vals...)
+		pastExpirySQL(DialectPostgres, at), among, a.bind(scope.Limit), at, hasNextSQL, order, held), a.vals...)
 }
 
 // endExpiredSQLite is endExpiredPostgres on SQLite, whose UPDATE has no LIMIT and no order: a

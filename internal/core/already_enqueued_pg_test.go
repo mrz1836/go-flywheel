@@ -117,13 +117,17 @@ func TestInsertUniqueKeyRaceNamesTheWinnerPostgres(t *testing.T) {
 // postgresGenericPlan returns the generic plan PostgreSQL builds for query — the
 // plan a prepared statement is cached with and reused under for any parameter
 // values, so nothing in it can depend on what was bound. vars are the statement's
-// string parameters, passed to EXECUTE as literals. Sequential scans are switched
+// parameters, strings or NULL, passed to EXECUTE as literals. Sequential scans are switched
 // off so that, on a fixture this small, a usable index is always the one chosen:
 // an index the plan does not name is an index the planner could not prove usable.
 func postgresGenericPlan(t *testing.T, db Executor, query string, vars []any) string {
 	t.Helper()
 	args := make([]string, len(vars))
 	for i, v := range vars {
+		if v == nil {
+			args[i] = "NULL"
+			continue
+		}
 		s, ok := v.(string)
 		require.True(t, ok, "parameter %d is a %T", i, v)
 		args[i] = "'" + strings.ReplaceAll(s, "'", "''") + "'"

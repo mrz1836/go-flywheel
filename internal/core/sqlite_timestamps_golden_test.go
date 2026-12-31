@@ -290,16 +290,21 @@ func TestSQLiteTimestampsGolden(t *testing.T) {
 		},
 	)
 
-	// A job's expiry is the time it is given.
-	expiringID := insert("idle", goldenArgs{}, core.InsertOpts{})
-	_, err = db.Exec(t.Context(), `UPDATE jobs SET expires_at = $1 WHERE id = $2`, hostNow.UTC(), expiringID)
-	require.NoError(t, err)
-	pin("after an expiry",
+	// A job's expiry is the time it is given, or worked out from the insert's clock.
+	expiringID := insert("idle", goldenArgs{}, core.InsertOpts{ExpiresAt: &hostNow})
+	soonID := insert("idle", goldenArgs{}, core.InsertOpts{ExpiresIn: time.Minute})
+	pin("after an insert with an expiry",
 		goldenRow{
 			"jobs", "expires_at", "id = $1",
 			[]any{expiringID},
 			"2026-03-08 14:45:00.987654321+00:00", "",
-			"the time the job is given",
+			"the time the job is given, in UTC",
+		},
+		goldenRow{
+			"jobs", "expires_at", "id = $1",
+			[]any{soonID},
+			"2026-03-08 14:31:00.123456789+00:00", "",
+			"a minute after the due time, the insert's clock",
 		},
 	)
 

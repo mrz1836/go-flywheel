@@ -54,11 +54,16 @@ var ErrAlreadyEnqueued = errors.New("jobs: already enqueued")
 // caller's transaction when InsertOpts.Exec is one. ExistingID is empty only when the
 // holder could not be identified: it left the key's scope before the read (a
 // UniqueActiveKey holder reached a terminal state, which frees the key, or a delete or
-// retention freed a UniqueKey holder's), or the read itself failed. A failed read never
-// masks the collision it follows. DeleteJob clears the keys of the job it deletes, but
-// a job a host soft-deleted with an UPDATE of its own still holds its key, since
-// neither unique index excludes deleted_at, so ExistingID can then name a job FindJob
-// reports as not found.
+// retention freed a UniqueKey holder's), or the read itself failed. DeleteJob clears the
+// keys of the job it deletes, but a job a host soft-deleted with an UPDATE of its own still
+// holds its key, since neither unique index excludes deleted_at, so ExistingID can then name
+// a job FindJob reports as not found.
+//
+// A failed read never masks a collision on a UniqueKey. For an insert with a
+// UniqueActiveKey, an item of InsertBatch included, the read's failure is the error, and
+// isn't ErrAlreadyEnqueued: the job that holds that key may have expired, and then the new
+// one takes its place (InsertOpts.UniqueActiveKey), so nothing says that the work is
+// enqueued.
 type AlreadyEnqueuedError struct {
 	// ExistingID is the id of the job holding Key, or empty when it could not be
 	// identified.

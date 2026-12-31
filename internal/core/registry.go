@@ -64,6 +64,7 @@ type kindDefaults struct {
 	priority      int
 	maxAttempts   int
 	timeout       time.Duration
+	expiresIn     time.Duration
 	executorClass ExecutorClass
 	tags          []string
 	// onEnd is the kind's own list of what follows the end of its jobs, as a row stores
@@ -89,6 +90,7 @@ func kindDefaultsOf(kind string, opts InsertOpts) (*kindDefaults, error) {
 		priority:      opts.Priority,
 		maxAttempts:   opts.MaxAttempts,
 		timeout:       opts.Timeout,
+		expiresIn:     max(opts.ExpiresIn, 0),
 		executorClass: opts.ExecutorClass,
 		tags:          slices.Clone(opts.Tags),
 		onEnd:         onEnd,
@@ -112,6 +114,9 @@ func (d *kindDefaults) applyTo(opts InsertOpts) InsertOpts {
 	}
 	if opts.Timeout == 0 {
 		opts.Timeout = d.timeout
+	}
+	if opts.ExpiresIn == 0 && opts.ExpiresAt == nil {
+		opts.ExpiresIn = d.expiresIn
 	}
 	if opts.ExecutorClass == AnyClass {
 		opts.ExecutorClass = d.executorClass

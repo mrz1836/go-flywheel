@@ -365,7 +365,7 @@ INSERT INTO jobs (...) VALUES (...), (...), ... ON CONFLICT DO NOTHING RETURNING
 The ids it returns are the rows that landed. A row that collides — with an existing job, or with a row
 earlier in the same statement — is skipped and returns nothing, so a chunk costs one statement, plus one
 read naming the holders only when a row collided and `BatchOpts.SkipDuplicates` is not set. Each row binds
-21 values, well inside the 24 the chunk maxima (2,730 rows on PostgreSQL, 1,365 on SQLite) are sized for.
+22 values on PostgreSQL and 21 on SQLite, inside the 24 the chunk maxima (2,730 and 1,365 rows) are sized for.
 
 **On PostgreSQL a call writes its rows in the order of their keys,** whatever order the items came in: first the items
 without a key, then those that have only a `UniqueActiveKey`, by it, and then the rest, by their `UniqueKey`. A transaction

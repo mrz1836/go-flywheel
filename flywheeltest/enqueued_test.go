@@ -139,6 +139,7 @@ func checkEachOption(t *testing.T, db flywheel.Executor) {
 	stranger := "0197c1f6-0000-7000-8000-000000000000"
 	at := time.Date(2026, 3, 2, 9, 0, 0, 123456789, time.FixedZone("", 3600))
 	sameMicrosecond, nextMicrosecond := at.Truncate(time.Microsecond).UTC(), at.Add(time.Microsecond)
+	const day = 24 * time.Hour
 	type opts = flywheel.InsertOpts
 	onEnd := func(list ...flywheel.Continuation) opts { return opts{OnEnd: list} }
 	alertWith := func(args any) opts {
@@ -160,6 +161,15 @@ func checkEachOption(t *testing.T, db flywheel.Executor) {
 		{"timeout in whole milliseconds", opts{Timeout: 1500400 * time.Microsecond}, opts{Timeout: 1500 * time.Millisecond}, opts{Timeout: 1501 * time.Millisecond}, `timeout: got 1.5s, want 1.501s`},
 		{"no timeout", opts{}, opts{Timeout: -1}, opts{Timeout: time.Minute}, `timeout: got none, want 1m0s`},
 		{"schedule to the microsecond", opts{ScheduleAt: &at}, opts{ScheduleAt: &sameMicrosecond}, opts{ScheduleAt: &nextMicrosecond}, `schedule_at: got 2026-03-02 08:00:00.123456 UTC, want 2026-03-02 08:00:00.123457 UTC`},
+		{"expiry to the microsecond", opts{ExpiresAt: &at}, opts{ExpiresAt: &sameMicrosecond}, opts{ExpiresAt: &nextMicrosecond}, `expires_at: got 2026-03-02 08:00:00.123456 UTC, want 2026-03-02 08:00:00.123457 UTC`},
+		{"no expiry", opts{}, opts{ExpiresIn: -time.Hour}, opts{ExpiresAt: &sameMicrosecond}, `expires_at: got none, want 2026-03-02 08:00:00.123456 UTC`},
+		{"expiry after the due time", opts{ScheduleAt: &at, ExpiresIn: 90 * time.Second}, opts{ExpiresIn: 90 * time.Second}, opts{ExpiresIn: time.Minute}, `expires_in: got 1m30s, want 1m0s`},
+		{"expiry after the due time, rounded up", opts{ScheduleAt: &at, ExpiresIn: time.Minute + 1}, opts{ExpiresIn: time.Minute + time.Microsecond}, opts{ExpiresIn: -1}, `expires_in: got 1m0.000001s, want none`},
+		{"expiry a little too early", opts{ScheduleAt: &at, ExpiresIn: time.Minute}, opts{ExpiresIn: time.Minute}, opts{ExpiresIn: time.Minute + time.Microsecond}, `expires_in: got 1m0s, want 1m0.000001s`},
+		{"expiry a tenth later", opts{ScheduleAt: &at, ExpiresIn: 66 * time.Second}, opts{ExpiresIn: time.Minute}, opts{ExpiresIn: 59900 * time.Millisecond}, `expires_in: got 1m6s, want 59.9s`},
+		{"an expiry in some centuries", opts{ScheduleAt: &at, ExpiresIn: 280 * 365 * day}, opts{ExpiresIn: 280 * 365 * day}, opts{ExpiresIn: day}, `expires_in: got 2452800h0m0s, want 24h0m0s`},
+		{"expiry a second later", opts{ScheduleAt: &at, ExpiresIn: 6 * time.Second}, opts{ExpiresIn: 5 * time.Second}, opts{ExpiresIn: 4900 * time.Millisecond}, `expires_in: got 6s, want 4.9s`},
+		{"no expiry after the due time", opts{}, opts{}, opts{ExpiresIn: time.Minute}, `expires_in: got none, want 1m0s`},
 		{"some of the tags", opts{Tags: []string{"billing", "eu"}}, opts{Tags: []string{"eu"}}, opts{Tags: []string{"eu", "urgent", "vip"}}, `tags: got ["billing","eu"], missing ["urgent","vip"]`},
 		{"metadata", opts{Metadata: map[string]any{"tenant": "t1", "n": 3}}, opts{Metadata: map[string]any{"n": 3.0}}, opts{Metadata: map[string]any{"tenant": "t2"}}, `metadata.tenant: got "t1", want "t2"`},
 		{"metadata that isn't there", opts{}, opts{Metadata: map[string]any{}}, opts{Metadata: map[string]any{"tenant": nil}}, `metadata.tenant: missing, want null`},

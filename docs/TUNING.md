@@ -293,8 +293,8 @@ is how many missed buckets one fire enqueues after downtime, and how late a `Cat
   52,230 jobs/s against single-row `Enqueue`'s 9,897 — a 5.3× speedup from cutting 100,000 statements to
   100.
 - **The default chunk of 1,000 is where the curve knees.** Doubling to 2,000 buys only 1.4 % (the round
-  trips are no longer the bottleneck), and 1,000 × 21 columns = 21,000 bind parameters sits well inside
-  PostgreSQL's 65,535 ceiling — the chunk maxima are sized for 24 columns a row — so a future column
+  trips are no longer the bottleneck), and 1,000 × 22 values = 22,000 bind parameters sits well inside
+  PostgreSQL's 65,535 ceiling — the chunk maxima are sized for 24 values a row — so a future column
   addition cannot push a default-configured caller over it. Leave it at 1,000 unless you have measured a reason not to.
 
 <br>
@@ -316,7 +316,7 @@ fails at depth: it binds one parameter per row, and PostgreSQL rejects a stateme
   batch.** A larger `BatchSize`, `SweepBatchSize` or `RetentionBatchSize` reads as 5,000, which keeps every
   statement under both databases' bind limits. A retention pass capped by `RetentionMaxBatches` therefore
   deletes at most 5,000 jobs for each batch it is allowed.
-- **`DriverOpts.FollowUpChunkSize` defaults to 500** and stops at what one insert can bind: 3,120 jobs
+- **`DriverOpts.FollowUpChunkSize` defaults to 500** and stops at what one insert can bind: 2,978 jobs
   on PostgreSQL, 1,560 on SQLite. A larger value reads as that maximum.
 - **`DriverOpts.FollowUpLimit` caps the follow-ups of one result,** 10,000 by default, because they are inserted in the
   finalize's transaction. It doesn't cap a [group](guides/what-runs-next.md#groups), which may have any number of children.

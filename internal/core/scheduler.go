@@ -119,7 +119,7 @@ type SchedulerConfig struct {
 	// Observer instance the runners hold, so one recorder accumulates every series —
 	// a MetricsObserver here is what records flywheel_sweep_duration_seconds. One that is an
 	// ExpiryObserver too receives an ExpireEvent for each batch of expired jobs an expiry
-	// pass ended.
+	// pass ended, and for each expired job that a fire ended to take its place (OverlapSkip).
 	Observer Observer
 	// BackfillCap bounds how many missed buckets a due definition with
 	// CatchUpMissed enqueues at once when its PeriodicSpec.MaxCatchUp is zero:
@@ -134,11 +134,12 @@ type SchedulerConfig struct {
 	// defaults to 30 seconds.
 	SweepInterval time.Duration
 	// ExpiryInterval is the cadence at which the jobs that still wait past their expiry are
-	// ended, with what follows them. No runner starts such a job, whatever this is; until the
-	// pass it reads as waiting, and holds its UniqueActiveKey and its group open. Zero selects
-	// five seconds; a pass with nothing to end is one read of an index that holds only the
-	// waiting jobs that have an expiry. A negative value turns the pass off: then only
-	// ExpireJobs ends them, and a Runner's RunUntilIdle.
+	// ended, with what follows them. No runner starts such a job, whatever this is. Until the
+	// pass it reads as waiting, and holds its group open, and its UniqueActiveKey against a
+	// retry or a replay, though not against an insert. Zero selects five seconds; a pass with
+	// nothing to end is one read of an index that holds only the waiting jobs that have an
+	// expiry. A negative value turns the pass off: then only ExpireJobs ends them, a Runner's
+	// RunUntilIdle, and an insert that needs the key.
 	ExpiryInterval time.Duration
 	// RetentionMaxAge enables the retention sweep: terminal jobs (and their
 	// job_runs) finalized longer ago than this are hard-deleted. Zero (the
@@ -1128,7 +1129,9 @@ func (s *Scheduler) prunedOnItsCeiling(n int64) bool {
 // key, so a bucket that meets a live fire collides like a bucket already
 // enqueued and is skipped. Once one of them has fired, the rest are skipped
 // without a try: its job may finish before the next insert, and free the key, and
-// a schedule that was down would then run several times. Each skipped bucket is
+// a schedule that was down would then run several times. A fire that had expired
+// already when it was made doesn't count: nothing runs it, and the next bucket's
+// insert ends it and takes the key. Each skipped bucket is
 // logged at debug ("jobs: periodic fire skipped"), with its slug, bucket, and
 // reason; one beyond the cap drops silently, as it always has. The insert reports
 // a refusal, not which key refused it, so under OverlapSkip a bucket a concurrent
@@ -1173,8 +1176,9 @@ func (s *Scheduler) fire(ctx context.Context, def jobPeriodicRow, now time.Time)
 	}
 
 	var fires []periodicFireEntry
+	fired := false // whether a fire of this tick may run
 	for _, bucket := range buckets {
-		if policy.overlap == OverlapSkip && len(fires) > 0 {
+		if policy.overlap == OverlapSkip && fired {
 			s.logSkipped(ctx, def.Slug, bucket, skipReasonOverlap)
 			continue
 		}
@@ -1185,6 +1189,7 @@ func (s *Scheduler) fire(ctx context.Context, def jobPeriodicRow, now time.Time)
 		switch {
 		case ok:
 			fires = append(fires, periodicFireEntry{JobID: id, FiredAt: bucket})
+			fired = fired || !s.expiredBy(def.Kind, bucket, now)
 		case policy.overlap == OverlapSkip:
 			s.logSkipped(ctx, def.Slug, bucket, skipReasonOverlap)
 		}
@@ -1201,6 +1206,13 @@ func (s *Scheduler) fire(ctx context.Context, def jobPeriodicRow, now time.Time)
 		return len(fires), fmt.Errorf("jobs: advance periodic %q: %w", def.Slug, err)
 	}
 	return len(fires), nil
+}
+
+// expiredBy reports whether a fire of kind that is due at bucket has expired by now. A
+// definition has no expiry of its own, so it is the kind's that counts (Defaults).
+func (s *Scheduler) expiredBy(kind string, bucket, now time.Time) bool {
+	in := s.client.withKindDefaults(kind, InsertOpts{}).ExpiresIn
+	return in > 0 && !bucket.Add(in).After(now)
 }
 
 // recordFires records fires, the buckets this tick enqueued, in def's history
@@ -1265,8 +1277,10 @@ func (s *Scheduler) recordPartialFires(ctx context.Context, def jobPeriodicRow, 
 // also carries the schedule's unique active key, so a bucket that comes due
 // while an earlier fire is live collides the same way, in the same statement.
 // It inserts through the Client's core rather than Enqueue, so a collision
-// costs no read of the job holding the key: a tick has no use for the holder's
-// id.
+// costs no read to name the job holding the key: a tick has no use for the holder's
+// id. Under OverlapSkip it costs the read that asks whether an earlier fire has
+// expired, which then is ended, is reported to the Observer as the pass would, and
+// skips no bucket.
 func (s *Scheduler) enqueueBucket(ctx context.Context, def jobPeriodicRow, bucket time.Time) (string, bool, error) {
 	payload := []byte(def.ArgsTemplate)
 	if len(payload) == 0 {
@@ -1281,10 +1295,10 @@ func (s *Scheduler) enqueueBucket(ctx context.Context, def jobPeriodicRow, bucke
 	if OverlapPolicy(def.OverlapPolicy) == OverlapSkip {
 		opts.UniqueActiveKey = periodicActiveKey(def.Slug)
 	}
-	id, collided, err := s.client.insert(ctx, def.Kind, payload, opts,
-		insertOrigin{source: InsertSourcePeriodic, periodicSlug: def.Slug})
+	id, held, err := s.client.insert(ctx, def.Kind, payload, opts,
+		insertOrigin{source: InsertSourcePeriodic, periodicSlug: def.Slug, observer: s.observer})
 	if err != nil {
 		return "", false, fmt.Errorf("jobs: enqueue periodic job: %w", err)
 	}
-	return id, !collided, nil
+	return id, held == nil, nil
 }

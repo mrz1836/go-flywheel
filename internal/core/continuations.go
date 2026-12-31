@@ -90,10 +90,13 @@ const (
 //
 // Queue, Priority and ExecutorClass each take the Continuation's own value, then its
 // kind's Defaults, then the value of the job it follows. Its max attempts, its
-// timeout, and the Tags it leaves empty take its kind's Defaults, or the runtime's.
+// timeout, and the Tags it leaves empty take its kind's Defaults, or the runtime's. Its
+// expiry is what its kind's ExpiresIn gives it, counted from when it is enqueued, and never
+// that of the job it follows.
 // The Defaults are read from the Registry of the Client that inserts the job, or of
 // the Runner that records the Result, and again when the job ends, from the Registry
-// of the Runner or the Scheduler that ends it.
+// of whoever ends it: the Runner, the Scheduler, the Client of an
+// ExpireJobsWithOptions, or the one whose insert took the job's UniqueActiveKey.
 type Continuation struct {
 	// On is which end it follows. Required.
 	On EndCondition
@@ -301,6 +304,7 @@ type storedContinuation struct {
 	Priority      int             `json:"priority,omitempty"`
 	MaxAttempts   int             `json:"max_attempts,omitempty"`
 	TimeoutMs     int             `json:"timeout_ms,omitempty"`
+	ExpiresInMs   int64           `json:"expires_in_ms,omitempty"`
 	Tags          []string        `json:"tags,omitempty"`
 }
 
@@ -355,9 +359,11 @@ func (e *storedContinuation) fill(d *kindDefaults) {
 	o := d.applyTo(InsertOpts{
 		Queue: e.Queue, Priority: e.Priority, ExecutorClass: ExecutorClass(e.ExecutorClass),
 		MaxAttempts: e.MaxAttempts, Timeout: time.Duration(e.TimeoutMs) * time.Millisecond, Tags: e.Tags,
+		ExpiresIn: time.Duration(e.ExpiresInMs) * time.Millisecond,
 	})
 	e.Queue, e.Priority, e.ExecutorClass = o.Queue, o.Priority, string(o.ExecutorClass)
 	e.MaxAttempts, e.TimeoutMs, e.Tags = o.MaxAttempts, int(o.Timeout.Milliseconds()), o.Tags
+	e.ExpiresInMs = roundUp(o.ExpiresIn, time.Millisecond).Milliseconds()
 }
 
 // maxRoutingBytes is the most bytes in a Continuation's kind, queue or executor class. A
@@ -793,6 +799,7 @@ func (b *continuationBuilder) row(ctx context.Context, e storedContinuation, j f
 	if e.TimeoutMs > 0 {
 		row.TimeoutMs = &e.TimeoutMs
 	}
+	row.setExpiry(b.now, nil, time.Duration(e.ExpiresInMs)*time.Millisecond)
 	return row
 }
 

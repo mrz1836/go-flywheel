@@ -419,7 +419,7 @@ func sweepChildrenSuite(t *testing.T, open dbOpener) {
 		require.NoError(t, err)
 		assert.Equal(t, []storedContinuation{{
 			On: EndAny, Kind: "report.rollup", Queue: "reports", Priority: 30, ExecutorClass: "batch", MaxAttempts: 3,
-			TimeoutMs: 20_000, Tags: []string{"reports"},
+			TimeoutMs: 20_000, ExpiresInMs: 300_000, Tags: []string{"reports"},
 		}}, list.Next)
 	})
 

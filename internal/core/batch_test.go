@@ -282,7 +282,8 @@ func TestInsertManyIntraBatchDuplicatesNameTheSiblingThatLanded(t *testing.T) {
 // TestInsertManyNamesHoldersAcrossChunks proves the holder read is per chunk and
 // only for a chunk that skipped a row: a duplicate of a sibling that landed two
 // chunks earlier names it, a pre-existing holder is named in a later chunk, and a
-// clean chunk costs no read.
+// clean chunk costs no read. Nor does one whose write has found the holder already, since
+// it asked whether that had expired.
 func TestInsertManyNamesHoldersAcrossChunks(t *testing.T) {
 	t.Parallel()
 	db := newDB(t)
@@ -308,7 +309,7 @@ func TestInsertManyNamesHoldersAcrossChunks(t *testing.T) {
 	want := make([]string, len(items))
 	want[4], want[9] = res.IDs[0], pre
 	assert.Equal(t, want, res.ExistingIDs)
-	assert.Len(t, holderReads(pool.recorded()), 2, "one holder read per chunk that skipped a row")
+	assert.Len(t, holderReads(pool.recorded()), 1, "for chunk 2, whose UniqueKey nobody has looked up")
 }
 
 // assertInsertManyTxNamesHolders proves the batch's holder read runs on the
