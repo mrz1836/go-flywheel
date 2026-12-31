@@ -147,9 +147,11 @@ type EndedJob struct {
 	ErrorClass ErrorClass `json:"error_class,omitempty"`
 	// Error is the first 512 bytes of the attempt's error.
 	Error string `json:"error,omitempty"`
-	// AttemptMayRun is true when the job was ended from outside while an attempt held
-	// it, by a cancel or by the lease sweep: neither waits for the worker to return. For
-	// a group it is true when any of its jobs was.
+	// AttemptMayRun is true when the worker of the job's last attempt may still be running.
+	// A cancel or the lease sweep ended the job while the attempt held it, and neither waits
+	// for the worker to return. Or the job was put back while its worker ran, by the sweep or
+	// by a retry with RetryOpts.AllowRunning, and was cancelled or expired before the next
+	// attempt began. For a group it is true when it holds for any of its jobs.
 	AttemptMayRun bool `json:"attempt_may_run"`
 	// Children counts the children by state, when their end is what is followed; nil
 	// otherwise.
@@ -651,6 +653,9 @@ type lastRun struct {
 	Crashed bool
 }
 
+// mayRun reports whether nobody has seen the attempt's worker return, as far as its run says.
+func (r lastRun) mayRun() bool { return r.Outcome == OutcomeStarted || r.Outcome == OutcomeCrashed }
+
 // lastRunsSQL reads the run of each of some jobs at the job's attempt, soft-deleted
 // jobs included: %s is the jobs' ids. Whether the sweep crashed it is the stats' own
 // rule (crashedRunCondition).
@@ -970,7 +975,7 @@ func enqueueOnEnd(ctx context.Context, ex Executor, moved []transition, ended []
 				run = m.lastRun()
 			}
 			e := endedJobOf(jobs[m.JobID], run, m.Reason)
-			e.AttemptMayRun = m.attemptMayRun()
+			e.AttemptMayRun = m.attemptMayRun(run)
 			entries := append(next.Own, b.unrepeated(ctx, next.Kind, e)...)
 			if rows, err = b.matching(ctx, rows, entries, jobs[m.JobID], m.Reason == ReasonSucceeded, e); err != nil {
 				return nil, err

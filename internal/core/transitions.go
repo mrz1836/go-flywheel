@@ -46,9 +46,12 @@ func (t *transition) revived() bool {
 	return isTerminalStateString(string(t.From)) && !isTerminalStateString(string(t.To))
 }
 
-// attemptMayRun reports whether the job was ended from outside while an attempt held
-// it, by a cancel or by the sweep, so that its worker may not have returned.
-func (t *transition) attemptMayRun() bool { return t.From == StateRunning && !t.ByAttempt }
+// attemptMayRun reports whether the worker of last, the last attempt of the job, may not have
+// returned though the move ended the job. The attempt that ended its job itself has. Any other
+// has not when it held the job still, or when the job was put back beside it and waited again.
+func (t *transition) attemptMayRun(last lastRun) bool {
+	return !t.ByAttempt && (t.From == StateRunning || last.mayRun())
+}
 
 // lastRun is how the job's last attempt went, as the move tells it.
 func (t *transition) lastRun() lastRun {

@@ -246,7 +246,7 @@ func endedGroup(
 		}
 	}
 	e := endedJobOf(parent, run, reason)
-	e.AttemptMayRun = reason != ReasonSucceeded && (run.Outcome == OutcomeStarted || run.Outcome == OutcomeCrashed)
+	e.AttemptMayRun = reason != ReasonSucceeded && run.mayRun()
 	failed := unsuccessfulStates()
 	if e.AttemptMayRun || !slices.ContainsFunc(failed, func(s JobState) bool { return children[s] > 0 }) {
 		return e, nil

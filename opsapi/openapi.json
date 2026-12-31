@@ -894,7 +894,7 @@
                         "type": "integer"
                     },
                     "attempt_may_run": {
-                        "description": "AttemptMayRun is true when the job was ended from outside while an attempt held it, by a cancel or by the lease sweep: neither waits for the worker to return. For a group it is true when any of its jobs was.",
+                        "description": "AttemptMayRun is true when the worker of the job's last attempt may still be running. A cancel or the lease sweep ended the job while the attempt held it, and neither waits for the worker to return. Or the job was put back while its worker ran, by the sweep or by a retry with RetryOpts.AllowRunning, and was cancelled or expired before the next attempt began. For a group it is true when it holds for any of its jobs.",
                         "type": "boolean"
                     },
                     "children": {
