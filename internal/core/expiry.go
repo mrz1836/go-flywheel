@@ -173,6 +173,37 @@ func pastExpirySQL(d Dialect, at string) string {
 	return past + " AND state IN " + statesSQL(stateStrings(waitingStates()))
 }
 
+// setDue has upd, the columns that a control writes to put a job back to work or to make it due
+// at another time, set scheduled_at to due, a value of setList's. It clears the job's expiry
+// when that is at or before the later of due and now: whoever moves a job by hand means it to
+// run, and an expiry that has passed by then would end it instead. One after both stays.
+//
+// The expiry is one expression over the row. A SET reads the row as it was, so due is written
+// into it once more, a replay's by its slot with the two values it binds for each job. A job
+// that has no expiry is done with first.
+//
+// Now is the start of the statement, as in expireDue: in an old transaction of the caller's an
+// expiry may have passed since that began.
+func setDue(upd map[string]any, due any, now dbClock) {
+	upd["scheduled_at"] = due
+	at, atArgs := valueSQL(now.ofStatement().value())
+	dueSQL, dueArgs := valueSQL(due)
+	upd["expires_at"] = sqlFragment{
+		sql: "CASE WHEN expires_at IS NULL THEN NULL WHEN expires_at <= " + at + " THEN NULL WHEN expires_at <= " + dueSQL +
+			" THEN NULL ELSE expires_at END",
+		args: slices.Concat(atArgs, dueArgs),
+	}
+}
+
+// noteClearedExpiry adds to details, those of a control's entry in the history, the expiry that
+// its change cleared, if it did: had is the job's before, read under its lock, and has the one
+// the update left.
+func noteClearedExpiry(details map[string]any, had, has *time.Time) {
+	if had != nil && has == nil {
+		details["cleared_expiry"] = had.UTC().Format(time.RFC3339Nano)
+	}
+}
+
 // anyExpired reports whether a job waits past its expiry, with one read on ex. The order is
 // what keeps PostgreSQL on the index: with statistics from when many jobs had expired, it
 // would rather look for any one of them through the table, and when none has, read it all.

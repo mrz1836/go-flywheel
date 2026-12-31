@@ -535,6 +535,9 @@ type InsertOpts struct {
 	// not after ScheduleAt, and one past the year 9999 are refused with a *ValidationError. The
 	// clock is the one ScheduleAt is compared with.
 	//
+	// A retry, replay or reschedule by hand clears an expiry that the new due time reaches, or
+	// that has passed, and sets no other (RetryJobWithOptions).
+	//
 	// Set this or ExpiresIn; both are refused. With neither, an insert that knows the kind's
 	// Registry takes its ExpiresIn (Defaults). Any other job never expires.
 	ExpiresAt *time.Time

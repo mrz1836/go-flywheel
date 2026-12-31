@@ -86,7 +86,7 @@ func oversizedBatchSuite(t *testing.T, open dbOpener, driver func(*testing.T, Ex
 		run    func(t *testing.T, db Executor) error
 	}{
 		{
-			name: "a staggered replay", perJob: 3,
+			name: "a staggered replay", perJob: 5,
 			seed: func(t *testing.T, db Executor, jobs int) {
 				seedTerminalChildrenBulk(t, db, "P", jobs, StateDiscarded, 3, old)
 			},
@@ -106,7 +106,7 @@ func oversizedBatchSuite(t *testing.T, open dbOpener, driver func(*testing.T, Ex
 			},
 		},
 		{
-			name: "a staggered bulk retry", perJob: 3,
+			name: "a staggered bulk retry", perJob: 5,
 			seed: func(t *testing.T, db Executor, jobs int) {
 				seedTerminalChildrenBulk(t, db, "P", jobs, StateDiscarded, 3, old)
 			},

@@ -55,8 +55,9 @@ func maxBinds(dialect Dialect) int {
 
 // maxBatchSize is the most jobs one transaction of a lease sweep, an expiry pass, a
 // retention pass, a replay, a parent-scoped control or a bulk run takes. Their widest
-// statement, a staggered update, binds three values a job (its id twice and its due time)
-// and a handful more, so 5,000 jobs stay under either dialect's bind limit.
+// statement, a staggered update, binds five values a job (its id, and its id with its due time
+// once for the due time and once for the expiry) and a handful more, so 5,000 jobs stay under
+// either dialect's bind limit.
 const maxBatchSize = 5000
 
 // boundedBatchSize resolves a requested batch size: def when it is not positive,

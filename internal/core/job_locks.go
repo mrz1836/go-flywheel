@@ -5,17 +5,18 @@ import (
 	"fmt"
 	"slices"
 	"strings"
+	"time"
 )
 
 // lockJobColumns is what a single-job control reads of the job it locks, in the
 // order lockedJobDest scans it.
-const lockJobColumns = `id, state, kind, parent_job_id, priority, scheduled_at, attempt, ` +
+const lockJobColumns = `id, state, kind, parent_job_id, priority, scheduled_at, expires_at, attempt, ` +
 	`unique_key, unique_active_key, deleted_at`
 
 // lockedJobDest returns where a row selected as lockJobColumns scans to.
 func lockedJobDest(job *jobRow) []any {
 	return []any{
-		&job.ID, &job.State, &job.Kind, &job.ParentJobID, &job.Priority, &job.ScheduledAt, &job.Attempt,
+		&job.ID, &job.State, &job.Kind, &job.ParentJobID, &job.Priority, &job.ScheduledAt, &job.ExpiresAt, &job.Attempt,
 		&job.UniqueKey, &job.UniqueActiveKey, &job.DeletedAt,
 	}
 }
@@ -94,8 +95,9 @@ func lockJobRow(ctx context.Context, ex Executor, q, lock, id string) (jobRow, e
 // make. Every caller's upd sets updated_at itself.
 //
 // It reads back, from the update itself, whether something follows the job (hasNextSQL),
-// for the step, and with readQueue also the job's queue, for the wake its control
-// sends once it commits: a control reads the queue only when it has a hub to wake.
+// for the step, the expiry it left (noteClearedExpiry), and with readQueue also the job's
+// queue, for the wake its control sends once it commits: a control reads the queue only when
+// it has a hub to wake.
 func updateLockedJob(
 	ctx context.Context, ex Executor, job jobRow, upd map[string]any, readQueue bool,
 ) (changedJob, error) {
@@ -118,6 +120,8 @@ type changedJob struct {
 	ID string
 	// HasNext is whether something follows the job (transition.HasNext).
 	HasNext bool
+	// ExpiresAt is the job's expiry after the update, nil for none.
+	ExpiresAt *time.Time
 	// Queue is empty when the control did not ask for it.
 	Queue string
 }
@@ -125,11 +129,11 @@ type changedJob struct {
 // queryChangedJobs runs update, an UPDATE of jobs without its RETURNING, on ex and reads
 // back each job it changed, with its queue when readQueue is set.
 func queryChangedJobs(ctx context.Context, ex Executor, update string, args []any, readQueue bool) ([]changedJob, error) {
-	update += " RETURNING id, " + hasNextSQL
-	dest := func(c *changedJob) []any { return []any{&c.ID, &c.HasNext} }
+	update += " RETURNING id, " + hasNextSQL + ", expires_at"
+	dest := func(c *changedJob) []any { return []any{&c.ID, &c.HasNext, &c.ExpiresAt} }
 	if readQueue {
 		update += ", queue"
-		dest = func(c *changedJob) []any { return []any{&c.ID, &c.HasNext, &c.Queue} }
+		dest = func(c *changedJob) []any { return []any{&c.ID, &c.HasNext, &c.ExpiresAt, &c.Queue} }
 	}
 	return queryAll(ctx, ex, dest, update, args...)
 }
@@ -153,8 +157,8 @@ func lockJobStates(ctx context.Context, ex Executor, ids []string) (map[string]J
 }
 
 // updateJobs runs upd on the live jobs rows where selects, on ex, and returns the jobs
-// it changed, in id order, each with whether something follows it, and with readQueues
-// also its queue, as updateLockedJob does for one.
+// it changed, in id order, each with whether something follows it and its expiry, and with
+// readQueues also its queue, as updateLockedJob does for one.
 // where writes the statement's conditions, joined by AND, binding their values
 // on a after the SET list's, so the placeholders follow in the order their
 // values were bound. Every caller's upd sets updated_at itself.

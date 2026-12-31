@@ -32,8 +32,8 @@ type ScopeResult struct {
 	// SkippedRunning is the number of children left in flight. None of the three
 	// operations interrupts a running attempt: it finalizes normally, and the pause
 	// or cancel doesn't reach its job, which runs again if the attempt is retried or
-	// snoozed. A replay that targets cancelled jobs also counts here each one whose
-	// attempt is still running, which it leaves cancelled.
+	// snoozed. A replay that targets cancelled or expired jobs also counts here each one
+	// whose attempt is still running, which it leaves as it is.
 	SkippedRunning int64 `json:"skipped_running"`
 	// SkippedActiveKey is set by a replay alone; the batch controls leave it zero. It
 	// is the number of targeted jobs left terminal because another job held their
@@ -83,7 +83,8 @@ type scopeTransition struct {
 // state-guarded: a terminal child is never touched (counted in SkippedTerminal),
 // and a running child is left to finalize (counted in SkippedRunning). A running
 // attempt is not interrupted, and its job is not paused: if it is retried or
-// snoozed, it is claimed again. Call again to hold it.
+// snoozed, it is claimed again. Call again to hold it. A held child still expires
+// at its expiry, as PauseJob says.
 //
 // The work is bounded — one transaction per batch, BatchSize children each —
 // exactly like the lease sweep. A held child leaves the claimable scope, so the
@@ -113,7 +114,7 @@ func PauseByParent(ctx context.Context, db Executor, parentJobID string, opts Sc
 // only jobs paused by PauseByParent — its source state is paused alone — so a child
 // deferred to a future time by its own backoff is not disturbed. A resumed child
 // keeps its scheduled_at, so one paused while deferred stays deferred rather than
-// becoming claimable early.
+// becoming claimable early, and its expiry, as ResumeJob says.
 //
 // It is bounded and cancellable on the same terms as PauseByParent, and records
 // one AuditResumed entry per child it changed the way PauseByParent records its

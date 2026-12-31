@@ -509,12 +509,11 @@ var ErrPeriodicNotFound = errors.New("flywheel: periodic not found")
 var ErrJobTerminal = errors.New("flywheel: job has already reached a terminal state")
 
 // ErrJobRunning is returned when a retry targets a job whose attempt is still
-// running: a running job, or, with RetryOpts.Force, a cancelled job whose
-// attempt has not returned (a cancel fences a running attempt without awaiting
-// it). Re-queueing it would let a runner start a second attempt while the first
-// still runs, so the job's work would run twice at once. The runtime refuses the
-// write and leaves the job and its lease as they were: wait for the attempt to
-// finish, or set RetryOpts.AllowRunning to re-queue it anyway.
+// running: a running job, or, with RetryOpts.Force, a finished one whose attempt has
+// not returned (see there). Re-queueing it would let a runner start a second attempt
+// while the first still runs, so the job's work would run twice at once. The runtime
+// refuses the write and leaves the job and its lease as they were: wait for the
+// attempt to finish, or set RetryOpts.AllowRunning to re-queue it anyway.
 var ErrJobRunning = errors.New("flywheel: job is running")
 
 // ErrJobStateChanged is returned, wrapped with the state found, when a retry

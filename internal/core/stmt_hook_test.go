@@ -76,7 +76,7 @@ func beforeFirstUpdate(t testing.TB, db Executor, query string) *atomic.Bool {
 // job under its lock.
 func isLockJobRead(query string) bool {
 	return strings.HasPrefix(strings.ReplaceAll(normalizeSQL(query), ", ", ","),
-		"SELECT id,state,kind,parent_job_id,priority,scheduled_at,attempt,"+
+		"SELECT id,state,kind,parent_job_id,priority,scheduled_at,expires_at,attempt,"+
 			"unique_key,unique_active_key,deleted_at FROM jobs ")
 }
 

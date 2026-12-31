@@ -2563,7 +2563,7 @@
                         "type": "string"
                     },
                     "force": {
-                        "description": "Force also retries a job that has already reached a terminal state — including a succeeded one. Without it a terminal job is refused with ErrJobTerminal, so an operator \"retry now\" can never silently re-run finished work. Re-running a completed job is a legitimate action; it just has to be deliberate. The row that stands for a batch, of the kind flywheel:batch, is refused with it too: it has no work of its own. Replay the batch's items instead (ReplayByParent).\n\nForce never retries a running job, nor a cancelled one whose attempt is still running: a cancel fences a running attempt without awaiting it, so the attempt's run stays started until its worker returns, and re-queueing the job would start a second attempt beside the first. Both are refused with ErrJobRunning unless AllowRunning is set too.",
+                        "description": "Force also retries a job that has already reached a terminal state — including a succeeded one. Without it a terminal job is refused with ErrJobTerminal, so an operator \"retry now\" can never silently re-run finished work. Re-running a completed job is a legitimate action; it just has to be deliberate. The row that stands for a batch, of the kind flywheel:batch, is refused with it too: it has no work of its own. Replay the batch's items instead (ReplayByParent).\n\nForce never retries a running job, nor a cancelled one whose attempt is still running: a cancel fences a running attempt without awaiting it, so the attempt's run stays started until its worker returns, and re-queueing the job would start a second attempt beside the first. The same goes for a job that expired after an AllowRunning had put it back beside its running attempt. Each is refused with ErrJobRunning unless AllowRunning is set too.",
                         "type": "boolean"
                     },
                     "kinds": {
@@ -2586,7 +2586,7 @@
                         "type": "string"
                     },
                     "states": {
-                        "description": "States filters which jobs are replayed. Empty replays discarded jobs only — the overwhelmingly common intent, and the safe default: a bulk replay must never re-run work that succeeded by accident. Naming StateSucceeded here additionally requires RetryOpts.Force, or the call returns ErrJobTerminal. It never replays the row that stands for a batch, of the kind flywheel:batch, which counts in ScopeResult.SkippedTerminal: replay the batch's items (ReplayByParent). Naming StateRunning is refused, before any write, with a *ValidationError on \"states\". Naming StateCancelled replays the cancelled jobs whose attempt has returned and leaves a cancelled job whose attempt is still running as it is, counted in ScopeResult.SkippedRunning.\n\nThe states named here should be terminal ones — a replay reasons about finished work. The accounting in ScopeResult is stated over the terminal jobs a replay targets and the running ones it never interrupts.",
+                        "description": "States filters which jobs are replayed. Empty replays discarded jobs only — the overwhelmingly common intent, and the safe default: a bulk replay must never re-run work that succeeded by accident. Naming StateSucceeded here additionally requires RetryOpts.Force, or the call returns ErrJobTerminal. It never replays the row that stands for a batch, of the kind flywheel:batch, which counts in ScopeResult.SkippedTerminal: replay the batch's items (ReplayByParent). Naming StateRunning is refused, before any write, with a *ValidationError on \"states\". Naming StateCancelled replays the cancelled jobs whose attempt has returned and leaves a cancelled job whose attempt is still running as it is, counted in ScopeResult.SkippedRunning. Naming StateExpired replays the expired ones, under the same guard.\n\nThe states named here should be terminal ones — a replay reasons about finished work. The accounting in ScopeResult is stated over the terminal jobs a replay targets and the running ones it never interrupts.",
                         "items": {
                             "enum": [
                                 "available",
@@ -2687,7 +2687,7 @@
                         "type": "string"
                     },
                     "force": {
-                        "description": "Force also retries a job that has already reached a terminal state — including a succeeded one. Without it a terminal job is refused with ErrJobTerminal, so an operator \"retry now\" can never silently re-run finished work. Re-running a completed job is a legitimate action; it just has to be deliberate. The row that stands for a batch, of the kind flywheel:batch, is refused with it too: it has no work of its own. Replay the batch's items instead (ReplayByParent).\n\nForce never retries a running job, nor a cancelled one whose attempt is still running: a cancel fences a running attempt without awaiting it, so the attempt's run stays started until its worker returns, and re-queueing the job would start a second attempt beside the first. Both are refused with ErrJobRunning unless AllowRunning is set too.",
+                        "description": "Force also retries a job that has already reached a terminal state — including a succeeded one. Without it a terminal job is refused with ErrJobTerminal, so an operator \"retry now\" can never silently re-run finished work. Re-running a completed job is a legitimate action; it just has to be deliberate. The row that stands for a batch, of the kind flywheel:batch, is refused with it too: it has no work of its own. Replay the batch's items instead (ReplayByParent).\n\nForce never retries a running job, nor a cancelled one whose attempt is still running: a cancel fences a running attempt without awaiting it, so the attempt's run stays started until its worker returns, and re-queueing the job would start a second attempt beside the first. The same goes for a job that expired after an AllowRunning had put it back beside its running attempt. Each is refused with ErrJobRunning unless AllowRunning is set too.",
                         "type": "boolean"
                     },
                     "reset_attempts": {
@@ -2710,7 +2710,7 @@
                         "type": "string"
                     },
                     "force": {
-                        "description": "Force also retries a job that has already reached a terminal state — including a succeeded one. Without it a terminal job is refused with ErrJobTerminal, so an operator \"retry now\" can never silently re-run finished work. Re-running a completed job is a legitimate action; it just has to be deliberate. The row that stands for a batch, of the kind flywheel:batch, is refused with it too: it has no work of its own. Replay the batch's items instead (ReplayByParent).\n\nForce never retries a running job, nor a cancelled one whose attempt is still running: a cancel fences a running attempt without awaiting it, so the attempt's run stays started until its worker returns, and re-queueing the job would start a second attempt beside the first. Both are refused with ErrJobRunning unless AllowRunning is set too.",
+                        "description": "Force also retries a job that has already reached a terminal state — including a succeeded one. Without it a terminal job is refused with ErrJobTerminal, so an operator \"retry now\" can never silently re-run finished work. Re-running a completed job is a legitimate action; it just has to be deliberate. The row that stands for a batch, of the kind flywheel:batch, is refused with it too: it has no work of its own. Replay the batch's items instead (ReplayByParent).\n\nForce never retries a running job, nor a cancelled one whose attempt is still running: a cancel fences a running attempt without awaiting it, so the attempt's run stays started until its worker returns, and re-queueing the job would start a second attempt beside the first. The same goes for a job that expired after an AllowRunning had put it back beside its running attempt. Each is refused with ErrJobRunning unless AllowRunning is set too.",
                         "type": "boolean"
                     },
                     "reason": {
@@ -3035,7 +3035,7 @@
                         "type": "integer"
                     },
                     "skipped_running": {
-                        "description": "SkippedRunning is the number of children left in flight. None of the three operations interrupts a running attempt: it finalizes normally, and the pause or cancel doesn't reach its job, which runs again if the attempt is retried or snoozed. A replay that targets cancelled jobs also counts here each one whose attempt is still running, which it leaves cancelled.",
+                        "description": "SkippedRunning is the number of children left in flight. None of the three operations interrupts a running attempt: it finalizes normally, and the pause or cancel doesn't reach its job, which runs again if the attempt is retried or snoozed. A replay that targets cancelled or expired jobs also counts here each one whose attempt is still running, which it leaves as it is.",
                         "format": "int64",
                         "type": "integer"
                     },
@@ -5939,7 +5939,7 @@
         },
         "/v1/jobs/{id}/children/pause": {
             "post": {
-                "description": "Holds every claimable child of a parent — available, retryable, or scheduled — in the paused state, so no further child is claimed. It is state-guarded: a terminal child is never touched (counted in SkippedTerminal), and a running child is left to finalize (counted in SkippedRunning). A running attempt is not interrupted, and its job is not paused: if it is retried or snoozed, it is claimed again. Call again to hold it.",
+                "description": "Holds every claimable child of a parent — available, retryable, or scheduled — in the paused state, so no further child is claimed. It is state-guarded: a terminal child is never touched (counted in SkippedTerminal), and a running child is left to finalize (counted in SkippedRunning). A running attempt is not interrupted, and its job is not paused: if it is retried or snoozed, it is claimed again. Call again to hold it. A held child still expires at its expiry, as PauseJob says.",
                 "operationId": "pauseByParent",
                 "parameters": [
                     {
@@ -6217,7 +6217,7 @@
         },
         "/v1/jobs/{id}/children/resume": {
             "post": {
-                "description": "Returns every paused child of a parent to available. It resumes only jobs paused by PauseByParent — its source state is paused alone — so a child deferred to a future time by its own backoff is not disturbed. A resumed child keeps its scheduled_at, so one paused while deferred stays deferred rather than becoming claimable early.",
+                "description": "Returns every paused child of a parent to available. It resumes only jobs paused by PauseByParent — its source state is paused alone — so a child deferred to a future time by its own backoff is not disturbed. A resumed child keeps its scheduled_at, so one paused while deferred stays deferred rather than becoming claimable early, and its expiry, as ResumeJob says.",
                 "operationId": "resumeByParent",
                 "parameters": [
                     {
@@ -6402,7 +6402,7 @@
         },
         "/v1/jobs/{id}/priority": {
             "put": {
-                "description": "Gives a waiting job — available, retryable, scheduled, or paused — another priority, keeping its state: it sets priority and updated_at. A runner claims the lowest priority first, as it does for InsertOpts.Priority. A priority below 1 is refused with a *ValidationError naming \"priority\". Setting the priority the job already has changes nothing, updated_at included, and records nothing.",
+                "description": "Gives a waiting job — available, retryable, scheduled, or paused — another priority, keeping its state: it sets priority and updated_at. A runner claims the lowest priority first, as it does for InsertOpts.Priority. A priority below 1 is refused with a *ValidationError naming \"priority\". Setting the priority the job already has changes nothing, updated_at included, and records nothing. The job's expiry stays as it is.",
                 "operationId": "setJobPriority",
                 "parameters": [
                     {

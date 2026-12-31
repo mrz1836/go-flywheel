@@ -14,11 +14,15 @@ import (
 // one-more-try a plain retry gives (see RetryOpts).
 //
 // A replay never touches a job whose attempt is still running, so it never runs a
-// job's work twice at once: a running job, and a cancelled one whose attempt has
-// not returned (a cancel fences a running attempt without awaiting it). It
-// ignores RetryOpts.AllowRunning; a single RetryJobWithOptions is the way to
-// re-queue such a job deliberately. RetryOpts.IfState is refused with a
-// *ValidationError: States chooses a replay's jobs.
+// job's work twice at once: a running job, and a finished one whose attempt has
+// not returned (RetryOpts.Force). It ignores RetryOpts.AllowRunning; a single
+// RetryJobWithOptions is the way to re-queue such a job deliberately.
+// RetryOpts.IfState is refused with a *ValidationError: States chooses a replay's
+// jobs.
+//
+// It clears an expiry (InsertOpts.ExpiresAt) that the job's new due time reaches, each by
+// its own under a Stagger, or that has passed, as RetryJobWithOptions does. A later one
+// stays. Its audit entries don't name what it cleared.
 //
 // Each replayed job gets one AuditReplayed entry in its batch's transaction,
 // recording the state it changed from and these retry options, with
@@ -35,7 +39,8 @@ type ReplayOpts struct {
 	// Naming StateRunning is refused, before any write, with a *ValidationError on
 	// "states". Naming StateCancelled replays the cancelled jobs whose attempt has
 	// returned and leaves a cancelled job whose attempt is still running as it is,
-	// counted in ScopeResult.SkippedRunning.
+	// counted in ScopeResult.SkippedRunning. Naming StateExpired replays the expired ones,
+	// under the same guard.
 	//
 	// The states named here should be terminal ones — a replay reasons about
 	// finished work. The accounting in ScopeResult is stated over the terminal
@@ -100,9 +105,9 @@ func (o ReplayOpts) replayStates() []JobState {
 // finalize (SkippedRunning), and a terminal child in a state the replay does not
 // target is left alone (SkippedTerminal) — a succeeded child is never replayed
 // unless States names its state and Force is set. A States that names running is
-// refused before any write, and a cancelled child whose attempt is still running
-// is left cancelled (SkippedRunning), so a replay never starts a child's work
-// beside an attempt still running. It replays the discarded children by default.
+// refused before any write, and a finished child whose attempt is still running
+// (RetryOpts.Force) is left as it is (SkippedRunning), so a replay never starts a child's
+// work beside an attempt still running. It replays the discarded children by default.
 // Kinds, when set, further narrows the cohort to those kinds, and FailedSince to
 // jobs finalized within an incident window.
 //
@@ -146,7 +151,7 @@ func ReplayByParent(ctx context.Context, db Executor, parentJobID string, opts R
 // ErrReplayUnbounded rather than doing something enormous by accident — use
 // ReplayByParent to bound a replay by lineage instead.
 //
-// It carries the same state guards (a running job, or a cancelled one whose
+// It carries the same state guards (a running job, or a finished one whose
 // attempt is still running, is never replayed), UniqueActiveKey rule, batching,
 // cancellation contract, and control history as ReplayByParent; its entries record
 // via "replay".
@@ -278,14 +283,14 @@ func replay(
 		all := scope
 		scope = func(a *sqlArgs) []string { return append(all(a), notBatchSQL) }
 	}
-	// A targeted cancelled job whose attempt is still running is left as it is, and
+	// A targeted job that is finished while its attempt is still running is left as it is, and
 	// counted with the running attempts the replay never interrupts.
-	if namesCancelled(stateStrs) {
+	if namesFenced(stateStrs) {
 		running, err := countReplayScope(ctx, ex, scope, func(a *sqlArgs) []string {
-			return since(a, []string{cancelledAttemptStillRuns("jobs")})
+			return since(a, []string{fencedAttemptStillRuns("jobs")})
 		})
 		if err != nil {
-			return ScopeResult{}, fmt.Errorf("flywheel: %s: count cancelled attempts still running: %w", label, err)
+			return ScopeResult{}, fmt.Errorf("flywheel: %s: count fenced attempts still running: %w", label, err)
 		}
 		result.SkippedRunning += running
 	}
@@ -343,22 +348,22 @@ func replay(
 	}
 }
 
-// namesCancelled reports whether a replay's target states include cancelled, the
-// one terminal state a job can hold while its attempt is still running.
-func namesCancelled(stateStrs []string) bool {
-	return slices.Contains(stateStrs, string(StateCancelled))
+// namesFenced reports whether a replay's target states include one that a job can hold while
+// its attempt is still running (fencedStates).
+func namesFenced(stateStrs []string) bool {
+	return slices.ContainsFunc(fencedStates(), func(s JobState) bool { return slices.Contains(stateStrs, string(s)) })
 }
 
 // skipAttemptsStillRunning narrows a replay's conditions over jobs to the jobs
-// whose attempt is not still running, when the replay targets cancelled jobs: a
-// cancel fences a running attempt without awaiting it, and replaying the job then
-// would start a second attempt beside the first. A replay that targets no
-// cancelled job gets conds back unchanged and pays nothing for the probe.
+// whose attempt is not still running, when the replay targets a state that leaves
+// that open (fencedStates): replaying the job then would start a second attempt
+// beside the first. Any other replay gets conds back unchanged and pays nothing for
+// the probe.
 func skipAttemptsStillRunning(conds, stateStrs []string) []string {
-	if !namesCancelled(stateStrs) {
+	if !namesFenced(stateStrs) {
 		return conds
 	}
-	return append(conds, "NOT "+cancelledAttemptStillRuns("jobs"))
+	return append(conds, "NOT "+fencedAttemptStillRuns("jobs"))
 }
 
 // countReplayScope counts, on ex, the live jobs in scope that also match the
@@ -490,9 +495,11 @@ func replayBatch(
 		for k, r := range rows {
 			ids[k] = r.ID
 		}
-		// Every batch stamps updated_at with the call's one reading, bound as it is.
-		upd := retryUpdates(dbClock{at: now}, opts.RetryOpts)
-		upd["scheduled_at"] = scheduledAtValue(ids, base, opts.Stagger, total, placed)
+		// Whether an expiry has passed is a matter of the batch's own time: a long replay would
+		// put back a job that has expired since it began.
+		upd := retryUpdates(clockOf(ctx, ex), scheduledAtValue(ids, base, opts.Stagger, total, placed), opts.RetryOpts)
+		// But every batch stamps updated_at with the call's one reading, bound as it is.
+		upd["updated_at"] = now
 
 		states, e := lockJobStates(ctx, ex, live)
 		if e != nil {
@@ -503,8 +510,8 @@ func replayBatch(
 		wakes := wakeupsFrom(ctx) != nil && opts.Delay <= 0
 		replayed, e := updateJobs(ctx, ex, upd, func(a *sqlArgs) string {
 			guard := "id IN " + a.bindList(live) + " AND state IN " + a.bindList(stateStrs) + " AND NOT " + activeKeyHeld("jobs")
-			if namesCancelled(stateStrs) {
-				guard += " AND NOT " + cancelledAttemptStillRuns("jobs")
+			if namesFenced(stateStrs) {
+				guard += " AND NOT " + fencedAttemptStillRuns("jobs")
 			}
 			return guard
 		}, wakes)

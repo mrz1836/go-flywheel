@@ -116,6 +116,18 @@ func setList(a *sqlArgs, upd map[string]any) string {
 	return strings.Join(parts, ", ")
 }
 
+// valueSQL returns a column value of setList as SQL with one %s for each value it binds, and
+// those values, for an expression that takes it in.
+func valueSQL(v any) (sql string, args []any) {
+	switch e := v.(type) {
+	case sqlExpr:
+		return e.sql, []any{e.arg}
+	case sqlFragment:
+		return e.sql, e.args
+	}
+	return "%s", []any{v}
+}
+
 // queryStrings runs a statement that returns one text column, an id walk or a
 // probe, and reads every row of it. It returns nil when there is none.
 func queryStrings(ctx context.Context, ex Executor, query string, args ...any) ([]string, error) {

@@ -221,6 +221,32 @@ func TestReplayBatchingBoundsEveryTransaction(t *testing.T) {
 	assert.Equal(t, 3, res.Batches, "2500 children in batches of 1000 is three transactions")
 }
 
+func TestReplayStampsItsBatchesWithOneTime(t *testing.T) {
+	t.Parallel()
+	replayStampSuite(t, sqliteOpener)
+}
+
+// replayStampSuite replays four jobs, one to a transaction. Whatever the time is in each, they
+// all changed at the call's.
+func replayStampSuite(t *testing.T, open dbOpener) {
+	t.Helper()
+	db := open(t)
+	c := NewClient(db)
+	for range 4 {
+		id, err := Enqueue(t.Context(), c, "k", nil, InsertOpts{})
+		require.NoError(t, err)
+		require.NoError(t, CancelJob(t.Context(), db, id))
+	}
+	res, err := Replay(t.Context(), db, ReplayOpts{Kinds: []string{"k"}, States: []JobState{StateCancelled}, BatchSize: 1})
+	require.NoError(t, err)
+	require.EqualValues(t, 4, res.Changed)
+	changed := map[time.Time]bool{}
+	for _, job := range loadJobs(t, db, "state = 'available'") {
+		changed[job.UpdatedAt.UTC()] = true
+	}
+	assert.Len(t, changed, 1)
+}
+
 func TestReplayBatchSizeDefaultsWhenNonPositive(t *testing.T) {
 	t.Parallel()
 	assert.Equal(t, defaultScopeBatchSize, ReplayOpts{}.batchSize())
