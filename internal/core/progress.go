@@ -32,7 +32,8 @@ type BatchProgress struct {
 	Total int `json:"total"`
 	// Terminal is the number of children that can no longer progress (succeeded,
 	// cancelled, discarded, expired); Pending is Total - Terminal, and includes running and
-	// paused. A batch is complete when Pending is zero.
+	// paused. A batch is complete when Pending is zero. A child past its expiry is
+	// pending until a pass ends it (SchedulerConfig.ExpiryInterval).
 	Terminal int `json:"terminal"`
 	Pending  int `json:"pending"`
 	// OldestPendingAge is how long the least-recently-scheduled pending child has

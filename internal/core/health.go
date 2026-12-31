@@ -35,7 +35,8 @@ type QueueHealth struct {
 	// (sample instant minus its scheduled_at). It is zero when nothing is ready.
 	// A growing OldestReadyAge is the canonical "the runners are falling behind"
 	// signal. A job that a shutdown handed back, or the lease sweep, keeps its due time,
-	// so until it is claimed again its age includes the time it had run.
+	// so until it is claimed again its age includes the time it had run. A job past its
+	// expiry counts as it does in Ready.
 	OldestReadyAge time.Duration `json:"oldest_ready_age"`
 	// SampledAt is the instant the snapshot was taken, by the clock its ages are
 	// measured on: the context's when it carries one, else the database's on

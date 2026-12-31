@@ -27,7 +27,8 @@ func newServeCmd(configPath *string) *cobra.Command {
 		Use:   "serve",
 		Short: "Run the job runtime (runners + scheduler) until interrupted",
 		Long: "Run the job runtime until interrupted: the runners that claim and run jobs, and the scheduler, " +
-			"which fires the schedules and runs the lease sweep and the maintenance.\n\n" +
+			"which fires the schedules, runs the lease sweep and the maintenance, and ends the jobs that " +
+			"did not start before their expiry.\n\n" +
 			"Schedulers on one database elect a leader that does their work, so several serve processes are " +
 			"safe. --role (or runtime.role) separates the load: runner runs only the runners, scheduler only " +
 			"the scheduler, all (the default) both.\n\n" +

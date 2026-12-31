@@ -57,7 +57,9 @@ func WaitForJob(ctx context.Context, db Executor, id string) (JobView, error) {
 // (`flywheel: wait for job "<id>": still running: context deadline exceeded`), so
 // errors.Is(err, context.DeadlineExceeded) holds and the view says how far the
 // job got. Without a deadline, a paused job, or one whose queue no runner serves,
-// is waited on forever.
+// is waited on forever. A job past its expiry ends the wait as StateExpired, once a
+// pass has ended it: where no Scheduler runs and nothing calls ExpireJobs, it too is
+// waited on forever.
 //
 // A job that does not exist returns ErrJobNotFound at once — including one that
 // disappears mid-wait (retention, a soft delete) and one written on a transaction

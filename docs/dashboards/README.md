@@ -30,6 +30,7 @@ panels to your alerting.
 | Ready vs in-flight | `flywheel_queue_ready`, `flywheel_queue_inflight` | Is work arriving faster than it drains? |
 | Jobs by state | `flywheel_queue_jobs` | Is failure permanent (discarded) or transient (retryable)? |
 | Supersede / retry / error / interruption rates | `flywheel_jobs_superseded_total`, `flywheel_jobs_retried_total`, `flywheel_jobs_errored_total`, `flywheel_jobs_finished_total{outcome="interrupted"}` | Is work being executed twice, failing, or stopped by shutdowns? |
+| Expired jobs by kind | `flywheel_jobs_expired_total` | Is work waiting longer than it is worth (too few runners, or a paused queue)? |
 | Dropped series | `flywheel_metrics_dropped_series_total` | Did an unbounded tag exhaust the series budget? |
 
 The latency panels compute percentiles with `histogram_quantile` over the `_bucket` series, so their

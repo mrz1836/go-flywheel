@@ -410,11 +410,11 @@
                         "type": "string"
                     },
                     "pending": {
-                        "description": "Terminal is the number of children that can no longer progress (succeeded, cancelled, discarded, expired); Pending is Total - Terminal, and includes running and paused. A batch is complete when Pending is zero.",
+                        "description": "Terminal is the number of children that can no longer progress (succeeded, cancelled, discarded, expired); Pending is Total - Terminal, and includes running and paused. A batch is complete when Pending is zero. A child past its expiry is pending until a pass ends it (SchedulerConfig.ExpiryInterval).",
                         "type": "integer"
                     },
                     "terminal": {
-                        "description": "Terminal is the number of children that can no longer progress (succeeded, cancelled, discarded, expired); Pending is Total - Terminal, and includes running and paused. A batch is complete when Pending is zero.",
+                        "description": "Terminal is the number of children that can no longer progress (succeeded, cancelled, discarded, expired); Pending is Total - Terminal, and includes running and paused. A batch is complete when Pending is zero. A child past its expiry is pending until a pass ends it (SchedulerConfig.ExpiryInterval).",
                         "type": "integer"
                     },
                     "total": {
@@ -600,7 +600,7 @@
                         "type": "string"
                     },
                     "states": {
-                        "description": "States matches a job in any of these states.",
+                        "description": "States matches a job in any of these states. One past its expiry is in the state it waited in until a pass ends it, and then in StateExpired.",
                         "items": {
                             "enum": [
                                 "available",
@@ -1230,7 +1230,7 @@
                         "type": "string"
                     },
                     "expires_at": {
-                        "description": "ExpiresAt is when the job stops being worth starting (InsertOpts.ExpiresAt); nil when it never does. It stays on a job that started in time, or that expired.",
+                        "description": "ExpiresAt is when the job stops being worth starting (InsertOpts.ExpiresAt); nil when it never does. It stays on a job that started in time, or that expired. One that still waits past it reads as waiting until an expiry pass ends it, though nothing starts it.",
                         "format": "date-time",
                         "type": "string"
                     },
@@ -1359,6 +1359,11 @@
                     },
                     "executor_class": {
                         "description": "ExecutorClass is the routing label the job was enqueued with; empty is the AnyClass wildcard.",
+                        "type": "string"
+                    },
+                    "expires_at": {
+                        "description": "ExpiresAt is when the job stops being worth starting (InsertOpts.ExpiresAt); nil when it never does. It stays on a job that started in time, or that expired. One that still waits past it reads as waiting until an expiry pass ends it, though nothing starts it.",
+                        "format": "date-time",
                         "type": "string"
                     },
                     "finalized_at": {
@@ -1614,6 +1619,11 @@
                         "description": "ExecutorClass is the routing label the job was enqueued with; empty is the AnyClass wildcard.",
                         "type": "string"
                     },
+                    "expires_at": {
+                        "description": "ExpiresAt is when the job stops being worth starting (InsertOpts.ExpiresAt); nil when it never does. It stays on a job that started in time, or that expired. One that still waits past it reads as waiting until an expiry pass ends it, though nothing starts it.",
+                        "format": "date-time",
+                        "type": "string"
+                    },
                     "finalized_at": {
                         "description": "FinalizedAt is when the job reached a terminal state; nil while it is still in flight.",
                         "format": "date-time",
@@ -1713,6 +1723,11 @@
                     },
                     "executor_class": {
                         "description": "ExecutorClass is the routing label the job was enqueued with; empty is the AnyClass wildcard.",
+                        "type": "string"
+                    },
+                    "expires_at": {
+                        "description": "ExpiresAt is when the job stops being worth starting (InsertOpts.ExpiresAt); nil when it never does. It stays on a job that started in time, or that expired. One that still waits past it reads as waiting until an expiry pass ends it, though nothing starts it.",
+                        "format": "date-time",
                         "type": "string"
                     },
                     "finalized_at": {
@@ -2504,7 +2519,7 @@
                         "type": "string"
                     },
                     "ready": {
-                        "description": "Ready is claimable right now; ScheduledAhead is claimable but not yet due.",
+                        "description": "Ready is claimable right now; ScheduledAhead is claimable but not yet due. A job past its expiry counts until a pass ends it, as in QueueHealth.",
                         "format": "int64",
                         "type": "integer"
                     },
@@ -2514,7 +2529,7 @@
                         "type": "integer"
                     },
                     "scheduled_ahead": {
-                        "description": "Ready is claimable right now; ScheduledAhead is claimable but not yet due.",
+                        "description": "Ready is claimable right now; ScheduledAhead is claimable but not yet due. A job past its expiry counts until a pass ends it, as in QueueHealth.",
                         "format": "int64",
                         "type": "integer"
                     }
@@ -4282,7 +4297,7 @@
                         "style": "form"
                     },
                     {
-                        "description": "States matches a job in any of these states. Repeat the parameter, one value each.",
+                        "description": "States matches a job in any of these states. One past its expiry is in the state it waited in until a pass ends it, and then in StateExpired. Repeat the parameter, one value each.",
                         "explode": true,
                         "in": "query",
                         "name": "states",
@@ -4588,7 +4603,7 @@
                         "style": "form"
                     },
                     {
-                        "description": "States matches a job in any of these states. Repeat the parameter, one value each.",
+                        "description": "States matches a job in any of these states. One past its expiry is in the state it waited in until a pass ends it, and then in StateExpired. Repeat the parameter, one value each.",
                         "explode": true,
                         "in": "query",
                         "name": "states",
@@ -4873,7 +4888,7 @@
                         "style": "form"
                     },
                     {
-                        "description": "States matches a job in any of these states. Repeat the parameter, one value each.",
+                        "description": "States matches a job in any of these states. One past its expiry is in the state it waited in until a pass ends it, and then in StateExpired. Repeat the parameter, one value each.",
                         "explode": true,
                         "in": "query",
                         "name": "states",
@@ -5162,7 +5177,7 @@
         },
         "/v1/jobs/active": {
             "get": {
-                "description": "Returns how many jobs are in flight per (kind, queue, state), over the non-terminal states only, sorted by kind, queue, and state. The state predicate is the jobs_state index's access path, so the read visits only in-flight rows however much finished history the table holds — which is why it, and not a GROUP BY kind over all of jobs, is the per-kind backlog read.",
+                "description": "Returns how many jobs are in flight per (kind, queue, state), over the non-terminal states only, sorted by kind, queue, and state. The state predicate is the jobs_state index's access path, so the read visits only in-flight rows however much finished history the table holds — which is why it, and not a GROUP BY kind over all of jobs, is the per-kind backlog read. A job past its expiry is in flight, in the state it waits in, until a pass ends it.",
                 "operationId": "countActiveByKind",
                 "responses": {
                     "200": {
@@ -5227,7 +5242,7 @@
                         "style": "form"
                     },
                     {
-                        "description": "States matches a job in any of these states. Repeat the parameter, one value each.",
+                        "description": "States matches a job in any of these states. One past its expiry is in the state it waited in until a pass ends it, and then in StateExpired. Repeat the parameter, one value each.",
                         "explode": true,
                         "in": "query",
                         "name": "states",

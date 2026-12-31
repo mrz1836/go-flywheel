@@ -27,6 +27,18 @@ func TestEveryWriteRouteCallsItsControlPostgres(t *testing.T) {
 	runWriteRoutes(t, newPostgresWorld, false, nil)
 }
 
+// TestExpiredJobsAreReadPostgres is runExpiredReads on PostgreSQL.
+func TestExpiredJobsAreReadPostgres(t *testing.T) {
+	t.Parallel()
+	runExpiredReads(t, newPostgresWorld(t))
+}
+
+// TestExpiredJobsAreActedOnPostgres is runExpiredWrites on PostgreSQL.
+func TestExpiredJobsAreActedOnPostgres(t *testing.T) {
+	t.Parallel()
+	runExpiredWrites(t, newPostgresWorld(t))
+}
+
 // TestAuditHookRunsInTheControlsTransactionPostgres is runAuditHook on
 // PostgreSQL, where a failing hook aborts the control's transaction.
 func TestAuditHookRunsInTheControlsTransactionPostgres(t *testing.T) {

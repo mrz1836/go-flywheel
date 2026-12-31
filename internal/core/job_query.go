@@ -27,7 +27,8 @@ const (
 	JobSortFinished JobSort = "finished"
 	// JobSortScheduled lists waiting jobs by scheduled_at, then id, both
 	// ascending: the next to become claimable first. Its States must be
-	// non-terminal only.
+	// non-terminal only. A job past its expiry is listed until a pass ends it, though
+	// nothing claims it any more (JobView.ExpiresAt).
 	JobSortScheduled JobSort = "scheduled"
 )
 
@@ -42,7 +43,8 @@ const MaxContainmentWindow = 7 * 24 * time.Hour
 type JobQuery struct {
 	// IDs matches these exact job ids, at most MaxReadLimit of them.
 	IDs []string
-	// States matches a job in any of these states.
+	// States matches a job in any of these states. One past its expiry is in the state
+	// it waited in until a pass ends it, and then in StateExpired.
 	States []JobState
 	// Kinds matches a job of any of these kinds.
 	Kinds []string

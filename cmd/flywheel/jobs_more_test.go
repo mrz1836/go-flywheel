@@ -268,4 +268,5 @@ func TestCLIShowsABatch(t *testing.T) {
 	assert.Contains(t, out, batch.IDs[1])
 	_, err = runRoot(ctx, "--config", cfg, "jobs", "retry", batch.BatchID, "--force")
 	require.ErrorIs(t, err, flywheel.ErrJobTerminal)
+	assert.NotContains(t, err.Error(), "--force", "which was passed")
 }

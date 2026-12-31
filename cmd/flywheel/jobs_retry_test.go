@@ -52,6 +52,7 @@ func TestCLIJobsRetryRefusesARunningJobUnlessAllowed(t *testing.T) {
 
 	_, err = runRoot(context.Background(), "--config", cfg, "jobs", "retry", "j-done")
 	require.ErrorIs(t, err, flywheel.ErrJobTerminal, "finished work is not re-run by default")
+	require.EqualError(t, err, "flywheel: job has already reached a terminal state: pass --force to retry it")
 	assert.Contains(t, state("j-done"), `"state": "succeeded"`)
 
 	out, err = runRoot(context.Background(), "--config", cfg, "jobs", "retry", "j-done", "--force")
@@ -72,7 +73,8 @@ func TestCLIJobsRetryHelpExplainsBothFlags(t *testing.T) {
 	for _, want := range []string{
 		"A waiting, failed, or paused job returns to available.",
 		"A terminal job (succeeded, cancelled, discarded, expired) needs --force.",
-		"A cancelled job whose attempt still runs is refused until that attempt returns.",
+		"A cancelled or expired job whose attempt still runs is refused until that attempt returns.",
+		"An expiry that has passed is cleared, so that the job can run.",
 		"A running job is refused: wait for it to finish, or pass --allow-running to re-queue it while its " +
 			"current attempt keeps running; that attempt's result is then discarded, and the work runs twice.",
 		// pflag (v1.1.0+) renders a bool flag as --name[=true|false] in help.

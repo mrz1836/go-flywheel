@@ -407,7 +407,8 @@ func SlowRuns(ctx context.Context, db Executor, p SlowRunsParams) ([]JobRunView,
 // QueueHealth.
 type QueueDepth struct {
 	Queue string `json:"queue"`
-	// Ready is claimable right now; ScheduledAhead is claimable but not yet due.
+	// Ready is claimable right now; ScheduledAhead is claimable but not yet due. A job
+	// past its expiry counts until a pass ends it, as in QueueHealth.
 	Ready          int64 `json:"ready"`
 	ScheduledAhead int64 `json:"scheduled_ahead"`
 	// Running is claimed and not yet finalized; Paused is held by an operator.
@@ -542,6 +543,7 @@ type ActiveCount struct {
 // The state predicate is the jobs_state index's access path, so the read visits
 // only in-flight rows however much finished history the table holds — which is
 // why it, and not a GROUP BY kind over all of jobs, is the per-kind backlog read.
+// A job past its expiry is in flight, in the state it waits in, until a pass ends it.
 func CountActiveByKind(ctx context.Context, db Executor) ([]ActiveCount, error) {
 	if db == nil {
 		return nil, fmt.Errorf("flywheel: CountActiveByKind: db is nil")

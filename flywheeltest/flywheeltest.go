@@ -111,12 +111,27 @@ func WaitForJobState(t testing.TB, db core.Executor, jobID string, state core.Jo
 	case errors.Is(err, core.ErrJobNotFound):
 		t.Fatalf("job %s not found while waiting for state %q", jobID, state)
 	case errors.Is(err, context.DeadlineExceeded):
-		t.Fatalf("job %s did not reach state %q within %s (last: %q)", jobID, state, timeout, view.State)
+		t.Fatalf("job %s did not reach state %q within %s (last: %q)%s", jobID, state, timeout, view.State, expiryHint(view))
 	case err != nil:
 		t.Fatalf("job %s: waiting for state %q: %v%s", jobID, state, err, adviceFor(db, err))
 	case view.State != string(state):
-		t.Fatalf("job %s reached terminal state %q while waiting for %q", jobID, view.State, state)
+		t.Fatalf("job %s reached terminal state %q while waiting for %q%s", jobID, view.State, state, expiryHint(view))
 	}
+}
+
+// expiryHint says what a job's expiry has to do with the state a wait last saw it in: that it
+// expired, or that it waits past its expiry where nothing ends it. For any other job it is
+// empty.
+func expiryHint(job core.JobView) string {
+	switch state := core.JobState(job.State); {
+	case job.ExpiresAt == nil:
+	case state == core.StateExpired:
+		return ": it was still waiting at its expiry, " + showTime(*job.ExpiresAt)
+	case state != core.StateRunning && slices.Contains(core.NonTerminalStates(), state) && job.ExpiresAt.Before(time.Now()):
+		return ": it expired at " + showTime(*job.ExpiresAt) +
+			", so nothing starts it, and it ends when a Scheduler runs or the test calls ExpireJobs"
+	}
+	return ""
 }
 
 // SuccessArgs is the args for a worker that always succeeds.

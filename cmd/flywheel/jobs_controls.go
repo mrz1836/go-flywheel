@@ -19,8 +19,9 @@ func newJobsRescheduleCmd(configPath *string) *cobra.Command {
 		Use:   "reschedule <job-id>",
 		Short: "Move a waiting job to another time",
 		Long: `A waiting job (available, retryable, scheduled, or paused) keeps its state
-and runs at --at instead. A time in the past makes it due now. A running job
-and a finished one are refused.`,
+and runs at --at instead. A time in the past makes it due now. An expiry that the
+new time reaches, or that has passed, is cleared. A running job and a finished one
+are refused.`,
 		Args: cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			ts, err := time.Parse(time.RFC3339, at)
@@ -71,7 +72,8 @@ func newJobsPauseCmd(configPath *string) *cobra.Command {
 		Use:   "pause <job-id>",
 		Short: "Hold a waiting job so no runner claims it",
 		Long: `An available, retryable, or scheduled job is paused until resumed; a paused
-job is left as it is. A running job and a finished one are refused.`,
+job is left as it is. A paused job still ends at its expiry, if it has one. A running
+job and a finished one are refused.`,
 		Args: cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			return mutateJob(cmd, *configPath, args[0], reason, flywheel.PauseJob, "paused")
