@@ -53,6 +53,8 @@ func RegisterQueueGauges(sample func(ctx context.Context) (flywheel.QueueHealth,
 //	flywheel.queue.inflight      {job}  jobs running now
 //	flywheel.queue.oldest_ready  s      how long the oldest claimable job has waited
 //
+// A job past its expiry counts as claimable until a pass ends it (flywheel.QueueHealth).
+//
 // A Prometheus exporter names them as observers.MetricsHandler does
 // (flywheel_queue_oldest_ready_seconds, and so on). sample is how a sample is
 // taken: Scheduler.SampleHealth, or a function that calls

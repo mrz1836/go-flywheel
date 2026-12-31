@@ -868,6 +868,22 @@ func runtimeIndexes() []Index {
 			DDL: `CREATE INDEX IF NOT EXISTS jobs_running_leased ON jobs (leased_until) WHERE state = 'running'`,
 		},
 		{
+			// Performance: the waiting jobs whose expiry has passed, oldest first.
+			//
+			// A job without an expiry is not in it, so a deployment that gives none writes
+			// nothing to it. A job that has one leaves it when it is claimed, and comes back
+			// with its next retry.
+			//
+			// The states are those of waitingStates, in its order: SQLite can use the index
+			// only for a query that spells the same list, as liveStatesSQL explains. That
+			// alone doesn't make it use it. Without statistics, and the runtime never gathers
+			// any, SQLite takes jobs_state for such a query, and reads and sorts every waiting
+			// job. The query must also say that few of them are past their expiry, with
+			// likelihood(expires_at <= …, 0.000001).
+			Name: "jobs_expiring", Kind: IndexPerformance, Table: "jobs",
+			DDL: `CREATE INDEX IF NOT EXISTS jobs_expiring ON jobs (expires_at) WHERE expires_at IS NOT NULL AND state IN ('available', 'retryable', 'scheduled', 'paused') AND deleted_at IS NULL`,
+		},
+		{
 			// Performance: counts by state, the telemetry read.
 			//
 			// Three readers, not two: SampleQueueHealth's count per state (every

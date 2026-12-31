@@ -60,8 +60,8 @@ const (
 	soakSupervisorConnections = 2 + 2 + 2 + 2 + 1 + 2 + 1
 	// soakSchedulerConnections is the scheduler process's pool: one per
 	// maintenance activity that can be in flight at once (the periodic tick, the
-	// lease sweep, retention, and the periodic reconcile).
-	soakSchedulerConnections = 4
+	// lease sweep, the expiry pass, retention, and the periodic reconcile).
+	soakSchedulerConnections = 5
 )
 
 // The faults a soak can inject.

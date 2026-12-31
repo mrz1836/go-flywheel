@@ -436,7 +436,7 @@
             },
             "gridPos": {
                 "h": 8,
-                "w": 12,
+                "w": 8,
                 "x": 0,
                 "y": 27
             },
@@ -496,6 +496,48 @@
                 "type": "prometheus",
                 "uid": "${DS_PROMETHEUS}"
             },
+            "description": "Jobs that were still waiting at their expiry, so that nothing starts them any more. A steady rate means work waits longer than it is worth: too few runners, or a paused queue. It is no count of failures.",
+            "fieldConfig": {
+                "defaults": {
+                    "unit": "ops"
+                },
+                "overrides": []
+            },
+            "gridPos": {
+                "h": 8,
+                "w": 8,
+                "x": 8,
+                "y": 27
+            },
+            "id": 10,
+            "options": {
+                "legend": {
+                    "displayMode": "table",
+                    "placement": "bottom"
+                },
+                "tooltip": {
+                    "mode": "multi"
+                }
+            },
+            "targets": [
+                {
+                    "datasource": {
+                        "type": "prometheus",
+                        "uid": "${DS_PROMETHEUS}"
+                    },
+                    "expr": "sum(rate(flywheel_jobs_expired_total[$__rate_interval])) by (kind)",
+                    "legendFormat": "{{kind}}",
+                    "refId": "A"
+                }
+            ],
+            "title": "Expired jobs by kind",
+            "type": "timeseries"
+        },
+        {
+            "datasource": {
+                "type": "prometheus",
+                "uid": "${DS_PROMETHEUS}"
+            },
             "description": "Metrics cardinality overflow. A nonzero value means a recorder hit its MaxSeries ceiling and dropped series — an unbounded tag is in use.",
             "fieldConfig": {
                 "defaults": {
@@ -518,8 +560,8 @@
             },
             "gridPos": {
                 "h": 8,
-                "w": 12,
-                "x": 12,
+                "w": 8,
+                "x": 16,
                 "y": 27
             },
             "id": 9,

@@ -32,6 +32,7 @@ var (
 		"jobs_parent_state",
 		"jobs_source",
 		"jobs_running_leased",
+		"jobs_expiring",
 		"jobs_state",
 		"idx_jobs_deleted_at",
 		"jobs_finished",

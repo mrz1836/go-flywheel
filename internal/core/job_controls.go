@@ -14,6 +14,9 @@ import (
 // an available job claimable at once; a paused job stays paused until
 // ResumeJob. A zero at is refused with a *ValidationError naming "at".
 //
+// An expiry (InsertOpts.ExpiresAt) that the new time reaches, or that has passed, is cleared,
+// and none replaces it. A later one stays, so a job moved earlier has longer to start.
+//
 // It never touches a running job: a running job is refused with ErrJobRunning,
 // and a job that has reached a terminal state with ErrJobTerminal, each left
 // exactly as it was. It returns ErrJobNotFound when no live job has the id.
@@ -23,10 +26,10 @@ import (
 // PostgreSQL), refuses from the state it read, and writes one AuditRescheduled
 // entry to the control history: attributed to the context's actor (WithActor;
 // the system when there is none), with the state the job was in (from_state)
-// and its old and new scheduled_at (from, to) in UTC. A refused call writes
-// nothing, and a caller's rollback removes the entry with the change. An actor
-// the history can't record is refused with a *ValidationError before anything
-// is read.
+// and its old and new scheduled_at (from, to) in UTC, and the expiry it cleared
+// (cleared_expiry), if it did. A refused call writes nothing, and a caller's
+// rollback removes the entry with the change. An actor the history can't record is
+// refused with a *ValidationError before anything is read.
 func RescheduleJob(ctx context.Context, db Executor, id string, at time.Time) error {
 	actor, err := resolveActor(ctx)
 	if err != nil {
@@ -39,7 +42,8 @@ func RescheduleJob(ctx context.Context, db Executor, id string, at time.Time) er
 		func(ex Executor, job jobRow, now dbClock) (map[string]any, bool, error) {
 			// A paused job stays paused, and a job due later is found by polling.
 			wakes := wakeupsFrom(ctx) != nil && JobState(job.State) != StatePaused && !at.After(processNow(ctx))
-			upd := map[string]any{"scheduled_at": at, "updated_at": now.value()}
+			upd := map[string]any{"updated_at": now.value()}
+			setDue(upd, at, now)
 			changed, err := updateLockedJob(ctx, ex, job, upd, wakes)
 			if err != nil {
 				return nil, false, err
@@ -47,11 +51,13 @@ func RescheduleJob(ctx context.Context, db Executor, id string, at time.Time) er
 			if wakes {
 				noteRunnable(ctx, ex, changed.Queue)
 			}
-			return map[string]any{
+			details := map[string]any{
 				"from_state": job.State,
 				"from":       job.ScheduledAt.UTC().Format(time.RFC3339Nano),
 				"to":         at.UTC().Format(time.RFC3339Nano),
-			}, true, nil
+			}
+			noteClearedExpiry(details, job.ExpiresAt, changed.ExpiresAt)
+			return details, true, nil
 		})
 }
 
@@ -60,7 +66,7 @@ func RescheduleJob(ctx context.Context, db Executor, id string, at time.Time) er
 // updated_at. A runner claims the lowest priority first, as it does for
 // InsertOpts.Priority. A priority below 1 is refused with a *ValidationError
 // naming "priority". Setting the priority the job already has changes nothing,
-// updated_at included, and records nothing.
+// updated_at included, and records nothing. The job's expiry stays as it is.
 //
 // It never touches a running job: a running job is refused with ErrJobRunning,
 // and a job that has reached a terminal state with ErrJobTerminal, each left
@@ -96,6 +102,10 @@ func SetJobPriority(ctx context.Context, db Executor, id string, priority int) e
 // changes nothing, updated_at included, and records nothing. It is the
 // single-job twin of PauseByParent.
 //
+// A pause leaves the job's expiry (InsertOpts.ExpiresAt) as it is and doesn't stop its
+// clock: a paused job that reaches it ends as expired. To keep such a job, move it with
+// RescheduleJob to its expiry or later, which clears the expiry.
+//
 // It never touches a running job: a running job is refused with ErrJobRunning,
 // and a job that has reached a terminal state with ErrJobTerminal, each left
 // exactly as it was. It returns ErrJobNotFound when no live job has the id.
@@ -125,6 +135,9 @@ func PauseJob(ctx context.Context, db Executor, id string) error {
 // than becoming claimable early. Resuming a job that is available, retryable,
 // or scheduled changes nothing, updated_at included, and records nothing. It is
 // the single-job twin of ResumeByParent.
+//
+// It leaves the job's expiry as it is too, so one that has passed still ends the job.
+// RetryJob clears it.
 //
 // It never touches a running job: a running job is refused with ErrJobRunning,
 // and a job that has reached a terminal state with ErrJobTerminal, each left
@@ -157,7 +170,7 @@ func ResumeJob(ctx context.Context, db Executor, id string) error {
 		})
 }
 
-// DeleteJob soft-deletes one finished job — succeeded, cancelled, or discarded:
+// DeleteJob soft-deletes one finished job — succeeded, cancelled, discarded, or expired:
 // it sets deleted_at, and the job leaves every read of jobs, every count of
 // them, and every control but RestoreJob and PurgeJob, all of which report it as
 // not found or pass it by. RestoreJob undoes it.
@@ -294,7 +307,7 @@ func RestoreJob(ctx context.Context, db Executor, id string) error {
 		})
 }
 
-// PurgeJob removes one finished job — succeeded, cancelled, or discarded — from
+// PurgeJob removes one finished job — succeeded, cancelled, discarded, or expired — from
 // the database at once, soft-deleted or not, with everything the runtime stored
 // for it: its args, its runs with their outputs and errors, their captured log
 // lines, and their finish-log entries, in the order DeleteFinishedJobs deletes
@@ -427,11 +440,12 @@ type RetryOpts struct {
 	// Force never retries a running job, nor a cancelled one whose attempt is still
 	// running: a cancel fences a running attempt without awaiting it, so the
 	// attempt's run stays started until its worker returns, and re-queueing the job
-	// would start a second attempt beside the first. Both are refused with
-	// ErrJobRunning unless AllowRunning is set too.
+	// would start a second attempt beside the first. The same goes for a job that
+	// expired after an AllowRunning had put it back beside its running attempt. Each
+	// is refused with ErrJobRunning unless AllowRunning is set too.
 	Force bool
 	// AllowRunning also re-queues a job whose attempt is still running: a running
-	// job, or, with Force, a cancelled one whose attempt has not returned. That
+	// job, or, with Force, a finished one whose attempt has not returned (see there). That
 	// attempt is not stopped. Its claim is cleared, so a runner can claim the job
 	// again while it still runs, and its result is discarded when it returns (a
 	// supersede): the job's work may run twice, at the same time. Set it when the
@@ -481,8 +495,11 @@ type RetryOpts struct {
 // available so a runner claims it on the next poll, clearing any lease and
 // finalization. It is the operator action behind a "retry now".
 //
+// It clears an expiry (InsertOpts.ExpiresAt) that has passed, since a retry by hand means the
+// job to run: RetryJobWithOptions has the rule. The runtime's own retries leave it.
+//
 // It is state-guarded to the same standard as CancelJob: a job that has already
-// reached a terminal state (succeeded, cancelled, discarded) is left exactly as it
+// reached a terminal state (succeeded, cancelled, discarded, expired) is left exactly as it
 // is and ErrJobTerminal is returned, so a retry can never silently re-run finished
 // work and clear the outcome that recorded it. A running job is left exactly as it
 // is too, with its lease, and ErrJobRunning is returned: re-queueing it would let a
@@ -500,7 +517,7 @@ func RetryJob(ctx context.Context, db Executor, id string) error {
 // RetryJobWithOptions is RetryJob with explicit options. Force also retries a job
 // that has already reached a terminal state; without it a terminal job returns
 // ErrJobTerminal. A running job returns ErrJobRunning, and so, with Force, does a
-// cancelled job whose attempt is still running, unless AllowRunning is set.
+// finished job whose attempt still runs (RetryOpts.Force), unless AllowRunning is set.
 // ResetAttempts restores the job's retry budget by raising max_attempts (see
 // RetryOpts.Budget) rather than rewinding attempt, so a job discarded at attempt
 // == max_attempts gets real headroom and the job_runs audit sequence stays
@@ -508,6 +525,10 @@ func RetryJob(ctx context.Context, db Executor, id string) error {
 // immediately available. It returns ErrJobNotFound when no live job has the id.
 // IfState applies the retry only if the job is still in the state the caller read,
 // and returns an error wrapping ErrJobStateChanged otherwise. See RetryOpts.
+//
+// An expiry (InsertOpts.ExpiresAt) that the new due time reaches, now or after Delay, or that
+// has passed, is cleared, and none replaces it. A later one stays, and the job must start
+// before it. An expired job needs Force, as any finished one does.
 //
 // Under Force, a terminal job whose UniqueActiveKey a newer live job now holds
 // cannot return to a live state: the index allows one live holder per key. The
@@ -521,10 +542,10 @@ func RetryJob(ctx context.Context, db Executor, id string) error {
 // PostgreSQL), refuses from the state it read, and, when it changes the job,
 // writes one AuditRetried entry to the control history: attributed to the
 // context's actor (WithActor; the system when there is none), stamped with the
-// time it acted, and recording the state the job changed from and opts. A refused
-// call writes nothing, and a caller's rollback removes the entry with the change.
-// An actor the history can't record is refused with a *ValidationError before
-// anything is read.
+// time it acted, and recording the state the job changed from, opts, and the expiry it
+// cleared, in UTC (cleared_expiry), if it did. A refused call writes nothing, and a
+// caller's rollback removes the entry with the change. An actor the history can't
+// record is refused with a *ValidationError before anything is read.
 func RetryJobWithOptions(ctx context.Context, db Executor, id string, opts RetryOpts) error {
 	actor, err := resolveActor(ctx)
 	if err != nil {
@@ -559,8 +580,8 @@ func RetryJobWithOptions(ctx context.Context, db Executor, id string, opts Retry
 		if job.Kind == BatchKind { // no worker has the kind, so there is nothing to run again
 			return ErrJobTerminal
 		}
-		if from == StateCancelled && opts.Force && !opts.AllowRunning {
-			// A cancelled job is terminal by state while its attempt may still be
+		if slices.Contains(fencedStates(), from) && opts.Force && !opts.AllowRunning {
+			// Such a job is terminal by state while its attempt may still be
 			// running; re-queueing it then would run its work twice at once.
 			running, err := attemptStillRuns(ctx, ex, job)
 			if err != nil {
@@ -573,7 +594,7 @@ func RetryJobWithOptions(ctx context.Context, db Executor, id string, opts Retry
 		now := clockOf(ctx, ex)
 		// A Delay defers the re-run, and polling finds it when it is due.
 		wakes := wakeupsFrom(ctx) != nil && opts.Delay <= 0
-		changed, err := updateLockedJob(ctx, ex, job, retryUpdates(now, opts), wakes)
+		changed, err := updateLockedJob(ctx, ex, job, retryUpdates(now, now.plus(opts.Delay), opts), wakes)
 		if err != nil {
 			return err
 		}
@@ -585,8 +606,10 @@ func RetryJobWithOptions(ctx context.Context, db Executor, id string, opts Retry
 		}}); err != nil {
 			return err
 		}
+		details := retryDetails(from, opts)
+		noteClearedExpiry(details, job.ExpiresAt, changed.ExpiresAt)
 		return recordAudit(ctx, ex, actor, now, []auditChange{{
-			target: AuditTargetJob, targetID: job.ID, action: AuditRetried, details: retryDetails(from, opts),
+			target: AuditTargetJob, targetID: job.ID, action: AuditRetried, details: details,
 		}})
 	})
 	switch {
@@ -611,9 +634,11 @@ func refuseIfState(opts RetryOpts) error {
 	return newValidationError("if_state", "is read by a retry of one job alone")
 }
 
-// retryUpdates is the column map a retry with opts writes at now. A bulk retry and a
-// replay write it too, with a scheduled_at of their own.
-func retryUpdates(now dbClock, opts RetryOpts) map[string]any {
+// retryUpdates is the column map a retry with opts writes at now, to a job that is due at due,
+// by which its expiry goes too (setDue). That is now.plus(opts.Delay) for a retry of one job:
+// at once, or deferred, gated by the claim's scheduled_at <= now. A bulk retry and a replay
+// write the map as well, with a time they spread across their jobs.
+func retryUpdates(now dbClock, due any, opts RetryOpts) map[string]any {
 	upd := map[string]any{
 		"state":        string(StateAvailable),
 		"leased_until": nil,
@@ -622,11 +647,9 @@ func retryUpdates(now dbClock, opts RetryOpts) map[string]any {
 		// the operator just asked for.
 		"lease_token":  nil,
 		"finalized_at": nil,
-		// Delay 0 makes the job immediately claimable (scheduled_at == now); a
-		// positive Delay defers the re-run, gated by the claim's scheduled_at <= now.
-		"scheduled_at": now.plus(opts.Delay),
 		"updated_at":   now.value(),
 	}
+	setDue(upd, due, now)
 	applyRetryBudget(upd, opts)
 	return upd
 }
@@ -680,16 +703,21 @@ func retryStateStrings(opts RetryOpts) []string {
 	return stateStrings(states)
 }
 
-// cancelledAttemptStillRuns is a correlated SQL predicate over the jobs row the
-// query names outer: true when the job is cancelled while the attempt it was
-// cancelled under is still running. A cancel fences a running attempt without
-// awaiting it, and the attempt's run is recorded only when its worker returns, so
+// fencedStates are the finished states a job can be in while its attempt still runs. A cancel
+// ends a running job, and fences its attempt without awaiting it. And a job that was put back
+// to work beside its running attempt (RetryOpts.AllowRunning) can expire before the next one
+// starts.
+func fencedStates() []JobState { return []JobState{StateCancelled, StateExpired} }
+
+// fencedAttemptStillRuns is a correlated SQL predicate over the jobs row the
+// query names outer: true when the job is in one of fencedStates while its attempt
+// is still running. The attempt's run is recorded only when its worker returns, so
 // until then the run at the job's attempt still reads started. It is one probe of
 // job_runs_job_attempt. The retry under Force and the replay share it, so neither
 // can start a second attempt beside one still running. The states are the
 // runtime's own constants, so inlining them carries no injection risk.
-func cancelledAttemptStillRuns(outer string) string {
-	return "(" + outer + ".state = '" + string(StateCancelled) + "' AND EXISTS (SELECT 1 FROM job_runs AS r" +
+func fencedAttemptStillRuns(outer string) string {
+	return "(" + outer + ".state IN " + statesSQL(stateStrings(fencedStates())) + " AND EXISTS (SELECT 1 FROM job_runs AS r" +
 		" WHERE r.job_id = " + outer + ".id AND r.attempt = " + outer + ".attempt" +
 		" AND r.outcome = '" + string(OutcomeStarted) + "'))"
 }
@@ -750,8 +778,8 @@ func applyRetryBudget(upd map[string]any, opts RetryOpts) {
 // running, since a cancel fences an attempt's result and does not wait for its worker
 // to stop: EndedJob.AttemptMayRun tells it so.
 //
-// A job that has already reached a terminal state (succeeded, cancelled, or
-// discarded) is left exactly as it is and ErrJobTerminal is returned: cancelling
+// A job that has already reached a terminal state (succeeded, cancelled, discarded, or
+// expired) is left exactly as it is and ErrJobTerminal is returned: cancelling
 // must never overwrite a recorded outcome or its finalized_at stamp. It returns
 // ErrJobNotFound when no live job has the id.
 //

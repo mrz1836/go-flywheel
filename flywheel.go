@@ -164,6 +164,10 @@ type (
 	ErrorGroupsParams     = core.ErrorGroupsParams
 	ErrorGroupsResult     = core.ErrorGroupsResult
 	ExecutorClass         = core.ExecutorClass
+	ExpireEvent           = core.ExpireEvent
+	ExpireOpts            = core.ExpireOpts
+	ExpiredJob            = core.ExpiredJob
+	ExpiryObserver        = core.ExpiryObserver
 	FailureView           = core.FailureView
 	FakeHTTPDoer          = httpfake.FakeHTTPDoer
 	FinalizeOutcome       = core.FinalizeOutcome
@@ -414,6 +418,7 @@ const (
 	PeriodicUpserted         = core.PeriodicUpserted
 	ReasonCancelled          = core.ReasonCancelled
 	ReasonCrashed            = core.ReasonCrashed
+	ReasonExpired            = core.ReasonExpired
 	ReasonFailed             = core.ReasonFailed
 	ReasonInterrupted        = core.ReasonInterrupted
 	ReasonSucceeded          = core.ReasonSucceeded
@@ -428,6 +433,7 @@ const (
 	StateAvailable           = core.StateAvailable
 	StateCancelled           = core.StateCancelled
 	StateDiscarded           = core.StateDiscarded
+	StateExpired             = core.StateExpired
 	StatePaused              = core.StatePaused
 	StateRetryable           = core.StateRetryable
 	StateRunning             = core.StateRunning
@@ -575,6 +581,14 @@ func ErrorFingerprint(kind string, class ErrorClass, message string) string {
 
 func ErrorGroups(ctx context.Context, db Executor, p ErrorGroupsParams) (ErrorGroupsResult, error) {
 	return core.ErrorGroups(ctx, db, p)
+}
+
+func ExpireJobs(ctx context.Context, db Executor) (int, error) {
+	return core.ExpireJobs(ctx, db)
+}
+
+func ExpireJobsWithOptions(ctx context.Context, db Executor, opts ExpireOpts) (int, error) {
+	return core.ExpireJobsWithOptions(ctx, db, opts)
 }
 
 func ExplorerIndexSet(dialect string) ([]Index, error) {

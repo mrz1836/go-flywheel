@@ -205,10 +205,10 @@ func failingHolderExecutor(t *testing.T, db Executor) (Executor, error) {
 }
 
 // TestInsertCollisionLookupFailureStillReportsTheCollision proves a failed holder
-// read never masks the collision: the error is still ErrAlreadyEnqueued, with the
-// key it collided on and no holder, on the write connection and on a caller's
-// transaction alike. With both keys set and nothing read, the key reported is
-// the first one set.
+// read never masks the collision on a UniqueKey: the error is still ErrAlreadyEnqueued,
+// with the key it collided on and no holder, on the write connection and on a caller's
+// transaction alike. An insert with a UniqueActiveKey fails with the read instead: the job
+// that holds that key may have expired, and is no reason to drop the new one then.
 func TestInsertCollisionLookupFailureStillReportsTheCollision(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()
@@ -230,29 +230,35 @@ func TestInsertCollisionLookupFailureStillReportsTheCollision(t *testing.T) {
 		t.Parallel()
 		db := newDB(t)
 		c := NewClient(db)
-		_, err := Enqueue(ctx, c, "holder", []byte(`{}`), InsertOpts{UniqueActiveKey: "k"})
+		_, err := Enqueue(ctx, c, "holder", []byte(`{}`), InsertOpts{UniqueKey: "k"})
 		require.NoError(t, err)
 
 		var collision error
 		require.NoError(t, inTx(context.Background(), db, func(tx Executor) error {
 			failing, _ := failingHolderExecutor(t, tx)
-			_, collision = Enqueue(ctx, c, "dup", []byte(`{}`), InsertOpts{UniqueActiveKey: "k", Exec: failing})
+			_, collision = Enqueue(ctx, c, "dup", []byte(`{}`), InsertOpts{UniqueKey: "k", Exec: failing})
 			return nil
 		}))
 		requireHolder(t, collision, "", "k")
 	})
 
-	t.Run("both keys set: the first key set is reported", func(t *testing.T) {
-		t.Parallel()
-		db := newDB(t)
-		c := NewClient(db)
-		_, err := Enqueue(ctx, c, "holder", []byte(`{}`), InsertOpts{UniqueActiveKey: "active"})
-		require.NoError(t, err)
-		failing, _ := failingHolderExecutor(t, db)
+	for name, opts := range map[string]InsertOpts{
+		"a unique active key": {UniqueActiveKey: "active"}, "both keys": {UniqueKey: "unique", UniqueActiveKey: "active"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			db := newDB(t)
+			c := NewClient(db)
+			_, err := Enqueue(ctx, c, "holder", []byte(`{}`), InsertOpts{UniqueActiveKey: "active"})
+			require.NoError(t, err)
+			failing, errRead := failingHolderExecutor(t, db)
 
-		_, err = Enqueue(ctx, c, "dup", []byte(`{}`), InsertOpts{UniqueKey: "unique", UniqueActiveKey: "active", Exec: failing})
-		requireHolder(t, err, "", "unique")
-	})
+			opts.Exec = failing
+			_, err = Enqueue(ctx, c, "dup", []byte(`{}`), opts)
+			require.ErrorIs(t, err, errRead)
+			assert.NotErrorIs(t, err, ErrAlreadyEnqueued)
+		})
+	}
 }
 
 // assertTxCollisionLeavesTheTransactionUsable proves a collision on
@@ -555,7 +561,7 @@ func seedHolderPlanFixture(t *testing.T, db Executor) {
 // decides whether a partial index is usable.
 func holderReadStatement(t *testing.T, db Executor, keys, activeKeys []string) (string, []any) {
 	t.Helper()
-	query, args, ok := keyHoldersSQL(keys, activeKeys)
+	query, args, ok := keyHoldersSQL(dialectOf(db), clockOf(t.Context(), db), keys, activeKeys)
 	require.True(t, ok, "a read needs a key")
 	if dialectOf(db) == DialectSQLite {
 		query = rebindQuestion(query)
@@ -603,12 +609,10 @@ func TestHolderReadReachesTheUniqueIndexes(t *testing.T) {
 	}
 }
 
-// TestInsertCollisionWithAHolderThatFinishesBeforeTheRead drives the race the
-// error's empty ExistingID exists for: the live job holding the active key
-// reaches a terminal state between the insert's collision and the holder read.
-// A Query callback finishes the holder just before that read runs. The read
-// succeeds and finds no holder, so ExistingID is empty and Key is the active key
-// — the key that freed — even when the insert also set a UniqueKey nobody holds.
+// TestInsertCollisionWithAHolderThatFinishesBeforeTheRead has the live job holding the
+// active key reach a terminal state between the insert's collision and the read of the
+// holder. A Query callback finishes the holder just before that read runs. The read
+// succeeds and finds no holder, so the key is free, and the insert lands.
 func TestInsertCollisionWithAHolderThatFinishesBeforeTheRead(t *testing.T) {
 	t.Parallel()
 	for _, tc := range []struct {
@@ -627,8 +631,8 @@ func TestInsertCollisionWithAHolderThatFinishesBeforeTheRead(t *testing.T) {
 			require.NoError(t, err)
 
 			var finished atomic.Bool
-			finishing := &hookExecutor{Executor: db, onQuery: func(string) error {
-				if finished.CompareAndSwap(false, true) {
+			finishing := &hookExecutor{Executor: db, onQuery: func(query string) error {
+				if holderRead(query) && finished.CompareAndSwap(false, true) {
 					_, _ = db.Exec(context.Background(), "UPDATE jobs SET state = $1 WHERE id = $2", string(StateSucceeded), holder)
 				}
 				return nil
@@ -636,12 +640,12 @@ func TestInsertCollisionWithAHolderThatFinishesBeforeTheRead(t *testing.T) {
 			withHook := tc.opts
 			withHook.Exec = finishing
 
-			_, err = Enqueue(ctx, c, "dup", []byte(`{}`), withHook)
+			landed, err := Enqueue(ctx, c, "dup", []byte(`{}`), withHook)
 			require.True(t, finished.Load(), "the holder finished before the read")
-			requireHolder(t, err, "", "subject")
+			require.NoError(t, err)
 
-			_, err = Enqueue(ctx, c, "dup", []byte(`{}`), tc.opts)
-			require.NoError(t, err, "the key freed when its holder finished, so the next insert lands")
+			_, err = Enqueue(ctx, c, "dup", []byte(`{}`), InsertOpts{UniqueActiveKey: "subject"})
+			requireHolder(t, err, landed, "subject")
 		})
 	}
 }

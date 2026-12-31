@@ -26,7 +26,7 @@ const statusMessageWidth = 80
 var statusStateOrder = []flywheel.JobState{
 	flywheel.StateAvailable, flywheel.StateRunning, flywheel.StateRetryable,
 	flywheel.StateScheduled, flywheel.StatePaused, flywheel.StateSucceeded,
-	flywheel.StateCancelled, flywheel.StateDiscarded,
+	flywheel.StateCancelled, flywheel.StateDiscarded, flywheel.StateExpired,
 }
 
 // statusReport is the combined diagnostic snapshot `flywheel status` renders: the

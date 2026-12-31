@@ -21,7 +21,7 @@ func assertQueueHealthDoesNotCountSucceededJobs(t *testing.T, db Executor) {
 
 	states := []JobState{
 		StateAvailable, StateRunning, StateRetryable, StateScheduled, StatePaused,
-		StateCancelled, StateDiscarded,
+		StateCancelled, StateDiscarded, StateExpired,
 	}
 	for _, st := range states {
 		seedJob(t, db, jobRow{ID: "qs-" + string(st), Kind: "k", State: string(st), ScheduledAt: now.Add(time.Hour)})

@@ -175,7 +175,13 @@ func wantedOptions(want core.InsertOpts, metadata map[string]any, next []core.Co
 		})
 	}
 	if want.ScheduleAt != nil {
-		options = append(options, wantedSchedule(*want.ScheduleAt))
+		options = append(options, wantedTime("schedule_at", *want.ScheduleAt, func(job core.JobDetail) *time.Time { return &job.ScheduledAt }))
+	}
+	if want.ExpiresAt != nil {
+		options = append(options, wantedTime("expires_at", *want.ExpiresAt, func(job core.JobDetail) *time.Time { return job.ExpiresAt }))
+	}
+	if want.ExpiresIn != 0 {
+		options = append(options, wantedExpiresIn(want.ExpiresIn))
 	}
 	if len(want.Tags) > 0 {
 		options = append(options, wantedTags(want.Tags))
@@ -204,15 +210,44 @@ func storedTimeout(timeout time.Duration) string {
 	return timeout.Truncate(time.Millisecond).String()
 }
 
-// wantedSchedule wants a job due at at. PostgreSQL keeps whole microseconds, and
-// a driver cuts or rounds the rest, so less than one apart is equal.
-func wantedSchedule(at time.Time) wantedOption {
-	const name = "schedule_at"
+// wantedTime wants a job whose time stored, nil for none, is at. PostgreSQL keeps whole
+// microseconds, and a driver cuts or rounds the rest, so less than one apart is equal.
+func wantedTime(name string, at time.Time, stored func(core.JobDetail) *time.Time) wantedOption {
 	return wantedOption{name, showTime(at), func(job core.JobDetail) []string {
-		if job.ScheduledAt.Sub(at).Abs() < time.Microsecond {
+		got := "none"
+		if t := stored(job); t != nil {
+			if t.Sub(at).Abs() < time.Microsecond {
+				return nil
+			}
+			got = showTime(*t)
+		}
+		return []string{fmt.Sprintf("%s: got %s, want %s", name, got, showTime(at))}
+	}}
+}
+
+// wantedExpiresIn wants a job that expires in after it is due, or one that never does for a
+// negative in, as in an insert. Less than a microsecond apart is equal, as in wantedTime. It
+// may be later by a tenth of in, or by a second: on PostgreSQL the due time of a job that is
+// given none is the start of its transaction, and its expiry counts from the insert.
+func wantedExpiresIn(in time.Duration) wantedOption {
+	const name = "expires_in"
+	want := "none"
+	if in > 0 {
+		want = in.String()
+	}
+	return wantedOption{name, want, func(job core.JobDetail) []string {
+		got := "none"
+		if job.ExpiresAt != nil {
+			after := job.ExpiresAt.Sub(job.ScheduledAt)
+			// Of the difference, since a sum of the longest durations there are would overflow.
+			if late := after - in; in > 0 && late > -time.Microsecond && late < max(in/10, time.Second)+time.Microsecond {
+				return nil
+			}
+			got = after.Round(time.Microsecond).String()
+		} else if in < 0 {
 			return nil
 		}
-		return []string{fmt.Sprintf("%s: got %s, want %s", name, showTime(job.ScheduledAt), showTime(at))}
+		return []string{fmt.Sprintf("%s: got %s, want %s", name, got, want)}
 	}}
 }
 

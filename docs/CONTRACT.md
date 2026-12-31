@@ -31,20 +31,19 @@ also discards a job on its `MaxCrashes`-th crash, counted over the job's life, w
 
 **One clock decides when a job is due and when a lease expires: on PostgreSQL, the database's.** The
 runtime writes and compares these times with the database's `now()`: a job's creation and default due time, the
-claim's due check and lease, a renewal, a retry's or a snooze's due time (its delay added to `now()`), the
-sweep's expiry cutoff, a periodic's due check and next fire, the retention cutoffs, the database limiter's
-refills and holds, a node's heartbeat, and the flags and ages the reads report. A host whose clock is off
-therefore cannot claim a job before it is due, nor reclaim a lease another host is still renewing. An
-attempt's duration and its execution timeout are measured on the worker's own monotonic clock, since they
-time the work. Inside your transaction, an insert's `now()` is your transaction's, and `CompleteTx` stamps
-the job's finish with its own statement's start, `statement_timestamp()`. A clock attached to the
-context with `clock.WithClock` decides all of these times instead, except the execution timeout. That is how
-[a test moves time](guides/testing.md#move-time). SQLite runs on one host and keeps that host's clock.
-Two consequences for your own code: an `InsertOpts.ScheduleAt` you compute from your application's clock
-carries that clock's error, and your own SQL that compares go-flywheel's timestamps with your application's
-clock sees whatever skew your hosts have. Two recorded times come from the process instead: the insert time
-inside a job's UUIDv7 id, which `JobQuery.CreatedFrom` and `CreatedTo` filter on, and a captured log line's
-`logged_at`.
+claim's check that a job is due and has not expired, its lease, a renewal, a retry's or a snooze's due time (its delay added
+to `now()`), the sweep's cutoff for leases, a periodic's due check and next fire, the retention cutoffs, the database limiter's
+refills and holds, a node's heartbeat, and the flags and ages the reads report. A host whose clock is off therefore cannot
+claim a job before it is due, nor reclaim a lease another host is still renewing. An attempt's duration and its execution
+timeout are measured on the worker's own monotonic clock, since they time the work. Inside your transaction, an insert's
+`now()` is your transaction's. Two times are those of their own statement instead, `statement_timestamp()`: the one an
+`ExpiresIn` counts from, and the finish that `CompleteTx` stamps. A clock attached to the context with `clock.WithClock`
+decides all of these times instead, except the execution timeout. That is how [a test moves
+time](guides/testing.md#move-time). SQLite runs on one host and keeps that host's clock. Two consequences for your own code:
+an `InsertOpts.ScheduleAt` or `ExpiresAt` you compute from your application's clock carries that clock's error, and your own
+SQL that compares go-flywheel's timestamps with your application's clock sees whatever skew your hosts have. Two recorded
+times come from the process instead: the insert time inside a job's UUIDv7 id, which `JobQuery.CreatedFrom` and `CreatedTo`
+filter on, and a captured log line's `logged_at`.
 
 **A fence bounds a finalize: only the attempt holding the current claim advances the job's state.** Each
 claim mints a lease token, and the finalize's state update is scoped to the job and that token:
@@ -57,9 +56,9 @@ double execution beyond the `SupersedeEvent` an observer sees.
 
 **A retry or a replay never starts a job while its attempt still runs.** `RetryJob` and
 `RetryJobWithOptions` refuse a running job with `ErrJobRunning`, and with `Force` they also refuse a
-job cancelled while its attempt runs (a cancel fences the attempt without awaiting its worker, so its
-run stays `started` until the worker returns). `Replay` and `ReplayByParent` refuse a `States` that names
-`running` and leave such a cancelled job as it is. A single retry with `AllowRunning` is the one way to
+finished job whose attempt still runs, such as one cancelled under it (a cancel fences the attempt without awaiting its
+worker, so its run stays `started` until the worker returns). `Replay` and `ReplayByParent` refuse a `States` that names
+`running` and leave such a finished job as it is. A single retry with `AllowRunning` is the one way to
 re-queue a job whose attempt still runs, and it says so: that attempt keeps running and its result is
 discarded, so the work runs twice at once.
 
@@ -77,6 +76,21 @@ died. The sweep crashes only the run of the attempt it reclaimed: an older attem
 
 **A worker starts only if its attempt still holds the claim.** The stub is written under the finalize's fence. When the
 job was purged, cancelled or reclaimed between its claim and its start, there is no stub and the worker doesn't run.
+
+<a name="no-start-after-the-expiry"></a>**No attempt starts at or after a job's [expiry](guides/expiring-jobs.md).** The
+statement that claims jobs leaves out one whose `expires_at` has come, so this rests on no scheduler. It holds for the first
+attempt and for every later one: a retry, the end of a snooze, a job that a shutdown handed back, one whose process died. A
+job that still waits then, paused or not, ends as `expired`. Its state and what follows it are written in one transaction, and
+of a claim and that end only one gets the job. Nor does a job past its expiry hold its `UniqueActiveKey` against an insert,
+which ends it first. Its limits:
+
+- **What counts is the claim.** A worker begins a moment after it, so one whose job was claimed just before the expiry can
+  begin just after it.
+- **An attempt that is running goes on,** for as long as it takes.
+- **The end is written later than the expiry,** by the leading Scheduler, within about five seconds at the defaults. Until then
+  the job reads as waiting, holds its group open, and holds its `UniqueActiveKey` against a retry or a replay. Where no
+  Scheduler runs, only `ExpireJobs`, a `RunUntilIdle` and an insert that needs the key end such jobs.
+- **A `Driver` that you wrote yourself has to leave such jobs out of its claims.** Nothing after the claim looks at the expiry.
 
 **An outcome survives a shutdown.** The finalize transaction detaches from context cancellation
 (`context.WithoutCancel`), so the end of the runner's context mid-finalize does not roll back the outcome the worker
@@ -165,18 +179,17 @@ output or of args ends the process.
 **Enqueue is idempotent under a unique key, and enqueue-in-transaction is atomic with your state.** An insert
 carrying `UniqueKey` collides with any job that bears that key, terminal or not, and returns
 `ErrAlreadyEnqueued` instead of creating a duplicate; `UniqueActiveKey` does the same only while a job is still
-live. A `UniqueKey` holds until its job is deleted: `DeleteJob`, a bulk delete, `PurgeJob`, and retention each
-free it, and `RestoreJob` does not take it back, so an "at most once, ever" that must outlive retention needs
-the key kept somewhere retention does not prune (see [`COOKBOOK.md`](COOKBOOK.md)). The error is an
-`*AlreadyEnqueuedError` that names the job holding the key (`errors.As`), so a caller can join that job instead
-of dropping the request. Passing `InsertOpts.Exec`, your transaction wrapped as an executor (a pgx or
-`database/sql` one, or the `*sql.Tx` under an ORM's), writes the job row on your transaction, so the job exists
-**if and only if** your own state change commits — the transactional-outbox pattern, without a separate outbox
-table. A collision on your transaction leaves your transaction usable at READ COMMITTED, PostgreSQL's default:
-the keyed insert skips the duplicate rather than failing, so your own writes still commit. Under REPEATABLE READ
-or SERIALIZABLE, a collision with a holder that committed after your transaction took its snapshot surfaces as
-PostgreSQL's serialization failure (SQLSTATE 40001), which such a caller already has to retry; the retried
-transaction sees the holder and gets the `*AlreadyEnqueuedError`. See [`COOKBOOK.md`](COOKBOOK.md).
+live and has not expired. A `UniqueKey` holds until its job is deleted: `DeleteJob`, a bulk delete, `PurgeJob`, and retention
+each free it, and `RestoreJob` does not take it back, so an "at most once, ever" that must outlive retention needs the key
+kept somewhere retention does not prune (see [`COOKBOOK.md`](COOKBOOK.md)). The error is an `*AlreadyEnqueuedError` that
+names the job holding the key (`errors.As`), so a caller can join that job instead of dropping the request. Passing
+`InsertOpts.Exec`, your transaction wrapped as an executor (a pgx or `database/sql` one, or the `*sql.Tx` under an ORM's),
+writes the job row on your transaction, so the job exists **if and only if** your own state change commits — the
+transactional-outbox pattern, without a separate outbox table. A collision on your transaction leaves your transaction usable
+at READ COMMITTED, PostgreSQL's default: the keyed insert skips the duplicate rather than failing, so your own writes still
+commit. Under REPEATABLE READ or SERIALIZABLE, a collision with a holder that committed after your transaction took its
+snapshot surfaces as PostgreSQL's serialization failure (SQLSTATE 40001), which such a caller already has to retry; the
+retried transaction sees the holder and gets the `*AlreadyEnqueuedError`. See [`COOKBOOK.md`](COOKBOOK.md).
 
 **A batch is inserted whole, or not at all.** [`InsertBatch`](guides/what-runs-next.md#start-a-batch-from-anywhere) writes
 the jobs, the row that stands for them and what follows them in one transaction, or in a savepoint of yours. No runner sees
@@ -185,10 +198,10 @@ written, and the `*AlreadyEnqueuedError` comes with the holder for every item, a
 moment. In your own transaction the terms are those of an insert, above.
 
 **What follows a job is enqueued in the transaction that ends it.** Whatever ends the job inserts its
-[continuations](guides/what-runs-next.md) with the state it writes: a finalize, `CompleteTx`, a cancel, or the lease sweep
-that gives up on a job whose process died. So each is enqueued exactly once for each end, and no end goes without it. The
-same holds for the end of a parent's children, and of a batch: the children take turns on the parent's row, so when several
-end at once, exactly one of them is the last. Its limits:
+[continuations](guides/what-runs-next.md) with the state it writes: a finalize, `CompleteTx`, a cancel, the lease sweep
+that gives up on a job whose process died, or whatever ends one that [expired](#no-start-after-the-expiry). So each is
+enqueued exactly once for each end, and no end goes without it. The same holds for the end of a parent's children, and of a
+batch: the children take turns on the parent's row, so when several end at once, exactly one of them is the last. Its limits:
 
 - **A retry, a snooze, a reclaim and a job that a shutdown handed back are no ends.** A finished job that somebody
   retries by hand can end again, and what follows it is then enqueued again.
@@ -210,15 +223,16 @@ clocks skip fires at the first moment after the gap, and a time they repeat fire
 times that land on one moment are one fire. A cron that runs in every hour of the day follows real time instead:
 it fires whenever the wall clock matches, in a repeated hour too. This is one fire enqueued, not one execution:
 the job's worker can run more than once, as any job's can ([below](#what-is-not-guaranteed)). The usual limits
-hold: the catch-up policy decides which missed fires still run, a paused schedule fires nothing, and `OverlapSkip`
-skips a fire while an earlier one is live. See
+hold: the catch-up policy decides which missed fires still run, a paused schedule fires nothing, `OverlapSkip`
+skips a fire while an earlier one is live, and a fire past its kind's expiry isn't run. See
 [Time zones and clock changes](guides/periodic-jobs.md#time-zones-and-clock-changes).
 
 **A periodic schedule with `OverlapSkip` has at most one live fire.** Each of its fires carries the unique
 active key `flywheel:periodic:` plus its slug, beside the bucket's unique key, so the database's unique index
 refuses a second fire while one is available, scheduled, running, retryable or paused: across any number of
 Schedulers ticking the schedule at once, with or without the election, and against a manual run, since
-`TriggerPeriodic` carries the key too. A bucket refused this way is skipped, never queued for later. What the
+`TriggerPeriodic` carries the key too. A bucket refused this way is skipped, never queued for later. A fire that has
+[expired](#no-start-after-the-expiry) refuses nothing: the next one ends it. What the
 key does not cover: fires enqueued before the schedule switched to `OverlapSkip` carry no key, the follow-ups
 and continuations of a fire's job carry none, and a job a host enqueues with the reserved key
 holds the schedule as a fire would. See [Overlap and catch-up](guides/periodic-jobs.md#overlap-and-catch-up).
@@ -301,9 +315,10 @@ cause `ErrJobCancelled`, as long as the database answers the state read that fol
 discards whatever the worker returns. A claim lost to anything but a cancel (the sweep's reclaim, a retry)
 cancels a worker only under `RunnerConfig.CancelOnLostClaim`.
 
-**What follows a cancelled or crashed job may run beside its worker.** Neither a cancel nor the lease sweep waits for the
-attempt that held the job. `EndedJob.AttemptMayRun` says so to the job that follows. Nor does a retry of the first job stop
-what follows it already: an undo asks `EndedJob.StillEnded` before it undoes anything.
+**What follows a job that was cancelled, crashed or expired may run beside its worker.** Neither a cancel nor the lease sweep
+waits for the attempt that held the job. And a job that the sweep, or a retry with `AllowRunning`, had put back can be
+cancelled or expire before its old worker returns. `EndedJob.AttemptMayRun` says so to the job that follows. A retry of the
+first job doesn't stop what follows it already: an undo asks `EndedJob.StillEnded` before it undoes anything.
 
 **A lowered limit holds back new work; it never revokes work already admitted.** A `SetLimiterBudget`
 override below what a limiter has granted grants nothing new until enough permits are released or expire,
@@ -333,7 +348,7 @@ claimable already.
 rolling deploy's overlap, or a scheduler on every node. They elect one leader through a lease, a row of
 `job_leaders`, and only the leader runs what `Scheduler.Run` drives:
 
-- the periodic tick, the lease sweep, retention, the queue-health pulse, the stats rollup, the queue
+- the periodic tick, the lease sweep, the expiry pass, retention, the queue-health pulse, the stats rollup, the queue
   samples, and the reconcile of declared periodics, and, inside a registering `Node`, the prune of old
   node rows;
 - every Scheduler still applies its declared `Periodics` on start, and retries what it could not apply,
@@ -351,7 +366,7 @@ The guarantees, and what each rests on:
   by a timer of its own, whatever the table says. A renewal stuck on a dead connection does not hold it in
   office.
 - **Every pass is fenced.** A counter, the fence, grows each time the lease passes to another holder.
-  Every transaction a leader's pass begins (a sweep batch, a retention batch, a rollup hour, a fire's
+  Every transaction a leader's pass begins (a sweep batch, an expiry batch, a retention batch, a rollup hour, a fire's
   history, a queue sample) first checks that the lease is still its holder's, under its fence, and
   unexpired. A pass that finds otherwise writes nothing and ends the leader's term at once. On PostgreSQL
   the check holds the row `FOR KEY SHARE` until the transaction ends, so a takeover waits for a pass in
@@ -367,13 +382,14 @@ The guarantees, and what each rests on:
 - **A clean shutdown hands over at once.** A Scheduler whose `Run` returns while it leads gives the lease
   up, and a standby takes it at its next poll.
 
-**`Tick`, `Sweep`, `PruneRetention`, `RollupStats`, `ReconcilePeriodics`, `ReplacePeriodics` and
+**`Tick`, `Sweep`, `ExpireJobs`, `PruneRetention`, `RollupStats`, `ReconcilePeriodics`, `ReplacePeriodics` and
 `SampleHealth` act whether or not the Scheduler leads.** The election gates only the activities `Run`
-drives, so a host that drives maintenance by hand keeps doing so. Two sweeps take disjoint batches, and
-fires collapse on their bucket.
+drives, so a host that drives maintenance by hand keeps doing so. Two sweeps take disjoint batches, two expiry passes do
+too, and fires collapse on their bucket.
 
 **`Sweep` and `SweepWithOptions` are the same pass without a Scheduler,** ungated in the same way. The
-driver decides the reclaim grace and the crash limit, so pass the runners' driver when it has options.
+driver decides the reclaim grace and the crash limit, so pass the runners' driver when it has options. `ExpireJobs` and
+`ExpireJobsWithOptions` are the expiry pass in the same way, and need no driver.
 
 **`SchedulerConfig.Election: ElectionSole` changes one thing: who may take a live lease.** The first campaign
 of `Run`, and only that one, takes the lease whatever its expiry and raises the fence. Every guarantee above

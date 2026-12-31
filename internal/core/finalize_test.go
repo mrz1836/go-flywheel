@@ -141,7 +141,7 @@ func seedRunningJob(t *testing.T, db Executor, d baseDriver, id string, now time
 
 // TestFinalizeChunksLargeFollowUpFanOut proves that a 5000-child fan-out is
 // enqueued and counted exactly. It also proves the insert is chunked — 5000
-// rows × 20 columns exceed both dialects' bind-parameter caps (65535 on Postgres,
+// rows × 20 values exceed both dialects' bind-parameter caps (65535 on Postgres,
 // 32766 on SQLite) in a single INSERT, so a finalize that succeeds can only have
 // split them, ⌈5000/500⌉ = 10 statements at the default chunk size.
 func TestFinalizeChunksLargeFollowUpFanOut(t *testing.T) {

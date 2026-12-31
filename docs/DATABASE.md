@@ -161,6 +161,11 @@ is handed (its `Exec` option, or `SeedRun`'s `db`):
 | Any other executor | nothing: one statement | nothing: each chunk directly | one savepoint, so it must be in a transaction | nothing: two statements directly |
 | No `Exec`: the client's executor | nothing: one statement on it | on a pool, one transaction per chunk; on a transaction, one savepoint per chunk | on a pool, one transaction; on a transaction, one savepoint | not an option: `db` is required |
 
+One thing adds to that. An insert whose `UniqueActiveKey` is held by a job past its
+[expiry](guides/expiring-jobs.md#unique-keys) ends that job first, in a transaction on a pool, and in a savepoint on yours.
+An executor that is neither, such as a wrapper of a pool that leaves `Begin` out, can't do that on PostgreSQL: the key then
+counts as held until the scheduler has ended the job.
+
 Whichever row of that table applies, a chunk lands whole or not at all: in a transaction or savepoint of its
 own, on yours, or, with nothing opened, because a chunk is one statement. On your transaction your commit is
 the only durability boundary for all of it; on a pool a mid-batch failure leaves the chunks before it
@@ -352,9 +357,10 @@ A returned id means the row landed; no row means a unique key collided, which co
 it does not abort a PostgreSQL transaction: at READ COMMITTED your later writes and your commit still
 succeed. Under REPEATABLE READ or SERIALIZABLE, a collision with a holder committed after your snapshot
 surfaces as SQLSTATE 40001, which such a caller already retries. The lookup that names the holder is a
-separate read that runs only after a collision; a failure there still returns the collision, with an empty
-`ExistingID`. It is unscoped: `DeleteJob` clears the keys of the job it deletes, but a job
-you soft-deleted with an `UPDATE` of your own still holds its key.
+separate read that runs only after a collision. For a `UniqueKey`, a failure there still returns the collision, with an
+empty `ExistingID`; for a `UniqueActiveKey` it is the insert's error ([below](#a-unique-active-key-that-is-held)). The
+lookup is unscoped: `DeleteJob` clears the keys of the job it deletes, but a job you soft-deleted with an `UPDATE` of your
+own still holds its key.
 
 A chunk of `InsertMany` is the same statement with one `VALUES` tuple per row:
 
@@ -363,9 +369,25 @@ INSERT INTO jobs (...) VALUES (...), (...), ... ON CONFLICT DO NOTHING RETURNING
 ```
 
 The ids it returns are the rows that landed. A row that collides — with an existing job, or with a row
-earlier in the same statement — is skipped and returns nothing, so a chunk costs one statement, plus one
-read naming the holders only when a row collided and `BatchOpts.SkipDuplicates` is not set. Each row binds
-20 values, well inside the 24 the chunk maxima (2,730 rows on PostgreSQL, 1,365 on SQLite) are sized for.
+earlier in the same statement — is skipped and returns nothing, so a chunk costs one statement. When a row with a
+`UniqueKey` was skipped, and `BatchOpts.SkipDuplicates` is not set, one read names the holders. When a row with an active key
+was skipped, there is the read below, which names its holder too. Each row binds 20 values. When one of them has an
+[expiry](guides/expiring-jobs.md), each binds 22 on PostgreSQL and 21 on SQLite, inside the 24 the chunk maxima (2,730 and
+1,365 rows) are sized for.
+
+<a name="a-unique-active-key-that-is-held"></a>**A `UniqueActiveKey` that is held is looked up,** for a chunk as for a single
+insert, since a job past its expiry holds nothing:
+
+1. The read asks who holds the key, and whether that job still waits past its expiry. `jobs_unique_active_key` serves it. For a
+   row with a `UniqueKey` it asks who holds that as well: nothing is ended for a row that can't land. A holder that may still
+   run is named by it, so a single insert that is refused costs two statements, the insert and this read. When the read fails,
+   a single insert or an `InsertBatch` fails with it. An `InsertMany`, whose other rows have landed, counts the row as skipped.
+2. When the holder has expired, it is ended as [an expiry pass](#what-the-sweep-and-the-limiter-run) ends it, and the insert is
+   sent once more. A single insert does so up to four times, since another job may take the key in between. In a chunk, several
+   rows may want the key. The first of them is sent. If its own expiry has passed too, it is ended in its turn and the next one
+   is sent, until one has the key that can still start. A row that lands at once costs none of this.
+3. A single insert is also sent once more when nobody holds the key any more. In a chunk that row is skipped, with no holder
+   to name: another transaction may have the key already, and waiting for it could deadlock.
 
 **On PostgreSQL a call writes its rows in the order of their keys,** whatever order the items came in: first the items
 without a key, then those that have only a `UniqueActiveKey`, by it, and then the rest, by their `UniqueKey`. A transaction
@@ -379,7 +401,8 @@ other's, and PostgreSQL ends one of them for the deadlock, after a second. In on
   several inserts in one transaction of yours; an `InsertBatch` with a `UniqueKey` for the batch, which is written before its
   items; the follow-ups of a finalize, which are written in the worker's order; and a replay, which takes active keys back.
   So can calls with items that have a key of each kind, since no one order suits both kinds in every case. That is rare when
-  the calls insert the same items.
+  the calls insert the same items. And so can transactions of yours that make several inserts, when those end expired jobs for
+  their active keys: each keeps the rows of the jobs it ended, and of their parents, until it ends.
 - **Then a chunk on a pool is written again,** up to three times, also after a serialization failure, before the call fails. In
   your transaction the call fails at once, with SQLSTATE 40P01 for a deadlock: roll your transaction back, and run it again.
 
@@ -388,8 +411,9 @@ the chunks of its items, at the default chunk size. With `BEGIN` and `COMMIT` th
 PostgreSQL, and 23 on SQLite.
 
 - **The inserts are the check for a held key.** When one row doesn't land, everything is rolled back, and one read per chunk
-  of keys names the holders. A key that another transaction is inserting makes the batch wait for that transaction, as any
-  insert would.
+  of keys names the holders, after the one in the transaction that looks up an active key. When nobody holds that one any more
+  by then, the batch is inserted again, up to four times, as a single insert is. A key that another transaction is inserting
+  makes the batch wait for that transaction, as any insert would.
 - **On PostgreSQL the items are written in the order of their keys,** as those of an `InsertMany` are, after the batch's own
   row. A batch that still deadlocks is inserted again, up to three times, before the call fails. In your transaction that helps
   only when the transaction held none of the keys before.
@@ -398,6 +422,17 @@ On PostgreSQL a row's `created_at`, `updated_at` and `scheduled_at` are each wri
 `COALESCE($n::timestamptz, now())`, and bound `NULL` unless the context carries a clock or
 `InsertOpts.ScheduleAt` gives the due time ([Time](#time)): the row is stamped with the `now()` of the
 transaction the statement runs in, your transaction's when you pass one.
+
+An insert in which no row has an expiry leaves the column `expires_at` out, and costs nothing for it. In any other the expiry
+is two values on PostgreSQL, of which one is bound at most: a time, or the microseconds of an `ExpiresIn` without a due time.
+The second counts from the statement, not from the transaction. Otherwise a job inserted late in a long transaction
+could have expired before anybody saw it:
+
+```sql
+COALESCE($21::timestamptz, statement_timestamp() + $22::bigint * interval '1 microsecond')
+```
+
+On SQLite, and for an `ExpiresIn` after a `ScheduleAt`, Go works the time out.
 
 `SeedRun` reads its job's kind and queue (and, on PostgreSQL with no `StartedAt` and no clock on the
 context, the database's `now()` for the run's start), then runs two statements: a plain `INSERT INTO job_runs`, and,
@@ -438,16 +473,33 @@ send the `UPDATE` of the state twice first ([below](#what-the-end-of-a-job-adds)
 
 On PostgreSQL the claim compares due times with the database's `now()` and leases from it, and the stub, the renewal and the
 fenced finalize, when the runner makes them, stamp it too and return what they stored (`RETURNING`), so the counts are the
-same whoever's clock decides. `RunUntilIdle` counts the pending jobs after each claim that comes back empty, and every
-`RunnerConfig.QueueStateRefresh` a runner reads its queues' pauses and caps from `job_queues`, one statement
-each. `TestHotPathStatementCounts` and `TestSweepAndChildrenStatementCounts` pin these counts on both
-dialects, and `TestCompleteTxStatementCounts` pins `CompleteTx`'s and the confirmation.
+same whoever's clock decides. `RunUntilIdle` counts the pending jobs after each claim that comes back empty, makes [an expiry
+pass](#what-the-sweep-and-the-limiter-run) when there are any, and every `RunnerConfig.QueueStateRefresh` a runner reads its
+queues' pauses and caps from `job_queues`, one statement each. `TestHotPathStatementCounts` and
+`TestSweepAndChildrenStatementCounts` pin these counts on both dialects, and `TestCompleteTxStatementCounts` pins
+`CompleteTx`'s and the confirmation.
+
+### What a claim reads
+
+The claim of one queue walks `jobs_ready` in `priority, scheduled_at` order, locks the first rows it may have, and stops at its
+batch. That a job hasn't [expired](guides/expiring-jobs.md) is a filter on the rows it visits:
+
+```sql
+AND CASE WHEN expires_at <= now() THEN 1 ELSE 0 END <> 1
+```
+
+- **It is a `CASE` so that PostgreSQL has no statistics to judge it by.** Written as
+  `expires_at IS NULL OR expires_at > now()`, it is judged by the expiries that the last `ANALYZE` saw. When most jobs have
+  one, all of those have passed a while later. So PostgreSQL expects no waiting job to meet the condition, and sorts the
+  whole backlog for each claim instead of walking the index. `TestClaimPlanWithExpiryPostgres` holds the plan.
+- **No index leaves expired jobs out,** so a claim reads past those at the front of its queue until the expiry pass has ended
+  them.
 
 ### What the end of a job adds
 
-A finalize, a `CompleteTx`, a cancel and a sweep's discard all run these, in the transaction that ends the job, for
-[what runs next](guides/what-runs-next.md). A job without a list and without a parent costs nothing: whether it has a list
-comes back with the `UPDATE` of its state.
+A finalize, a `CompleteTx`, a cancel, a sweep's discard and the end of an expired job all run these, in the transaction that
+ends the job, for [what runs next](guides/what-runs-next.md). A job without a list and without a parent costs nothing:
+whether it has a list comes back with the `UPDATE` of its state.
 
 On SQLite, reading that back would cost a finalize about a tenth of its time. So the claim's `SELECT` says whether the job has
 a list, and for one without, the finalize and `CompleteTx` send a plain `UPDATE` under the fence and `on_end IS NULL AND
@@ -533,11 +585,24 @@ transaction the core begins on it, which on SQLite holds the write lock from its
 |---|---|---|
 | A sweep batch | `BEGIN`; `WITH expired AS (SELECT … FOR NO KEY UPDATE SKIP LOCKED) UPDATE jobs … RETURNING`, which returns each expired job to available or discards it, counting its earlier crashes when `DriverOpts.MaxCrashes` is set; then, for each state it applied, one `WITH u AS (UPDATE job_runs …) INSERT INTO job_run_finishes …` for the stubs at the jobs' attempts; `COMMIT` | `BEGIN`; the expired leases' `SELECT`; with a crash budget, a grouped count of the jobs' earlier crashes; one `UPDATE jobs` for each state it applied; the stubs' `SELECT`, one `UPDATE job_runs` for each state, and their finish entries' `INSERT`; `COMMIT` |
 | … that discards a job | [what the end of a job adds](#what-the-end-of-a-job-adds), the reads once for up to 100 jobs with a list, the parents' first look once for the batch | the same |
+| An expiry pass with nothing to end | one `SELECT 1 … ORDER BY expires_at LIMIT 1` on `jobs_expiring`, outside a transaction | the same, so it waits for no writer |
+| An expiry batch, after that | `BEGIN`; `WITH due AS (SELECT … ORDER BY expires_at LIMIT … FOR NO KEY UPDATE SKIP LOCKED) UPDATE jobs … RETURNING`; what the end of a job adds, as above; `COMMIT` | `BEGIN`; the batch's `SELECT`; one `UPDATE jobs` of its ids; what the end of a job adds; `COMMIT` |
 | `DBLimiter.Acquire` | `BEGIN`; the bucket's `INSERT … ON CONFLICT DO NOTHING` and its `SELECT … FOR UPDATE`; with a concurrency cap, the `DELETE` of the resource's expired holds and the `SUM` of the rest; the bucket's `UPDATE`; for a positive grant under a concurrency cap, the hold's `INSERT`; `COMMIT` | the same, without `FOR UPDATE` |
 | `DBLimiter.Release` | `BEGIN`; `UPDATE limiter_holds SET n = n - $1` by token; the `DELETE` of the hold once it has none; `COMMIT` | the same |
 | `DBLimiter.Sweep`, each batch | `BEGIN`; up to 1,000 tokens of expired or drained holds; their `DELETE`; `COMMIT` | the same |
 
-A sweep batch that deadlocks or fails to serialize runs again, at most three times.
+A sweep or an expiry batch that deadlocks or fails to serialize runs again, at most three times.
+
+**The expiry pass** (`ExpireJobs`, a `Scheduler`'s, or that of a `RunUntilIdle`) runs on the executor it is given, not through
+the driver, in batches of 1,000 jobs, the ones that expired first ahead. After a full batch it looks for another. It takes the
+waiting states alone, on any queue. A job that a claim or a control holds is passed over, and one that changed since the
+statement began is looked at again. It stamps `finalized_at` and `updated_at` with the start of its statement, and writes no
+run and no entry in the control history.
+
+- **`jobs_expiring` serves it:** the waiting jobs that have an expiry, by that. A job without one is never in it. One that has
+  one leaves the index when it is claimed, and comes back with its next retry.
+- **SQLite has to be told that few jobs are past their expiry,** `likelihood(expires_at <= $1, 0.000001)`. It has no statistics
+  unless somebody runs `ANALYZE`, and would read every waiting job through `jobs_state` instead.
 
 A sweep that finds nothing expired, the one a scheduler pays on every interval, is `BEGIN`, one statement and
 `COMMIT`. Every statement the sweep runs on `jobs` leaves soft-deleted jobs out, and stamps `updated_at` and a
@@ -557,12 +622,12 @@ transaction:
 
 | Call | PostgreSQL | SQLite |
 |---|---|---|
-| `Scheduler.Tick` | the `SELECT` of the definitions that are active, not paused and due, in the order they were due, then by slug; for each, one job `INSERT … ON CONFLICT DO NOTHING` per bucket its catch-up policy keeps, through the scheduler's `Client` (with `OverlapSkip` none after the first that lands, and the row also carries the schedule's `unique_active_key`, so a live fire refuses it in the same statement, with no read); when at least one landed, `BEGIN`, the definition's `SELECT … FOR UPDATE`, one `UPDATE` of its next fire, `last_enqueued_at` and history, `COMMIT`; when every bucket collided or was skipped, one `UPDATE` of the next fire; when an `INSERT` fails after others landed, the same transaction without the next fire, which the next tick takes up. The next fire is written only while the definition's cron and interval are the ones the first `SELECT` read: the transaction compares them with the row it locked, and the lone `UPDATE` in its `WHERE` | the same, without `FOR UPDATE` |
+| `Scheduler.Tick` | the `SELECT` of the definitions that are active, not paused and due, in the order they were due, then by slug; for each, one job `INSERT … ON CONFLICT DO NOTHING` per bucket its catch-up policy keeps, through the scheduler's `Client` (with `OverlapSkip` none after the first that lands and hasn't expired by then, and the row also carries the schedule's `unique_active_key`, so a live fire refuses it in the same statement, and one read asks whether that fire [has expired](#what-the-insert-runs), which is then ended, and the bucket inserted); when at least one landed, `BEGIN`, the definition's `SELECT … FOR UPDATE`, one `UPDATE` of its next fire, `last_enqueued_at` and history, `COMMIT`; when every bucket collided or was skipped, one `UPDATE` of the next fire; when an `INSERT` fails after others landed, the same transaction without the next fire, which the next tick takes up. The next fire is written only while the definition's cron and interval are the ones the first `SELECT` read: the transaction compares them with the row it locked, and the lone `UPDATE` in its `WHERE` | the same, without `FOR UPDATE` |
 | `UpsertPeriodic`, and a `Scheduler`'s start-up apply | the definition's `SELECT` by slug, then an `INSERT … ON CONFLICT DO NOTHING` for a new slug or an `UPDATE` by id, whose `WHERE` checks that the cron and interval are still the ones read; when another writer got in between, so that either changed no row, it starts again from the `SELECT`, up to 100 times | the same |
 | `Scheduler.ReplacePeriodics` | `BEGIN`; for each definition it declares or switches off, in slug order, its `SELECT … FOR UPDATE`, then an upsert's `INSERT` or `UPDATE` as above, or for one to switch off that is still on, its `UPDATE`; for each it switched on or off, the control history's `INSERT`; `COMMIT` | the same, without `FOR UPDATE` |
 | `Scheduler.ReconcilePeriodics` | one `SELECT slug … WHERE slug IN (…)` of the declared slugs; one `INSERT … ON CONFLICT DO NOTHING` for each missing one | the same |
 | `PausePeriodic`, `ResumePeriodic`, `SetPeriodicActive`, `DeletePeriodic` | `BEGIN`; the definition's `SELECT … FOR UPDATE`; its `UPDATE`, or its `DELETE`; the control history's `INSERT`; `COMMIT`. A pause of a paused definition, or a resume of one that isn't, stops after the `SELECT`, and setting the active flag it already has records no entry | the same, without `FOR UPDATE` |
-| `TriggerPeriodic` | the same, on the client's executor, with the job's `INSERT` before the definition's `UPDATE`. With `OverlapSkip`, an insert a live fire refuses is followed by one `SELECT` of the job holding the key, on the same transaction, which then rolls back | the same, without `FOR UPDATE` |
+| `TriggerPeriodic` | the same, on the client's executor, with the job's `INSERT` before the definition's `UPDATE`. With `OverlapSkip`, an insert a live fire refuses is followed by one `SELECT` of the job holding the key, its id and whether it has expired, on the same transaction, which then rolls back | the same, without `FOR UPDATE` |
 | `SkipMissedFires` | `BEGIN`; the definition's `SELECT … FOR UPDATE`; one `UPDATE` of its next fire and `updated_at`; the control history's `INSERT`; `COMMIT`. A definition whose next fire is already after now stops after the `SELECT` | the same, without `FOR UPDATE` |
 | `PeriodicHistory` | the definition's `SELECT` by slug; its fired jobs' `SELECT` by id, soft-deleted jobs included; their latest runs' `SELECT … WHERE (job_id, attempt) IN (($1,$2), …)` | the same |
 | `ListPeriodics`, `ListKinds` | one `SELECT`, ordered by slug, or by kind | the same |
@@ -606,7 +671,7 @@ sit idle for one lease, and a leader frozen inside one has its session ended by 
 the row until it wakes. On SQLite, the pass's transaction holds the file's write lock from its `BEGIN`, so a
 takeover's write waits for it. `TestTakeoverWaitsForThePassInFlightPostgres` pins the PostgreSQL locks.
 
-**What is fenced.** Every transaction a leader's pass begins: each sweep batch, each retention and
+**What is fenced.** Every transaction a leader's pass begins: each sweep batch, each expiry batch, each retention and
 control-history batch, each rolled hour, a fire's history, and a queue sample, which is one transaction for
 that reason ([What maintenance runs](#what-maintenance-runs)). The check is one primary-key read a
 transaction; the statement lists in this document's tables leave it out, because they show each call made
@@ -775,10 +840,10 @@ leaves that transaction usable on PostgreSQL; a batched control opens one per ba
 | `DeleteJob` | the job's locked `SELECT`; on PostgreSQL, the types of the three ids from `pg_attribute`, and for a child, its parent's row, with a lock when the parent hasn't finished and has no list ([below](#the-locks-on-a-job)); [whether it is still needed](#whether-a-job-is-still-needed), where a job that is stops; the `UPDATE` that sets `deleted_at` and clears both unique keys; the `INSERT` | 4; on PostgreSQL 5, a child's 6 or 7 |
 | `RestoreJob` | the job's locked `SELECT`, deleted or not: a job that is not deleted stops there; the `UPDATE` that clears `deleted_at`; the `INSERT` | 3, or 1 |
 | `PurgeJob` | the job's locked `SELECT` (`FOR UPDATE` on PostgreSQL), deleted or not; what a `DeleteJob` asks; its runs' finish keys, every run locked (`FOR UPDATE` on PostgreSQL); the finish entries (when there are any), run-log lines, runs and the job's row, each a `DELETE`, the row's hard; the `INSERT` | 7 or more; on PostgreSQL 1 to 3 more |
-| `RetryJob`, `RetryJobWithOptions` | the locked `SELECT`, whose state `IfState` is compared with: a mismatch stops there; with `Force` on a cancelled job, unless `AllowRunning`, a count of its attempt's runs still `started`; the guarded `UPDATE`; for a finished job that something follows, a look for a live child, and when there is none, the `UPDATE` that clears its `on_children_end`; the `INSERT`. An `UPDATE` a newer live job's `UniqueActiveKey` refuses rolls the savepoint back, then the job's key and its holder are read on the executor the retry was given | 3 or 4, 1 or 2 more with a list; refused by a key, 2 or 3, then 2 |
+| `RetryJob`, `RetryJobWithOptions` | the locked `SELECT`, whose state `IfState` is compared with: a mismatch stops there; with `Force` on a cancelled or expired job, unless `AllowRunning`, a count of its attempt's runs still `started`; the guarded `UPDATE`; for a finished job that something follows, a look for a live child, and when there is none, the `UPDATE` that clears its `on_children_end`; the `INSERT`. An `UPDATE` a newer live job's `UniqueActiveKey` refuses rolls the savepoint back, then the job's key and its holder are read on the executor the retry was given | 3 or 4, 1 or 2 more with a list; refused by a key, 2 or 3, then 2 |
 | `CancelJob` | the locked `SELECT`; the guarded `UPDATE`; [what the end of a job adds](#what-the-end-of-a-job-adds), with one read more of the job's last run when an entry of its `OnEnd` matches; the `INSERT` | 3, or 4 and up |
 | `PauseByParent`, `ResumeByParent`, `CancelByParent` | before the first batch and outside any transaction, the running and the terminal children counted; then each batch: up to `BatchSize` source-state children's ids, `LIMIT` bound on PostgreSQL; their states, `ORDER BY id` (`FOR NO KEY UPDATE` on PostgreSQL); the `UPDATE` guarded on the source states, `RETURNING id`; for a cancel, what follows the jobs and their group; one `INSERT` of an entry per changed child. A batch that deadlocks or fails to serialize runs again, at most three times | 2, then 4 a batch, 5 a cancel's |
-| `ReplayByParent`, `Replay` | before the first batch, the running and the untargeted terminal jobs counted; with cancelled jobs targeted, those whose attempt still runs; with `Stagger`, the jobs it can change; then each batch: a read of the next batch past the cursor, cut to the batch in a derived table and read back with whether another live job holds each one's key; the replayable rows locked in id order; the `UPDATE` guarded on the states and the key, `RETURNING id`; for finished jobs that something follows, what a retry runs for them; the entries. A batch that loses a key race, deadlocks or fails to serialize runs again, at most three times | 2 to 4, then 4 a batch |
+| `ReplayByParent`, `Replay` | before the first batch, the running and the untargeted terminal jobs counted; with cancelled or expired jobs targeted, those whose attempt still runs; with `Stagger`, the jobs it can change; then each batch: a read of the next batch past the cursor, cut to the batch in a derived table and read back with whether another live job holds each one's key; the replayable rows locked in id order; the `UPDATE` guarded on the states and the key, `RETURNING id`; for finished jobs that something follows, what a retry runs for them; the entries. A batch that loses a key race, deadlocks or fails to serialize runs again, at most three times | 2 to 4, then 4 a batch |
 | `BulkJobs` | the selection counted up to `MaxJobs + 1`; each batch read in id order past the cursor; in each apply batch's transaction, the batch re-read under a lock, the `UPDATE` and the entries ([below](#a-bulk-run)). A dry run opens no transaction and takes no lock: it sends only `SELECT`s | 1, then 1 a batch read and 3 an apply batch; a cancel and a delete send more |
 | `PauseQueue` | the queue's row `INSERT … ON CONFLICT (queue) DO NOTHING`; the pause's `UPDATE`, guarded on `paused_at IS NULL`; the `INSERT` | 3, or 2 |
 | `ResumeQueue` | the `UPDATE`, guarded on `paused_at IS NOT NULL`; the `INSERT` | 2, or 1 |
@@ -786,6 +851,10 @@ leaves that transaction usable on PostgreSQL; a batched control opens one per ba
 | `SetLimiterBudget` | the bucket's `SELECT … LIMIT 1`, as an `Acquire` reads it (`FOR UPDATE` on PostgreSQL); the `UPDATE` of the three overrides and `updated_at`; the `INSERT` | 3, or 1 |
 | `RequestDrain` | the drain request's `UPDATE`, guarded on a running node with none; the `INSERT`, or, when it changed nothing, the node's `SELECT … LIMIT 1` | 2 |
 | `ListQueues` | `QueueDepths`' four reads, then every `job_queues` row by name, no transaction | 5 |
+
+**A control that sets a due time also clears an expiry that this would leave behind,** in the same `UPDATE`: `RescheduleJob`,
+the retries, the replays, and a bulk retry or reschedule. `expires_at` becomes `NULL` when it is at or before the new
+`scheduled_at`, or has passed by the statement's own start. The others leave the column alone.
 
 <a name="a-bulk-run"></a>**A bulk run** re-reads each apply batch through the selection, in id order, `FOR NO KEY UPDATE` on
 PostgreSQL, and guards the `UPDATE`, which returns the ids it changed, through the selection again. Past `MaxJobs` it probes
@@ -800,8 +869,8 @@ table. Some actions add to that:
   of a batch that holds children. On PostgreSQL it reads the types of the id columns once for the run.
 
 <a name="the-locks-on-a-job"></a>**The locks on a job.** On PostgreSQL whoever changes a job's row takes `FOR NO KEY UPDATE` on
-it, or the same lock by its `UPDATE`: a claim, a renewal, a finalize, the sweep and every control. They wait for each
-other, or pass the job over. Five locks differ:
+it, or the same lock by its `UPDATE`: a claim, a renewal, a finalize, the sweep, the expiry pass and every control. They wait
+for each other, or pass the job over. Five locks differ:
 
 - **A child that ends takes `FOR KEY SHARE` on a parent that has not finished.** The parent might be writing what is to
   follow its children. This lock keeps none of the changes above waiting, nor another child, so a parent whose children
@@ -831,12 +900,14 @@ other, or pass the job over. Five locks differ:
   the parent's, and a finalize with an `OnChildrenEnd` locks the live children its job already has before the job's own row.
 - **What ends several jobs at once goes on to their parents from the highest id to the lowest,** which is from children up to
   their ancestors too.
+- **The expiry pass takes its jobs in the order they expired,** and waits for none of them. An insert that ends the holders of
+  its active keys waits, and takes them in id order.
 
 **Two of these can still cross.** A parent's id usually sorts before its children's, so a `BulkJobs` or `Replay` batch that
-holds both takes them the other way round, and can deadlock with a job that is just ending. Nothing is lost: PostgreSQL rolls
-one of the two back, and it runs again. A batch does so at most three times, the sweep's included, the runner's finalize for
-one lease, and a `CompleteTx` [as a snoozed job](CONTRACT.md#completing-a-job-inside-your-own-transaction). A `CancelJob`
-returns the error to its caller.
+holds both takes them the other way round, and can deadlock with a job that is just ending. An expiry batch can meet a control
+or the end of a job in the same way. Nothing is lost: PostgreSQL rolls one of the two back, and it runs again. A batch does
+so at most three times, the sweep's included, the runner's finalize for one lease, and a `CompleteTx` [as a snoozed
+job](CONTRACT.md#completing-a-job-inside-your-own-transaction). A `CancelJob` returns the error to its caller.
 
 **The control history** is written in the change's transaction: multi-row `INSERT`s of up to 500 entries,
 every column named, so a batch of more is two statements or more in it. The context's `AuditHook` runs after
@@ -1015,21 +1086,24 @@ entry says why it reaches soft-deleted jobs. A new statement fails that test unt
 ## Time
 
 - **On PostgreSQL the database's clock decides.** Every time the runtime writes or compares — a job's
-  creation and due time, the claim's due check and lease, a renewal, a finish, a retry's or a snooze's due
-  time, the sweep's cutoff, the periodics, the retention cutoffs, the limiter's refills and holds, a node's
-  heartbeat, the control history, and the ages and flags the reads report — is the database's `now()`, the
-  start of the transaction the statement runs in. A host whose clock is wrong then neither claims early nor
-  reclaims a live lease. A statement writes it as `COALESCE($n::timestamptz, now())`, or for a time a delay
-  away (a lease, a backoff) `COALESCE($n::timestamptz, now() + $m::bigint * interval '1 microsecond')`, and
-  binds `$n` as `NULL`. The placeholders are cast because pgx cannot type an untyped `NULL`. A pass that needs
-  now as a Go value (a cron's next fire, a retention cutoff, a read's ages) reads it once, `SELECT now()`, or
-  with a statement it already runs (the limiter's bucket lock), and the statement tables above say which.
+  creation and due time, the claim's check of the due time and the expiry, its lease, a renewal, a finish, a retry's or a
+  snooze's due time, the sweep's cutoff, the periodics, the retention cutoffs, the limiter's refills and holds, a node's
+  heartbeat, the control history, and the ages and flags the reads report — is the database's `now()`, the start of the
+  transaction the statement runs in. A host whose clock is wrong then neither claims early nor reclaims a live lease. A
+  statement writes it as `COALESCE($n::timestamptz, now())`, or for a time a delay away (a lease, a backoff)
+  `COALESCE($n::timestamptz, now() + $m::bigint * interval '1 microsecond')`, and binds `$n` as `NULL`. The placeholders are
+  cast because pgx cannot type an untyped `NULL`. A pass that needs now as a Go value (a cron's next fire, a retention
+  cutoff, a read's ages) reads it once, `SELECT now()`, or with a statement it already runs (the limiter's bucket lock), and
+  the statement tables above say which.
 - **`CompleteTx` stamps its statement's time.** It runs in the worker's transaction, which may have begun
   long before it is called, so the job's finish is `statement_timestamp()` rather than `now()`, written
   `COALESCE($n::timestamptz, statement_timestamp())`, and the run row binds the instant the state advance
   stored, so the job and the run carry one finish. Stamping the transaction's start instead could put a
   finish behind what the finish feed and the stats rollup have already read. The follow-ups it inserts keep
   the transaction's `now()`, like any insert on your transaction.
+- **So does an expiry, but for the claim.** An `ExpiresIn` is counted, and an expiry judged by the pass, by an insert that
+  needs the key and by a control, from the start of the statement: each may run late in a transaction of yours, when the
+  claims of other connections have moved on.
 - **A clock on the call's `ctx` decides instead** (`clock.WithClock`, or `models.WithClock`, which shares its
   key). Its reading is bound at `$n` with any delay already added, so the statement's text is the same and a
   test that freezes time sees exactly the values it always did; nothing reads the database's clock then.
@@ -1298,13 +1372,15 @@ internal/core/migrations/
 │   ├── 0002_leader_election.sql
 │   ├── 0003_periodic_policies.sql
 │   ├── 0004_continuations.sql
-│   └── 0005_interrupted_attempts.sql
+│   ├── 0005_interrupted_attempts.sql
+│   └── 0006_job_expiry.sql
 └── sqlite/
     ├── 0001_baseline.sql
     ├── 0002_leader_election.sql
     ├── 0003_periodic_policies.sql
     ├── 0004_continuations.sql
-    └── 0005_interrupted_attempts.sql
+    ├── 0005_interrupted_attempts.sql
+    └── 0006_job_expiry.sql
 ```
 
 - **`0001_baseline.sql`** creates the fifteen tables the runtime had when the files began.
@@ -1319,6 +1395,9 @@ internal/core/migrations/
   both.
 - **`0005_interrupted_attempts.sql`** adds `interrupted` to `job_stats_hourly`, the attempts of the hour that a shutdown
   stopped, `NOT NULL` with a default of zero.
+- **`0006_job_expiry.sql`** adds to `jobs` when a job stops being worth starting (`expires_at`), and to `job_kinds` the
+  default a kind gives its jobs for it (`expires_in_ms`). Both are nullable, and `NULL` is no expiry. The index
+  `jobs_expiring` holds the waiting jobs that have one, so a database whose jobs have none writes nothing to it.
 
 What the files build is held to the expected catalogs generated from them (below).
 
@@ -1375,13 +1454,15 @@ internal/core/catalogs/
 │   ├── 0002_leader_election.json
 │   ├── 0003_periodic_policies.json
 │   ├── 0004_continuations.json
-│   └── 0005_interrupted_attempts.json
+│   ├── 0005_interrupted_attempts.json
+│   └── 0006_job_expiry.json
 └── sqlite/
     ├── 0001_baseline.json
     ├── 0002_leader_election.json
     ├── 0003_periodic_policies.json
     ├── 0004_continuations.json
-    └── 0005_interrupted_attempts.json
+    ├── 0005_interrupted_attempts.json
+    └── 0006_job_expiry.json
 ```
 
 Each lists the runtime's tables as the catalog reads them back once the files up to that one are applied: every column

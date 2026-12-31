@@ -24,7 +24,7 @@ var parityFixtures = []struct {
 		"job_nodes (table)", "job_queues (table)", "job_run_logs (table)", "job_leaders (table)",
 	}},
 	{name: "legacy", install: installLegacySchema, want: []string{
-		"jobs.on_end", "jobs.on_children_end", "jobs.source_job_id",
+		"jobs.on_end", "jobs.on_children_end", "jobs.source_job_id", "jobs.expires_at",
 		"job_runs.kind", "job_runs.queue", "job_runs.queue_wait_ms", "job_runs.error_fingerprint", "job_runs.job_state",
 		"job_runs.superseded", "job_runs.progress", "job_runs.progress_at", "job_periodics.source",
 		"job_periodics.paused_at", "job_periodics.paused_by_type", "job_periodics.paused_by_id",
@@ -35,19 +35,19 @@ var parityFixtures = []struct {
 		"job_error_groups_hourly (table)", "job_queue_samples (table)", "job_nodes (table)", "job_queues (table)",
 		"job_run_logs (table)", "job_leaders (table)",
 	}},
-	{name: "previous release", install: installPreviousReleaseSchema, want: []string{"job_stats_hourly.interrupted"}},
+	{name: "previous release", install: installPreviousReleaseSchema, want: []string{"jobs.expires_at", "job_kinds.expires_in_ms"}},
 	{name: "before run logs, without the schedule, progress and limit columns", install: func(t *testing.T, db Executor) {
 		installBeforeRunLogsSchema(t, db)
 		dropColumns(t, db, scheduleColumns...)
 		dropColumns(t, db, progressAndLimitColumns...)
 	}, want: []string{
-		"jobs.on_end", "jobs.on_children_end", "jobs.source_job_id",
+		"jobs.on_end", "jobs.on_children_end", "jobs.source_job_id", "jobs.expires_at",
 		"job_runs.progress", "job_runs.progress_at", "job_periodics.source", "job_periodics.paused_by_type",
 		"job_periodics.paused_by_id", "job_periodics.paused_reason", "job_periodics.recent_jobs",
 		"job_periodics.overlap_policy", "job_periodics.catch_up_policy", "job_periodics.max_catch_up",
 		"limiter_buckets.max_concurrent_override", "limiter_buckets.rate_override", "limiter_buckets.burst_override",
-		"job_stats_hourly.interrupted", "job_kinds.on_end", "job_queues.max_concurrency", "job_run_logs (table)",
-		"job_leaders (table)",
+		"job_stats_hourly.interrupted", "job_kinds.on_end", "job_kinds.expires_in_ms", "job_queues.max_concurrency",
+		"job_run_logs (table)", "job_leaders (table)",
 	}},
 	{name: "current with three gaps", install: func(t *testing.T, db Executor) {
 		require.NoError(t, Migrate(t.Context(), db))

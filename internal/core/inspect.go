@@ -241,7 +241,7 @@ type FinishedCursor struct {
 // ListFinishedParams scopes a ListFinished page. The zero value lists the 50
 // most recently finished jobs in every terminal state.
 type ListFinishedParams struct {
-	// States restricts the page to some terminal states; empty means all three.
+	// States restricts the page to some terminal states; empty means every one.
 	// A non-terminal state is rejected with ErrValidation; a repeated one counts
 	// once.
 	States []JobState
@@ -264,7 +264,7 @@ type ListFinishedParams struct {
 //
 // It runs one LIMIT n range scan per requested state on the jobs_finished index,
 // whose (state, finalized_at, id) key hands each scan its rows already in page
-// order, and merges the per-state pages in Go. That is three short index scans
+// order, and merges the per-state pages in Go. That is a short index scan a state
 // instead of one scan of every terminal job sorted by finalization, which is what
 // a single "state IN (...) ORDER BY finalized_at" has to do.
 //
@@ -407,7 +407,8 @@ func SlowRuns(ctx context.Context, db Executor, p SlowRunsParams) ([]JobRunView,
 // QueueHealth.
 type QueueDepth struct {
 	Queue string `json:"queue"`
-	// Ready is claimable right now; ScheduledAhead is claimable but not yet due.
+	// Ready is claimable right now; ScheduledAhead is claimable but not yet due. A job
+	// past its expiry counts until a pass ends it, as in QueueHealth.
 	Ready          int64 `json:"ready"`
 	ScheduledAhead int64 `json:"scheduled_ahead"`
 	// Running is claimed and not yet finalized; Paused is held by an operator.
@@ -542,6 +543,7 @@ type ActiveCount struct {
 // The state predicate is the jobs_state index's access path, so the read visits
 // only in-flight rows however much finished history the table holds — which is
 // why it, and not a GROUP BY kind over all of jobs, is the per-kind backlog read.
+// A job past its expiry is in flight, in the state it waits in, until a pass ends it.
 func CountActiveByKind(ctx context.Context, db Executor) ([]ActiveCount, error) {
 	if db == nil {
 		return nil, fmt.Errorf("flywheel: CountActiveByKind: db is nil")

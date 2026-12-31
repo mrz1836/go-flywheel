@@ -21,6 +21,10 @@ type routing struct {
 	TimeoutMs     int // 0 when the row carries no timeout
 	ExecutorClass string
 	Tags          []string // nil when the row carries none
+	// ExpiresIn is how long after its due time the row expires, 0 when it never does. It is
+	// rounded: on PostgreSQL the due time is the start of the transaction that inserted the
+	// row, and the expiry counts from the statement.
+	ExpiresIn time.Duration
 }
 
 // runtimeRouting is what a row gets when nothing names a value: the runtime's
@@ -33,6 +37,7 @@ func runtimeRouting() routing {
 func welcomeRouting() routing {
 	return routing{
 		Queue: "mail", Priority: 40, MaxAttempts: 4, TimeoutMs: 30_000, ExecutorClass: "ecs", Tags: []string{"mail"},
+		ExpiresIn: 10 * time.Minute,
 	}
 }
 
@@ -51,6 +56,9 @@ func routingOfRow(row jobRow) routing {
 	}
 	if row.TimeoutMs != nil {
 		r.TimeoutMs = *row.TimeoutMs
+	}
+	if row.ExpiresAt != nil {
+		r.ExpiresIn = row.ExpiresAt.Sub(row.ScheduledAt).Round(30 * time.Second)
 	}
 	var tags []string
 	if err := json.Unmarshal(row.Tags, &tags); err == nil && len(tags) > 0 {
@@ -75,16 +83,16 @@ func (welcomeWorker) Kind() string { return "mail.welcome" }
 
 func (welcomeWorker) Work(context.Context, *Job[defaultsArgs]) (Result, error) { return Result{}, nil }
 
-// Defaults declares the six fields an insert takes from it, and fields it must
-// never take: a unique key, a unique active key, a schedule, a parent, a
-// request id, and metadata.
+// Defaults declares the seven fields an insert takes from it, and fields it must
+// never take: a unique key, a unique active key, a schedule, a fixed expiry, a
+// parent, a request id, and metadata.
 func (welcomeWorker) Defaults() InsertOpts {
 	later := time.Now().Add(30 * 24 * time.Hour)
 	parent := "defaults-parent"
 	return InsertOpts{
 		Queue: "mail", Priority: 40, MaxAttempts: 4, Timeout: 30 * time.Second, ExecutorClass: "ecs",
-		Tags:      []string{"mail"},
-		UniqueKey: "welcome", UniqueActiveKey: "welcome-live", ScheduleAt: &later, Parent: &parent,
+		Tags: []string{"mail"}, ExpiresIn: 10 * time.Minute,
+		UniqueKey: "welcome", UniqueActiveKey: "welcome-live", ScheduleAt: &later, ExpiresAt: &later, Parent: &parent,
 		RequestID: "request-from-defaults", Metadata: map[string]any{"from_defaults": true},
 	}
 }
@@ -181,6 +189,7 @@ func defaultsInsertCases() []defaultsInsertCase {
 			opts: InsertOpts{Queue: "urgent", MaxAttempts: 9},
 			want: routing{
 				Queue: "urgent", Priority: 40, MaxAttempts: 9, TimeoutMs: 30_000, ExecutorClass: "ecs", Tags: []string{"mail"},
+				ExpiresIn: 10 * time.Minute,
 			},
 		},
 		{
@@ -188,17 +197,25 @@ func defaultsInsertCases() []defaultsInsertCase {
 			opts: InsertOpts{Tags: []string{"vip", "retry"}},
 			want: routing{
 				Queue: "mail", Priority: 40, MaxAttempts: 4, TimeoutMs: 30_000, ExecutorClass: "ecs",
-				Tags: []string{"vip", "retry"},
+				Tags: []string{"vip", "retry"}, ExpiresIn: 10 * time.Minute,
 			},
 		},
 		{
 			name: "a caller that names every field keeps every one", registry: true, kind: "mail.welcome",
 			opts: InsertOpts{
 				Queue: "urgent", Priority: 7, MaxAttempts: 9, Timeout: 5 * time.Second, ExecutorClass: "gpu",
-				Tags: []string{"vip"},
+				Tags: []string{"vip"}, ExpiresIn: 90 * time.Second,
 			},
 			want: routing{
 				Queue: "urgent", Priority: 7, MaxAttempts: 9, TimeoutMs: 5_000, ExecutorClass: "gpu", Tags: []string{"vip"},
+				ExpiresIn: 90 * time.Second,
+			},
+		},
+		{
+			name: "a negative ExpiresIn is none, whatever the kind's", registry: true, kind: "mail.welcome",
+			opts: InsertOpts{ExpiresIn: -time.Second},
+			want: routing{
+				Queue: "mail", Priority: 40, MaxAttempts: 4, TimeoutMs: 30_000, ExecutorClass: "ecs", Tags: []string{"mail"},
 			},
 		},
 		{
@@ -275,6 +292,7 @@ func registryEnqueueDefaultsSuite(t *testing.T, db Executor) {
 			opts: InsertOpts{Queue: "urgent", MaxAttempts: 9, Tags: []string{"vip"}},
 			want: routing{
 				Queue: "urgent", Priority: 40, MaxAttempts: 9, TimeoutMs: 30_000, ExecutorClass: "ecs", Tags: []string{"vip"},
+				ExpiresIn: 10 * time.Minute,
 			},
 		},
 	}
@@ -299,7 +317,7 @@ func registryEnqueueDefaultsSuite(t *testing.T, db Executor) {
 
 // TestDefaultsSeedEveryInsertUnderTheCallersOptions proves a Client built with
 // ClientOpts.Registry fills each field a call leaves zero (queue, priority, max
-// attempts, timeout, executor class, and tags) from the kind's Defaults, on
+// attempts, timeout, expiry, executor class, and tags) from the kind's Defaults, on
 // Insert, Enqueue, InsertMany, and InsertManyTyped; that a field the call sets
 // wins; and that every other field of Defaults is ignored. A kind the registry
 // does not register, and any kind through a Client without a registry, take the
@@ -358,7 +376,7 @@ func defaultsPeriodicSuite(t *testing.T, open dbOpener) {
 			name: "a client with a registry", registry: true,
 			want: routing{
 				Queue: "periodic", Priority: 40, MaxAttempts: 4, TimeoutMs: 30_000, ExecutorClass: "ecs",
-				Tags: []string{"mail"},
+				Tags: []string{"mail"}, ExpiresIn: 10 * time.Minute,
 			},
 		},
 		{
@@ -464,6 +482,7 @@ func defaultsFollowUpSuite(t *testing.T, db Executor) {
 	routed := childByCase(t, db, parentID, "routed")
 	assert.Equal(t, routing{
 		Queue: "urgent", Priority: 7, MaxAttempts: 4, TimeoutMs: 30_000, ExecutorClass: "gpu", Tags: []string{"priority"},
+		ExpiresIn: 10 * time.Minute,
 	}, routingOfRow(routed), "a follow-up's own fields win")
 	stray := childByCase(t, db, parentID, "stray")
 	assert.Equal(t, runtimeRouting(), routingOfRow(stray), "a kind the Runner does not register gets no defaults")
@@ -494,7 +513,7 @@ func (rollupWorker) Work(context.Context, *Job[defaultsArgs]) (Result, error) { 
 func (rollupWorker) Defaults() InsertOpts {
 	return InsertOpts{
 		Queue: "reports", Priority: 30, MaxAttempts: 3, Timeout: 20 * time.Second, ExecutorClass: "batch",
-		Tags: []string{"reports"},
+		Tags: []string{"reports"}, ExpiresIn: 5 * time.Minute,
 	}
 }
 
@@ -614,7 +633,7 @@ func defaultsContinuationSuite(t *testing.T, open dbOpener) {
 			next: Continuation{On: EndAny, Kind: "report.rollup"},
 			want: routing{
 				Queue: "reports", Priority: 30, MaxAttempts: 3, TimeoutMs: 20_000, ExecutorClass: "batch",
-				Tags: []string{"reports"},
+				Tags: []string{"reports"}, ExpiresIn: 5 * time.Minute,
 			},
 		},
 		{
@@ -622,6 +641,7 @@ func defaultsContinuationSuite(t *testing.T, open dbOpener) {
 			next: Continuation{On: EndAny, Kind: "report.rollup", Queue: "x", Priority: 9, ExecutorClass: "y"},
 			want: routing{
 				Queue: "x", Priority: 9, MaxAttempts: 3, TimeoutMs: 20_000, ExecutorClass: "y", Tags: []string{"reports"},
+				ExpiresIn: 5 * time.Minute,
 			},
 		},
 		{
@@ -687,6 +707,7 @@ func storedListSuite(t *testing.T, open dbOpener) {
 	cr := coordinatorRouting()
 	filled := routing{
 		Queue: "stored", Priority: 30, MaxAttempts: 3, TimeoutMs: 20_000, ExecutorClass: "batch", Tags: []string{"reports"},
+		ExpiresIn: 5 * time.Minute,
 	}
 	reg := NewRegistry()
 	Register(reg, groupChildWorker{})

@@ -6,6 +6,8 @@ import (
 	"slices"
 	"testing"
 	"time"
+
+	flywheel "github.com/mrz1836/go-flywheel"
 )
 
 // soakT0 is an arbitrary instant the checker tests count from.
@@ -130,6 +132,32 @@ func TestSoakDetectsOverlappingAttempts(t *testing.T) {
 			}
 		}
 	})
+}
+
+// TestEveryFinishedStateIsHandled proves the tracker retires and counts a job that ended
+// in any of the runtime's finished states, and goes on following one in any other.
+func TestEveryFinishedStateIsHandled(t *testing.T) {
+	t.Parallel()
+	see := func(state flywheel.JobState) *jobTracker {
+		tr := newJobTracker(time.Minute)
+		tr.track("job", behaviorFast, at(0))
+		tr.observe([]string{"job"}, map[string]string{"job": string(state)}, at(1), at(1), false)
+		return tr
+	}
+	for _, state := range flywheel.TerminalStates() {
+		tr := see(state)
+		if _, retired := tr.retired["job"]; !retired || len(tr.live) != 0 {
+			t.Errorf("a %s job is still followed", state)
+		}
+		if n := tr.succeeded + tr.discarded + tr.cancelled + tr.expired; n != 1 {
+			t.Errorf("a %s job is counted %d times, want once", state, n)
+		}
+	}
+	for _, state := range flywheel.NonTerminalStates() {
+		if tr := see(state); len(tr.live) != 1 {
+			t.Errorf("a %s job is no longer followed", state)
+		}
+	}
 }
 
 // TestSoakDetectsLostJob proves the tracker tells a lost job from one retention

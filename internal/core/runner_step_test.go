@@ -204,6 +204,12 @@ func (e *stepEnv) claims() []ClaimEvent {
 	return claims
 }
 
+// setExpiry gives a job the expiry at.
+func setExpiry(t *testing.T, db Executor, id string, at time.Time) {
+	t.Helper()
+	require.EqualValues(t, 1, mustExec(t, withSQLiteTimes(db), `UPDATE jobs SET expires_at = $1 WHERE id = $2`, at, id))
+}
+
 // stepSetState writes a state the runtime would have left the job in.
 func stepSetState(t *testing.T, db Executor, id string, state JobState) {
 	t.Helper()
@@ -583,10 +589,12 @@ func stepRefusalSuite(t *testing.T, open dbOpener) {
 			InsertOpts{ExecutorClass: "gpu"},
 			`needs executor class "gpu"`,
 		},
+		{"expired", StateRetryable, InsertOpts{}, InsertOpts{}, "expired at 2026-03-08 14:20:00.123456 UTC"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			for _, id := range []string{e.enqueueIn(t, -time.Hour, tc.alone), e.enqueueIn(t, time.Hour, tc.with)} {
 				stepSetState(t, e.db, id, tc.state)
+				setExpiry(t, e.db, id, e.now().Add(-10*time.Minute)) // the last reason of them all, but for the time it is due
 				before := loadJob(t, e.db, id)
 				require.EqualError(t, stepJob(t, e.ctx(), e.runner, id), "jobs: job "+id+" "+tc.want)
 				require.EqualError(t, WhyNotClaimed(e.ctx(), e.runner, id), "jobs: job "+id+" "+tc.want)
@@ -667,7 +675,8 @@ func stepRefusalSuite(t *testing.T, open dbOpener) {
 
 // stepClaimMatrix holds the claim by id to Dequeue's: of jobs in every state, on a
 // queue served, paused or not served, for no class, the runner's or another, due or
-// not, and deleted or not, StepRunnerJob claims those that StepRunner does, which
+// not, with an expiry that has passed, is now or is to come, or none, and deleted or not,
+// StepRunnerJob claims those that StepRunner does, which
 // asks the Driver, and no other.
 func stepClaimMatrix(t *testing.T, open dbOpener) {
 	t.Helper()
@@ -688,6 +697,13 @@ func stepClaimMatrix(t *testing.T, open dbOpener) {
 									ids = append(ids, id)
 									names[id] = fmt.Sprintf("%s on %s for %q, due in %s, deleted %t", state, queue, class, wait, deleted != nil)
 								}
+							}
+							for _, expiry := range []time.Duration{-time.Microsecond, 0, time.Microsecond} {
+								id := e.enqueue(t, InsertOpts{Queue: queue, ExecutorClass: class})
+								stepSetState(t, e.db, id, state)
+								setExpiry(t, e.db, id, e.now().Add(expiry))
+								ids = append(ids, id)
+								names[id] = fmt.Sprintf("%s on %s for %q, due, expiring in %s", state, queue, class, expiry)
 							}
 						}
 					}
@@ -710,7 +726,7 @@ func stepClaimMatrix(t *testing.T, open dbOpener) {
 			if claimAny {
 				classes = 3
 			}
-			assert.Len(t, byID, len(claimableStates)*classes, "the live jobs due on the served queue")
+			assert.Len(t, byID, 2*len(claimableStates)*classes, "the live jobs due on the served queue, less the expired ones")
 		})
 	}
 }
@@ -834,7 +850,7 @@ func nextDueSuite(t *testing.T, open dbOpener) {
 	t.Run("jobs a claim passes over", func(t *testing.T) {
 		t.Parallel()
 		e := newStepEnv(t, open(t))
-		for _, state := range []JobState{StateRunning, StateSucceeded, StateCancelled, StateDiscarded, StatePaused} {
+		for _, state := range append(TerminalStates(), StateRunning, StatePaused) {
 			stepSetState(t, e.db, e.enqueue(t, InsertOpts{}), state)
 			requireNone(t, e, nil, string(state))
 		}
@@ -851,6 +867,54 @@ func nextDueSuite(t *testing.T, open dbOpener) {
 		requireDue(t, e, nil, time.Hour, "of any class")
 		e.runner.cfg.ClaimAnyClass = true
 		requireDue(t, e, nil, 0, "a runner of every class sees the gpu job")
+	})
+
+	// The job's time to start is over before it comes, or before a runner got to it.
+	t.Run("a job that expires", func(t *testing.T) {
+		t.Parallel()
+		e := newStepEnv(t, open(t))
+		expiring := func(due, expiry time.Duration, opts InsertOpts) string {
+			id := e.enqueueIn(t, due, opts)
+			setExpiry(t, e.db, id, e.now().Add(expiry))
+			return id
+		}
+		later := expiring(2*time.Hour, 3*time.Hour, InsertOpts{})
+		requireDue(t, e, nil, 2*time.Hour, "it starts before its expiry")
+		never := expiring(time.Hour, 30*time.Minute, InsertOpts{})
+		requireDue(t, e, nil, 30*time.Minute, "it expires before it is due")
+		stepSetState(t, e.db, never, StateRunning)
+		requireDue(t, e, nil, 2*time.Hour, "a running job doesn't")
+		expiring(-time.Hour, -time.Minute, InsertOpts{})
+		requireDue(t, e, nil, -time.Minute, "one that has expired already")
+		ended, err := StepExpire(e.ctx(), e.runner, nil)
+		require.NoError(t, err)
+		require.Equal(t, map[string]int{"step.run": 1}, ended)
+		requireDue(t, e, nil, 2*time.Hour, "its end was the thing to do")
+		ended, err = StepExpire(e.ctx(), e.runner, nil)
+		require.NoError(t, err)
+		require.Empty(t, ended)
+
+		// Others' jobs expire too, but give this runner nothing to do.
+		next := func() (id string, in time.Duration) {
+			job, ok, err := NextExpiry(e.ctx(), e.runner)
+			require.NoError(t, err)
+			require.True(t, ok)
+			assert.Equal(t, "step.run", job.Kind)
+			return job.JobID, job.ExpiresAt.Sub(e.now())
+		}
+		id, in := next()
+		assert.Equal(t, later, id)
+		assert.Equal(t, 3*time.Hour, in)
+		paused := expiring(0, time.Minute, InsertOpts{})
+		stepSetState(t, e.db, paused, StatePaused)
+		elsewhere := expiring(0, time.Second, InsertOpts{Queue: "reports"})
+		requireDue(t, e, nil, 2*time.Hour, "paused, or on a queue it doesn't serve")
+		id, in = next()
+		assert.Equal(t, elsewhere, id)
+		assert.Equal(t, time.Second, in)
+		softDeleteJob(t, e.db, elsewhere)
+		id, _ = next()
+		assert.Equal(t, paused, id)
 	})
 
 	t.Run("a paused queue, seen at once", func(t *testing.T) {
@@ -1044,6 +1108,8 @@ func TestStepsRefuseAnOutdatedSchemaSQLite(t *testing.T) {
 	require.ErrorIs(t, WhyNotClaimed(e.ctx(), e.runner, "x"), ErrSchemaOutdated)
 	_, _, err = NextDue(e.ctx(), e.runner, nil)
 	require.ErrorIs(t, err, ErrSchemaOutdated)
+	_, err = StepExpire(e.ctx(), e.runner, nil)
+	require.ErrorIs(t, err, ErrSchemaOutdated)
 }
 
 // TestStepsConvertStoredTimesFirstSQLite proves each function rewrites the times
@@ -1070,6 +1136,25 @@ func TestStepsConvertStoredTimesFirstSQLite(t *testing.T) {
 		r, _ := gateRunner(t, newUnconvertedDB(t), quiet)
 		var notDue *JobNotDueError
 		require.ErrorAs(t, stepJob(t, ctx, r, "later"), &notDue)
+	})
+
+	// Another zone's expiry an hour from now reads as past, and one an hour ago as ahead.
+	t.Run("StepExpire", func(t *testing.T) {
+		t.Parallel()
+		db := newUnconvertedDB(t)
+		for id, at := range map[string]time.Time{"due": gateNow().Add(time.Hour), "later": gateNow().Add(-time.Hour)} {
+			offset := 9 * 3600
+			if id == "due" {
+				offset = -offset
+			}
+			mustExec(t, db, `UPDATE jobs SET expires_at = $1 WHERE id = $2`,
+				at.In(time.FixedZone("", offset)).Format("2006-01-02 15:04:05.999999999-07:00"), id)
+		}
+		r, _ := gateRunner(t, db, quiet)
+		_, err := StepExpire(ctx, r, nil)
+		require.NoError(t, err)
+		assert.Equal(t, string(StateAvailable), jobState(t, db, "due"))
+		assert.Equal(t, string(StateExpired), jobState(t, db, "later"))
 	})
 
 	t.Run("NextDue", func(t *testing.T) {

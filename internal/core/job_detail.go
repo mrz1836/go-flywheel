@@ -64,7 +64,7 @@ type JobDetail struct {
 
 // ContinuationView is one Continuation as a job's row stores it, with what its kind's
 // Defaults filled in then. A field that is absent is decided when the job ends: by the
-// kind's Defaults, then by the job it follows, or for the last three by the runtime's
+// kind's Defaults, then by the job it follows, or for the last four by the runtime's
 // defaults.
 type ContinuationView struct {
 	On   EndCondition `json:"on"`
@@ -77,6 +77,7 @@ type ContinuationView struct {
 	ExecutorClass ExecutorClass   `json:"executor_class,omitempty"`
 	MaxAttempts   int             `json:"max_attempts,omitempty"`
 	TimeoutMs     int             `json:"timeout_ms,omitempty"`
+	ExpiresInMs   int64           `json:"expires_in_ms,omitempty"`
 	Tags          []string        `json:"tags,omitempty"`
 	// FromKind is true for an entry of JobDetail.OnEnd that the job's kind declares
 	// (Defaults), rather than whoever inserted the job.
@@ -160,8 +161,8 @@ type jobDetailRow struct {
 }
 
 // jobDetailDest returns where GetJob's row scans to, in its select list's order: the
-// JobView's columns, then the metadata, the unique keys, the timeout, the lease, what
-// follows it and what it follows, the args' length and the args. Each JSON column scans
+// JobView's columns, then the metadata, the unique keys, the timeout, the lease, what follows it
+// and what it follows, the args' length and the args. Each JSON column scans
 // as the bytes stored, nil when NULL or, for args, not selected.
 func jobDetailDest(r *jobDetailRow) []any {
 	return append(jobViewDest(&r.Job), (*[]byte)(&r.Job.Metadata), &r.Job.UniqueKey, &r.Job.UniqueActiveKey,
@@ -233,7 +234,8 @@ func continuationViews(list []storedContinuation) []ContinuationView {
 	for i, e := range list {
 		views[i] = ContinuationView{
 			On: e.On, Kind: e.Kind, Args: slices.Clone(e.Args), Queue: e.Queue, Priority: e.Priority,
-			ExecutorClass: ExecutorClass(e.ExecutorClass), MaxAttempts: e.MaxAttempts, TimeoutMs: e.TimeoutMs, Tags: slices.Clone(e.Tags),
+			ExecutorClass: ExecutorClass(e.ExecutorClass), MaxAttempts: e.MaxAttempts, TimeoutMs: e.TimeoutMs,
+			ExpiresInMs: e.ExpiresInMs, Tags: slices.Clone(e.Tags),
 		}
 	}
 	return views

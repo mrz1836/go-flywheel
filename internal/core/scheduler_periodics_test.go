@@ -205,7 +205,7 @@ func TestReconcileIntervalResolution(t *testing.T) {
 	for name, tt := range tests {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
-			assert.Equal(t, tt.want, resolveReconcileInterval(tt.config))
+			assert.Equal(t, tt.want, resolveInterval(tt.config, defaultReconcileInterval))
 		})
 	}
 }

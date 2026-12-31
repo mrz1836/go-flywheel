@@ -95,10 +95,8 @@ type dbClock struct {
 	// postgres is set when the statements run on PostgreSQL, which writes the
 	// COALESCE whoever decides.
 	postgres bool
-	// statement is set when the database's now is the start of the statement
-	// that stamps it, statement_timestamp(), rather than of its transaction:
-	// CompleteTx's, which runs in a caller's transaction that may have begun
-	// long before. It changes only the SQL of fragment and plus.
+	// statement is set when the database's now is the start of the statement,
+	// statement_timestamp(), rather than of its transaction (ofStatement).
 	statement bool
 }
 
@@ -124,6 +122,24 @@ func callClock(ctx context.Context, ex Executor, at time.Time) dbClock {
 	c := clockAt(ctx, ex, at)
 	c.server = c.server && runtimeCallFrom(ctx) != nil
 	return c
+}
+
+// ofStatement returns c with the start of the statement for the database's now:
+// for what may run late in a transaction of the caller's, which may have begun
+// long before, and has to see the time as other connections do. That is
+// CompleteTx, and whatever judges a job's expiry in a transaction that may be a
+// caller's.
+func (c dbClock) ofStatement() dbClock {
+	c.statement = true
+	return c
+}
+
+// nowSQL is the PostgreSQL spelling of now, and of now with an offset.
+func (c dbClock) nowSQL() (now, plus string) {
+	if c.statement {
+		return statementNowSQL, statementNowPlusSQL
+	}
+	return nowSQL, nowPlusSQL
 }
 
 // stamp is the time a row built in Go carries for now: at, or the zero time
@@ -164,11 +180,8 @@ func (c dbClock) plus(d time.Duration) any {
 	case d == 0:
 		return c.value()
 	}
-	format := nowPlusSQL
-	if c.statement {
-		format = statementNowPlusSQL
-	}
-	return sqlFragment{sql: format, args: []any{c.arg(d), d.Microseconds()}}
+	_, plus := c.nowSQL()
+	return sqlFragment{sql: plus, args: []any{c.arg(d), d.Microseconds()}}
 }
 
 // fragment is format, SQL around one %s, with now in place of the %s, as a
@@ -181,10 +194,7 @@ func (c dbClock) fragment(format string) any {
 		}
 		return sqlExpr{sql: format, arg: c.at}
 	}
-	now := nowSQL
-	if c.statement {
-		now = statementNowSQL
-	}
+	now, _ := c.nowSQL()
 	return sqlFragment{sql: fmt.Sprintf(format, now), args: []any{c.arg(0)}}
 }
 
@@ -248,13 +258,14 @@ func (a *sqlArgs) nowPlusOr(c dbClock, d time.Duration, at time.Time) string {
 	if c.server {
 		arg = nil
 	}
+	now, plus := c.nowSQL()
 	switch {
 	case !c.postgres:
 		return a.bind(at)
 	case d == 0:
-		return fmt.Sprintf(nowSQL, a.bind(arg))
+		return fmt.Sprintf(now, a.bind(arg))
 	}
-	return fmt.Sprintf(nowPlusSQL, a.bind(arg), a.bind(d.Microseconds()))
+	return fmt.Sprintf(plus, a.bind(arg), a.bind(d.Microseconds()))
 }
 
 // runtimeCallKey is the context key a runtimeCall travels under.

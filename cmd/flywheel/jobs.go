@@ -3,9 +3,11 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -312,7 +314,11 @@ func newJobsInspectCmd(configPath *string) *cobra.Command {
 			if asJSON {
 				return writeJSON(cmd.OutOrStdout(), map[string]any{"job": job, "runs": runs})
 			}
-			return writeJobDetail(cmd.OutOrStdout(), job, runs)
+			now, err := databaseNow(ctx, db.ex)
+			if err != nil {
+				return err
+			}
+			return writeJobDetail(cmd.OutOrStdout(), job, runs, now)
 		},
 	}
 	cmd.Flags().IntVar(&maxArgsBytes, "max-args-bytes", 64<<10,
@@ -500,8 +506,9 @@ func actorLabel(a flywheel.Actor) string {
 
 // writeJobDetail writes a job's detail and its runs as text: the job's fields,
 // those it does not carry left out, then its metadata and args as stored, then
-// the run count, the run table, and each run's captured error and output.
-func writeJobDetail(out io.Writer, job flywheel.JobDetail, runs []flywheel.JobRunView) error {
+// the run count, the run table, and each run's captured error and output. The
+// state says so when the job still waits at now though its expiry has passed.
+func writeJobDetail(out io.Writer, job flywheel.JobDetail, runs []flywheel.JobRunView, now time.Time) error {
 	var (
 		fields [][2]string
 		widest int
@@ -516,11 +523,17 @@ func writeJobDetail(out io.Writer, job flywheel.JobDetail, runs []flywheel.JobRu
 	if job.CancelPending {
 		state += " (cancel pending)"
 	}
+	if waitsPastItsExpiry(job.JobView, now) {
+		state += " (it has expired, and waits for the scheduler to end it)"
+	}
 	field("state", state)
 	field("attempt", fmt.Sprintf("%d/%d", job.Attempt, job.MaxAttempts))
 	field("priority", strconv.Itoa(job.Priority))
 	field("enqueued", localTime(job.EnqueuedAt))
 	field("scheduled", localTime(job.ScheduledAt))
+	if job.ExpiresAt != nil {
+		field("expires", localTime(*job.ExpiresAt))
+	}
 	if job.FinalizedAt != nil {
 		field("finalized", localTime(*job.FinalizedAt))
 	}
@@ -589,6 +602,14 @@ func writeJobDetail(out io.Writer, job flywheel.JobDetail, runs []flywheel.JobRu
 	return nil
 }
 
+// waitsPastItsExpiry reports whether job still waits at now though its expiry has passed. No
+// runner starts it any more, and its state changes with the next expiry pass.
+func waitsPastItsExpiry(job flywheel.JobView, now time.Time) bool {
+	state := flywheel.JobState(job.State)
+	return job.ExpiresAt != nil && !job.ExpiresAt.After(now) &&
+		state != flywheel.StateRunning && slices.Contains(flywheel.NonTerminalStates(), state)
+}
+
 // newJobsRetryCmd returns a job to available through RetryJobWithOptions. With
 // no flag it retries only a job that is still waiting; --force admits a terminal
 // job, and --allow-running a running one.
@@ -601,16 +622,20 @@ func newJobsRetryCmd(configPath *string) *cobra.Command {
 		Use:   "retry <job-id>",
 		Short: "Return a job to available so it runs again",
 		Long: `A waiting, failed, or paused job returns to available. A terminal job
-(succeeded, cancelled, discarded) needs --force. A cancelled job whose attempt
-still runs is refused until that attempt returns. A running job is refused:
-wait for it to finish, or pass --allow-running to re-queue it while its current
-attempt keeps running; that attempt's result is then discarded, and the work
-runs twice.`,
+(succeeded, cancelled, discarded, expired) needs --force. A cancelled or expired
+job whose attempt still runs is refused until that attempt returns. A running job is
+refused: wait for it to finish, or pass --allow-running to re-queue it while its
+current attempt keeps running; that attempt's result is then discarded, and the
+work runs twice. An expiry that has passed is cleared, so that the job can run.`,
 		Args: cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			opts := flywheel.RetryOpts{Force: force, AllowRunning: allowRunning}
 			retry := func(ctx context.Context, db flywheel.Executor, id string) error {
-				return describeCollision(flywheel.RetryJobWithOptions(ctx, db, id, opts))
+				err := flywheel.RetryJobWithOptions(ctx, db, id, opts)
+				if errors.Is(err, flywheel.ErrJobTerminal) && !force {
+					return fmt.Errorf("%w: pass --force to retry it", err)
+				}
+				return describeCollision(err)
 			}
 			return mutateJob(cmd, *configPath, args[0], reason, retry, "retried")
 		},

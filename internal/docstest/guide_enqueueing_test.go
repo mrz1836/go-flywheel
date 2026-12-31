@@ -215,7 +215,7 @@ func enqueueingJoin(
 
 	ctx, cancel := context.WithTimeout(ctx, 5*time.Minute)
 	defer cancel()
-	job, err := flywheel.WaitForJob(ctx, db, id) // blocks until succeeded, cancelled, or discarded
+	job, err := flywheel.WaitForJob(ctx, db, id) // blocks until it has finished; job.State says how
 	if err != nil {
 		return err // e.g. `flywheel: wait for job "…": still running: context deadline exceeded`
 	}

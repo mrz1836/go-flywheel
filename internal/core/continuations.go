@@ -33,7 +33,7 @@ const (
 	// EndSuccess follows a job that succeeded.
 	EndSuccess EndCondition = "success"
 	// EndFailure follows a job that ended in any other way: it was discarded, by an
-	// error or a crash, or cancelled.
+	// error or a crash, or cancelled, or it expired.
 	EndFailure EndCondition = "failure"
 	// EndAny follows a job however it ended.
 	EndAny EndCondition = "any"
@@ -72,6 +72,9 @@ const (
 	// ReasonInterrupted is a last attempt that a shutdown stopped, of a job that had been
 	// interrupted DriverOpts.MaxInterruptions times before.
 	ReasonInterrupted EndReason = "interrupted"
+	// ReasonExpired is a job that was still waiting to start at its expiry. An attempt may
+	// have run before that: EndedJob.RunID, ErrorClass and Error say how the last one went.
+	ReasonExpired EndReason = "expired"
 )
 
 // Continuation is a job the runtime enqueues when something ends, in the transaction
@@ -87,10 +90,13 @@ const (
 //
 // Queue, Priority and ExecutorClass each take the Continuation's own value, then its
 // kind's Defaults, then the value of the job it follows. Its max attempts, its
-// timeout, and the Tags it leaves empty take its kind's Defaults, or the runtime's.
+// timeout, and the Tags it leaves empty take its kind's Defaults, or the runtime's. Its
+// expiry is what its kind's ExpiresIn gives it, counted from when it is enqueued, and never
+// that of the job it follows.
 // The Defaults are read from the Registry of the Client that inserts the job, or of
 // the Runner that records the Result, and again when the job ends, from the Registry
-// of the Runner or the Scheduler that ends it.
+// of whoever ends it: the Runner, the Scheduler, the Client of an
+// ExpireJobsWithOptions, or the one whose insert took the job's UniqueActiveKey.
 type Continuation struct {
 	// On is which end it follows. Required.
 	On EndCondition
@@ -141,9 +147,11 @@ type EndedJob struct {
 	ErrorClass ErrorClass `json:"error_class,omitempty"`
 	// Error is the first 512 bytes of the attempt's error.
 	Error string `json:"error,omitempty"`
-	// AttemptMayRun is true when the job was ended from outside while an attempt held
-	// it, by a cancel or by the lease sweep: neither waits for the worker to return. For
-	// a group it is true when any of its jobs was.
+	// AttemptMayRun is true when the worker of the job's last attempt may still be running.
+	// A cancel or the lease sweep ended the job while the attempt held it, and neither waits
+	// for the worker to return. Or the job was put back while its worker ran, by the sweep or
+	// by a retry with RetryOpts.AllowRunning, and was cancelled or expired before the next
+	// attempt began. For a group it is true when it holds for any of its jobs.
 	AttemptMayRun bool `json:"attempt_may_run"`
 	// Children counts the children by state, when their end is what is followed; nil
 	// otherwise.
@@ -298,6 +306,7 @@ type storedContinuation struct {
 	Priority      int             `json:"priority,omitempty"`
 	MaxAttempts   int             `json:"max_attempts,omitempty"`
 	TimeoutMs     int             `json:"timeout_ms,omitempty"`
+	ExpiresInMs   int64           `json:"expires_in_ms,omitempty"`
 	Tags          []string        `json:"tags,omitempty"`
 }
 
@@ -352,9 +361,11 @@ func (e *storedContinuation) fill(d *kindDefaults) {
 	o := d.applyTo(InsertOpts{
 		Queue: e.Queue, Priority: e.Priority, ExecutorClass: ExecutorClass(e.ExecutorClass),
 		MaxAttempts: e.MaxAttempts, Timeout: time.Duration(e.TimeoutMs) * time.Millisecond, Tags: e.Tags,
+		ExpiresIn: time.Duration(e.ExpiresInMs) * time.Millisecond,
 	})
 	e.Queue, e.Priority, e.ExecutorClass = o.Queue, o.Priority, string(o.ExecutorClass)
 	e.MaxAttempts, e.TimeoutMs, e.Tags = o.MaxAttempts, int(o.Timeout.Milliseconds()), o.Tags
+	e.ExpiresInMs = roundUp(o.ExpiresIn, time.Millisecond).Milliseconds()
 }
 
 // maxRoutingBytes is the most bytes in a Continuation's kind, queue or executor class. A
@@ -642,6 +653,9 @@ type lastRun struct {
 	Crashed bool
 }
 
+// mayRun reports whether nobody has seen the attempt's worker return, as far as its run says.
+func (r lastRun) mayRun() bool { return r.Outcome == OutcomeStarted || r.Outcome == OutcomeCrashed }
+
 // lastRunsSQL reads the run of each of some jobs at the job's attempt, soft-deleted
 // jobs included: %s is the jobs' ids. Whether the sweep crashed it is the stats' own
 // rule (crashedRunCondition).
@@ -738,8 +752,8 @@ func (b *continuationBuilder) matching(
 // the job, then j's queue, priority and class, and the runtime's max attempts.
 //
 // It never fails, because the row is written in the transaction that ends j: a
-// refusal would undo that end, and the lease sweep would meet the same one at every
-// pass. What a hook or the defaults add and can't be stored is left out, with a
+// refusal would undo that end, and the lease sweep or the expiry pass would meet the same
+// one every time. What a hook or the defaults add and can't be stored is left out, with a
 // warning.
 func (b *continuationBuilder) row(ctx context.Context, e storedContinuation, j followedJob, ended json.RawMessage) jobRow {
 	stored := e
@@ -790,12 +804,13 @@ func (b *continuationBuilder) row(ctx context.Context, e storedContinuation, j f
 	if e.TimeoutMs > 0 {
 		row.TimeoutMs = &e.TimeoutMs
 	}
+	row.setExpiry(b.now, nil, time.Duration(e.ExpiresInMs)*time.Millisecond)
 	return row
 }
 
 // hookedStamp is stampRow for the row of a continuation or a follow-up. A panic of hook's is
 // returned as a *hookPanicError: the job behind the row has ended, or its work is done, and
-// nothing its host's code does may undo that, or stop the finalize or the sweep that records
+// nothing its host's code does may undo that, or stop the finalize or the pass that records
 // it. Without a hook, what can panic is a value of meta's that encodes itself, which is an
 // error of its own.
 func hookedStamp(
@@ -960,7 +975,7 @@ func enqueueOnEnd(ctx context.Context, ex Executor, moved []transition, ended []
 				run = m.lastRun()
 			}
 			e := endedJobOf(jobs[m.JobID], run, m.Reason)
-			e.AttemptMayRun = m.attemptMayRun()
+			e.AttemptMayRun = m.attemptMayRun(run)
 			entries := append(next.Own, b.unrepeated(ctx, next.Kind, e)...)
 			if rows, err = b.matching(ctx, rows, entries, jobs[m.JobID], m.Reason == ReasonSucceeded, e); err != nil {
 				return nil, err

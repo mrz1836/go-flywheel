@@ -17,7 +17,7 @@ schedules, nodes, the control history) are also served as JSON over HTTP when yo
 operator API, behind its own sign-in: see [`INTEGRATING.md`](INTEGRATING.md#the-operator-http-api). With its
 writes turned on, so are the controls on jobs, queues, schedules, limiters and nodes, recorded in the history
 under the operator who ran them. Some calls have no route and need the CLI or Go, among them `GetRun`,
-`RecentRunFinishes`, `Sweep`, `SetPeriodicActive`, `DeletePeriodic`, and the maintenance commands (`prune`,
+`RecentRunFinishes`, `Sweep`, `ExpireJobs`, `SetPeriodicActive`, `DeletePeriodic`, and the maintenance commands (`prune`,
 `migrate`, `stats rebuild`). The `curl` lines below assume `$OPS` is the API's base URL and your sign-in is a
 bearer token in `$TOKEN`.
 
@@ -26,7 +26,7 @@ bearer token in `$TOKEN`.
 ## Reading the metrics
 
 Set `observers.NewMetrics(rec)` as `NodeConfig.Observer`, which gives it to every runner and to the scheduler, so
-sweep timing lands in the same recorder (without a `Node`, set it on each), then serve
+sweep timing and the count of expired jobs land in the same recorder (without a `Node`, set it on each), then serve
 `observers.MetricsHandler(rec, sample)`. The scrape exposes:
 
 | Series | OpenTelemetry | Type | The question it answers |
@@ -45,6 +45,7 @@ sweep timing lands in the same recorder (without a `Node`, set it on each), then
 | `flywheel_jobs_errored_total{error_class}` | `flywheel.jobs.errored` | counter | Failed attempts, by kind and error class: is a failure the downstream's (`transient`, `timeout`) or the job's own (`permanent`, `validation`)? |
 | `flywheel_jobs_retried_total` | `flywheel.jobs.retried` | counter | Scheduled retries. |
 | `flywheel_jobs_superseded_total` | `flywheel.jobs.superseded` | counter | Attempts executed and discarded — the double-execution signal. |
+| `flywheel_jobs_expired_total` | `flywheel.jobs.expired` | counter | Jobs that still waited at their [expiry](guides/expiring-jobs.md), by kind and queue: does work wait for longer than it is worth? |
 | `flywheel_sweep_reclaimed_total` | `flywheel.sweep.reclaimed` | counter | Expired leases the sweep took, whether the job runs again or was discarded: attempts whose process died. |
 | `flywheel_sweep_discarded_total` | `flywheel.sweep.discarded` | counter | Jobs the lease sweep discarded: a crash on the job's last attempt, or its `MaxCrashes`-th crash. A steady rate is a job taking its process down. |
 | `flywheel_metrics_dropped_series_total` | none | counter | Series dropped to the cardinality ceiling. |
@@ -113,6 +114,9 @@ database is loaded. Adding workers here makes it *worse*. The lever is to reduce
 **A queue that is deep but `flywheel_queue_ready` is low, with `flywheel_queue_jobs{state="scheduled"}`
 high → the work is not due yet.** Scheduled-ahead jobs are not lag. Nothing is wrong; the jobs become
 claimable at their `scheduled_at`.
+
+**Lag that only climbs while the runners are idle → expired jobs that nothing ends.** See [jobs end without
+running](#symptom-jobs-end-without-running), its last part.
 
 <br>
 
@@ -276,7 +280,7 @@ grace off: a lease is reclaimed as soon as a sweep finds it expired.
 | `jobs: claim lost before the job started; not running it` | The job was purged, cancelled, or reclaimed by the sweep between its claim and its start. No worker ran, and no run is recorded. After a purge or a cancel there is nothing to do. For a job that was reclaimed, something held the runner up for longer than the lease and the grace: on SQLite, look for a file that stays busy. |
 | `jobs: database is busy; trying the write again` | SQLite only. An attempt's `write` (`run stub`, `finalize` or `completion check`) found the file locked for longer than its connection waits. It is tried again, for up to one lease when the work is done, and the worker doesn't run again. Once in a while, a backup or a long write of another program explains it. Often, look for a transaction that stays open: in the program that shares the file, or in a worker that writes through one and is slow to commit. See [`database is locked`](#symptom-database-is-locked). |
 | `jobs: write lost to another transaction; trying it again` | PostgreSQL only. An attempt's `write` (`run stub`, `finalize` or `completion check`) was failed with a deadlock (40P01) or a serialization failure (40001), which its `error` names. It is tried again, for up to one lease, and the worker doesn't run again. Once in a while there is nothing to do. Often, look for a program of your own that locks rows of `jobs` in another order, or for a role whose `default_transaction_isolation` is stricter than `read committed`. |
-| `jobs: lease sweep failed`, `jobs: poll failed` | The scheduler or a runner could not reach the database. Both retry on their own. |
+| `jobs: lease sweep failed`, `jobs: expiry pass failed`, `jobs: poll failed` | The scheduler or a runner could not reach the database. All of them retry on their own. |
 
 **What to check after recovery.**
 
@@ -301,8 +305,9 @@ grace off: a lease is reclaimed as soon as a sweep finds it expired.
 
 **When to pause queues instead.** If a failover is planned and will outlast lease plus grace, pause the
 queues that call external systems first (see [Pausing a queue](#pausing-a-queue)). Running attempts finish,
-nothing new is claimed, and nothing is reclaimed while the work is paused. Resume once the database is
-back and stable. For an unplanned outage you cannot pause anything: the grace is what you have.
+nothing new is claimed, and nothing is reclaimed while the work is paused. A job that reaches its
+[expiry](guides/expiring-jobs.md) is ended all the same. Resume once the database is back and stable. For an
+unplanned outage you cannot pause anything: the grace is what you have.
 
 **Workers that must stop when their claim is gone.** `RunnerConfig.CancelOnLostClaim` cancels a worker's
 context with the cause `flywheel.ErrClaimLost` as soon as its renewal finds the claim reclaimed. It is off
@@ -320,7 +325,8 @@ outage the grace covers, and whether the tables stop growing. See
 **A scheduler that keeps crashing never does maintenance.** Each of the scheduler's activities first runs one
 interval after the scheduler starts: the sweep after `SweepInterval`, retention after `RetentionInterval`.
 A scheduler restarted more often than an activity's interval therefore never runs that activity, however
-healthy each start looks: without the sweep crashed jobs stay `running`, and without retention the tables grow. If the scheduler's process is
+healthy each start looks: without the sweep crashed jobs stay `running`, without the expiry pass expired ones never end, and
+without retention the tables grow. If the scheduler's process is
 restarting in a loop, treat it as an outage of the sweep, not a blip, and fix the loop first. The absence of
 `jobs: lease sweep failed` proves nothing here; check that the scheduler stays up for longer than its
 longest interval.
@@ -381,6 +387,63 @@ job. A job of a kind no runner registers is discarded the same way and also logs
 **The error text is logged as the worker returned it.** Keep secrets and personal data out of worker
 errors, or wrap them before returning. The ready-made workers
 [mask the secrets they know](guides/run-output-and-logs.md#masking-secrets) themselves.
+
+<br>
+
+## Symptom: jobs end without running
+
+A job has the state `expired`, and nothing ran, or nothing after its last failure. It was given an
+[expiry](guides/expiring-jobs.md), at its insert or by its kind's `Defaults`, and still waited when that came.
+`flywheel_jobs_expired_total` counts the ones that the scheduler ended, by kind and queue. With `observers.NewSlog` it logs
+`flywheel: expired jobs ended` at info, with their number in `expired`. Neither has a job that a `Client`'s insert ended, to
+take its `UniqueActiveKey`. It is no failure of a worker's, so `RecentFailures` and the recent failures of `flywheel status`
+leave them out.
+
+**1. Look at them:**
+
+```bash
+flywheel jobs ls --state expired --kind <kind>
+flywheel jobs inspect <job-id>                    # when it was due, its expiry, and the runs it had
+```
+
+**2. Ask whether it was meant.** After an outage or a pause, dropping stale work is what an expiry is for. When the count stops
+rising once the queue has caught up, there is nothing to do.
+
+**3. Otherwise the jobs wait for too long, and one of these is why:**
+
+- **Too few runners.** The queue's lag climbs to about the time its jobs have to start in, and stays there: the rest is
+  dropped. `flywheel stats` shows more `ENQUEUED` than `ATTEMPTS`. Its `SUCCESS%` stays high and its `WAIT P95` below the
+  limit, since both leave out the jobs that never started. The answer is [capacity](#symptom-the-queue-is-deep).
+- **The queue is paused,** or the jobs are, or no runner serves it. `flywheel queues` shows a pause, and `flywheel nodes` what
+  the nodes that register themselves serve.
+- **They fail, and expire before the next try.** `inspect` shows the runs. Fix what fails: an expiry only ends the retries
+  sooner.
+- **The time is too short** for how long such a job usually waits. One with a `ScheduleAt` in the past, or inserted early in a
+  long transaction, has less of it than it seems.
+- **A schedule caught up after an outage.** Its missed fires count from their own times, so most have expired when they are
+  enqueued. `CatchUpLatest` [enqueues the newest alone](guides/expiring-jobs.md#schedules).
+- **The clock of the program that enqueues is wrong,** when it works out an `ExpiresAt` itself.
+
+**To bring them back,** look first whether [they have been undone](guides/replay.md#has-it-been-undone). Then retry one with
+`flywheel jobs retry <job-id> --force`, or [replay them by their state](guides/expiring-jobs.md#bringing-a-job-back). Either
+clears the expiry.
+
+**To stop it,** raise the kind's `ExpiresIn`, and deploy every process that inserts such jobs: a job gets its expiry at the
+insert. Those that wait already keep the one they have. [A reschedule to that time or
+later](guides/expiring-jobs.md#pausing-and-keeping-a-job) clears it, and a second one can then bring the job forward.
+
+**When nothing ends them,** no [scheduler](#the-scheduler-elects-a-leader) runs, or its `ExpiryInterval` is negative. The jobs
+never start, and never finish. They read as waiting, their batches stay open, and the lag climbs though the runners are idle.
+This finds them:
+
+```sql
+SELECT kind, queue, state, count(*), min(expires_at) AS since FROM jobs
+WHERE expires_at <= now() AND state IN ('available', 'retryable', 'scheduled', 'paused') AND deleted_at IS NULL
+GROUP BY kind, queue, state ORDER BY since;
+```
+
+A few that expired within the last seconds are normal. Start a scheduler, or call `flywheel.ExpireJobs(ctx, db)` once.
+`jobs: expiry pass failed` (error) means that a scheduler tried: its `error` says why, and it tries again.
 
 <br>
 
@@ -653,7 +716,7 @@ kind, or it waits for a retry. An undo that is `scheduled` may be waiting for th
   lease sweep finds it, so a [scheduler](#the-scheduler-elects-a-leader) has to run. A batch or a parent isn't done while one child is
   unfinished, a paused one included: `flywheel jobs ls --parent <job-id> --state paused` finds those.
 - **It asked for the other end.** `inspect` prints `success`, `failure` or `any` after each kind. A batch fails when one item
-  does, and a cancelled job didn't succeed.
+  does, and a cancelled job didn't succeed, nor did an expired one.
 - **Nothing names it.** The worker's `Defaults` may do so, and the job was cancelled before it had
   [its kind's list](guides/what-runs-next.md#a-kinds-own-list).
 - **Its kind had run in the chain already.** `jobs: a continuation was left out, since its kind is already in the chain that
@@ -698,8 +761,9 @@ repair: the row goes after them.
 flywheel jobs tree <parent-id or job-id>
 ```
 
-Any line in a state other than `succeeded`, `cancelled` or `discarded` holds the others. A line that ends in `follows <id>`
-is a continuation, and the rest are children. The tree of a wide batch is cut short, so ask for what hasn't finished:
+Any line in a state other than `succeeded`, `cancelled`, `discarded` or `expired` holds the others. A line that ends in
+`follows <id>` is a continuation, and the rest are children. The tree of a wide batch is cut short, so ask for what hasn't
+finished:
 
 ```bash
 flywheel jobs ls --source <parent-id or job-id> \
@@ -951,6 +1015,8 @@ paused, and stays paused for the jobs that arrive.
 - **What keeps running.** An attempt already running on the queue finishes: a pause holds the queue, it
   does not drain it. The queue's jobs keep their states, and its depth grows as producers enqueue. To hold
   one job, use `flywheel jobs pause`; to stop a running one, `flywheel jobs cancel`.
+- **What expires meanwhile is ended.** A pause doesn't stop the clock of a job with an [expiry](guides/expiring-jobs.md).
+  To run such jobs after all, [bring them back](#symptom-jobs-end-without-running) once the queue is resumed.
 - **`RunUntilIdle` waits.** A paused queue's jobs are unfinished work, so `RunUntilIdle` waits for the
   resume while the queue holds jobs. It returns once nothing is pending anywhere.
 - **A runner logs `jobs: queue state refresh failed; keeping the last paused set`.** It could not read
@@ -1134,6 +1200,7 @@ they ended:
 - **Succeeded, but wrong, and safe to run again.** The same, with `States` set to `StateSucceeded`. Only
   `Retry.Force` retries a finished job, and the filter can't tell a wrong success from a right one, so check
   the preview's `Sample` and narrow the window until it holds only the jobs you mean.
+- **Expired behind the pause.** The same, with `States` set to `StateExpired`, for those whose work is still worth doing.
 - **Succeeded, with a wrong effect outside the database.** A replay does not redo it. It runs the same job, so
   `Job.EffectKey` returns the same keys, and a provider or a ledger that saw them the first time answers with
   what it already did. That is what keeps a replay from repeating an effect, and it is why redoing a wrong
@@ -1148,7 +1215,8 @@ after a time, often a day. Check what such a job had done before you replay it.
 ## Emergency stop
 
 Stop all work now, and start it again later, without losing any. Nothing is deleted: jobs wait in their
-queues, and producers go on enqueuing.
+queues, and producers go on enqueuing. Only a job with an [expiry](guides/expiring-jobs.md) doesn't wait for ever. It ends as
+`expired` when that passes, and can be brought back after the restart.
 
 **Stop.** Pause every queue, then every schedule. Queues come first because they are what stops work; a
 schedule only adds to it.
@@ -1252,6 +1320,8 @@ flywheel schedule ls --json | jq -r --arg r "$STOP" '.[] | select(.paused_by.rea
 - **Restart in steps when the backlog is large.** Resume one queue, check that its jobs succeed, then the next.
   A cap (`flywheel queues concurrency <queue> <n>`) or a limiter's budget holds the first rush back; see
   [Lowering a limit during an incident](#lowering-a-limit-during-an-incident).
+- **Jobs that expired during the stop stay finished.** Decide by kind which are still worth running, and
+  [replay those](guides/expiring-jobs.md#bringing-a-job-back).
 - **A resumed schedule drops the fires it missed** and goes on from the next one. Run one you need
   with `flywheel schedule trigger <slug>`. If every missed fire must run, leave the schedules alone and pause
   only the queues: their jobs then wait in the queue. That takes `overlap: allow`. A schedule that skips, as one in
@@ -1510,7 +1580,7 @@ run keeps `error_payload.stack` (`JobRunView.ErrorStack`), the stack at the pani
 
 Run as many schedulers as your deployment wants: a scheduler on every replica, two `flywheel serve`
 processes, a rolling deploy's overlap. Schedulers on one database elect a leader through a lease, a row of
-`job_leaders` timed by the database's clock, and only the leader runs the periodic tick, the lease sweep,
+`job_leaders` timed by the database's clock, and only the leader runs the periodic tick, the lease sweep, the expiry pass,
 retention, the queue-health pulse, the stats rollup, the queue samples, the reconcile of declared
 periodics, and the prune of old node rows. The others stand by and do none of it. Every scheduler still
 applies its declared periodics when it starts. [`CONTRACT.md`](CONTRACT.md) states the guarantees.
@@ -1589,6 +1659,8 @@ run of them for the same `activity` means:
 
 - **`sweep`:** crashed jobs wait longer to come back. Check the database's load, then `flywheel_sweep_reclaimed_total`:
   a deep backlog of expired leases takes several batches to clear.
+- **`expiry`:** many jobs [expired](guides/expiring-jobs.md) at once, and what follows each is enqueued with its end. It passes
+  once they are ended.
 - **`retention`:** the backlog is deeper than one interval clears. Cap each pass with `RetentionMaxBatches`, or
   raise `RetentionInterval`.
 - **`periodic`:** a tick enqueues more, or slower, than its second allows. Check insert latency, and how many
@@ -1627,6 +1699,7 @@ time when the file stays busy for longer. A file that is held shows in the log a
 - `jobs: poll failed`: a claim;
 - `jobs: lease renewal failed`: a heartbeat;
 - `jobs: lease sweep failed`: the sweep;
+- `jobs: expiry pass failed`: the end of expired jobs;
 - `jobs: scheduler leader stood down at its deadline`: the scheduler could not renew its own lease, and goes on once it can.
 
 **With `github.com/mattn/go-sqlite3`** a finished job is less safe. The runtime can't recognize that driver's own error, so
@@ -1762,7 +1835,8 @@ reports the missing index.
 After an outage a schedule fires the buckets it missed, as its catch-up policy says: the most recent ones,
 up to `MaxCatchUp` (or `BackfillCap`, 10), with `CatchUpMissed`, the default; the newest alone with
 `CatchUpLatest`; and with `CatchUpNone`, nothing, unless the newest is barely late. With `OverlapSkip`, which a
-schedule in `flywheel.yaml` has unless it says otherwise, `CatchUpMissed` fires one bucket, the oldest of those. When
+schedule in `flywheel.yaml` has unless it says otherwise, `CatchUpMissed` fires one bucket, the oldest of those that hasn't
+[expired](guides/expiring-jobs.md#schedules). When
 a schedule's backlog should not run (the reports it would send are stale, or the service it calls is not ready for a
 burst), skip it:
 
@@ -1898,16 +1972,18 @@ comment that begins `From here on the file converts`.
 
 ```sql
 SELECT id, kind, state, finalized_at FROM jobs AS ended
-WHERE state IN ('succeeded', 'cancelled', 'discarded') AND deleted_at IS NULL
+WHERE state IN ('succeeded', 'cancelled', 'discarded', 'expired') AND deleted_at IS NULL
   AND (on_end IS NOT NULL OR (on_children_end IS NOT NULL AND NOT EXISTS (
     SELECT 1 FROM jobs AS child WHERE CAST(child.parent_job_id AS text) = CAST(ended.id AS text) AND child.deleted_at IS NULL
-      AND child.state NOT IN ('succeeded', 'cancelled', 'discarded'))))
+      AND child.state NOT IN ('succeeded', 'cancelled', 'discarded', 'expired'))))
   AND NOT EXISTS (SELECT 1 FROM jobs AS follower WHERE CAST(follower.source_job_id AS text) = CAST(ended.id AS text))
 ORDER BY finalized_at;
 ```
 
 Only those from while the older release ran matter. Some of them rightly have no follower: a continuation asked for the
-other end, or it has been deleted since. `flywheel jobs inspect <id> --json` shows what each asked for, under `on_end` and
+other end, or it has been deleted since. Others the conversion left out: it takes a child that
+[expired](guides/expiring-jobs.md) for an unfinished one, so where all children had ended, one of them so, it enqueued
+nothing. `flywheel jobs inspect <id> --json` shows what each asked for, under `on_end` and
 `on_children_end`. Enqueue what should have run by hand, [with care](#enqueue-it-by-hand).
 
 A program that calls `Migrate` at every start isn't refused: its start converts the columns, whether the older release still

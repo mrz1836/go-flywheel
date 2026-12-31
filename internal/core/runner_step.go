@@ -119,13 +119,20 @@ type JobNotDueError struct {
 // Error says when the job is due, and how long that is from now.
 func (e *JobNotDueError) Error() string {
 	return fmt.Sprintf("jobs: job %s is due in %s, at %s", e.JobID, e.ScheduledAt.Sub(e.Now),
-		e.ScheduledAt.UTC().Format("2006-01-02 15:04:05.999999999 MST"))
+		e.ScheduledAt.UTC().Format(refusalTimeLayout))
 }
 
+// refusalTimeLayout is how a refusal to claim a job writes a time.
+const refusalTimeLayout = "2006-01-02 15:04:05.999999999 MST"
+
 // NextDue returns the next moment there is something to do: the earliest time a
-// job r can claim is due, or an active schedule of s that is not paused fires,
-// and false when there is neither. A moment that has passed means it is due now.
-// A nil s leaves schedules out. s may use another database than r.
+// job r can claim is due, or expires when that comes first, or an active schedule
+// of s that is not paused fires, and false when there is none of these. A moment that
+// has passed means it is due now. A nil s leaves schedules out. s may use another
+// database than r.
+//
+// At a job's expiry the thing to do is to end it (StepExpire). The expiry of a job that
+// r can't run, paused or another runner's, is no moment here: NextExpiry has it.
 //
 // The moment is in the zone of the context's clock, not the one the database gives
 // it back in, since a caller sets that clock to it: Tick reads a cron that names no
@@ -146,12 +153,23 @@ func NextDue(ctx context.Context, r *Runner, s *Scheduler) (at time.Time, ok boo
 	zone := processNow(ctx).Location()
 	// Each read orders by the column and takes the first row. SQLite gives a time
 	// back as a time only when the statement selects the column itself, which a
-	// min() of it is not.
+	// min() of it is not. A job is due only if it can start then, and now.
+	db := r.claimDB()
 	var a sqlArgs
-	at, ok, err = queryTime(ctx, r.claimDB(), "SELECT scheduled_at FROM jobs WHERE "+r.canClaimSQL(&a, queues)+
+	at, ok, err = queryTime(ctx, db, "SELECT scheduled_at FROM jobs WHERE "+r.canClaimSQL(&a, queues)+
+		" AND "+unexpiredSQL("scheduled_at")+" AND "+unexpiredSQL(a.now(clockOf(ctx, db)))+
 		" AND deleted_at IS NULL ORDER BY scheduled_at LIMIT 1", a.vals...)
 	if err != nil {
 		return time.Time{}, false, fmt.Errorf("jobs: next due job: %w", err)
+	}
+	a = sqlArgs{}
+	expiry, expires, err := queryTime(ctx, db, "SELECT expires_at FROM jobs WHERE "+r.canClaimSQL(&a, queues)+
+		" AND expires_at IS NOT NULL AND deleted_at IS NULL ORDER BY expires_at LIMIT 1", a.vals...)
+	if err != nil {
+		return time.Time{}, false, fmt.Errorf("jobs: next job to expire: %w", err)
+	}
+	if expires && (!ok || expiry.Before(at)) {
+		at, ok = expiry, true
 	}
 	if s == nil {
 		return at.In(zone), ok, nil
@@ -168,6 +186,73 @@ func NextDue(ctx context.Context, r *Runner, s *Scheduler) (at time.Time, ok boo
 		return fire.In(zone), true, nil
 	}
 	return at.In(zone), ok, nil
+}
+
+// NextExpiry returns the waiting job that expires first, whoever may run it, and false
+// when none has an expiry. One whose expiry has passed is still waiting to be ended. Its
+// ExpiresAt is in the zone of the context's clock, as NextDue's moment is.
+func NextExpiry(ctx context.Context, r *Runner) (job ExpiredJob, ok bool, err error) {
+	var row expiredRow
+	err = r.claimDB().QueryRow(ctx, "SELECT id, kind, queue, attempt, state, expires_at, parent_job_id, "+hasNextSQL+
+		" FROM jobs WHERE expires_at IS NOT NULL AND state IN "+statesSQL(stateStrings(waitingStates()))+
+		" AND deleted_at IS NULL ORDER BY expires_at, id LIMIT 1").Scan(expiredRowDest(&row)...)
+	switch {
+	case errors.Is(err, sql.ErrNoRows):
+		return ExpiredJob{}, false, nil
+	case err != nil:
+		return ExpiredJob{}, false, fmt.Errorf("jobs: next job to expire: %w", err)
+	}
+	row.ExpiresAt = row.ExpiresAt.In(processNow(ctx).Location())
+	return row.ExpiredJob, true, nil
+}
+
+// StepExpire ends the jobs that wait past their expiry, whoever may run them, and returns how
+// many of each kind, for a caller that runs jobs one at a time. With s it is s's own pass
+// first (ExpireJobs), so what follows the jobs is enqueued with its Client, and its Observer
+// hears of them, as in a process that runs both. Then it is the pass that RunUntilIdle makes
+// before it waits, for what is left: all of them when s is nil, and none unless s uses
+// another database than r. What follows those is enqueued as r's finalizes enqueue it, and
+// r's Observer hears of them.
+//
+// It checks the schema and converts the stored times first, as StepRunner does.
+func StepExpire(ctx context.Context, r *Runner, s *Scheduler) (kinds map[string]int, err error) {
+	if err := r.checkSchema(ctx); err != nil {
+		return nil, err
+	}
+	if err := ensureUTCTimes(ctx, ctx, r.cfg.DB, r.cfg.Logger); err != nil {
+		return nil, err
+	}
+	kinds = map[string]int{}
+	if s != nil {
+		if _, err := s.expire(ctx, expiredKinds{s.observer, kinds}); err != nil {
+			return kinds, err
+		}
+	}
+	_, err = r.expire(ctx, ctx, expiredKinds{r.cfg.Observer, kinds})
+	return kinds, err
+}
+
+// expiredKinds is an Observer that counts the jobs that expired by kind, and passes each
+// event on to the one it wraps when that is an ExpiryObserver.
+type expiredKinds struct {
+	Observer
+
+	kinds map[string]int
+}
+
+func (o expiredKinds) OnExpire(ctx context.Context, ev ExpireEvent) {
+	for _, job := range ev.Jobs {
+		o.kinds[job.Kind]++
+	}
+	if hears, ok := o.Observer.(ExpiryObserver); ok {
+		hears.OnExpire(ctx, ev)
+	}
+}
+
+// expire ends the jobs that wait past their expiry on r's database, a batch at a time until
+// stop ends, and reports them to observer.
+func (r *Runner) expire(ctx, stop context.Context, observer Observer) (int, error) {
+	return expireAll(ctx, stop, r.stepContext(ctx), r.cfg.DB, 0, observer)
 }
 
 // beforeClaim does what run does before it claims, and returns the queues to
@@ -221,9 +306,9 @@ func (r *Runner) claimDB() Executor {
 }
 
 // canClaimSQL is the condition that a job is one r may claim once it is due: its
-// state, its queue among queues, and its executor class. The caller adds the time
-// and deleted_at IS NULL. Both drivers' Dequeue claims by the same condition, so a
-// change to one is a change to all three.
+// state, its queue among queues, and its executor class. The caller adds the times,
+// scheduled_at and the expiry (unexpiredSQL), and deleted_at IS NULL. Both drivers'
+// Dequeue claims by the same condition, so a change to one is a change to all three.
 func (r *Runner) canClaimSQL(a *sqlArgs, queues []string) string {
 	cond := "state IN " + a.bindList(claimableStates) + " AND queue IN " + a.bindList(queues)
 	if !r.cfg.ClaimAnyClass {
@@ -238,8 +323,8 @@ func (r *Runner) canClaimSQL(a *sqlArgs, queues []string) string {
 //
 //	UPDATE jobs SET state = 'running', attempt = attempt + 1,
 //	  leased_until = <now + lease>, lease_token = <token>, updated_at = <now>
-//	WHERE id = <id> AND scheduled_at <= <now> AND state IN (…) AND queue IN (…)
-//	  [AND executor_class IN (…)] AND deleted_at IS NULL
+//	WHERE id = <id> AND scheduled_at <= <now> AND CASE WHEN expires_at <= <now> THEN 1 ELSE 0 END <> 1
+//	  AND state IN (…) AND queue IN (…) [AND executor_class IN (…)] AND deleted_at IS NULL
 //	RETURNING <claimedColumns>
 //
 // On PostgreSQL the same condition is in a subselect that locks the row, so one
@@ -260,8 +345,8 @@ func (r *Runner) claimByID(ctx context.Context, id string, queues []string) (Raw
 	var a sqlArgs
 	set := "leased_until = " + a.nowPlus(c, r.cfg.LeaseDuration) + ", lease_token = " + a.bind(token) +
 		", updated_at = " + a.now(c)
-	where := "id = " + a.bind(id) + " AND scheduled_at <= " + a.now(c) + " AND " + r.canClaimSQL(&a, queues) +
-		" AND deleted_at IS NULL"
+	where := "id = " + a.bind(id) + " AND scheduled_at <= " + a.now(c) + " AND " + unexpiredSQL(a.now(c)) +
+		" AND " + r.canClaimSQL(&a, queues) + " AND deleted_at IS NULL"
 	if c.postgres {
 		where = "id = (SELECT id FROM jobs WHERE " + where + lockToUpdate + " SKIP LOCKED)"
 	}
@@ -284,9 +369,9 @@ func (r *Runner) claimByID(ctx context.Context, id string, queues []string) (Raw
 func (r *Runner) whyNotClaimed(ctx context.Context, id string, queues []string) error {
 	ex := r.claimDB()
 	var row jobRow
-	err := ex.QueryRow(ctx, "SELECT state, queue, executor_class, scheduled_at, created_at FROM jobs "+
+	err := ex.QueryRow(ctx, "SELECT state, queue, executor_class, scheduled_at, created_at, expires_at FROM jobs "+
 		"WHERE id = $1 AND deleted_at IS NULL", id).
-		Scan(&row.State, &row.Queue, &row.ExecutorClass, &row.ScheduledAt, &row.CreatedAt)
+		Scan(&row.State, &row.Queue, &row.ExecutorClass, &row.ScheduledAt, &row.CreatedAt, &row.ExpiresAt)
 	if errors.Is(err, sql.ErrNoRows) {
 		err = ErrJobNotFound
 	}
@@ -312,6 +397,9 @@ func (r *Runner) whyNotClaimed(ctx context.Context, id string, queues []string) 
 	now, err := c.read(ctx, ex)
 	if err != nil {
 		return fmt.Errorf("jobs: claim job %s: %w", id, err)
+	}
+	if row.ExpiresAt != nil && !row.ExpiresAt.After(now) {
+		return fmt.Errorf("jobs: job %s expired at %s", id, row.ExpiresAt.UTC().Format(refusalTimeLayout))
 	}
 	if row.ScheduledAt.After(now) {
 		return &JobNotDueError{JobID: id, ScheduledAt: row.ScheduledAt, CreatedAt: row.CreatedAt, Now: now}

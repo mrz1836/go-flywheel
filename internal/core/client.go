@@ -6,7 +6,9 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"maps"
+	"math"
 	"slices"
 	"strings"
 	"time"
@@ -151,81 +153,192 @@ func (c *Client) enqueue(ctx context.Context, kind string, payload []byte, opts 
 	if err != nil {
 		return "", fmt.Errorf("jobs: insert: %w", err)
 	}
-	id, collided, err := c.insertOn(ctx, ex, kind, payload, opts, insertOrigin{source: InsertSourceClient})
+	id, held, err := c.insertOn(ctx, ex, kind, payload, opts, insertOrigin{source: InsertSourceClient})
 	if err != nil {
 		return "", err
 	}
-	if collided {
-		return "", alreadyEnqueuedOn(ctx, ex, opts.UniqueKey, opts.UniqueActiveKey)
+	if held != nil {
+		return "", nameHolder(ctx, ex, held, opts)
 	}
 	return id, nil
 }
 
 // insert is insertOn on the executor opts selects, for the fires of the Scheduler
-// and of TriggerPeriodic. A unique-key collision is reported as collided, never as
+// and of TriggerPeriodic. A unique-key collision is reported as held, never as
 // an error.
 func (c *Client) insert(
 	ctx context.Context, kind string, payload []byte, opts InsertOpts, origin insertOrigin,
-) (id string, collided bool, err error) {
+) (id string, held *AlreadyEnqueuedError, err error) {
 	ex, err := c.executor(opts)
 	if err != nil {
-		return "", false, fmt.Errorf("jobs: insert: %w", err)
+		return "", nil, fmt.Errorf("jobs: insert: %w", err)
 	}
 	return c.insertOn(ctx, ex, kind, payload, opts, origin)
 }
 
+// maxKeyTurns is how many times one insert, or one batch, is made again because its active key
+// was free, or could be freed. Another job may take the key first, and that one can have
+// expired too. A key that changes hands faster than this counts as held.
+const maxKeyTurns = 4
+
 // insertOn writes one jobs row on ex, honoring opts over the kind's Defaults in
 // the Client's registry and stamped by the Client's hook for origin. It reports a
-// unique-key collision as collided — never as an error — so each caller decides
+// unique-key collision as held — never as an error — so each caller decides
 // what a collision is worth: Insert and Enqueue name the job holding the key,
 // while the Scheduler's bucketed tick treats it as the no-op it is and reads
-// nothing more. A refused tag or metadata object writes nothing.
+// nothing more. held names that job when the insert had to find it, and is empty when it
+// didn't (nameHolder). A refused tag or metadata object writes nothing.
 //
 // The row is one INSERT … ON CONFLICT DO NOTHING RETURNING id, with or without a
 // caller's transaction. A collision is a statement that returns no row, not an
 // error, so it never aborts a PostgreSQL transaction and needs no savepoint, and
 // the insert learns whether its row landed from the statement itself.
+//
+// A row with an active key that collides is inserted again when the key is free after all, or
+// can be freed since the job that holds it has expired (freeActiveKey). That takes a read of
+// the holder, which names it too, so a caller who wants the name pays for one read, as with any
+// other key. The insert holds no key of its own then, so by itself it waits for nobody that
+// waits for it. A caller's transaction can: it may hold the keys, the ended holders and their
+// parents of the inserts before (InsertOpts.Exec).
 func (c *Client) insertOn(
 	ctx context.Context, ex Executor, kind string, payload []byte, opts InsertOpts, origin insertOrigin,
-) (id string, collided bool, err error) {
+) (id string, held *AlreadyEnqueuedError, err error) {
 	opts = c.withKindDefaults(kind, opts)
 	st, err := c.stampFor(ctx, kind, opts, origin)
 	if err != nil {
-		return "", false, fmt.Errorf("jobs: insert: %w", err)
+		return "", nil, fmt.Errorf("jobs: insert: %w", err)
 	}
 	now := clockOf(ctx, ex)
 	row := buildRow(now, kind, payload, opts)
 	st.apply(&row)
 	if err := completeRow(&row); err != nil {
-		return "", false, fmt.Errorf("jobs: insert: %w", err)
+		return "", nil, fmt.Errorf("jobs: insert: %w", err)
 	}
 
-	query := insertJobSQL
-	if now.postgres {
-		query = insertJobPostgresSQL
+	landed, raised, err := insertRow(ctx, ex, &row, now)
+	for turn := 0; err == nil && !landed && !raised && row.UniqueActiveKey != nil && turn < maxKeyTurns; turn++ {
+		if held, err = c.freeActiveKey(ctx, ex, &row, origin.observer); err != nil || held != nil {
+			break
+		}
+		landed, raised, err = insertRow(ctx, ex, &row, now)
 	}
-	var got string
-	err = ex.QueryRow(ctx, query, insertArgsOn(&row, now)...).Scan(&got)
+	switch {
+	case err != nil:
+		return "", nil, fmt.Errorf("jobs: insert: %w", err)
+	case landed:
+		c.noteInserted(ctx, ex, &row)
+		return row.ID, nil, nil
+	case held == nil:
+		held = &AlreadyEnqueuedError{}
+	}
+	return "", held, nil
+}
+
+// insertRow sends the insert of one completed row on ex, and reports whether it landed: a
+// row that met a unique key which is held doesn't, and is no error. Nor is a unique violation
+// that was raised, as by a trigger of the host's. No key of the row says who is in the way
+// then, and PostgreSQL runs nothing more in a caller's transaction.
+func insertRow(ctx context.Context, ex Executor, row *jobRow, now dbClock) (landed, raised bool, err error) {
+	expiry := row.expires()
+	switch err = ex.QueryRow(ctx, insertJobSQLFor(now, expiry), insertArgsOn(row, now, expiry)...).Scan(&row.ID); {
+	case errors.Is(err, sql.ErrNoRows):
+		return false, false, nil
+	case isUniqueViolation(err):
+		return false, true, nil
+	}
+	return err == nil, false, err
+}
+
+// freeActiveKey finds who is in the way of row, which has an active key and met a key that is
+// held, and returns that job. It returns nil to have row inserted again: nobody holds the
+// active key any more, since the job that did has ended meanwhile, or the one that does has
+// expired, and has been ended here (endHolders). It isn't ended when a job has row's
+// UniqueKey, which no end of a job frees.
+func (c *Client) freeActiveKey(
+	ctx context.Context, ex Executor, row *jobRow, observer Observer,
+) (*AlreadyEnqueuedError, error) {
+	unique, active := deref(row.UniqueKey), *row.UniqueActiveKey
+	holders, err := readKeyHolders(ctx, ex, []string{unique}, []string{active})
+	if err != nil {
+		return nil, err
+	}
+	id, key := holders.holderOf(unique, active)
+	held := &AlreadyEnqueuedError{ExistingID: id, Key: key}
+	switch {
+	case id == "":
+		return nil, nil
+	case holders.byKey[unique] != "" || !holders.expired[id]:
+		return held, nil
+	}
+	// Somebody else may have ended it by now, or given it time again. The insert finds out.
+	_, err = c.endHolders(ctx, ex, []string{id}, observer)
 	switch {
 	case err == nil:
-		c.noteInserted(ctx, ex, &row, origin)
-		return got, false, nil
-	case errors.Is(err, sql.ErrNoRows), isUniqueViolation(err):
-		return "", true, nil
-	default:
-		return "", false, fmt.Errorf("jobs: insert: %w", err)
+		return nil, nil
+	case unlessOutsideTx(err) == nil:
+		return held, nil
 	}
+	return nil, err
+}
+
+// endHolders ends the jobs ids, which hold a unique active key past their expiry and which the
+// expiry pass has not come to yet, and returns those it ended, whose keys are free then. What
+// follows them is enqueued with c's hook and Registry, and wakes its hub.
+//
+// On a pool that is a transaction of its own, and on a transaction it is a savepoint of that,
+// and is undone with it. A holder that can't be ended is an error: a caller must not take that
+// for a job that will run.
+//
+// A pass or a control may have a job, and the end waits for it. When that has ended the job, or
+// given it another expiry, it is none of those returned.
+//
+// observer hears of the jobs as of a batch of a pass, unless it is nil or no ExpiryObserver. In
+// a caller's transaction it doesn't: their end has not committed, and may never.
+func (c *Client) endHolders(ctx context.Context, ex Executor, ids []string, observer Observer) ([]string, error) {
+	work := maintenanceContext(ctx, c, c.wakeups, slog.Default())
+	_, own := ex.(Beginner)
+	again := isTxConflict
+	if !own {
+		again = func(error) bool { return false } // the caller's transaction holds what it holds
+	}
+	start := time.Now() // the context's clock stands still in a tick
+	var jobs []ExpiredJob
+	if err := rerunBatch(again, func() (err error) {
+		jobs, err = expireDue(work, ex, expiryScope{JobIDs: ids, Limit: len(ids)})
+		return err
+	}); err != nil {
+		return nil, fmt.Errorf("end the expired jobs that hold a unique active key: %w", err)
+	}
+	if own {
+		reportExpired(ctx, observer, time.Since(start), jobs)
+	}
+	ended := make([]string, len(jobs))
+	for i, job := range jobs {
+		ended[i] = job.JobID
+	}
+	return ended, nil
+}
+
+// unlessOutsideTx returns err, or nil when it is PostgreSQL refusing the savepoint of an
+// executor that begins no transaction and is on none (SQLSTATE 25P01). No job can be ended
+// there. That is no failure of an insert, whose other rows have landed: the key is held, and a
+// pass ends the job.
+func unlessOutsideTx(err error) error {
+	if hasSQLState(err, "25P01") {
+		return nil
+	}
+	return err
 }
 
 // noteInserted wakes row's queue once its insert on ex commits, when the row
-// is due now (rowDueNow) or origin says it is, for the context's hub, else the
+// is due now (rowDueNow), for the context's hub, else the
 // Client's. Without either it does nothing, and reads no clock.
-func (c *Client) noteInserted(ctx context.Context, ex Executor, row *jobRow, origin insertOrigin) {
+func (c *Client) noteInserted(ctx context.Context, ex Executor, row *jobRow) {
 	hub := wakeupsFrom(ctx)
 	if hub == nil {
 		hub = c.wakeups
 	}
-	if hub == nil || (!origin.dueNow && !rowDueNow(ctx, row)) {
+	if hub == nil || !rowDueNow(ctx, row) {
 		return
 	}
 	noteWake(ctx, hub, ex, false, []string{row.Queue})
@@ -246,21 +359,49 @@ func rowDueAt(row *jobRow, now time.Time) bool {
 	return row.ScheduledAt.IsZero() || !row.ScheduledAt.After(now)
 }
 
-// insertJobColumns is the column list of a jobs insert, in insertArgs' order.
+// insertJobColumns is the column list of a jobs insert, in insertArgs' order. expires_at
+// follows them in a statement of which a row has an expiry (insertJobsSQL).
 const insertJobColumns = `id, created_at, updated_at, metadata, kind, queue, args, priority, state, attempt, ` +
 	`max_attempts, timeout_ms, scheduled_at, unique_key, unique_active_key, parent_job_id, executor_class, tags, ` +
 	`on_end, source_job_id`
 
 // insertJobColumnCount is the number of columns in insertJobColumns: the values
-// one row binds.
+// one row binds without an expiry.
 const insertJobColumnCount = 20
 
-// insertJobSQL is the one statement a single insert runs on SQLite, and
-// insertJobPostgresSQL the one it runs on PostgreSQL.
+// insertJobBinds is the number of values one row binds on dialect d. With expiry the time
+// follows the columns, and on PostgreSQL the offset beside it (insertJobsSQL).
+func insertJobBinds(d Dialect, expiry bool) int {
+	switch {
+	case !expiry:
+		return insertJobColumnCount
+	case d == DialectPostgres:
+		return insertJobColumnCount + 2
+	}
+	return insertJobColumnCount + 1
+}
+
+// The statements a single insert runs: insertJobSQL on SQLite and insertJobPostgresSQL on
+// PostgreSQL, and of a job that has an expiry the other two.
 var (
-	insertJobSQL         = insertJobsSQL(1, DialectSQLite)
-	insertJobPostgresSQL = insertJobsSQL(1, DialectPostgres)
+	insertJobSQL                 = insertJobsSQL(1, DialectSQLite, false)
+	insertJobPostgresSQL         = insertJobsSQL(1, DialectPostgres, false)
+	insertExpiringJobSQL         = insertJobsSQL(1, DialectSQLite, true)
+	insertExpiringJobPostgresSQL = insertJobsSQL(1, DialectPostgres, true)
 )
+
+// insertJobSQLFor is the one of them for a job stamped by now, with expiry or without.
+func insertJobSQLFor(now dbClock, expiry bool) string {
+	switch {
+	case now.postgres && expiry:
+		return insertExpiringJobPostgresSQL
+	case now.postgres:
+		return insertJobPostgresSQL
+	case expiry:
+		return insertExpiringJobSQL
+	}
+	return insertJobSQL
+}
 
 // Where the job's times sit in insertJobColumns, from zero: on PostgreSQL each
 // is written COALESCE($n::timestamptz, now()), so a NULL is the database's now.
@@ -277,23 +418,58 @@ const (
 // database's now(), the transaction's start, so rows written in a caller's
 // transaction are stamped as the caller's own rows are.
 //
+// With expiry the rows have the column expires_at as well, for a statement of which one at
+// least has an expiry. The others leave it out, since a longer row costs a large insert a few
+// percent. On SQLite it is the time a row binds. On PostgreSQL it is that, or else the offset in
+// microseconds that the row binds after it, counted from the start of the statement:
+//
+//	COALESCE($21::timestamptz, statement_timestamp() + $22::bigint * interval '1 microsecond')
+//
+// Both are NULL for a job that never expires, and so is their sum. It is the statement and not
+// now(), by which a job that is inserted late in a long transaction would have expired before
+// anybody could see it. The claims judge an expiry by a now() of their own.
+//
 // The conflict clause is targetless because both unique indexes are partial, and
 // a bare-column conflict target cannot name a partial index's arbiter; a
 // targetless DO NOTHING skips a row that violates any unique index, including a
 // row that repeats the key of one earlier in the same statement. RETURNING id
 // then returns exactly the rows that landed: a skipped row returns nothing. Both
 // PostgreSQL and SQLite (3.35.5 or later) render it.
-func insertJobsSQL(n int, d Dialect) string {
-	const head = `INSERT INTO jobs (` + insertJobColumns + `) VALUES `
+func insertJobsSQL(n int, d Dialect, expiry bool) string {
+	const head = `INSERT INTO jobs (` + insertJobColumns
 	const tail = ` ON CONFLICT DO NOTHING RETURNING id`
+	var stamped []int
+	if d == DialectPostgres {
+		stamped = []int{insertCreatedAtColumn, insertUpdatedAtColumn, insertScheduledAtColumn}
+	}
 	var b strings.Builder
 	b.Grow(len(head) + len(tail) + n*insertJobColumnCount*7)
 	b.WriteString(head)
-	if d == DialectPostgres {
-		writeValueRows(&b, n, insertJobColumnCount,
-			insertCreatedAtColumn, insertUpdatedAtColumn, insertScheduledAtColumn)
-	} else {
-		writeValueRows(&b, n, insertJobColumnCount)
+	if !expiry {
+		b.WriteString(`) VALUES `)
+		writeValueRows(&b, n, insertJobColumnCount, stamped...)
+		b.WriteString(tail)
+		return b.String()
+	}
+	b.WriteString(`, expires_at) VALUES `)
+	for r := range n {
+		if r > 0 {
+			b.WriteString(", ")
+		}
+		first := r * insertJobBinds(d, true)
+		b.WriteByte('(')
+		writeValues(&b, first, insertJobColumnCount, stamped...)
+		if d == DialectPostgres {
+			b.WriteString(", COALESCE(")
+			writePlaceholder(&b, first+insertJobColumnCount+1)
+			b.WriteString("::timestamptz, statement_timestamp() + ")
+			writePlaceholder(&b, first+insertJobColumnCount+2)
+			b.WriteString("::bigint * interval '1 microsecond'))")
+		} else {
+			b.WriteString(", ")
+			writePlaceholder(&b, first+insertJobColumnCount+1)
+			b.WriteByte(')')
+		}
 	}
 	b.WriteString(tail)
 	return b.String()
@@ -314,8 +490,9 @@ func insertArgs(row *jobRow) []any {
 // insertArgsOn is insertArgs for an insert stamped by now: when the database
 // decides, a zero created_at, updated_at or scheduled_at binds NULL, which
 // insertJobsSQL writes as the database's now(); every value is otherwise as
-// insertArgs binds it.
-func insertArgsOn(row *jobRow, now dbClock) []any {
+// insertArgs binds it. With expiry, that of the statement, the row's own follows, and on
+// PostgreSQL its offset, each NULL when it has none.
+func insertArgsOn(row *jobRow, now dbClock, expiry bool) []any {
 	args := insertArgs(row)
 	if now.server {
 		for _, c := range []int{insertCreatedAtColumn, insertUpdatedAtColumn, insertScheduledAtColumn} {
@@ -324,7 +501,17 @@ func insertArgsOn(row *jobRow, now dbClock) []any {
 			}
 		}
 	}
-	return args
+	switch {
+	case !expiry:
+		return args
+	case !now.postgres:
+		return append(args, row.ExpiresAt)
+	}
+	var offset any
+	if row.ExpiresIn > 0 {
+		offset = row.ExpiresIn.Microseconds()
+	}
+	return append(args, row.ExpiresAt, offset)
 }
 
 // completeRow applies the defaults and validation buildRow leaves to the insert:
@@ -349,14 +536,17 @@ func completeRow(row *jobRow) error {
 type keyHolders struct {
 	byKey       map[string]string
 	byActiveKey map[string]string
+	// expired are the holders in byActiveKey that still wait though their expiry has passed.
+	// Nothing starts them any more, so an insert may end them, and has their keys then.
+	expired map[string]bool
 }
 
 // readKeyHolders reads, on ex, the jobs holding any of keys or activeKeys
 // (keyHoldersSQL), soft-deleted ones included: a delete clears the keys, but a
 // job a host soft-deleted itself still holds its own.
 func readKeyHolders(ctx context.Context, ex Executor, keys, activeKeys []string) (keyHolders, error) {
-	h := keyHolders{byKey: map[string]string{}, byActiveKey: map[string]string{}}
-	query, args, ok := keyHoldersSQL(keys, activeKeys)
+	h := keyHolders{byKey: map[string]string{}, byActiveKey: map[string]string{}, expired: map[string]bool{}}
+	query, args, ok := keyHoldersSQL(dialectOf(ex), clockOf(ctx, ex), keys, activeKeys)
 	if !ok {
 		return h, nil
 	}
@@ -365,50 +555,63 @@ func readKeyHolders(ctx context.Context, ex Executor, keys, activeKeys []string)
 	var (
 		id, state string
 		uk, uak   *string
+		expired   int
 	)
-	if err := scanEach(ctx, ex, []any{&id, &uk, &uak, &state}, func() {
+	if err := scanEach(ctx, ex, []any{&id, &uk, &uak, &state, &expired}, func() {
 		if uk != nil && keySet[*uk] {
 			h.byKey[*uk] = id
 		}
 		if uak != nil && activeSet[*uak] && slices.Contains(live, state) {
 			h.byActiveKey[*uak] = id
+			if expired == 1 {
+				h.expired[id] = true
+			}
 		}
 	}, query, args...); err != nil {
-		return keyHolders{}, err
+		return keyHolders{}, fmt.Errorf("read who holds a unique active key: %w", err)
 	}
 	return h, nil
 }
 
 // keyHoldersSQL returns the read of the jobs holding any of keys or
-// activeKeys, with its arguments, one placeholder per distinct key in sorted
-// order, and false when both lists are empty and there is nothing to read. The
-// live states are SQL literals, not bound values, so jobs_unique_active_key, a
-// partial index over them, can serve the active-key half.
-func keyHoldersSQL(keys, activeKeys []string) (query string, args []any, ok bool) {
+// activeKeys, with its arguments, and false when both lists are empty and there is
+// nothing to read. It binds one placeholder per distinct key, in sorted order. The live
+// states are SQL literals, not bound values, so jobs_unique_active_key, a partial index
+// over them, can serve the active-key half.
+//
+// The last column is 1 for a job that has expired by now, as expireDue judges it, so that an
+// insert may end it. A job the host has soft-deleted itself holds its key, and is not an
+// insert's to end.
+func keyHoldersSQL(d Dialect, now dbClock, keys, activeKeys []string) (query string, args []any, ok bool) {
 	ks, aks := slices.Sorted(maps.Keys(keySetOf(keys))), slices.Sorted(maps.Keys(keySetOf(activeKeys)))
-	var (
-		a     sqlArgs
-		where string
-	)
-	switch {
-	case len(ks) > 0 && len(aks) > 0:
-		keyIn := a.bindList(ks)
-		where = "unique_key IN " + keyIn + " OR (unique_active_key IN " + a.bindList(aks) + " AND state IN " + liveStatesSQL() + ")"
-	case len(ks) > 0:
-		where = "unique_key IN " + a.bindList(ks)
-	case len(aks) > 0:
-		where = "unique_active_key IN " + a.bindList(aks) + " AND state IN " + liveStatesSQL()
-	default:
-		return "", nil, false
+	var a sqlArgs
+	past := pastExpirySQL(d, a.now(now.ofStatement()))
+	var where []string
+	if len(ks) > 0 {
+		where = append(where, "unique_key IN "+a.bindList(ks))
 	}
-	return "SELECT id, unique_key, unique_active_key, state FROM jobs WHERE " + where, a.vals, true
+	if len(aks) > 0 {
+		where = append(where, "(unique_active_key IN "+a.bindList(aks)+" AND state IN "+liveStatesSQL()+")")
+	}
+	return "SELECT id, unique_key, unique_active_key, state, CASE WHEN " + past + " AND deleted_at IS NULL THEN 1 ELSE 0 END" +
+		" FROM jobs WHERE " + strings.Join(where, " OR "), a.vals, len(where) > 0
+}
+
+// nameHolder returns held, which insertOn reported of an insert with opts on ex, with the job
+// that holds the key: the one it names, or else the one a read finds now.
+func nameHolder(ctx context.Context, ex Executor, held *AlreadyEnqueuedError, opts InsertOpts) *AlreadyEnqueuedError {
+	if held.ExistingID != "" {
+		return held
+	}
+	return alreadyEnqueuedOn(ctx, ex, opts.UniqueKey, opts.UniqueActiveKey)
 }
 
 // alreadyEnqueuedOn builds the collision error for one insert, naming the holder
 // when the read on ex finds one. A failed read yields the error with ExistingID
 // empty and the first key set, UniqueKey before UniqueActiveKey, since nothing
 // says which one collided: the collision already happened, and a lookup failure
-// must not turn it into a different error.
+// must not turn it into a different error. insertOn's own read of who holds an active key
+// comes before this one, and its failure is an error.
 func alreadyEnqueuedOn(ctx context.Context, ex Executor, uniqueKey, activeKey string) *AlreadyEnqueuedError {
 	var keys, activeKeys []string
 	if uniqueKey != "" {
@@ -464,13 +667,17 @@ func (h keyHolders) holderOf(uniqueKey, activeKey string) (id, key string) {
 // (storeOnEnd), beside what kind itself declares, filling what an entry leaves empty from
 // its own kind's defaults: each from the Registry ctx carries, Registry.Enqueue's, and
 // then from c's. Every insert through a Client comes by here, so it is also where a
-// reserved kind is refused.
+// reserved kind is refused, and an expiry that no job can have (checkExpiry): opts are
+// those of the row, its kind's defaults filled in.
 func (c *Client) stampFor(ctx context.Context, kind string, opts InsertOpts, origin insertOrigin) (stamp, error) {
 	requestID := opts.RequestID
 	if requestID == "" {
 		requestID = ctxutil.RequestIDFrom(ctx)
 	}
 	if err := checkKind(kind); err != nil {
+		return stamp{}, err
+	}
+	if err := checkExpiry(ctx, opts); err != nil {
 		return stamp{}, err
 	}
 	onEnd, err := storeOnEnd(kind, opts.OnEnd, kindRegistryFrom(ctx), c.registry)
@@ -489,8 +696,8 @@ func (c *Client) stampFor(ctx context.Context, kind string, opts InsertOpts, ori
 }
 
 // buildRow constructs the jobs row for one enqueue from kind, payload, and opts:
-// it stamps the row with now, applies the producer defaults, and sets the four
-// optional columns (schedule, unique key, unique-active key, timeout). Its tags,
+// it stamps the row with now, applies the producer defaults, and sets the five
+// optional columns (schedule, expiry, unique key, unique-active key, timeout). Its tags,
 // metadata and on_end are the stamp's (stampFor, then stamp.apply); a row inserted
 // without one takes the columns' defaults, [], {} and NULL.
 //
@@ -519,6 +726,7 @@ func buildRow(now dbClock, kind string, payload []byte, opts InsertOpts) jobRow 
 	if opts.ScheduleAt != nil {
 		row.ScheduledAt = *opts.ScheduleAt
 	}
+	row.setExpiry(now, opts.ExpiresAt, opts.ExpiresIn)
 	if opts.UniqueKey != "" {
 		uk := opts.UniqueKey
 		row.UniqueKey = &uk
@@ -532,6 +740,75 @@ func buildRow(now dbClock, kind string, payload []byte, opts InsertOpts) jobRow 
 		row.TimeoutMs = &ms
 	}
 	return row
+}
+
+// expires reports whether a row that is being inserted has an expiry.
+func (r *jobRow) expires() bool { return r.ExpiresAt != nil || r.ExpiresIn > 0 }
+
+// setExpiry gives a row that is being inserted its expiry, once it has its due time: at, or
+// else in after that, and none for neither. The due time is now's for a row that has none
+// yet, or the zero time. When it is the database that will stamp it, the row takes in as an
+// offset (ExpiresIn), which the insert counts from its own start (insertJobsSQL).
+//
+// in is rounded up to the microsecond, the least that PostgreSQL stores, so that less than
+// one is no job that could never start.
+func (r *jobRow) setExpiry(now dbClock, at *time.Time, in time.Duration) {
+	switch {
+	case at != nil:
+		expires := *at
+		r.ExpiresAt = &expires
+	case in <= 0:
+	case r.ScheduledAt.IsZero() && now.server:
+		r.ExpiresIn = roundUp(in, time.Microsecond)
+	default:
+		due := r.ScheduledAt
+		if due.IsZero() {
+			due = now.at
+		}
+		expires := due.Add(roundUp(in, time.Microsecond))
+		r.ExpiresAt = &expires
+	}
+}
+
+// checkExpiry refuses an expiry in opts that no job can have, naming the option. Past the year
+// 9999 neither a time in the text that SQLite compares nor one in JSON can be written. An
+// expiry that has passed is none of those: a request that comes late leaves a job to show for
+// it, which then ends as expired.
+func checkExpiry(ctx context.Context, opts InsertOpts) error {
+	due := deref(opts.ScheduleAt)
+	const lastYear = 9999
+	if at := opts.ExpiresAt; at != nil {
+		switch {
+		case opts.ExpiresIn != 0:
+			return newValidationError("expires_at", "is set, and so is expires_in: set one of them")
+		case at.IsZero():
+			return newValidationError("expires_at", "is the zero time: leave it nil, or set expires_in below zero for no expiry")
+		case at.UTC().Year() > lastYear:
+			return newValidationError("expires_at", "is past the year 9999")
+		case !due.IsZero() && at.Sub(due) < time.Microsecond: // which PostgreSQL would store as one time
+			return newValidationError("expires_at", "is not after schedule_at, so the job could never start")
+		}
+		return nil
+	}
+	if opts.ExpiresIn > 0 {
+		if due.IsZero() {
+			due = processNow(ctx)
+		}
+		if due.Add(roundUp(opts.ExpiresIn, time.Microsecond)).UTC().Year() > lastYear {
+			return newValidationError("expires_in", "ends past the year 9999, counted from when the job is due")
+		}
+	}
+	return nil
+}
+
+// roundUp returns d as a whole number of units, the next one up. The last of them that a
+// Duration can hold stays.
+func roundUp(d, unit time.Duration) time.Duration {
+	whole := d.Truncate(unit)
+	if whole < d && whole <= math.MaxInt64-unit {
+		whole += unit
+	}
+	return whole
 }
 
 // deref returns the value p points to, or the zero value for nil: a nullable

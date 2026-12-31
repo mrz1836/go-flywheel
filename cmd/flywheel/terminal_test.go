@@ -40,12 +40,32 @@ func TestPaint(t *testing.T) {
 	assert.Equal(t, "ok", screen{terminal: true}.paint(sgrGreen, "ok"), "a terminal without color")
 }
 
+// TestEveryFinishedStateIsHandled proves that each place of the CLI that lists the job
+// states knows all of them: the status table, the colors, and the help of the commands
+// that act on a finished job.
+func TestEveryFinishedStateIsHandled(t *testing.T) {
+	t.Parallel()
+	assert.ElementsMatch(t, append(flywheel.NonTerminalStates(), flywheel.TerminalStates()...), statusStateOrder)
+	help := map[string]string{}
+	for _, command := range []string{"retry", "delete"} {
+		out, err := runRoot(t.Context(), "jobs", command, "--help")
+		require.NoError(t, err)
+		help[command] = out
+	}
+	for _, state := range flywheel.TerminalStates() {
+		assert.NotEmpty(t, stateColor(state), "%s has a color", state)
+		for command, text := range help {
+			assert.Contains(t, text, string(state), "jobs %s names each state it takes", command)
+		}
+	}
+}
+
 func TestStateAndOutcomeColors(t *testing.T) {
 	t.Parallel()
 	for state, want := range map[flywheel.JobState]sgr{
 		flywheel.StateAvailable: "", flywheel.StateScheduled: "", flywheel.StateRunning: sgrCyan,
 		flywheel.StateRetryable: sgrYellow, flywheel.StatePaused: sgrMagenta, flywheel.StateSucceeded: sgrGreen,
-		flywheel.StateCancelled: sgrFaint, flywheel.StateDiscarded: sgrRed, "unknown": "",
+		flywheel.StateCancelled: sgrFaint, flywheel.StateDiscarded: sgrRed, flywheel.StateExpired: sgrFaint, "unknown": "",
 	} {
 		assert.Equal(t, want, stateColor(state), state)
 	}

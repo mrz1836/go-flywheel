@@ -12,8 +12,8 @@ import (
 )
 
 // previousReleaseGapSuite proves the parity checks name exactly what this
-// release adds to a schema the previous release installed: the count of interrupted
-// attempts, and no table or index.
+// release adds to a schema the previous release installed: when a job expires, its
+// kind's default for that, and an index.
 func previousReleaseGapSuite(t *testing.T, db Executor) {
 	t.Helper()
 	installPreviousReleaseSchema(t, db)
@@ -44,21 +44,24 @@ func TestInspectSchemaReportsWhatThePreviousReleaseLacks(t *testing.T) {
 }
 
 // olderReleaseGapSuite is previousReleaseGapSuite against the release before the
-// continuations, which lacks an index as well as columns: both are named.
+// continuations, which lacks two indexes as well as columns: all are named.
 func olderReleaseGapSuite(t *testing.T, db Executor) {
 	t.Helper()
 	installReleaseByMigrate(t, db, beforeContinuations)
 	drift, err := InspectSchema(t.Context(), db)
 	require.NoError(t, err)
 	assert.Equal(t, []string{
-		"jobs.on_end", "jobs.on_children_end", "jobs.source_job_id", "job_stats_hourly.interrupted", "job_kinds.on_end",
+		"jobs.on_end", "jobs.on_children_end", "jobs.source_job_id", "jobs.expires_at", "job_stats_hourly.interrupted",
+		"job_kinds.on_end", "job_kinds.expires_in_ms",
 	}, schemaDriftNames(drift))
 	missing, err := InspectIndexes(t.Context(), db)
 	require.NoError(t, err)
-	require.Len(t, missing, 1)
-	assert.Equal(t, "jobs_source", missing[0].Name)
-	assert.Empty(t, missing[0].Installed, "it is absent")
-	assert.NotEmpty(t, missing[0].Expected)
+	require.Len(t, missing, 2)
+	for i, name := range []string{"jobs_source", "jobs_expiring"} {
+		assert.Equal(t, name, missing[i].Name)
+		assert.Empty(t, missing[i].Installed, "it is absent")
+		assert.NotEmpty(t, missing[i].Expected)
+	}
 }
 
 // TestInspectNamesTheIndexAnOlderReleaseLacks runs the check on SQLite.
@@ -217,8 +220,8 @@ func TestMigrateUpgradesThePreviousReleaseSchema(t *testing.T) {
 // installReleaseByMigrate builds, on a bare database, what the Migrate of an earlier
 // release that carried the first count schema files left: those files, each applied and
 // recorded in job_schema_migrations by the runtime's own step, then the storage
-// parameters and its indexes: IndexSet, but for the one that came with
-// 0004_continuations.sql when the release had no such file.
+// parameters and its indexes: IndexSet, but for the ones that came with
+// 0004_continuations.sql and 0006_job_expiry.sql when the release had no such file.
 func installReleaseByMigrate(t *testing.T, db Executor, count int) {
 	t.Helper()
 	ctx := context.Background()
@@ -233,6 +236,9 @@ func installReleaseByMigrate(t *testing.T, db Executor, count int) {
 	var later []string
 	if count < continuationsVersion {
 		later = append(later, "jobs_source")
+	}
+	if count <= beforeExpiry {
+		later = append(later, "jobs_expiring")
 	}
 	installIndexesBut(t, db, later)
 }

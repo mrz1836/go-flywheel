@@ -19,13 +19,14 @@ const (
 	// cancelled, as CancelJob does.
 	BulkCancel BulkAction = "cancel"
 	// BulkRetry returns an available, retryable, scheduled, or paused job, and
-	// with Retry.Force a terminal one, to available, as RetryJobWithOptions does.
+	// with Retry.Force a terminal one, to available, as RetryJobWithOptions does. It
+	// clears an expiry that the new due time reaches.
 	BulkRetry BulkAction = "retry"
-	// BulkDelete soft-deletes a succeeded, cancelled, or discarded job, as
+	// BulkDelete soft-deletes a succeeded, cancelled, discarded, or expired job, as
 	// DeleteJob does: RestoreJob brings one back, and PurgeJob erases one.
 	BulkDelete BulkAction = "delete"
 	// BulkReschedule moves an available, retryable, scheduled, or paused job's
-	// scheduled_at, as RescheduleJob does.
+	// scheduled_at, as RescheduleJob does, and clears an expiry that this reaches.
 	BulkReschedule BulkAction = "reschedule"
 	// BulkPause moves an available, retryable, or scheduled job to paused, as
 	// PauseJob does.
@@ -41,11 +42,11 @@ type BulkSkipReason string
 // The reasons BulkJobs skips a job.
 const (
 	// BulkSkipRunning is a running job, which no action ever changes. Under
-	// Retry.Force a cancelled job whose attempt is still running counts here
-	// too: a cancel fences a running attempt without stopping it, and retrying
-	// the job would start a second attempt beside the first.
+	// Retry.Force a finished job whose attempt is still running counts here
+	// too (RetryOpts.Force): retrying the job would start a second attempt beside
+	// the first.
 	BulkSkipRunning BulkSkipReason = "running"
-	// BulkSkipTerminal is a succeeded, cancelled, or discarded job an action that
+	// BulkSkipTerminal is a succeeded, cancelled, discarded, or expired job an action that
 	// needs a live job left alone: a retry without Retry.Force, a cancel, a
 	// reschedule, a pause, or a resume. A forced retry leaves the row that stands for a
 	// batch (BatchKind) too.
@@ -239,8 +240,8 @@ const defaultBulkBatchSize = 500
 // Under Retry.Force a terminal job returns to available too, unless that would
 // put a second live job on a UniqueActiveKey: of the jobs that share a free
 // key, the first by id is retried, and every other, with every job whose key
-// another live job holds, stays terminal, counted as BulkSkipActiveKey. A
-// cancelled job whose attempt still runs counts as running. A batch whose
+// another live job holds, stays terminal, counted as BulkSkipActiveKey. One whose
+// attempt still runs counts as running (RetryOpts.Force). A batch whose
 // update a concurrent write beats to a key, or that deadlocks, rolls back and
 // runs again, at most three times. Stagger spreads due times as
 // ReplayOpts.Stagger does: job i of the n matched is due at base + Stagger·i/n,
@@ -320,10 +321,11 @@ type bulkCandidate struct {
 	UniqueKey       *string
 	UniqueActiveKey *string
 	ScheduledAt     time.Time
+	ExpiresAt       *time.Time
 	Attempt         int
 	// Held and AttemptRuns are read for a forced retry alone: whether another
-	// live job holds the job's UniqueActiveKey, and whether it is cancelled
-	// while its attempt still runs.
+	// live job holds the job's UniqueActiveKey, and whether it is finished
+	// while its attempt still runs (fencedStates).
 	Held        bool
 	AttemptRuns bool
 	// StillNeeded is read for a delete alone, of a finished job: whether its group, or what
@@ -335,18 +337,20 @@ type bulkCandidate struct {
 // bulkCandidateDest scans it: what it classifies by and what the writes and
 // their entries need, never the args.
 const bulkReadSelect = "jobs.id, jobs.state, jobs.kind, jobs.parent_job_id, jobs.unique_key, " +
-	"jobs.unique_active_key, jobs.scheduled_at, jobs.attempt"
+	"jobs.unique_active_key, jobs.scheduled_at, jobs.expires_at, jobs.attempt"
 
 // bulkFlagsSelect is a forced retry's two flags over the jobs row outer names,
 // read after bulkReadSelect's columns: whether another live job holds the row's
-// key, and whether it is cancelled while its attempt still runs.
+// key, and whether it is finished while its attempt still runs.
 func bulkFlagsSelect(outer string) string {
-	return activeKeyHeld(outer) + " AS held, " + cancelledAttemptStillRuns(outer) + " AS attempt_runs"
+	return activeKeyHeld(outer) + " AS held, " + fencedAttemptStillRuns(outer) + " AS attempt_runs"
 }
 
 // bulkCandidateDest returns where a row selected as bulkReadSelect scans to.
 func bulkCandidateDest(c *bulkCandidate) []any {
-	return []any{&c.ID, &c.State, &c.Kind, &c.ParentJobID, &c.UniqueKey, &c.UniqueActiveKey, &c.ScheduledAt, &c.Attempt}
+	return []any{
+		&c.ID, &c.State, &c.Kind, &c.ParentJobID, &c.UniqueKey, &c.UniqueActiveKey, &c.ScheduledAt, &c.ExpiresAt, &c.Attempt,
+	}
 }
 
 // bulkFlaggedDest is bulkCandidateDest for a row whose columns are followed by
@@ -743,7 +747,7 @@ func (r *bulkRun) applyBatch(ctx context.Context, ex Executor, ids []string) (bu
 			return bulkApplied{}, err
 		}
 	}
-	if err := recordAudit(ctx, ex, r.actor, now, r.auditChanges(out.changed, ids)); err != nil {
+	if err := recordAudit(ctx, ex, r.actor, now, r.auditChanges(out.changed, moved, ids)); err != nil {
 		return bulkApplied{}, err
 	}
 	return out, nil
@@ -856,9 +860,9 @@ func (r *bulkRun) transitions(changed []bulkCandidate, moved map[string]changedJ
 
 // auditChanges is one entry per job a batch changed: the action's, with
 // details via bulk, the operation id, the state the job changed from, and the
-// action's own keys, as its single-job control records them. slots is the
-// batch's read, for a reschedule's staggered due times.
-func (r *bulkRun) auditChanges(changed []bulkCandidate, slots []string) []auditChange {
+// action's own keys, as its single-job control records them. moved, by id, is what the
+// update read back, and slots is the batch's read, for a reschedule's staggered due times.
+func (r *bulkRun) auditChanges(changed []bulkCandidate, moved map[string]changedJob, slots []string) []auditChange {
 	action := bulkAuditAction(r.spec.Action)
 	slot := make(map[string]int, len(slots))
 	if r.spec.Action == BulkReschedule {
@@ -880,6 +884,7 @@ func (r *bulkRun) auditChanges(changed []bulkCandidate, slots []string) []auditC
 			details["from"] = c.ScheduledAt.UTC().Format(time.RFC3339Nano)
 			details["to"] = r.dueAt(r.passed + slot[c.ID]).UTC().Format(time.RFC3339Nano)
 		}
+		noteClearedExpiry(details, c.ExpiresAt, moved[c.ID].ExpiresAt)
 		details["via"] = "bulk"
 		details["operation_id"] = r.spec.OperationID
 		changes = append(changes, auditChange{target: AuditTargetJob, targetID: c.ID, action: action, details: details})
@@ -943,8 +948,12 @@ func (r *bulkRun) lockCandidates(ctx context.Context, ex Executor, ids []string)
 // jobs it changed, in id order (updateJobs); slots is the batch's read, every job of which
 // keeps its stagger slot. The update goes through the selection again, guarded
 // on the action's source states, and under a forced retry never puts a second
-// live job on a key nor a cancelled job whose attempt still runs back to
+// live job on a key nor a finished job whose attempt still runs back to
 // available.
+//
+// The selection's conditions stand on the rows the update changes, and not in a subquery
+// that names them, for which PostgreSQL joins jobs with itself. How it finds the rows is
+// still its choice by the statistics.
 func (r *bulkRun) write(
 	ctx context.Context, ex Executor, change []bulkCandidate, slots []string, now dbClock, readQueues bool,
 ) ([]changedJob, error) {
@@ -953,10 +962,9 @@ func (r *bulkRun) write(
 		ids[i] = c.ID
 	}
 	return updateJobs(ctx, ex, r.updates(slots, now), func(a *sqlArgs) string {
-		guard := "id IN (SELECT jobs.id FROM jobs WHERE " + strings.Join(r.candidateConds(a, ids), " AND ") +
-			" AND jobs.deleted_at IS NULL) AND state IN " + a.bindList(r.sources)
+		guard := strings.Join(r.candidateConds(a, ids), " AND ") + " AND state IN " + a.bindList(r.sources)
 		if r.forced() {
-			guard += " AND NOT " + activeKeyHeld("jobs") + " AND NOT " + cancelledAttemptStillRuns("jobs")
+			guard += " AND NOT " + activeKeyHeld("jobs") + " AND NOT " + fencedAttemptStillRuns("jobs")
 		}
 		return guard
 	}, readQueues)
@@ -973,11 +981,11 @@ func (r *bulkRun) updates(slots []string, now dbClock) map[string]any {
 	case BulkCancel:
 		return cancelUpdates(now)
 	case BulkRetry:
-		upd := retryUpdates(now, r.retry())
-		upd["scheduled_at"] = due(r.base())
-		return upd
+		return retryUpdates(now, due(r.base()), r.retry())
 	case BulkReschedule:
-		return map[string]any{"scheduled_at": due(r.base()), "updated_at": now.value()}
+		upd := map[string]any{"updated_at": now.value()}
+		setDue(upd, due(r.base()), now)
+		return upd
 	case BulkDelete:
 		return softDeleteUpdates(now)
 	case BulkPause:
@@ -1089,7 +1097,7 @@ func (r *bulkRun) take(changed []bulkCandidate) {
 
 // skipReason is why the action leaves c as it is, or "" when it changes it,
 // by c's state: the row of a batch is never retried, since there is nothing to run; a source
-// state changes, except a cancelled job under a forced retry whose attempt still runs, which
+// state changes, except a finished job under a forced retry whose attempt still runs, which
 // counts as running, and one that is still needed under a delete (markNeeded); a running job
 // is never changed; a terminal job is terminal, a live one a delete needs finished is
 // not_terminal, and any other is already in the action's target state.
@@ -1098,7 +1106,7 @@ func (r *bulkRun) skipReason(c bulkCandidate) BulkSkipReason {
 		return BulkSkipTerminal
 	}
 	if slices.Contains(r.sources, c.State) {
-		if r.forced() && c.State == string(StateCancelled) && c.AttemptRuns {
+		if r.forced() && c.AttemptRuns {
 			return BulkSkipRunning
 		}
 		if c.StillNeeded {

@@ -32,6 +32,12 @@ type Driver interface {
 	// the empty wildcard. A claimed job has its state advanced to running and its
 	// attempt incremented.
 	//
+	// A job is ready when its scheduled_at has come and its expires_at, if it has one, has
+	// not. The built-in drivers check both by the database's clock on PostgreSQL. So must a
+	// Driver of the host's own, since nothing after the claim looks at the expiry: one that
+	// leaves the check out starts jobs that have expired, until the Scheduler's expiry pass
+	// has ended them, and where no Scheduler runs, always.
+	//
 	// The Runner calls it, and InsertRunStub, on a context that ends a short while after
 	// the one the Runner was run with, two seconds at most: a claim that the database has
 	// committed is then answered, and its jobs are handed back rather than left on a lease.
@@ -215,8 +221,8 @@ type DriverOpts struct {
 
 	// FollowUpChunkSize is the number of rows per INSERT when a finalize
 	// enqueues a worker's Result.FollowUps. Zero or negative selects 500, and
-	// above what one statement can bind, 3,276 rows on PostgreSQL and 1,638 on
-	// SQLite, reads that maximum. It bounds how long the finalize transaction
+	// above what one statement can bind, 2,978 jobs with an expiry on PostgreSQL and 1,560
+	// on SQLite, reads that maximum. It bounds how long the finalize transaction
 	// holds its row lock while fanning out.
 	FollowUpChunkSize int
 
@@ -302,7 +308,7 @@ func (o DriverOpts) sweepBatchSize() int {
 // the default for a non-positive value and, above it, the most rows one insert
 // can bind.
 func (o DriverOpts) followUpChunkSize(dialect Dialect) int {
-	return boundedOr(o.FollowUpChunkSize, defaultFollowUpChunk, maxBinds(dialect)/insertJobColumnCount)
+	return boundedOr(o.FollowUpChunkSize, defaultFollowUpChunk, maxBinds(dialect)/insertJobBinds(dialect, true))
 }
 
 // followUpLimit resolves the per-attempt follow-up ceiling, applying the default

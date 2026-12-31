@@ -32,6 +32,7 @@ var instruments = map[string]instrument{
 		"flywheel.jobs.superseded", "{attempt}",
 		"Attempts whose outcome was discarded because their claim was lost: work that ran twice.",
 	},
+	observers.MetricJobsExpired:      {"flywheel.jobs.expired", "{job}", "Jobs that were still waiting at their expiry, by kind and queue."},
 	observers.MetricJobDuration:      {"flywheel.job.duration", "s", "How long a worker took, per attempt."},
 	observers.MetricClaimDuration:    {"flywheel.claim.duration", "s", "How long a claim's round trip took."},
 	observers.MetricFinalizeDuration: {"flywheel.finalize.duration", "s", "How long persisting an attempt's outcome took."},
@@ -68,7 +69,8 @@ type RecorderOpts struct {
 
 // Recorder is an observers.MetricsRecorder that records into OpenTelemetry
 // instruments. Wrap it in observers.NewMetrics, and set that as the Observer of
-// the Runner and, for the sweep's metrics, the Scheduler:
+// the Runner and, for the sweep's metrics and the count of expired jobs, the
+// Scheduler:
 //
 //	observer := observers.NewMetrics(flywheelotel.NewRecorder())
 //

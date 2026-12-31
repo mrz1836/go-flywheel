@@ -30,6 +30,8 @@ how long the jobs have, and how to give them more.
   on the other release, so both must be able to read what was saved.
 - **The first ten interruptions of a job cost no attempt** ([how to change that](workers-and-concurrency.md#how-often-an-interruption-is-free)).
   One deploy can take more than one of them, when the process that claims the job next is about to be replaced too.
+- **A job that is handed back after its [expiry](expiring-jobs.md#what-is-promised) isn't started again.** Give a long job an
+  expiry that leaves room for a deploy, or none.
 
 <br>
 
@@ -156,7 +158,7 @@ func (WelcomeMailer) ValidateArgs(args WelcomeMail) error {
 ```
 
 **`Registry.Kinds` is the catalog.** It returns one `KindInfo` per registered kind, sorted by kind: what
-the worker declares; the queue, priority, attempts, and timeout an insert of it defaults to (its
+the worker declares; the queue, priority, attempts, timeout, and expiry an insert of it defaults to (its
 `Defaults`, else the runtime's, with a `Timeouter`'s timeout when `Defaults` names none);
 [what follows its jobs](what-runs-next.md#a-kinds-own-list) when they end (`OnEnd`); and whether it
 validates its args, sets its own retry backoff, or classifies its errors.
@@ -208,9 +210,10 @@ and a Node start without it; [the upgrade](../INTEGRATING.md#upgrading-an-existi
 
 ## Worker defaults
 
-A worker can declare where its jobs run, how often they retry, and [what follows them](what-runs-next.md), so no producer
-has to repeat it. Implement `Defaults`, and `Register` reads seven fields from it, once: `Queue`, `Priority`,
-`MaxAttempts`, `Timeout`, `ExecutorClass`, `Tags`, and `OnEnd`. Every other `InsertOpts` field it returns is ignored.
+A worker can declare where its jobs run, how often they retry, [how late they may start](expiring-jobs.md), and [what follows
+them](what-runs-next.md), so no producer has to repeat it. Implement `Defaults`, and `Register` reads eight fields from it,
+once: `Queue`, `Priority`, `MaxAttempts`, `Timeout`, `ExpiresIn`, `ExecutorClass`, `Tags`, and `OnEnd`. Every other
+`InsertOpts` field it returns is ignored, `ExpiresAt` too: a kind says how long, not until when.
 
 ```go
 func (WelcomeMailer) Defaults() flywheel.InsertOpts {
@@ -218,10 +221,10 @@ func (WelcomeMailer) Defaults() flywheel.InsertOpts {
 }
 ```
 
-**The first six apply wherever an insert knows the registry.** Each field the call leaves zero takes the kind's
-default, then the runtime's (queue `default`, priority 100, 25 attempts, no timeout, any executor class,
-no tags). A field the call sets always wins. Tags count as unset when the call names none, and the kind's
-then stand in whole: they are never merged with the call's.
+**The first seven apply wherever an insert knows the registry.** Each field the call leaves zero takes the kind's
+default, then the runtime's (queue `default`, priority 100, 25 attempts, no timeout, no expiry, any executor class,
+no tags). A field the call sets always wins, and an `ExpiresAt` wins over the kind's `ExpiresIn`. Tags count as unset when
+the call names none, and the kind's then stand in whole: they are never merged with the call's.
 
 **`OnEnd` is added, not a default.** A job has what its kind declares beside what its insert names
 ([A kind's own list](what-runs-next.md#a-kinds-own-list)).
@@ -250,7 +253,7 @@ _, err := flywheel.Insert(ctx, client, WelcomeMail{UserID: id}, flywheel.InsertO
 ```
 
 **Follow-ups take the Runner's registry.** A follow-up's empty queue, priority, executor class, and tags take its
-kind's defaults, and so do its attempts and timeout, which a `FollowUp` does not name. A kind the Runner does not
+kind's defaults, and so do its attempts, timeout and expiry, which a `FollowUp` does not name. A kind the Runner does not
 register takes none.
 
 **A continuation takes the registry of whoever knows its kind.** Its queue, priority and executor class each take the
@@ -262,7 +265,8 @@ what was stored counts.
 
 **A timeout from `Defaults` is stored on the job**, like `InsertOpts.Timeout`, so it overrides the worker's
 `Timeouter`. Since a zero field means "unset", a call cannot ask for the any-class wildcard on a kind whose `Defaults`
-name an `ExecutorClass`, or for no tags on a kind whose `Defaults` name some. The kind's tags meet the same limits as
+name an `ExecutorClass`, or for no tags on a kind whose `Defaults` name some. For no timeout or no expiry it passes a negative
+`Timeout` or `ExpiresIn`. The kind's tags meet the same limits as
 `InsertOpts.Tags` (see [Tags, metadata, and who enqueued a job](enqueueing.md#tags-metadata-and-who-enqueued-a-job)),
 checked at each insert, so a tag the limits refuse fails every insert of the kind.
 

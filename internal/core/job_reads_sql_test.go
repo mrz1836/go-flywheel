@@ -47,6 +47,7 @@ type readsJob struct {
 	parent           string // a fixture key
 	attempt          int
 	scheduled        int
+	expires          int // zero: no expiry
 	finalized        int
 	priority         int // zero: the column default, 100
 	tags             string
@@ -64,10 +65,10 @@ type readsJob struct {
 var readsFixtureJobs = []readsJob{
 	{
 		key: "P", created: -120, kind: "reads.batch", queue: "reads-main", state: StateRunning, attempt: 1,
-		scheduled: -119, priority: 10, tags: `["batch", "nightly"]`, args: `{"report": "weekly"}`,
+		scheduled: -119, expires: -118, priority: 10, tags: `["batch", "nightly"]`, args: `{"report": "weekly"}`,
 		metadata: `{"n": 1, "source": "fixture"}`, leasedForSeconds: 30,
 	},
-	{key: "C1", created: -110, kind: "reads.item", queue: "reads-main", state: StateAvailable, parent: "P", scheduled: -10, tags: `["a"]`},
+	{key: "C1", created: -110, kind: "reads.item", queue: "reads-main", state: StateAvailable, parent: "P", scheduled: -10, expires: 20, tags: `["a"]`},
 	{
 		key: "C2", created: -109, kind: "reads.item", queue: "reads-main", state: StateRetryable, parent: "P", attempt: 2,
 		scheduled: 5, priority: 50, tags: `["a", "b"]`,
@@ -94,7 +95,7 @@ var readsFixtureJobs = []readsJob{
 	},
 	{
 		key: "G1", created: -100, kind: "reads.leaf", queue: "reads-leaf", state: StateSucceeded, parent: "C3",
-		scheduled: -100, finalized: -30,
+		scheduled: -100, expires: -40, finalized: -30,
 	},
 	{
 		key: "GG1", created: -99, kind: "reads.leaf", queue: "reads-leaf", state: StateSucceeded, parent: "G1",
@@ -111,12 +112,12 @@ var readsFixtureJobs = []readsJob{
 	},
 	{key: "A1", created: -80, kind: "reads.solo", queue: "reads-other", state: StateAvailable, scheduled: -2},
 	{key: "SC", created: -79, kind: "reads.solo", queue: "reads-other", state: StateScheduled, scheduled: 60},
-	{key: "PA", created: -78, kind: "reads.solo", queue: "reads-main", state: StatePaused, scheduled: -78},
+	{key: "PA", created: -78, kind: "reads.solo", queue: "reads-main", state: StatePaused, scheduled: -78, expires: -60},
 	{
 		key: "F1", created: -70, kind: "reads.solo", queue: "reads-other", state: StateSucceeded, attempt: 1,
 		scheduled: -70, finalized: -5,
 	},
-	{key: "F2", created: -69, kind: "reads.solo", queue: "reads-other", state: StateCancelled, scheduled: -69, finalized: -5},
+	{key: "F2", created: -69, kind: "reads.solo", queue: "reads-other", state: StateCancelled, scheduled: -69, expires: 9, finalized: -5},
 	{
 		key: "FD", created: -68, kind: "reads.solo", queue: "reads-other", state: StateSucceeded, scheduled: -68,
 		finalized: -1, deleted: true,
@@ -195,7 +196,7 @@ func (f readsFixture) runKeys(t *testing.T, runs []JobRunView) []string {
 // it read whatever zone the driver reports.
 func viewUTC(v JobView) JobView {
 	v.EnqueuedAt, v.ScheduledAt, v.UpdatedAt = v.EnqueuedAt.UTC(), v.ScheduledAt.UTC(), v.UpdatedAt.UTC()
-	v.FinalizedAt = timePtrUTC(v.FinalizedAt)
+	v.ExpiresAt, v.FinalizedAt = timePtrUTC(v.ExpiresAt), timePtrUTC(v.FinalizedAt)
 	return v
 }
 
@@ -259,6 +260,10 @@ func seedReadsFixture(t testing.TB, db Executor, now time.Time) readsFixture {
 		if j.finalized != 0 {
 			finalized := f.at(j.finalized)
 			row.FinalizedAt = &finalized
+		}
+		if j.expires != 0 {
+			expires := f.at(j.expires)
+			row.ExpiresAt = &expires
 		}
 		if j.state == StateRunning {
 			leased := now.Add(time.Duration(j.leasedForSeconds) * time.Second)
@@ -362,10 +367,7 @@ func jobReadsSQLSuite(t *testing.T, open dbOpener) {
 	f := seedReadsFixture(t, db, now)
 	ctx := fixedClockCtx(now)
 	unknown := mintIDAt(now)
-	allStates := []JobState{
-		StateAvailable, StateRunning, StateRetryable, StateScheduled, StatePaused,
-		StateSucceeded, StateCancelled, StateDiscarded,
-	}
+	allStates := append(NonTerminalStates(), TerminalStates()...)
 
 	t.Run("soft_deleted_jobs_are_left_out", func(t *testing.T) {
 		for _, key := range []string{"CD", "RD", "FD"} {
@@ -1019,7 +1021,7 @@ func jobReadStatementSuite(t *testing.T, open dbOpener) {
 	if dialectOf(db) == DialectPostgres {
 		estimate = []string{"SELECT", "EXPLAIN"}
 	}
-	terminal := []JobState{StateSucceeded, StateCancelled, StateDiscarded}
+	terminal := TerminalStates()
 
 	for _, c := range []struct {
 		name string
@@ -1030,7 +1032,7 @@ func jobReadStatementSuite(t *testing.T, open dbOpener) {
 		{"QueryJobs, finished: a page per state", func() error {
 			_, err := QueryJobs(ctx, db, JobQuery{Sort: JobSortFinished, States: terminal})
 			return err
-		}, selects(3)},
+		}, selects(len(terminal))},
 		{"CountJobs under the cap", func() error { _, err := CountJobs(ctx, db, JobQuery{}); return err }, selects(1)},
 		{"CountJobs past the cap", func() error {
 			_, err := CountJobsWithOptions(ctx, db, JobQuery{}, CountOpts{Cap: 2})
@@ -1074,7 +1076,7 @@ func jobReadStatementSuite(t *testing.T, open dbOpener) {
 		{"ListFinished: a page per state", func() error {
 			_, err := ListFinished(ctx, db, ListFinishedParams{})
 			return err
-		}, selects(3)},
+		}, selects(len(terminal))},
 		{"SlowRuns", func() error { _, err := SlowRuns(ctx, db, SlowRunsParams{}); return err }, selects(1)},
 		// Three grouped counts, and the oldest ready job of each of the two
 		// queues with one.

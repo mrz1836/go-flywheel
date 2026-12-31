@@ -33,6 +33,7 @@ take an `InsertOpts`:
 | `MaxAttempts` | how many attempts the job gets | 25 |
 | `Timeout` | how long one attempt may run ([order of precedence](workers-and-concurrency.md#what-an-error-does-to-a-job)) | the worker's `Timeouter`, then the runner's `DefaultTimeout` |
 | `ScheduleAt` | when the job becomes claimable | at once |
+| `ExpiresAt` or `ExpiresIn` | how late the job may start. One that still waits then is dropped ([jobs that expire](expiring-jobs.md)) | its kind's `ExpiresIn`, else it never expires |
 | `UniqueKey`, `UniqueActiveKey` | deduplication ([cookbook](../COOKBOOK.md)) | none |
 | `Parent` | the job this one is a child of ([progress and controls](what-runs-next.md#progress-and-controls)) | none |
 | `OnEnd` | the jobs to enqueue when this one succeeds, when it fails, or either way ([what runs next](what-runs-next.md)) | those its kind declares, which it also has beside yours |
@@ -41,7 +42,7 @@ take an `InsertOpts`:
 | `RequestID` | the request id stored on the job | the context's |
 | `Tags`, `Metadata` | labels and context stored with the job, below | none |
 
-On a Client built with `ClientOpts.Registry`, a zero `Queue`, `Priority`, `MaxAttempts`, `Timeout`,
+On a Client built with `ClientOpts.Registry`, a zero `Queue`, `Priority`, `MaxAttempts`, `Timeout`, `ExpiresIn`,
 `ExecutorClass` or `Tags` takes the kind's own defaults first: see
 [Worker defaults](deploys-and-kinds.md#worker-defaults).
 
@@ -99,7 +100,7 @@ periodic schedule.
 | `InsertBatch` | `client`, once for the batch itself, whose kind is `flywheel:batch`, and then for each item, whose parent is the batch |
 | A Scheduler's periodic fire, through `SchedulerConfig.Client`, and a `TriggerPeriodic` through its Client | `periodic` |
 | A worker's `Result.FollowUps`, with `RunnerConfig.Client` | `follow_up`, spawned by the finishing job |
-| A [continuation](what-runs-next.md) of a job a finalize ends, with `RunnerConfig.Client`, or the lease sweep, with `SchedulerConfig.Client` | `continuation`, spawned by the job it follows, which for a group is the parent |
+| A [continuation](what-runs-next.md) of a job that a finalize ends, with `RunnerConfig.Client`, or that the lease sweep or its [expiry](expiring-jobs.md) ends, with `SchedulerConfig.Client`, or of an expired job that an insert through a Client ends, to take its `UniqueActiveKey` | `continuation`, spawned by the job it follows, which for a group is the parent |
 | A continuation of a job a control ends (`CancelJob`, `CancelByParent`, `BulkJobs`), even from inside a worker | no hook: a control holds no Client |
 
 The Runner and the Scheduler carry the Client on the context they pass to `Driver.Finalize` and
@@ -134,8 +135,8 @@ and a retry keeps the metadata its job was inserted with. An inherited value is 
 inherited. An inherited pair counts toward the 8 KiB limit but never fails a finalize: a job it would push over the limit
 is inserted without it.
 
-**Keep the hook small and quick.** It may run inside the transaction of a finalize or a sweep batch, so
-it must not block. It cannot refuse an insert, but its keys count toward the 8 KiB limit: a result that
+**Keep the hook small and quick.** It may run inside the transaction of a finalize, or of a batch of jobs that
+a scheduler ends, so it must not block. It cannot refuse an insert, but its keys count toward the 8 KiB limit: a result that
 pushes the metadata past it, or that JSON cannot encode, fails the insert, and for a follow-up the finalize
 that inserts it. `GetJob` reads a job back in full, its metadata included. The
 [cookbook](../COOKBOOK.md#7-record-who-enqueued-a-job--an-insert-hook-tags-and-metadata) has the full
@@ -172,9 +173,9 @@ res, err := flywheel.InsertMany(ctx, client, items, flywheel.BatchOpts{})
 Everything `Enqueue` guarantees for one row holds per row here: the same defaults, the same unique keys, the
 same tags and metadata rules, the same `InsertHook`. A collision skips its row and never fails the batch.
 `res.Skipped` counts the collisions and `res.ExistingIDs` names the job holding each skipped row's key (an
-earlier job, or a sibling in the batch), at the cost of one read per chunk that skipped a row.
+earlier job, or a sibling in the batch), at the cost of a read or two per chunk that skipped a row.
 `BatchOpts.SkipDuplicates` drops collisions without reporting them: `Skipped` stays zero, `ExistingIDs` stays
-empty, and that read is not made. `InsertManyTyped[A]` is the generic form: it reads each job's kind from the
+empty, and nothing is read to name a holder. `InsertManyTyped[A]` is the generic form: it reads each job's kind from the
 args value, as `Insert` does, and applies one `InsertOpts` to every row.
 
 **The jobs of one call run in no order to rely on.** They have the same priority and due time, unless you set them. On
@@ -221,8 +222,8 @@ items, and gives you one id to follow, cancel and replay them by, and a job that
 finalize transaction, which holds the job's row lock, so its size is capped. The follow-ups are inserted in
 chunks of `DriverOpts.FollowUpChunkSize` (500 by default), and at most `DriverOpts.FollowUpLimit` (10,000 by
 default) are allowed. A larger fan-out enqueues nothing and discards the job with `ErrFollowUpLimit`;
-`CompleteTx` returns that error to the worker instead. A `FollowUpChunkSize` over what one insert can bind (3,276
-jobs on PostgreSQL, 1,638 on SQLite) reads as that maximum.
+`CompleteTx` returns that error to the worker instead. A `FollowUpChunkSize` over what one insert can bind (2,978
+jobs on PostgreSQL, 1,560 on SQLite) reads as that maximum.
 
 **For more children than that,** have the worker return some and insert the rest itself, with `InsertMany` before it returns,
 each with `Parent: &job.ID` in its `Opts`. They are its children too, so what `OnChildrenEnd` names waits for them all.
@@ -282,7 +283,7 @@ if err != nil {
 
 ctx, cancel := context.WithTimeout(ctx, 5*time.Minute)
 defer cancel()
-job, err := flywheel.WaitForJob(ctx, db, id) // blocks until succeeded, cancelled, or discarded
+job, err := flywheel.WaitForJob(ctx, db, id) // blocks until it has finished; job.State says how
 if err != nil {
     return err // e.g. `flywheel: wait for job "…": still running: context deadline exceeded`
 }
@@ -295,7 +296,7 @@ run, _, err := flywheel.LatestRun(ctx, db, id) // the final attempt: Outcome, Er
   claimed the job. A terminal state always ends it.
 - **`ctx` is the only bound.** When it ends first, the call returns the last view it read and an error
   wrapping `ctx.Err()` that names the state the job was still in. Without a deadline, a paused job is
-  waited on forever.
+  waited on forever, and so is an [expired](expiring-jobs.md) one where no scheduler runs to end it.
 - **A job that is gone returns `ErrJobNotFound` at once**, rather than being polled until the deadline.
   A job enqueued on your transaction (`InsertOpts.Exec`) is invisible until it commits, so wait after the
   commit. Wait on the primary, not a replica: a lagging replica reads a job enqueued or named a
@@ -311,4 +312,4 @@ including the rare collision whose holder finished before it could be named.
 
 ---
 
-**Next: [Workers and concurrency](workers-and-concurrency.md)** · [All documentation](../README.md) · Related: [Deploys and job kinds](deploys-and-kinds.md), [What runs next](what-runs-next.md), [Finding jobs](finding-jobs.md)
+**Next: [Jobs that expire](expiring-jobs.md)** · [All documentation](../README.md) · Related: [Deploys and job kinds](deploys-and-kinds.md), [What runs next](what-runs-next.md), [Finding jobs](finding-jobs.md)

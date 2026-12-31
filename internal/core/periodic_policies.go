@@ -34,6 +34,8 @@ const (
 	//
 	// With CatchUpMissed, a catch-up enqueues only the oldest bucket it would
 	// replay, and skips the later ones, also when that fire has already finished.
+	// Buckets whose fires have expired by then (the kind's ExpiresIn) don't count:
+	// each is enqueued and ends as expired, and the first with time left runs.
 	// Pair OverlapSkip with CatchUpLatest to fire the newest instead.
 	OverlapSkip OverlapPolicy = "skip"
 )

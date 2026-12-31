@@ -292,22 +292,26 @@ func TriggerPeriodic(ctx context.Context, c *Client, slug string) (string, error
 		if err != nil {
 			return err
 		}
-		// The job joins the definition's transaction.
-		opts := InsertOpts{Exec: ex, Queue: row.Queue, ScheduleAt: &now}
+		// The job joins the definition's transaction. The database stamps its due time with
+		// the now() that was read, and counts its expiry from the insert.
+		opts := InsertOpts{Exec: ex, Queue: row.Queue}
+		if !clk.server {
+			opts.ScheduleAt = &now
+		}
 		if policy.overlap == OverlapSkip {
 			opts.UniqueActiveKey = periodicActiveKey(slug)
 		}
-		jobID, collided, err := c.insert(ctx, row.Kind, payload, opts,
-			insertOrigin{source: InsertSourcePeriodic, periodicSlug: slug, dueNow: true})
+		jobID, held, err := c.insert(ctx, row.Kind, payload, opts,
+			insertOrigin{source: InsertSourcePeriodic, periodicSlug: slug})
 		if err != nil {
 			return err
 		}
 		switch {
-		case collided && opts.UniqueActiveKey != "":
+		case held != nil && opts.UniqueActiveKey != "":
 			// A fire of the schedule is live. The refused insert left the
-			// transaction usable, so the holder is read on it.
-			return alreadyEnqueuedOn(ctx, ex, "", opts.UniqueActiveKey)
-		case collided:
+			// transaction usable, so the holder can be read on it.
+			return nameHolder(ctx, ex, held, opts)
+		case held != nil:
 			return errors.New("the insert collided with a job already enqueued")
 		}
 		history, err := prependFires(row.RecentJobs, []periodicFireEntry{{JobID: jobID, FiredAt: now, Manual: true}})

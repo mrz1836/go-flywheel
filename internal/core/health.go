@@ -23,7 +23,8 @@ type QueueHealth struct {
 	CountsByState map[string]int64 `json:"counts_by_state"`
 	// Ready is the number of jobs claimable right now: a claimable state
 	// (available, retryable, scheduled) whose scheduled_at is at or before the
-	// sample instant.
+	// sample instant. A job past its expiry counts until a pass ends it, though
+	// nothing claims it.
 	Ready int64 `json:"ready"`
 	// InFlight is the number of running jobs (claimed, not yet finalized).
 	InFlight int64 `json:"inflight"`
@@ -34,7 +35,8 @@ type QueueHealth struct {
 	// (sample instant minus its scheduled_at). It is zero when nothing is ready.
 	// A growing OldestReadyAge is the canonical "the runners are falling behind"
 	// signal. A job that a shutdown handed back, or the lease sweep, keeps its due time,
-	// so until it is claimed again its age includes the time it had run.
+	// so until it is claimed again its age includes the time it had run. A job past its
+	// expiry counts as it does in Ready.
 	OldestReadyAge time.Duration `json:"oldest_ready_age"`
 	// SampledAt is the instant the snapshot was taken, by the clock its ages are
 	// measured on: the context's when it carries one, else the database's on
@@ -183,7 +185,7 @@ func queueScopeSQL(a *sqlArgs, queues []string) string {
 // queueHealthStates is every job state SampleQueueHealth counts: all of them but
 // succeeded.
 func queueHealthStates() []string {
-	return stateStrings(append(NonTerminalStates(), StateCancelled, StateDiscarded))
+	return stateStrings(append(NonTerminalStates(), unsuccessfulStates()...))
 }
 
 // FailureView is one recently discarded job paired with the error from its final

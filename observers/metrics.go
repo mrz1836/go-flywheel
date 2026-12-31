@@ -51,6 +51,11 @@ const (
 	// their claim was lost. It is the double-execution signal: every increment is
 	// work that ran and did not count.
 	MetricJobsSuperseded = "flywheel_jobs_superseded_total"
+	// MetricJobsExpired counts the jobs that were still waiting at their expiry, so that no
+	// attempt of them started after it. It is no count of failures, though an earlier attempt
+	// of such a job may have failed. A steady rate means that work waits longer than it is
+	// worth, for want of runners or because its queue is paused.
+	MetricJobsExpired = "flywheel_jobs_expired_total"
 	// MetricSweepReclaimed counts the expired leases a sweep pass took, whether it
 	// returned each job to available or discarded it — work a crashed executor
 	// left behind that the sweep, not clean finalization, recovered. It is the
@@ -137,6 +142,7 @@ type HistogramConfig struct {
 //	OnSweep  -> Histogram(flywheel_sweep_duration_seconds, secs, {})
 //	            Count(flywheel_sweep_reclaimed_total, reclaimed, {})
 //	            Count(flywheel_sweep_discarded_total, discarded, {})
+//	OnExpire -> Count(flywheel_jobs_expired_total, jobs, {kind, queue})
 //
 // The duration series are histograms, not summaries, so p50/p99 are derivable:
 // flywheel_job_duration_seconds was upgraded from the summary Observe form. A
@@ -159,8 +165,12 @@ func NewMetrics(rec MetricsRecorder) *MetricsObserver {
 	return &MetricsObserver{rec: rec}
 }
 
-// Compile-time proof MetricsObserver satisfies the flywheel.Observer contract.
-var _ flywheel.Observer = (*MetricsObserver)(nil)
+// Compile-time proof MetricsObserver satisfies the flywheel.Observer contract, and hears of
+// expired jobs.
+var (
+	_ flywheel.Observer       = (*MetricsObserver)(nil)
+	_ flywheel.ExpiryObserver = (*MetricsObserver)(nil)
+)
 
 // OnClaim counts the jobs claimed in a batch, sliced by executor class, and
 // records the claim round-trip duration sliced by class and queue set. The queue
@@ -240,6 +250,19 @@ func (m *MetricsObserver) OnSweep(_ context.Context, ev flywheel.SweepEvent) {
 	m.rec.Histogram(MetricSweepDuration, ev.Duration.Seconds(), nil)
 	m.rec.Count(MetricSweepReclaimed, int64(ev.Reclaimed), nil)
 	m.rec.Count(MetricSweepDiscarded, int64(ev.Discarded), nil)
+}
+
+// OnExpire counts the expired jobs of a batch, sliced by kind and queue, with one call to the
+// recorder for each pair: an outage can leave thousands of jobs of a few kinds.
+func (m *MetricsObserver) OnExpire(_ context.Context, ev flywheel.ExpireEvent) {
+	type series struct{ kind, queue string }
+	counts := map[series]int64{}
+	for _, job := range ev.Jobs {
+		counts[series{job.Kind, job.Queue}]++
+	}
+	for s, n := range counts {
+		m.rec.Count(MetricJobsExpired, n, map[string]string{TagKind: s.kind, TagQueue: s.queue})
+	}
 }
 
 // MemRecorder is a concurrent-safe, in-memory MetricsRecorder. It is three things

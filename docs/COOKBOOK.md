@@ -5,8 +5,8 @@
 
 # Enqueue cookbook
 
-Recipes for enqueueing a job once, joining one in flight, making side effects safe to repeat, and recording
-who enqueued a job. Most name the anti-pattern they replace. For the guarantees underneath them, see
+Recipes for enqueueing a job once, joining one in flight, making side effects safe to repeat, dropping work that comes too
+late, and recording who enqueued a job. Most name the anti-pattern they replace. For the guarantees underneath them, see
 [`CONTRACT.md`](CONTRACT.md). To check in a test that your code follows one, see
 [Testing your jobs](guides/testing.md).
 
@@ -27,6 +27,7 @@ who enqueued a job. Most name the anti-pattern they replace. For the guarantees 
 - [9. Enqueue inside your own transaction](#9-enqueue-inside-your-own-transaction--pgx-databasesql-or-an-orm)
 - [10. Undo a job that failed for good](#10-undo-a-job-that-failed-for-good--insertoptsonend)
 - [11. Insert many jobs, and one that runs after them all](#11-insert-many-jobs-and-one-that-runs-after-them-all--insertbatch)
+- [12. Drop work that comes too late](#12-drop-work-that-comes-too-late--insertoptsexpiresat)
 
 <br>
 
@@ -88,7 +89,8 @@ One open order per account, one active investigation per person, one sync in fli
 `UniqueActiveKey` collides only with a
 *still-live* job carrying the same key (available, running, retryable, scheduled, or paused) and frees
 once that job reaches a terminal state, so the next request after the current one finishes enqueues
-normally.
+normally. A job that has [expired](guides/expiring-jobs.md#unique-keys) doesn't hold it either: the insert ends that job and
+lands.
 
 <!-- snippet:unique-active-key -->
 ```go
@@ -211,9 +213,9 @@ reads the same output, so the work runs once for all of them. A caller that arri
 finished starts the next run: the key freed when the job did.
 
 - **`ctx` is the only bound.** `WaitForJob` waits until the job is terminal, so give it a deadline: a
-  paused job, or one whose queue no runner serves, would otherwise be waited on forever. At the deadline
-  it returns the last view it read and an error wrapping `ctx.Err()` that says what state the job was
-  still in.
+  paused job, or one whose queue no runner serves, would be waited on forever, unless it
+  [expires](guides/expiring-jobs.md). At the deadline it returns the last view it read and an error wrapping
+  `ctx.Err()` that says what state the job was still in.
 - **Wait after an outbox commit.** A job inserted on `InsertOpts.Exec` is invisible to `db` until your
   transaction commits, and waiting on it before then returns `ErrJobNotFound`.
 - **Wait on the primary.** Pass `WaitForJob` the database the job was written through, not a read
@@ -439,6 +441,7 @@ before writing, kept only because the write and the job's completion commit apar
 | Make an external call happen once across attempts | *(not a job key)*: use `Job.EffectKey(name)` as the provider's idempotency key or a ledger's unique key | — | — | a new job has new keys |
 | Commit a write to the runtime's database and the job's completion together | *(not a job key)*: `CompleteTx` on the write's transaction | — | — | the job completes iff your transaction commits |
 | Insert many jobs together, once, and run another after them all | `BatchSpec.UniqueKey`, and any key on the items | any job that bears one of the keys; nothing of the batch is then inserted | the batch's own row is deleted, purged, or removed by retention; per the key type above for an item's | per the key type above |
+| Drop work that comes too late | *(not a key)*: `InsertOpts.ExpiresAt`, or the kind's `ExpiresIn` | — | — | an expired job holds no `UniqueActiveKey`, but still its `UniqueKey` |
 | Enqueue atomically with your own write | *(any key)* + `InsertOpts.Exec` (pgx, `database/sql`, or the `*sql.Tx` under an ORM's transaction) | per the key | per the key | the job exists iff your transaction commits; a collision leaves the transaction usable |
 
 **`UniqueKey` collides with a finished job on purpose:** that is what "at most once" means. If the key should
@@ -504,8 +507,8 @@ has to learn the convention. The hook is one place, and it sees every insert pat
 worker's context does not carry the Runner's. That continuation has the request id and the trace context of the job it
 follows, and nothing else.
 
-**Keep the hook small and quick.** It may run inside the transaction of a finalize or a sweep batch, so
-it must not block on I/O. It cannot refuse an insert, but its keys count toward `MaxMetadataBytes`
+**Keep the hook small and quick.** It may run inside the transaction of a finalize, or of a batch of jobs that
+a scheduler ends, so it must not block on I/O. It cannot refuse an insert, but its keys count toward `MaxMetadataBytes`
 (8 KiB): a result that pushes the merged object past it, or that JSON cannot encode, fails the insert. For a
 follow-up it fails the finalize that inserts it. A continuation is enqueued without what the hook returned.
 
@@ -661,8 +664,8 @@ the wake is a hint: without one, the runners find the job at their next poll.
 ## 10. Undo a job that failed for good — `InsertOpts.OnEnd`
 
 [What runs next](guides/what-runs-next.md#undo-a-job-that-failed-for-good) shows how a job names the one that undoes it, with
-an undo that does no harm when there is nothing to undo. A refund has to know more. A charge that is discarded, cancelled, or
-lost with its process may have taken the money or not, and a refund that is made twice is paid twice:
+an undo that does no harm when there is nothing to undo. A refund has to know more. A charge that is discarded, cancelled,
+expired, or lost with its process may have taken the money or not, and a refund that is made twice is paid twice:
 
 <!-- snippet:refund -->
 ```go
@@ -689,7 +692,7 @@ func (w RefundWorker) Work(ctx context.Context, job *flywheel.Job[ChargeInvoice]
         return flywheel.Result{}, flywheel.Permanent(errors.New("this refund follows no charge"))
     }
     if ended.Attempt == 0 {
-        return flywheel.Result{}, nil // the charge was cancelled before it started: it took nothing
+        return flywheel.Result{}, nil // the charge ended before it ever started: it took nothing
     }
     if still, err := ended.StillEnded(ctx, w.DB); err != nil || !still {
         return flywheel.Result{}, err // the charge was retried since
@@ -755,3 +758,28 @@ insert it again ([Batches](guides/what-runs-next.md#batches)).
 
 **The anti-pattern it replaces:** a job that inserts the others and waits until they are done. It holds a slot all the while,
 and starts over when its process dies.
+
+<br>
+
+## 12. Drop work that comes too late — `InsertOpts.ExpiresAt`
+
+A discount ends at midnight. The email that announces it must not go out after that, whether the runners were down, the queue
+was paused, or the mail server refused it until then. The end is in the data, so give it to the job:
+
+<!-- snippet:expires-at -->
+```go
+_, err := flywheel.Insert(ctx, client, AnnounceDiscount{ID: discount.ID}, flywheel.InsertOpts{
+    ScheduleAt: &discount.StartsAt,
+    ExpiresAt:  &discount.EndsAt, // no attempt starts at or after this
+})
+```
+
+- **When the same limit suits every job of a kind,** name it once, as `ExpiresIn` in its worker's `Defaults`.
+- **An attempt that has started goes on.** Give a slow one a `Timeout` too.
+- **When the end changes, the job doesn't hear of it.** No control sets another expiry: cancel the job, and enqueue a new one.
+
+[Jobs that expire](guides/expiring-jobs.md) has the rest: what follows such a job, schedules, and how to bring one back.
+
+**The anti-pattern it replaces:** a worker that compares the clock with the time in its args and returns `nil` when it is late.
+Each stale job still waits for a slot and writes a run, a paused queue keeps all of them, and the job reads `succeeded` though
+nothing was sent.

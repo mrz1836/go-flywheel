@@ -64,6 +64,7 @@ type kindDefaults struct {
 	priority      int
 	maxAttempts   int
 	timeout       time.Duration
+	expiresIn     time.Duration
 	executorClass ExecutorClass
 	tags          []string
 	// onEnd is the kind's own list of what follows the end of its jobs, as a row stores
@@ -89,6 +90,7 @@ func kindDefaultsOf(kind string, opts InsertOpts) (*kindDefaults, error) {
 		priority:      opts.Priority,
 		maxAttempts:   opts.MaxAttempts,
 		timeout:       opts.Timeout,
+		expiresIn:     max(opts.ExpiresIn, 0),
 		executorClass: opts.ExecutorClass,
 		tags:          slices.Clone(opts.Tags),
 		onEnd:         onEnd,
@@ -112,6 +114,9 @@ func (d *kindDefaults) applyTo(opts InsertOpts) InsertOpts {
 	}
 	if opts.Timeout == 0 {
 		opts.Timeout = d.timeout
+	}
+	if opts.ExpiresIn == 0 && opts.ExpiresAt == nil {
+		opts.ExpiresIn = d.expiresIn
 	}
 	if opts.ExecutorClass == AnyClass {
 		opts.ExecutorClass = d.executorClass
@@ -316,10 +321,10 @@ func (reg *Registry) follows(kind string) bool {
 }
 
 // kindRegistryKey carries a Registry on the context a Runner finalizes on, a Scheduler
-// sweeps on, or Registry.Enqueue inserts on.
+// sweeps and ends expired jobs on, or Registry.Enqueue inserts on.
 type kindRegistryKey struct{}
 
-// withKindRegistry returns ctx carrying reg, so the finalize or the sweep it reaches
+// withKindRegistry returns ctx carrying reg, so the finalize or the pass it reaches
 // applies reg's worker defaults to the follow-ups and continuations it inserts, and an
 // insert to the continuations the job names. A nil reg returns ctx unchanged.
 func withKindRegistry(ctx context.Context, reg *Registry) context.Context {

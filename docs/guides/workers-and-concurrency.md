@@ -213,7 +213,8 @@ pair together to stretch the same budget across the outage. With `RetryBackoffBa
 `MaxRetryBackoff: 30m` the ladder climbs `30s → 1m → 2m → 4m → 8m → 16m` and then holds at 30m, so
 `MaxAttempts: 8` spans about an hour and `MaxAttempts: 20` spans most of a workday (~7h). The cap only
 widens the spacing of the later retries, never the first one's delay. Pick the outage length you must ride
-out, then choose the ceiling and `MaxAttempts` so their ladder covers it.
+out, then choose the ceiling and `MaxAttempts` so their ladder covers it. Where a late retry is worth nothing, give the job
+[an expiry](expiring-jobs.md): no attempt starts after that, whatever is left of the budget.
 
 <br>
 
@@ -234,14 +235,19 @@ stateDiagram-v2
     running --> available: its process stopped or died
     running --> discarded: no attempts left, or a permanent error
     running --> cancelled: Cancel
+    available --> expired: not started in time
+    retryable --> expired
+    scheduled --> expired
     succeeded --> [*]
     discarded --> [*]
     cancelled --> [*]
+    expired --> [*]
 ```
 
 Operators move jobs too: a waiting job can be paused, which holds it until it is resumed as `available`, and any
 unfinished job can be cancelled ([Job controls](job-controls.md)). A job enqueued for a later time is `available`
-with a due time in the future, not `scheduled`.
+with a due time in the future, not `scheduled`. Only a job that was given [an expiry](expiring-jobs.md) can end as
+`expired`, a paused one too.
 
 **An error is retried unless its class says otherwise.** Every failed attempt is recorded with an error class:
 
@@ -264,7 +270,8 @@ recover a panic on a goroutine that a worker starts, which ends the process.
 **A timeout bounds one attempt.** It comes from the first of these that is set: the job's `InsertOpts.Timeout`
 (or its kind's `Defaults`), the worker's `Timeouter`, and `RunnerConfig.DefaultTimeout`. None is set by default,
 and `workers.HTTPWorker` then bounds its request at five minutes. The runner cancels the worker's context when
-the time is up; a worker that ignores its context runs on.
+the time is up; a worker that ignores its context runs on. How late an attempt may start is another matter, the job's
+[expiry](expiring-jobs.md).
 
 **Args that do not decode are never retried.** When a job's stored args do not fit its worker's args type, the
 worker never runs: the attempt fails with `jobs: decode args for kind "…": …`, which matches `ErrDecodeArgs` and
@@ -460,4 +467,4 @@ connection's pragmas), and the `Registry`, `Driver`, and database handle are all
 
 ---
 
-**Next: [Deploys and job kinds](deploys-and-kinds.md)** · [All documentation](../README.md) · Related: [Leases and cancellation](leases-and-cancellation.md), [Limits and admission](limits-and-admission.md), [Deploys and job kinds](deploys-and-kinds.md)
+**Next: [Deploys and job kinds](deploys-and-kinds.md)** · [All documentation](../README.md) · Related: [Leases and cancellation](leases-and-cancellation.md), [Limits and admission](limits-and-admission.md), [Jobs that expire](expiring-jobs.md)

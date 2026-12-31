@@ -130,7 +130,8 @@ The table is empty when the code returned before it enqueued anything, when it e
 |---|---|
 | `Queue`, `Priority`, `MaxAttempts`, `ExecutorClass`, `UniqueKey`, `UniqueActiveKey`, `Parent` | it has the same value |
 | `Timeout` | it has the same timeout, in whole milliseconds, which is how it is stored |
-| `ScheduleAt` | it is due at the same time, to the microsecond |
+| `ScheduleAt`, `ExpiresAt` | it is due, or expires, at the same time, to the microsecond |
+| `ExpiresIn` | it expires that long after it is due, whichever of the two options the insert was given. It may be later by a tenth, or by a second if that is more, since on PostgreSQL a job inserted late in a transaction is due from the start of that. A negative one matches a job that never expires |
 | `Tags` | it has every tag you name. It may have more |
 | `Metadata` | it has every key you name, with an equal value. It may have more |
 | `RequestID` | it was enqueued under this request id |
@@ -140,9 +141,9 @@ The table is empty when the code returned before it enqueued anything, when it e
 - **Build the `Client` in the test as your program does.** What is compared is the stored job. The [worker's
   defaults](deploys-and-kinds.md#worker-defaults) are on it only if the client has `ClientOpts.Registry`, and [an insert
   hook's metadata](enqueueing.md#tags-metadata-and-who-enqueued-a-job) only if it has `ClientOpts.InsertHook`.
-- **Check `MaxAttempts`, `Priority` and `ScheduleAt` before the job runs.** The job is compared as it is now. A retry, a
-  [snooze](workers-and-concurrency.md#what-an-error-does-to-a-job) or a [job control](job-controls.md) may have changed
-  those three.
+- **Check `MaxAttempts`, `Priority`, `ScheduleAt` and the expiry before the job runs.** The job is compared as it is now. A
+  retry, a [snooze](workers-and-concurrency.md#what-an-error-does-to-a-job) or a [job control](job-controls.md) may have
+  changed them.
 
 **`RequireEnqueued` returns the job,** for everything the options can't say. Code that enqueues a job for tomorrow reads
 the clock itself, so a test can't name the exact time. It can check that the time is about right:
@@ -363,7 +364,7 @@ func TestApprovedInvoiceIsEmailed(t *testing.T) {
 ```
 
 Only that job runs, even when others are due before it. The test fails, with the reason, if your runner could not take
-the job now: it is finished or paused, it is due later, or it is on a queue the runner doesn't serve.
+the job now: it is finished or paused, it is due later or has expired, or it is on a queue the runner doesn't serve.
 
 - **`env.Context()` is the test's context with [the `Env`'s clock](#set-the-clock) on it.** Pass it to the code that
   enqueues.
@@ -479,7 +480,7 @@ as the jobs in it. There are three calls, and each returns the attempts it made,
 | Call | The clock | What runs |
 |---|---|---|
 | `RunDue()` | stays where it is, or keeps up with the real time if you set no `Start` | Every job due now, and every job those make due now |
-| `Advance(d)` | moves on by `d`, stopping at each moment something is due | The same at each stop, with the clock at that time |
+| `Advance(d)` | moves on by `d`, stopping at each moment something is due or expires | The same at each stop, with the clock at that time |
 | `Drain()` | moves from one due job to the next | Every job, until none is left that this runner can run |
 
 `RunDue` and `Advance` also fire your schedules. `Drain` doesn't, because a schedule never ends. The next `RunDue` or
@@ -511,6 +512,11 @@ func TestEmailInvoiceIsSentOnceTheServerIsBack(t *testing.T) {
 
 A snooze, a job scheduled for next week, a follow-up and [what runs after it](what-runs-next.md) are run the same way. A
 retry's delay is partly random, so check that the retry ran, not when.
+
+**A job that waits past its [expiry](expiring-jobs.md) is ended,** as by a scheduler in production, whether you gave the
+`Env` one or not, and each call logs how many it ended. What follows them runs with the other jobs. A paused job
+expires too, though `Drain` doesn't move the clock to the expiry of a job that this runner can't run.
+[This test](expiring-jobs.md#testing-it) shows a job that comes too late.
 
 **Jobs run in the order a runner claims them:** by priority, then by the time they are due. Two that are alike in both, such
 as two jobs enqueued while the clock stands still, may run in either order. If a test needs one of them first, give them
@@ -596,7 +602,7 @@ func TestDailyInvoiceIsEmailedAtNine(t *testing.T) {
 - **Give each test a database of its own.** A schedule that is in the database already keeps its next time.
 - **A cron that names no zone is read in the zone of `Start`.** To see what a schedule does [the night the clocks
   change](periodic-jobs.md#time-zones-and-clock-changes), set `Start` the day before, in the zone your program runs in.
-- **The scheduler's other work doesn't run,** such as retention.
+- **The scheduler's other work doesn't run,** such as retention, but for the end of expired jobs.
 
 ### When something doesn't run
 
@@ -616,7 +622,8 @@ kinds](deploys-and-kinds.md#rolling-deploys-and-new-job-kinds)). That takes some
 clock, and each call logs the kinds it discarded. Usually the worker isn't registered. If the kind is another runner's, set
 `UnknownKindGrace: -1` on the config, and the job is discarded at its first attempt.
 
-**A call stops at 1,000 attempts, and fails the test.** Moments when only a schedule was due, and no job ran, count too.
+**A call stops at 1,000 attempts, and fails the test.** Moments when no job ran, though a schedule was due or a job expired,
+count too.
 The message names the kind or the schedule that took the most. Often a job enqueues itself for ever. A schedule that fires
 each minute also gets there within a day, so advance it by hours.
 

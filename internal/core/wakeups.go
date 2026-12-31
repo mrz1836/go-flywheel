@@ -417,8 +417,9 @@ type wakeupsKey struct{}
 // how they find the hub.
 //
 // It also overrides the hub of a component the context reaches: a Client's
-// insert, a Runner's finalize, a Scheduler's tick and sweep. A nil w returns ctx
-// unchanged.
+// insert, a Runner's finalize, a Scheduler's tick, sweep and expiry pass. SweepWithOptions
+// and ExpireJobsWithOptions, which have no component, wake this one or none. A nil w
+// returns ctx unchanged.
 func WithWakeups(ctx context.Context, w *Wakeups) context.Context {
 	if w == nil {
 		return ctx

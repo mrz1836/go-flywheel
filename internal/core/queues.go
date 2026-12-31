@@ -35,6 +35,9 @@ type QueueInfo struct {
 // their states — pausing a queue holds it, it does not drain it. A queue no job
 // has used yet can be paused, and stays paused for the jobs that arrive.
 //
+// A pause doesn't stop the clock of a job's expiry (InsertOpts.ExpiresAt): a job that
+// reaches it while its queue is paused ends as expired.
+//
 // It writes the pause into the queue's job_queues row, creating it: when, and
 // the type, id, and reason of the context's actor (WithActor; the system when
 // there is none). In the same transaction — a savepoint when db is a caller's

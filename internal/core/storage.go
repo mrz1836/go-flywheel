@@ -40,7 +40,7 @@ type StorageParameter struct {
 // available → running → terminal, plus one extra pair per retry, and none of
 // those updates can be HOT: a HOT update requires that no index-relevant column
 // change, and `state` appears in the predicate of jobs_ready,
-// jobs_unique_active_key, jobs_running_leased, and jobs_state. So every
+// jobs_unique_active_key, jobs_running_leased, jobs_expiring, and jobs_state. So every
 // transition writes a new tuple version and maintains indexes, and PostgreSQL's
 // cluster-wide autovacuum defaults are not tuned for that rate.
 //

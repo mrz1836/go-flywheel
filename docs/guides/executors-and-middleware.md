@@ -102,7 +102,9 @@ default:
 
 **What `RunUntilIdle` guarantees.** It returns `nil` only when no job in the database is in a non-terminal
 state, on any queue and of any class, not merely when this runner found nothing to claim. A job another pool is
-still running, one waiting out a retry backoff, one scheduled for later, and a paused one all keep it looping.
+still running, one waiting out a retry backoff, one scheduled for later, and a paused one all keep it looping. One that
+has [expired](expiring-jobs.md) doesn't: `RunUntilIdle` ends such jobs itself, on every queue. What follows them is a job like
+any other: this runner runs it on a queue it serves, and is kept waiting by it on any other.
 So in a shared database the deadline is the usual way it ends, and `context.DeadlineExceeded` means the budget
 was spent, not that something failed. A short database failure does not end it: it backs off and retries, and
 returns the error only once the [poll backoff](workers-and-concurrency.md#poll-and-retry-backoff) reaches its
@@ -138,10 +140,14 @@ newer binary registers can be claimed by the older one, so
 [Rolling deploys and new job kinds](deploys-and-kinds.md#rolling-deploys-and-new-job-kinds) applies, its
 first-rollout caveat included.
 
-> **Run a scheduler in the long-running process only.** The scheduler owns the periodic ticks and the lease
-> sweep that reclaims jobs whose executor died. Schedulers on one database elect a leader, and only the
-> leader does that work, so every long-running process may have one. A bounded process gains nothing from one: it
-> would stand by, or lead only until it exits.
+> **Run a scheduler in the long-running process only.** The scheduler owns the periodic ticks, the lease
+> sweep that reclaims jobs whose executor died, and the end of jobs that expired. Schedulers on one database elect a leader,
+> and only the leader does that work, so every long-running process may have one. A bounded process gains nothing from one:
+> it would stand by, or lead only until it exits.
+
+**A `Driver` that you wrote yourself decides what a runner claims.** Nothing after the claim looks at a job's
+[expiry](expiring-jobs.md), so its `Dequeue` has to leave out the jobs whose `expires_at` has come, by the clock it compares
+`scheduled_at` with. One that wraps a built-in driver has that already.
 
 A complete, runnable version, on SQLite so that it needs no setup, is
 [`examples/split-executors`](../../examples/split-executors).

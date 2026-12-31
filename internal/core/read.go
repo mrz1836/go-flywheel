@@ -44,6 +44,10 @@ type JobView struct {
 	// moves it forward, so it is not the enqueue time. A job that a shutdown handed
 	// back, or the lease sweep, keeps it.
 	ScheduledAt time.Time `json:"scheduled_at"`
+	// ExpiresAt is when the job stops being worth starting (InsertOpts.ExpiresAt); nil when
+	// it never does. It stays on a job that started in time, or that expired. One that still
+	// waits past it reads as waiting until an expiry pass ends it, though nothing starts it.
+	ExpiresAt *time.Time `json:"expires_at,omitempty"`
 	// FinalizedAt is when the job reached a terminal state; nil while it is still
 	// in flight.
 	FinalizedAt *time.Time `json:"finalized_at,omitempty"`
@@ -303,7 +307,7 @@ func jobViewColumns() []string {
 
 // jobViewSelect is jobViewColumns as a select list.
 const jobViewSelect = "id, kind, queue, state, parent_job_id, created_at, attempt, max_attempts, " +
-	"priority, executor_class, scheduled_at, finalized_at, updated_at, tags"
+	"priority, executor_class, scheduled_at, expires_at, finalized_at, updated_at, tags"
 
 // jobViewDest returns where a row selected as jobViewColumns scans to: r's
 // fields, in the list's order. An id scans into a string, so a uuid id reads as
@@ -311,7 +315,7 @@ const jobViewSelect = "id, kind, queue, state, parent_job_id, created_at, attemp
 func jobViewDest(r *jobRow) []any {
 	return []any{
 		&r.ID, &r.Kind, &r.Queue, &r.State, &r.ParentJobID, &r.CreatedAt, &r.Attempt, &r.MaxAttempts,
-		&r.Priority, &r.ExecutorClass, &r.ScheduledAt, &r.FinalizedAt, &r.UpdatedAt, (*[]byte)(&r.Tags),
+		&r.Priority, &r.ExecutorClass, &r.ScheduledAt, &r.ExpiresAt, &r.FinalizedAt, &r.UpdatedAt, (*[]byte)(&r.Tags),
 	}
 }
 
@@ -456,7 +460,8 @@ func CountRuns(ctx context.Context, db Executor) (int64, error) {
 
 // CountActiveJobs returns how many jobs are still in a non-terminal state,
 // reading through db (soft-deleted excluded). It is the inspection seam for
-// "pending work remaining" telemetry.
+// "pending work remaining" telemetry. A job past its expiry counts until a pass
+// ends it.
 func CountActiveJobs(ctx context.Context, db Executor) (int64, error) {
 	n, err := countActive(ctx, db)
 	if err != nil {
@@ -530,6 +535,7 @@ func jobViewFromRow(r jobRow) JobView {
 		Priority:      r.Priority,
 		ExecutorClass: r.ExecutorClass,
 		ScheduledAt:   r.ScheduledAt,
+		ExpiresAt:     r.ExpiresAt,
 		FinalizedAt:   r.FinalizedAt,
 		UpdatedAt:     r.UpdatedAt,
 		Tags:          tags,

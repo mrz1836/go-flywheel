@@ -46,9 +46,12 @@ func (t *transition) revived() bool {
 	return isTerminalStateString(string(t.From)) && !isTerminalStateString(string(t.To))
 }
 
-// attemptMayRun reports whether the job was ended from outside while an attempt held
-// it, by a cancel or by the sweep, so that its worker may not have returned.
-func (t *transition) attemptMayRun() bool { return t.From == StateRunning && !t.ByAttempt }
+// attemptMayRun reports whether the worker of last, the last attempt of the job, may not have
+// returned though the move ended the job. The attempt that ended its job itself has. Any other
+// has not when it held the job still, or when the job was put back beside it and waited again.
+func (t *transition) attemptMayRun(last lastRun) bool {
+	return !t.ByAttempt && (t.From == StateRunning || last.mayRun())
+}
 
 // lastRun is how the job's last attempt went, as the move tells it.
 func (t *transition) lastRun() lastRun {
@@ -66,15 +69,15 @@ func (t *transition) lastRun() lastRun {
 // transaction, so that what a job's end sets off is written with the end itself.
 // Every path that ends a job, takes it out of running or brings a finished one
 // back calls it once per transaction: a finalize and CompleteTx, the lease sweep,
-// the cancels, the retries and the replays. It comes after the state change and
-// before the control's audit entries. A finalize calls it before it writes the run
-// row, and the sweep after it has crashed the runs of the jobs it took.
+// the end of expired jobs (expireDue), the cancels, the retries and the replays. It comes
+// after the state change and before the control's audit entries. A finalize calls it before
+// it writes the run row, and the sweep after it has crashed the runs of the jobs it took.
 //
 // A finalize whose claim was lost doesn't call it: whoever took the claim did.
 // The controls that only hold, move, prioritize or remove a job don't either.
 //
-// moved is one move from a finalize and up to a batch of them from a sweep or a
-// batched control, each job at most once. In order:
+// moved is one move from a finalize and up to a batch of them from a sweep, an expiry
+// pass or a batched control, each job at most once. In order:
 //
 //   - The jobs that ended have their on_end continuations inserted (enqueueOnEnd).
 //   - The finished jobs that were put back to work forget a group that has been judged

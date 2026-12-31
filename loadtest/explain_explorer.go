@@ -218,7 +218,7 @@ func explorerShapes(now time.Time, running string) []explorerShape {
 		{"tag, newest first: 0.1% of jobs", "jobs_explore_tags", true, page(flywheel.JobQuery{Tags: []string{"tag-7"}})},
 		{"tag, newest first: 10% of jobs", "jobs_explore_tags", true, page(flywheel.JobQuery{Tags: []string{"common"}})},
 		{
-			"finished, three terminal states", "jobs_finished", false,
+			"finished, every terminal state", "jobs_finished", false,
 			page(flywheel.JobQuery{Sort: flywheel.JobSortFinished, States: terminal}),
 		},
 		{"scheduled, claimable states in one queue", "jobs_ready", false, page(flywheel.JobQuery{

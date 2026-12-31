@@ -8,6 +8,8 @@ import (
 	"slices"
 	"strings"
 	"time"
+
+	flywheel "github.com/mrz1836/go-flywheel"
 )
 
 // The soak's job behaviors: what the worker does with a job, carried in its args
@@ -181,9 +183,9 @@ type jobTracker struct {
 	unverifiable []string
 	stuck        []string
 
-	succeeded, discarded, cancelled int64
-	succeededEffects                []string
-	succeededParents                map[string]string
+	succeeded, discarded, cancelled, expired int64
+	succeededEffects                         []string
+	succeededParents                         map[string]string
 }
 
 // newJobTracker returns an empty tracker for a run with the given retention.
@@ -218,7 +220,7 @@ func (t *jobTracker) track(id, behavior string, at time.Time) bool {
 
 // terminalState reports whether a jobs.state is final.
 func terminalState(state string) bool {
-	return state == "succeeded" || state == "discarded" || state == "cancelled"
+	return slices.Contains(flywheel.TerminalStates(), flywheel.JobState(state))
 }
 
 // observe records what one query of the jobs table saw: states holds the jobs it
@@ -277,6 +279,8 @@ func (t *jobTracker) retire(id, behavior, state string) {
 		t.discarded++
 	case "cancelled":
 		t.cancelled++
+	case "expired":
+		t.expired++
 	}
 }
 

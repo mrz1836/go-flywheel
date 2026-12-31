@@ -366,7 +366,7 @@ func onEndDefaultsSuite(t *testing.T, open dbOpener) {
 	Register(reg, stampTestWorker{kind: "job"})
 	filled := storedContinuation{
 		On: EndAny, Kind: "report.rollup", Queue: "reports", Priority: 30, ExecutorClass: "batch", MaxAttempts: 3,
-		TimeoutMs: 20_000, Tags: []string{"reports"},
+		TimeoutMs: 20_000, ExpiresInMs: 300_000, Tags: []string{"reports"},
 	}
 	bare := storedContinuation{On: EndAny, Kind: "report.rollup"}
 	opts := InsertOpts{Queue: "followed", OnEnd: []Continuation{{On: EndAny, Kind: "report.rollup"}}}
@@ -398,6 +398,7 @@ func onEndDefaultsSuite(t *testing.T, open dbOpener) {
 			require.Len(t, followers, 1)
 			assert.Equal(t, routing{
 				Queue: "reports", Priority: 30, MaxAttempts: 3, TimeoutMs: 20_000, ExecutorClass: "batch", Tags: []string{"reports"},
+				ExpiresIn: 5 * time.Minute,
 			}, routingOfRow(followers[0]), "the Runner that ends the job knows the kind too")
 		})
 	}

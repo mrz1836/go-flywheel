@@ -807,8 +807,8 @@ const attemptJobStateSQL = `SELECT state FROM jobs WHERE id = $1 LIMIT 1`
 // id, and d, the defaults of fu's kind (nil for none).
 //
 // Each routing field fu leaves zero takes d's, then the runtime's default: queue,
-// priority, executor class, and tags from fu, max attempts and timeout from d
-// alone, since a FollowUp names neither.
+// priority, executor class, and tags from fu, max attempts, timeout and expiry from
+// d alone, since a FollowUp names none of them.
 //
 // Its tags are fu's, else d's. Its metadata is fu's, merged over inherited (the
 // finishing job's trace context) and under the context's request id, and stamped by
@@ -841,6 +841,10 @@ func buildChildRow(
 	routed := d.applyTo(InsertOpts{
 		Queue: fu.Queue, Priority: fu.Priority, ExecutorClass: fu.ExecutorClass, Tags: fu.Tags,
 	})
+	routed.ScheduleAt, routed.UniqueKey = fu.ScheduleAt, fu.UniqueKey
+	if err := checkExpiry(ctx, routed); err != nil {
+		return jobRow{}, fmt.Errorf("jobs: build follow-up %q: %w", fu.Kind, err)
+	}
 	queue := orString(routed.Queue, defaultQueue)
 	recordedParent := ""
 	if fu.Parent {
@@ -861,7 +865,6 @@ func buildChildRow(
 			return jobRow{}, fmt.Errorf("jobs: build follow-up %q: its metadata holds %w", fu.Kind, err)
 		}
 	}
-	routed.ScheduleAt, routed.UniqueKey = fu.ScheduleAt, fu.UniqueKey
 	if fu.Parent {
 		routed.Parent = &parentID
 	}

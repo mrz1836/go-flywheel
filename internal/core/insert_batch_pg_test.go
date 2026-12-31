@@ -22,6 +22,16 @@ func TestInsertBatchRefusesACollisionPostgres(t *testing.T) {
 	onBothIDTypes(t, batchCollisionSuite)
 }
 
+func TestInsertBatchLandsOnceItsActiveKeyIsFreePostgres(t *testing.T) {
+	t.Parallel()
+	onBothIDTypes(t, freedBatchKeySuite)
+}
+
+func TestARefusedInsertBatchIsRefusedAtOncePostgres(t *testing.T) {
+	t.Parallel()
+	refusedAtOnceSuite(t, postgresOpener)
+}
+
 func TestInsertBatchRollsBackWithTheCallerPostgres(t *testing.T) {
 	t.Parallel()
 	onBothIDTypes(t, batchInACallersTransactionSuite)

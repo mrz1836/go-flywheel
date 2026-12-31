@@ -100,7 +100,8 @@ first runs one interval after it is added. To try a schedule right away, run `fl
 retried is left out, and `flywheel schedule trigger` is refused meanwhile. After downtime a schedule that missed runs does
 one. When each run is work of its own, such as one import for each hour, set `max_catch_up` to the most you want made up
 for: those runs may then go side by side. `overlap` and `catch_up` say the rest
-([Slow runs and downtime](../../cmd/flywheel/README.md#slow-runs-and-downtime)).
+([Slow runs and downtime](../../cmd/flywheel/README.md#slow-runs-and-downtime)). No schedule in the file can have [an
+expiry](expiring-jobs.md): a run that waits for a free slot starts however late it is.
 
 The file is the source of truth: `serve` applies it on every start and [reload](#reloading), disables the schedules it
 does not name, and re-creates a declared schedule deleted while it runs. To stop one until further notice, use

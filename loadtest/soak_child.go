@@ -244,7 +244,7 @@ func runSoakWorker(ctx context.Context, cfg soakChildConfig, out *protocolWriter
 }
 
 // runSoakScheduler runs the scheduler process: a bare Scheduler running the
-// lease sweep, retention, and one periodic definition.
+// lease sweep, the expiry pass, retention, and one periodic definition.
 func runSoakScheduler(ctx context.Context, cfg soakChildConfig, out *protocolWriter, logger *slog.Logger) error {
 	db, err := openPool(cfg.DSN, soakSchedulerConnections)
 	if err != nil {

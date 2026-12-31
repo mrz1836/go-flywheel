@@ -21,6 +21,9 @@ import (
 // (a span the worker's spans nest under, a tenant) or to replace what an attempt
 // returns, wrap the attempt with RunnerConfig.Middleware instead.
 //
+// One that has the method of ExpiryObserver too hears of the jobs that expired, which no
+// method here reports.
+//
 // OnStart fires only for a registered kind. A job whose kind the Runner does not
 // register never starts: it goes straight to OnFinish carrying ErrUnknownKind,
 // as a snooze with no error class while RunnerConfig.UnknownKindGrace defers it
@@ -229,6 +232,54 @@ type SweptJob struct {
 	// again, or StateDiscarded when the crashed attempt was its last or its
 	// DriverOpts.MaxCrashes-th crash.
 	State JobState
+}
+
+// ExpiryObserver is an optional interface of an Observer: one that has OnExpire too hears
+// which jobs expired. The Scheduler, ExpireJobsWithOptions and Runner.RunUntilIdle look for
+// it on the Observer they are given, so an Observer that wraps another passes the event on
+// by having it itself, as observers.Multi does.
+type ExpiryObserver interface {
+	// OnExpire fires once for each batch of expired jobs, after the batch has committed and
+	// before the pass begins its next. So a pass that ends more than a batch calls it more
+	// than once, and one that finds none, as most do, not at all. Nothing is reported for a
+	// batch that rolled back. No attempt of these jobs is in progress, so none of the
+	// per-attempt events reports their end.
+	//
+	// A fire of a schedule with OverlapSkip ends the one before it when that has expired, and
+	// the Scheduler reports that too, as a batch of one. Nobody hears of a job that another
+	// insert ended because it held the UniqueActiveKey of the new one
+	// (InsertOpts.UniqueActiveKey), a TriggerPeriodic's among them: a Client has no Observer.
+	OnExpire(ctx context.Context, ev ExpireEvent)
+}
+
+// ExpireEvent reports one batch of expired jobs that an expiry pass, or a fire of a schedule,
+// ended in one transaction. A pass that ends more reports several.
+type ExpireEvent struct {
+	// Duration is how long the batch took to end, with every time it was run again because
+	// PostgreSQL failed it for the sake of another transaction.
+	Duration time.Duration
+	// Jobs are the jobs the batch ended, the one that expired first ahead: at least one, and
+	// at most 1,000 unless ExpireOpts.BatchSize says otherwise. Events that keep coming mean
+	// that work is not started in time: too few runners for it, or a queue that is paused.
+	Jobs []ExpiredJob
+}
+
+// ExpiredJob is one job that expired: it was still waiting to start at its expiry, and has
+// been ended.
+type ExpiredJob struct {
+	JobID string
+	Kind  string
+	Queue string
+	// Attempt is how many times the job had been claimed, but for the claims that a shutdown
+	// handed back. One by a runner without a worker for the job's kind counts, though nothing
+	// ran. Zero is a job that still waited for its first attempt, and any other expired while
+	// it waited for the next.
+	Attempt int
+	// From is the state the job waited in: StateAvailable, StateScheduled, StateRetryable, or
+	// StatePaused.
+	From JobState
+	// ExpiresAt is the expiry it waited past.
+	ExpiresAt time.Time
 }
 
 // noopObserver is the default Observer when RunnerConfig.Observer is nil: every

@@ -67,7 +67,9 @@ type PeriodicSpec struct {
 	Overlap OverlapPolicy
 	// CatchUp is which missed buckets the schedule fires when it is next due:
 	// CatchUpMissed (the default; empty catches up too), CatchUpLatest, or
-	// CatchUpNone. Any other value is refused.
+	// CatchUpNone. Any other value is refused. A fire counts its kind's ExpiresIn
+	// (Defaults) from its own due time, so one that is later than that expires without
+	// running.
 	CatchUp CatchUpPolicy
 	// MaxCatchUp is the most missed buckets CatchUpMissed fires at once, from
 	// 1 to 1,000; zero takes SchedulerConfig.BackfillCap. It is refused with

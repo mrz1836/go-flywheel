@@ -439,6 +439,11 @@ func TestReplayHolderLookupReachesTheActiveKeyIndexPostgres(t *testing.T) {
 	}
 }
 
+func TestReplayStampsItsBatchesWithOneTimePostgres(t *testing.T) {
+	t.Parallel()
+	replayStampSuite(t, postgresOpener)
+}
+
 // genericPlan returns the generic plan of a recorded statement: it prepares the
 // statement as sent, $n parameters and all, and explains its execution with
 // plan_cache_mode forcing the generic plan, so no bound value can reach the

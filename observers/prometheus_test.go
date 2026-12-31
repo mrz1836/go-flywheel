@@ -238,7 +238,7 @@ func TestEveryMetricHasHelp(t *testing.T) {
 	t.Parallel()
 	for _, name := range []string{
 		MetricJobsClaimed, MetricJobsStarted, MetricJobsFinished, MetricJobsErrored, MetricJobsRetried,
-		MetricJobDuration, MetricJobsSuperseded, MetricSweepReclaimed, MetricSweepDiscarded, MetricClaimDuration,
+		MetricJobDuration, MetricJobsSuperseded, MetricJobsExpired, MetricSweepReclaimed, MetricSweepDiscarded, MetricClaimDuration,
 		MetricFinalizeDuration, MetricSweepDuration, MetricDroppedSeries, MetricQueueJobs, MetricQueueReady,
 		MetricQueueInFlight, MetricQueueOldestReady,
 	} {

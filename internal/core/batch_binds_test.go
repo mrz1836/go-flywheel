@@ -86,7 +86,7 @@ func oversizedBatchSuite(t *testing.T, open dbOpener, driver func(*testing.T, Ex
 		run    func(t *testing.T, db Executor) error
 	}{
 		{
-			name: "a staggered replay", perJob: 3,
+			name: "a staggered replay", perJob: 5,
 			seed: func(t *testing.T, db Executor, jobs int) {
 				seedTerminalChildrenBulk(t, db, "P", jobs, StateDiscarded, 3, old)
 			},
@@ -106,7 +106,7 @@ func oversizedBatchSuite(t *testing.T, open dbOpener, driver func(*testing.T, Ex
 			},
 		},
 		{
-			name: "a staggered bulk retry", perJob: 3,
+			name: "a staggered bulk retry", perJob: 5,
 			seed: func(t *testing.T, db Executor, jobs int) {
 				seedTerminalChildrenBulk(t, db, "P", jobs, StateDiscarded, 3, old)
 			},
@@ -242,8 +242,10 @@ func rowsPerStatement(t *testing.T, log *boundLog, cols, binds int) (perStatemen
 	for _, s := range log.take() {
 		perStatement = append(perStatement, len(s.args)/cols)
 		bound = append(bound, s.args...)
-		assert.Contains(t, s.query, "$"+strconv.Itoa(len(s.args))+")", "the statement has a placeholder for each value")
-		assert.NotContains(t, s.query, "$"+strconv.Itoa(len(s.args)+1)+",")
+		last := regexp.MustCompile(`\$` + strconv.Itoa(len(s.args)) + `\b`)
+		assert.Regexp(t, last, s.query, "the statement has a placeholder for each value")
+		beyond := regexp.MustCompile(`\$` + strconv.Itoa(len(s.args)+1) + `\b`)
+		assert.NotRegexp(t, beyond, s.query, "and for no more")
 		assert.LessOrEqual(t, len(s.args), binds)
 	}
 	return perStatement, bound
@@ -252,7 +254,8 @@ func rowsPerStatement(t *testing.T, log *boundLog, cols, binds int) (perStatemen
 // TestOversizedFollowUpChunkSplitsAtTheBindLimit proves a FollowUpChunkSize past
 // what one insert can bind takes as many children as it can and the rest in the
 // next: the finalize of a wide fan-out would otherwise fail, and its job's work
-// would run again after every sweep.
+// would run again after every sweep. The limit is that of children with an expiry, which
+// bind the most, for those without one too.
 func TestOversizedFollowUpChunkSplitsAtTheBindLimit(t *testing.T) {
 	t.Parallel()
 	for _, dialect := range bindDialects() {
@@ -260,18 +263,24 @@ func TestOversizedFollowUpChunkSplitsAtTheBindLimit(t *testing.T) {
 			t.Parallel()
 			log := &boundLog{}
 			ex := &bindRecorder{next: discardExec{dialect: dialect.name}, log: log}
-			insert := func(children int) {
-				_, _, err := insertFollowUps(t.Context(), ex, DriverOpts{FollowUpChunkSize: oversizedBatch, FollowUpLimit: children},
-					slices.Repeat([]FollowUp{{Kind: "child"}}, children), "parent", nil)
+			ctx := withKindRegistry(t.Context(), welcomeRegistry())
+			insert := func(kind string, children int) {
+				_, _, err := insertFollowUps(ctx, ex, DriverOpts{FollowUpChunkSize: oversizedBatch, FollowUpLimit: children},
+					slices.Repeat([]FollowUp{{Kind: kind}}, children), "parent", nil)
 				require.NoError(t, err)
 			}
-			insert(1)
-			cols := len(log.take()[0].args) // what the real insert binds for one child
-			fits := dialect.binds / cols
-			for children, want := range map[int][]int{fits: {fits}, fits + 1: {fits, 1}} {
-				insert(children)
-				perStatement, _ := rowsPerStatement(t, log, cols, dialect.binds)
-				assert.Equal(t, want, perStatement, "%d children", children)
+			fits := 0
+			for _, kind := range []string{"mail.welcome", "child"} { // the first expires
+				insert(kind, 1)
+				cols := len(log.take()[0].args) // what the real insert binds for one child
+				if fits == 0 {
+					fits = dialect.binds / cols
+				}
+				for children, want := range map[int][]int{fits: {fits}, fits + 1: {fits, 1}} {
+					insert(kind, children)
+					perStatement, _ := rowsPerStatement(t, log, cols, dialect.binds)
+					assert.Equal(t, want, perStatement, "%d children of the kind %s", children, kind)
+				}
 			}
 		})
 	}

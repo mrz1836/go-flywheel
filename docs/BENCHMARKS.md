@@ -3056,6 +3056,55 @@ go run -tags=loadtest ./loadtest/cmd/scenario -mix group -jobs 10000 -children 9
 
 <br/>
 
+## Jobs that expire
+
+A job without an expiry should pay nothing for those that have one ([Jobs that expire](guides/expiring-jobs.md)).
+
+**Without an expiry,** before there was one and with it, taken in turn: medians of 6 samples a side, and of 12 for
+`InsertMany`. None of the differences is outside the noise.
+
+| | SQLite, before → after | PostgreSQL, before → after |
+|---|---|---|
+| Claim of 32 | 729 → 706 µs | 1.87 → 1.84 ms |
+| Finalize | 113.0 → 114.1 µs | 387 → 381 µs |
+| `Enqueue`, one job at a time | – | 6,108 → 6,053 jobs/s |
+| `InsertMany`, chunks of 1,000 | – | 39,490 → 38,870 jobs/s |
+
+- **A claim checks the expiry of each job it reads,** in a row that it has in memory already.
+- **An insert names the column only when one of its jobs has an expiry.** With the column in every statement, `InsertMany` was 4
+  to 5 % slower on PostgreSQL.
+
+**With one.** `BenchmarkExpiryCalls` and `BenchmarkExpiryCallsPostgres`:
+
+| | SQLite | PostgreSQL |
+|---|---|---|
+| A pass that finds nothing to end, beside 50,000 waiting jobs | 15 µs | 142 µs |
+| Ending a batch of 1,000 jobs, which nothing follows | 12.2 ms | 31.5 ms |
+| A claim of 32 jobs behind 50,000 expired ones | 22.9 ms | 10.0 ms |
+
+- **The first is what every scheduler pays,** once in five seconds.
+- **A claim reads past the expired jobs at the front of its queue** until a pass has ended them. That matters only when very many
+  expire together. The next pass begins within five seconds, and ends 100,000 jobs in about four.
+
+**The claim's plan.** PostgreSQL's statistics can be older than the expiries of all the jobs that wait. Written as
+`expires_at > now()`, the condition then looks as if no job met it, and each claim would read and sort the whole backlog. The
+claim writes it as a `CASE`, for which there are no statistics ([What a claim reads](DATABASE.md#what-a-claim-reads)).
+`TestClaimPlanWithExpiryPostgres` pins the plan.
+
+**Environment:** Apple M1 Max, 10 cores, go1.27.5 darwin/arm64, and PostgreSQL 18.7 on the same machine. Other programs ran on
+it, so compare the ratios.
+
+```bash
+go test -run '^$' -bench 'BenchmarkExpiryCalls$' -benchtime 50x -benchmem ./internal/core/
+go test -run '^$' -bench 'BenchmarkHotPathCalls$' -benchtime 1000x -benchmem -count 6 ./internal/core/
+go test -tags=loadtest -run '^$' -bench 'BenchmarkEnqueueBatched100k/chunk=1000' -benchtime 1x -count 6 ./loadtest/
+```
+
+The PostgreSQL mirrors take `-tags=integration` and `FLYWHEEL_TEST_DATABASE_URL`, and the last one
+`FLYWHEEL_LOADTEST_DATABASE_URL`.
+
+<br/>
+
 ## Running the harness yourself
 
 The harness lives behind its own build tag and is excluded from the default test matrix, so it never
@@ -3142,7 +3191,7 @@ where the sweep contends with a claim that has no `jobs_running_leased` to probe
 
 **One finding from the matrix run itself:** at `-runners 4`, a cell above ~20 workers exceeds PostgreSQL's
 default `max_connections` — the harness needs `Runners × (Workers + 1) + overhead` connections, so
-`4 × (32 + 1) + 6 = 138 > 90` is refused before the run starts. The documented full matrix's 32- and
+`4 × (32 + 1) + 7 = 139 > 90` is refused before the run starts. The documented full matrix's 32- and
 64-worker cells therefore require either a raised `max_connections` or fewer runners; the subset here uses
 8 and 16 workers, which fit the default budget.
 

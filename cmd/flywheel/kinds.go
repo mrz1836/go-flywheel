@@ -15,8 +15,8 @@ func newKindsCmd(configPath *string) *cobra.Command {
 		Use:   "kinds",
 		Short: "List the published kind catalog",
 		Long: "List the job kinds a host's processes published with PublishKinds: each kind's default queue, " +
-			"priority, attempts, and timeout, what follows its jobs when they end, and when it was last published. The CLI reads the catalog; it " +
-			"publishes none of its own.",
+			"priority, attempts, and timeout, how long after a job is due it may still start (EXPIRES), what follows its jobs " +
+			"when they end, and when it was last published. The CLI reads the catalog; it publishes none of its own.",
 		Args: cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			_, db, err := loadAndOpen(cmd.Context(), *configPath)
@@ -32,17 +32,22 @@ func newKindsCmd(configPath *string) *cobra.Command {
 			if asJSON {
 				return writeJSON(cmd.OutOrStdout(), records)
 			}
-			t := newTable(cmd.OutOrStdout(), "KIND", "QUEUE", "PRIORITY", "ATTEMPTS", "TIMEOUT", "NEXT", "PUBLISHED")
+			t := newTable(cmd.OutOrStdout(), "KIND", "QUEUE", "PRIORITY", "ATTEMPTS", "TIMEOUT", "EXPIRES", "NEXT", "PUBLISHED")
 			for _, r := range records {
-				timeout := "-"
-				if r.TimeoutMs > 0 {
-					timeout = (time.Duration(r.TimeoutMs) * time.Millisecond).String()
-				}
-				t.row(r.Kind, r.Queue, r.Priority, r.MaxAttempts, timeout, orDash(nextJobs(r.OnEnd)), localTime(r.PublishedAt))
+				t.row(r.Kind, r.Queue, r.Priority, r.MaxAttempts, msCell(int64(r.TimeoutMs)), msCell(r.ExpiresInMs),
+					orDash(nextJobs(r.OnEnd)), localTime(r.PublishedAt))
 			}
 			return t.flush()
 		},
 	}
 	cmd.Flags().BoolVar(&asJSON, "json", false, "emit JSON instead of a table")
 	return cmd
+}
+
+// msCell prints a duration a kind declares in milliseconds, "-" for none.
+func msCell(ms int64) string {
+	if ms <= 0 {
+		return "-"
+	}
+	return (time.Duration(ms) * time.Millisecond).String()
 }

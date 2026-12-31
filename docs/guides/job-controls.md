@@ -42,13 +42,16 @@ case err != nil:
 
 **Moving and reprioritizing.** `RescheduleJob` sets the `scheduled_at` of a waiting job — `available`,
 `retryable`, `scheduled`, or `paused` — to the time you give, as `InsertOpts.ScheduleAt` does, and keeps
-its state: a time in the past makes an available job due at once, and a paused job stays paused.
+its state: a time in the past makes an available job due at once, and a paused job stays paused. An
+[expiry](expiring-jobs.md#bringing-a-job-back) that the new time reaches, or that has passed, is cleared.
 `SetJobPriority` gives a waiting job another priority, at least 1; runners claim the lowest first. Setting
 the priority a job already has changes nothing.
 
 **Holding and releasing.** `PauseJob` holds an `available`, `retryable`, or `scheduled` job in `paused`, where
 no runner claims it, and `ResumeJob` returns a paused job to `available` with its `scheduled_at` kept, so a job
 paused while deferred stays deferred. Pausing a paused job, or resuming one that isn't paused, changes nothing.
+A pause doesn't stop a job's expiry: [to keep one that has an expiry](expiring-jobs.md#pausing-and-keeping-a-job), reschedule
+it.
 `PauseByParent` and `ResumeByParent` do the same for all of a parent's children.
 
 **Cancelling and retrying.** `CancelJob` ends a job that hasn't finished, a running one too ([Cancelling a running
@@ -63,12 +66,14 @@ return `ErrJobTerminal`. To run one again, call `RetryJobWithOptions` with `Forc
   work runs twice. It is also the way past a cancelled job whose process died before its attempt returned, whose run stays
   `started`. If the new attempt then crashes, the sweep crashes only the run of that one: the older attempt keeps its run
   `started` until it returns, so the crash is counted once.
+- **A retry clears an [expiry](expiring-jobs.md#bringing-a-job-back) that has passed,** or that `Delay` would reach, so the job
+  can run. One that is later stays.
 - **A retry can insist on the state you read.** `RetryOpts{IfState: flywheel.StateDiscarded, Force: true}` applies only if
   the job is still `discarded` when its row is locked. Otherwise the job is left as it is and the call returns
   `ErrJobStateChanged`, so two operators who retry it at the same moment run it once. `IfState` permits nothing by itself: a
   finished job still needs `Force`.
 
-**Deleting, and undoing it.** `DeleteJob` deletes a finished job — `succeeded`, `cancelled`, or `discarded` —
+**Deleting, and undoing it.** `DeleteJob` deletes a finished job — `succeeded`, `cancelled`, `discarded`, or `expired` —
 by setting its `deleted_at`. The job leaves every read and count of jobs and every control, and `RestoreJob`
 brings it back as it was. `QueryJobs` and `CountJobs` with `JobQuery.Deleted` list and count the deleted jobs.
 A job that hasn't finished is refused with `ErrJobNotTerminal`: cancel it first. One that something still
@@ -122,7 +127,8 @@ transaction, under the context's actor (see [Who changed a job, and why](#who-ch
 `cancelled`, `retried` with the options it was given, `rescheduled` with the old and new time (`from`, `to`, in
 UTC), `reprioritized` with the old and new priority, `paused`, `resumed`, `deleted` with the job's `kind`,
 `state`, and the unique keys it had, `restored` with when it had been deleted, or `purged`, each with the state
-the job changed from (`from_state`). A call that changes nothing writes nothing.
+the job changed from (`from_state`). A retry or a reschedule that cleared the job's expiry names it, as `cleared_expiry`. A
+call that changes nothing writes nothing.
 
 **From the CLI.** `flywheel jobs cancel <job-id>`, `jobs retry <job-id>` (with `--force` for a finished one),
 `jobs reschedule <job-id> --at <RFC3339>`, `jobs priority <job-id> <priority>`,
@@ -202,7 +208,7 @@ finalize of one of them waits that long. A delete is a `DeleteJob` of each, whic
 time; there is no bulk purge.
 
 **A forced retry never doubles work.** `Retry.Force` also retries finished jobs, the incident recovery,
-but never one whose attempt still runs: a running job, or a cancelled one whose attempt hasn't
+but never one whose attempt still runs: a running job, or a finished one whose attempt hasn't
 returned, counts as `running`, and `Retry.AllowRunning` is ignored. It never puts two live jobs on one
 `UniqueActiveKey` either: of the jobs that share a free key, the first by id goes live and the rest stay
 finished, as `active_key`. `Stagger`, on a retry or a reschedule, makes job *i* of the *n* matched due at
@@ -259,7 +265,7 @@ if err != nil {
 }
 stop := flywheel.BulkSpec{Action: flywheel.BulkCancel}
 for _, undo := range page.Items {
-    stop.IDs = append(stop.IDs, undo.ID) // undo.SourceJobID is the job it would undo
+    stop.IDs = append(stop.IDs, undo.ID) // GetJob has the job it would undo, as SourceJobID
 }
 res, err := flywheel.BulkJobs(ctx, db, stop) // then ResumeQueue
 ```
@@ -309,8 +315,9 @@ record (an unknown `Type`, a `Reason` over 1,024 bytes, or a `Source` over 64) i
 
 Enqueues write no entry: who enqueued a job is its metadata (see
 [Tags, metadata, and who enqueued a job](enqueueing.md#tags-metadata-and-who-enqueued-a-job)). Neither does the
-lease sweep: its crashes are recorded in `job_runs`. Nor does applying a schedule's definition, with `UpsertPeriodic`
-or at a scheduler's start, even when it switches the schedule on or off.
+lease sweep: its crashes are recorded in `job_runs`. Nor does the end of an expired job, which nobody decided. Nor does
+applying a schedule's definition, with `UpsertPeriodic` or at a scheduler's start, even when it switches the schedule on or
+off.
 
 **The history agrees with the change.** An entry is written in the transaction that makes its change (each batch's,
 for the batched calls), so it exists exactly when the change committed, and a caller's rollback removes both. A

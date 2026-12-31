@@ -427,7 +427,7 @@ func nullColumns(t *testing.T, s *suite) {
 	require.NoError(t, err, "InsertMany")
 	jobColumns := []string{
 		"timeout_ms", "leased_until", "lease_token", "unique_key", "unique_active_key", "parent_job_id",
-		"finalized_at", "on_end", "on_children_end", "source_job_id", "deleted_at",
+		"finalized_at", "on_end", "on_children_end", "source_job_id", "expires_at", "deleted_at",
 	}
 	for how, id := range map[string]string{"Enqueue": job, "InsertMany": res.IDs[0]} {
 		for _, col := range jobColumns {

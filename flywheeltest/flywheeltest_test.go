@@ -191,6 +191,13 @@ func TestWaitForJobStateFailsFast(t *testing.T) {
 			require.NoError(t, flywheel.CancelJob(context.Background(), db, id))
 			return id
 		}, `reached terminal state "cancelled" while waiting for "succeeded"`},
+		{"a job that expired", func(t *testing.T, _ *sql.DB, db flywheel.Executor) string {
+			t.Helper()
+			id := enqueueExpired(t, db)
+			_, err := flywheel.ExpireJobs(t.Context(), db)
+			require.NoError(t, err)
+			return id
+		}, `reached terminal state "expired" while waiting for "succeeded": it was still waiting at its expiry, 2026-03-02 09:00:00 UTC`},
 		{
 			"a missing job", func(*testing.T, *sql.DB, flywheel.Executor) string { return "no-such-job" },
 			`job no-such-job not found while waiting for state "succeeded"`,
@@ -219,6 +226,29 @@ func TestWaitForJobStateFailsFast(t *testing.T) {
 			assert.Less(t, time.Since(start), 5*time.Second, "it fails at once, not at the timeout")
 		})
 	}
+}
+
+// enqueueExpired enqueues a job whose expiry has passed, and which nothing has ended.
+func enqueueExpired(t *testing.T, db flywheel.Executor) string {
+	t.Helper()
+	at := time.Date(2026, 3, 2, 9, 0, 0, 0, time.UTC)
+	return insert(t, db, sendReceipt{OrderID: 42}, flywheel.InsertOpts{ExpiresAt: &at})
+}
+
+// TestWaitForJobStateNamesAnExpiryThatNothingEnds pins the timeout message for a job that is
+// past its expiry where no Scheduler runs: it can neither start nor end.
+func TestWaitForJobStateNamesAnExpiryThatNothingEnds(t *testing.T) {
+	t.Parallel()
+	db := flywheeltest.NewDB(t)
+	id := enqueueExpired(t, db)
+
+	rec := runRecorded(t, func(tb testing.TB) {
+		flywheeltest.WaitForJobState(tb, db, id, flywheel.StateSucceeded, 100*time.Millisecond)
+	})
+	failed, msg := rec.result()
+	require.True(t, failed)
+	assert.Equal(t, fmt.Sprintf(`job %s did not reach state "succeeded" within 100ms (last: "available"): `+
+		`it expired at 2026-03-02 09:00:00 UTC, so nothing starts it, and it ends when a Scheduler runs or the test calls ExpireJobs`, id), msg)
 }
 
 // TestWaitForJobStateRejectsAnUnknownState proves a state no job can reach fails

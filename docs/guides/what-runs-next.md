@@ -102,9 +102,9 @@ func (w ReleaseStockWorker) Work(ctx context.Context, job *flywheel.Job[ReserveS
   or have succeeded.
 - **It waits while the other worker may still run.** Neither a cancel nor a lost lease stops a worker. Its timeout does, if it
   heeds its context: one that ignores its context can run for longer, and reserve after the release.
-- **It releases without asking whether anything was reserved.** It also follows a job that was cancelled before it started,
-  so releasing must do no harm then. An undo that moves money has to know more: see the
-  [cookbook](../COOKBOOK.md#10-undo-a-job-that-failed-for-good--insertoptsonend).
+- **It releases without asking whether anything was reserved.** It also follows a job that was cancelled, or
+  [expired](expiring-jobs.md), before it started, so releasing must do no harm then. An undo that moves money has to know
+  more: see the [cookbook](../COOKBOOK.md#10-undo-a-job-that-failed-for-good--insertoptsonend).
 
 An undo can fail for good too, and nobody hears of it unless its own `Defaults` name
 [an alert](#hear-about-any-failure-of-a-kind).
@@ -123,7 +123,7 @@ client := flywheel.NewClientWithOptions(db, flywheel.ClientOpts{Registry: regist
 ```
 
 **A failure is every end but a success:** the last attempt failed, crashed or was spent by a shutdown, the error was
-permanent, or somebody cancelled the job. An attempt that will be retried is no end.
+permanent, somebody cancelled the job, or it [expired](expiring-jobs.md). An attempt that will be retried is no end.
 
 **Keep a Scheduler running,** as the [quick start](../../README.md#quick-start) does. When a process is killed, the
 Scheduler's lease sweep finds its jobs, within about two minutes at the defaults. It returns each to the queue while it has
@@ -275,17 +275,20 @@ func (w Alert) Work(ctx context.Context, job *flywheel.Job[struct{}]) (flywheel.
 }
 ```
 
+It also hears of each job that [expired](expiring-jobs.md#how-an-expired-job-ends), when a kind gives its jobs an expiry. To
+leave those out, return when `ended.Reason` is `flywheel.ReasonExpired`.
+
 <br>
 
 ## What to remember
 
 1. **Say when.** `EndSuccess`, `EndFailure` or `EndAny`. For children, success means every one succeeded, and failure
-   means at least one didn't. A cancelled job didn't succeed.
+   means at least one didn't. A cancelled job didn't succeed, and neither did an expired one.
 2. **Once per end.** The runtime's own retries, snoozes and crash recoveries are no ends, and neither is a job handed back
    by a shutdown. A finished job that somebody retries by hand can end again, and its continuations then run again. That is
    why an undo asks `StillEnded` first.
-3. **A cancelled or crashed job's worker may still be running** when its continuation starts. `ended.AttemptMayRun` says
-   so.
+3. **A cancelled or crashed job's worker may still be running** when its continuation starts, and so may that of an expired
+   job which the lease sweep had put back. `ended.AttemptMayRun` says so.
 4. **A continuation isn't a child.** Its worker finds what it follows with `job.Ended()`, not `job.ParentJobID`, and
    `Progress`, `CancelByParent` and the other calls that take a parent leave it out.
 5. **What a continuation needs is kept.** Until it has finished, the jobs it follows
@@ -305,7 +308,7 @@ func (w Alert) Work(ctx context.Context, job *flywheel.Job[struct{}]) (flywheel.
 
 1. the client that inserts it, when it has `ClientOpts.Registry`, a Scheduler's `Client` included;
 2. the runner that first starts it, at the cost of one more statement; or
-3. the lease sweep that ends it.
+3. the lease sweep or the [expiry pass](scheduler-and-retention.md#maintenance-activities) that ends it.
 
 A [job control](job-controls.md) knows no worker. So a job that was inserted without the registry, and is cancelled before a
 runner has started it, has only the list of its insert.
@@ -335,6 +338,7 @@ that of a job, where `FromKind` marks its kind's entries.
 | `Queue`, `Priority`, `ExecutorClass` | the entry, then its kind's `Defaults`, then the job it follows. For a batch that is `BatchSpec.Queue` (or `default`), priority 100 and any executor class |
 | `Tags` | the entry, then its kind's `Defaults` |
 | Max attempts, timeout | its kind's `Defaults`, then the runtime's |
+| [Expiry](expiring-jobs.md) | its kind's `ExpiresIn`, counted from when the continuation is enqueued, and never that of the job it follows |
 | Request id, trace context | the job it follows |
 
 The `Defaults` are those of the kind that follows, stored with the list where the registry is known and else read when the
@@ -365,9 +369,9 @@ no more than that either.
 | Field | What it says |
 |---|---|
 | `JobID`, `Kind`, `Queue` | which job it follows. For children it is their parent, and for a batch the batch's own row, of the kind `flywheel:batch` |
-| `State`, `Reason`, `EndedAt` | how that job ended, and when. The reason is `succeeded`, `failed`, `cancelled`, `crashed`, or `interrupted`: a shutdown stopped its last attempt, and [no interruption was free](workers-and-concurrency.md#how-often-an-interruption-is-free) any more |
-| `Attempt`, `RunID`, `ErrorClass`, `Error` | its last attempt, and the first 512 bytes of the error it recorded. A crash records none |
-| `AttemptMayRun` | that its worker may still be running, since a cancel or the lease sweep ended it. For a group, that any worker of it may |
+| `State`, `Reason`, `EndedAt` | how that job ended, and when. The reason is `succeeded`, `failed`, `cancelled`, `crashed`, `expired`, for a job that still waited at its [expiry](expiring-jobs.md), or `interrupted`: a shutdown stopped its last attempt, and [no interruption was free](workers-and-concurrency.md#how-often-an-interruption-is-free) any more |
+| `Attempt`, `RunID`, `ErrorClass`, `Error` | its last attempt, and the first 512 bytes of the error it recorded. A crash records none. `Attempt` is 0 for a job that never started |
+| `AttemptMayRun` | that the worker of its last attempt may still be running: a cancel or the lease sweep ended the job under it, or the job was put back beside it and ended while it waited. For a group, that any worker of it may |
 | `Children` | how many children ended in each state, when it follows their end, and nil otherwise |
 | `Skipped` | how many follow-ups were never in the group, because a job outside it held their `UniqueKey` |
 
@@ -385,16 +389,17 @@ To see what followed a job, use `JobQuery.SourceJobID`, `JobTree`, or `flywheel 
 ## Groups
 
 **A group is a parent and its children, and it is open while any of them is unfinished,** the parent included. Only the
-children decide whether it succeeded. It is judged in the transaction that ends its last job: a finalize, a cancel, or
-the sweep's discard. `CancelByParent` over the last pending children therefore enqueues what follows them.
+children decide whether it succeeded. It is judged in the transaction that ends its last job: a finalize, a cancel,
+the sweep's discard, or the end of an expired one. `CancelByParent` over the last pending children therefore enqueues what
+follows them.
 
 - **A child whose `UniqueKey` another job holds is not enqueued, and not waited for.** If that happens to every child,
   and the job has no other, the group ends with the parent, as a success.
 - **A job added to a group that has ended opens it again,** and so does a child that is retried or replayed. The group
   then ends once more. A continuation that adds a child to the group it follows would therefore start itself again, for
   ever.
-- **A paused child is unfinished,** so its group waits for it. A cancelled one has ended at the cancel, also while its
-  worker still runs.
+- **A paused child is unfinished,** so its group waits for it, or for its expiry if it has one. A cancelled one has ended at
+  the cancel, also while its worker still runs.
 - **A parent that is retried by hand** drops its list when no child is unfinished, since that group has been judged. The
   new run returns its own. With a child still running the list stays, and the group is judged when the parent has ended
   again, by the new run's list if it returns one.
@@ -495,9 +500,10 @@ and any children that remain are still counted. `ProgressMany` rolls up several 
 their number, and gives a childless or unknown parent an entry too, so a dashboard can tell "no children" from
 "unknown id". `ProgressByKind` rolls up by kind instead of by parent. Neither fills `OldestPendingAge`.
 
-**A batch has no timeout.** If it needs a deadline, measure it with `BatchProgress.OldestPendingAge`, the time since the
-longest-waiting pending child was due. A deadline measured from when the batch was inserted would also end a healthy one
-that is only behind a deep backlog.
+**A batch has no timeout.** To give up on what has not started by a certain time, give its items
+[an expiry](expiring-jobs.md): each that still waits then ends, and once the running ones have, what follows the batch is
+enqueued. To notice one that stands still, measure `BatchProgress.OldestPendingAge`, the time since the longest-waiting
+pending child was due. The time since the batch was inserted says less: a healthy one may only be behind a deep backlog.
 
 **Pause, resume, and cancel act on all of a parent's children.** Each works in batches of
 `ScopeOpts.BatchSize` children (1,000 by default, at most 5,000), one transaction per batch, and counts what it

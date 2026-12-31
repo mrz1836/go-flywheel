@@ -425,7 +425,7 @@ func (w RefundWorker) Work(ctx context.Context, job *flywheel.Job[ChargeInvoice]
 		return flywheel.Result{}, flywheel.Permanent(errors.New("this refund follows no charge"))
 	}
 	if ended.Attempt == 0 {
-		return flywheel.Result{}, nil // the charge was cancelled before it started: it took nothing
+		return flywheel.Result{}, nil // the charge ended before it ever started: it took nothing
 	}
 	if still, err := ended.StillEnded(ctx, w.DB); err != nil || !still {
 		return flywheel.Result{}, err // the charge was retried since
@@ -612,4 +612,48 @@ func cookbookBatch(ctx context.Context, client *flywheel.Client, gallery Gallery
 	}
 	return batch.BatchID, err // empty with an error, also when the first batch has just been removed
 	// end snippet
+}
+
+type (
+	// AnnounceDiscount is the args of the email that announces a discount.
+	AnnounceDiscount struct {
+		ID int `json:"id"`
+	}
+	// Discount is a discount as the caller's own table has it.
+	Discount struct {
+		ID               int
+		StartsAt, EndsAt time.Time
+	}
+)
+
+// Kind names the kind that announces a discount.
+func (AnnounceDiscount) Kind() string { return "announce_discount" }
+
+// TestCookbookExpirySnippetRuns announces two discounts that have begun, of which one is over:
+// that one's job ends without running, and the other's waits for a runner.
+func TestCookbookExpirySnippetRuns(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	db := flywheeltest.NewDB(t)
+	client := flywheel.NewClient(db)
+	hour := time.Now().Truncate(time.Hour)
+	require.NoError(t, cookbookDiscount(ctx, client, Discount{ID: 1, StartsAt: hour.Add(-2 * time.Hour), EndsAt: hour.Add(-time.Hour)}))
+	require.NoError(t, cookbookDiscount(ctx, client, Discount{ID: 2, StartsAt: hour.Add(-2 * time.Hour), EndsAt: hour.Add(2 * time.Hour)}))
+	ended, err := flywheel.ExpireJobs(ctx, db)
+	require.NoError(t, err)
+	require.Equal(t, 1, ended)
+	for i, state := range []flywheel.JobState{flywheel.StateExpired, flywheel.StateAvailable} {
+		job := flywheeltest.RequireEnqueued(t, db, AnnounceDiscount{ID: i + 1}, flywheel.InsertOpts{})
+		require.Equal(t, string(state), job.State)
+	}
+}
+
+func cookbookDiscount(ctx context.Context, client *flywheel.Client, discount Discount) error {
+	// snippet:expires-at
+	_, err := flywheel.Insert(ctx, client, AnnounceDiscount{ID: discount.ID}, flywheel.InsertOpts{
+		ScheduleAt: &discount.StartsAt,
+		ExpiresAt:  &discount.EndsAt, // no attempt starts at or after this
+	})
+	// end snippet
+	return err
 }

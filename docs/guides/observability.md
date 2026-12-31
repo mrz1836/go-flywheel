@@ -22,8 +22,9 @@ OpenTelemetry, stats and error groups from the database, and the feed of finishe
 ## Observers, health, and metrics
 
 The `Observer` interface ([observer.go](../../internal/core/observer.go)) receives every attempt's lifecycle
-(claim, start, finish, retry, supersede) and each lease sweep, with no metrics dependency in the core.
-The [`observers/`](../../observers) package has adapters for it:
+(claim, start, finish, retry, supersede) and each lease sweep, with no metrics dependency in the core. One that also has the
+method `OnExpire` (`ExpiryObserver`) hears of the [jobs that expired](expiring-jobs.md), a batch at a time. The
+[`observers/`](../../observers) package has adapters for it:
 
 - `observers.NewMetrics(rec)` translates events into a `MetricsRecorder` — a small four-method sink you back
   with Prometheus, OpenTelemetry, statsd, or CloudWatch (the core imports none of them). The
@@ -34,7 +35,8 @@ The [`observers/`](../../observers) package has adapters for it:
   at warn and a job a failure discarded at error, each with the worker's error, the attempt against its
   budget, and the job's resulting state ([RUNBOOK](../RUNBOOK.md#symptom-jobs-fail-or-are-discarded)).
   A crashed attempt the lease sweep reclaims logs the same lines, with outcome `crashed`, when the same
-  observer is passed to the scheduler. An attempt that a shutdown interrupted logs at info.
+  observer is passed to the scheduler. An attempt that a shutdown interrupted logs at info, and so does each batch of
+  expired jobs, as `flywheel: expired jobs ended` with their number in `expired`.
   `observers.NewMulti(...)` fans events out to several observers at once.
 
 **While a process stops, an observer is still told of each attempt.** The context of `OnFinish`, `OnRetry` and `OnSupersede`
@@ -66,7 +68,8 @@ scheduler. A component that sets its own `Observer` keeps that one and reports t
 `SampleQueueHealth` ([health.go](../../internal/core/health.go)) reads a point-in-time gauge snapshot — depth by state
 for every state but `succeeded` (most of a retained table, which each sample would otherwise read in full),
 ready / in-flight counts, and the **oldest-ready age (lag)**, the canonical "are the runners falling
-behind?" signal — and `RecentFailures` lists what was discarded recently and why.
+behind?" signal — and `RecentFailures` lists what was discarded recently and why. A job past its expiry counts as ready
+until the scheduler has ended it, so its queue's lag can stand a few seconds higher than the work that is left.
 `SampleQueueHealthWithOptions` reads the same snapshot for chosen queues only
 (`flywheel.QueueHealthOpts{Queues: []string{"email"}}`), every figure and the lag included, so a host that
 runs interactive queues beside bulk queues it paces on purpose reads the interactive ones' lag without the
@@ -146,7 +149,8 @@ the semantic-conventions version it follows.
 `Stats` reports a window per kind by default. `StatsParams.GroupBy` reports it per queue
 (`StatsByQueue`) or per kind on each queue (`StatsByKindQueue`), from the same hourly rollups and raw
 tail, and every entry's `Enqueued` counts the jobs inserted in the window beside the attempts that
-finished — a queue whose inserts outrun its finishes, hour after hour, is falling behind:
+finished — a queue whose inserts outrun its finishes, hour after hour, is falling behind, or its jobs
+[expire](expiring-jobs.md), since one that never started has no attempt:
 
 <!-- snippet:stats-by-queue -->
 ```go

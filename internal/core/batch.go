@@ -4,13 +4,14 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"maps"
 	"slices"
 )
 
 // jobRowColumns is the bind-parameter budget of one row in a bulk insert, and
 // therefore the divisor that turns a dialect's parameter ceiling into a
 // rows-per-statement ceiling. It is an upper bound on what a row binds
-// (insertJobColumnCount), so a chunk sized from it can never exceed the driver's
+// (insertJobBinds, with an expiry), so a chunk sized from it can never exceed the driver's
 // real parameter cap, and a column added to the insert fits without moving the
 // published maxima.
 const jobRowColumns = 24
@@ -52,10 +53,11 @@ func maxBinds(dialect Dialect) int {
 	return maxSQLiteBinds
 }
 
-// maxBatchSize is the most jobs one transaction of a lease sweep, a retention
-// pass, a replay, a parent-scoped control or a bulk run takes. Their widest statement, a staggered
-// update, binds three values a job (its id twice and its due time) and a handful
-// more, so 5,000 jobs stay under either dialect's bind limit.
+// maxBatchSize is the most jobs one transaction of a lease sweep, an expiry pass, a
+// retention pass, a replay, a parent-scoped control or a bulk run takes. Their widest
+// statement, a staggered update, binds five values a job (its id, and its id with its due time
+// once for the due time and once for the expiry) and a handful more, so 5,000 jobs stay under
+// either dialect's bind limit.
 const maxBatchSize = 5000
 
 // boundedBatchSize resolves a requested batch size: def when it is not positive,
@@ -99,11 +101,14 @@ type BatchOpts struct {
 	// *pgxpool.Pool are), each chunk is written and committed in a transaction of
 	// its own, as the zero value writes them. On any other executor each chunk
 	// runs on it directly, and still lands whole or not at all, because a chunk is
-	// one statement.
+	// one statement. On PostgreSQL that one can end no expired job, which then holds its
+	// UniqueActiveKey, as InsertOpts.Exec says.
 	//
 	// On PostgreSQL the transaction holds the keys it inserts until it ends. One call writes
 	// its items in the order of their keys. Make several calls in one order too, or two such
-	// transactions can deadlock.
+	// transactions can deadlock. An expired job that holds an active key is ended after the
+	// chunk is written, out of that order. So transactions of several calls or chunks that
+	// share such a key can deadlock all the same, and PostgreSQL then fails one of them.
 	//
 	// Roll the caller's transaction back after a failed InsertMany. On PostgreSQL
 	// the failed statement has aborted it already; on SQLite a chunk whose
@@ -119,8 +124,8 @@ type BatchOpts struct {
 	Exec Executor
 	// SkipDuplicates, when true, drops rows whose unique key collides with an
 	// existing job without reporting them: BatchResult.Skipped stays zero and
-	// BatchResult.ExistingIDs stays empty, because the read that names each
-	// holder is not run. The default (false) counts each collision in
+	// BatchResult.ExistingIDs stays empty, because no holder is read to name
+	// it. The default (false) counts each collision in
 	// BatchResult.Skipped and names its holder. Either way the row is skipped, its
 	// IDs entry is empty, and the collision is never an error — the flag governs
 	// only whether the skip is reported.
@@ -143,7 +148,13 @@ type BatchResult struct {
 	// every row that landed, at a skipped row whose holder could not be identified
 	// (see AlreadyEnqueuedError), and everywhere when BatchOpts.SkipDuplicates is
 	// set, which skips the read along with the report. After an InsertBatch that a held
-	// key refused, it holds the holder of each item's key, for every item that has one.
+	// key refused, it holds the holder of each item's key, for every item that has one, but for
+	// a job past its expiry that holds a UniqueActiveKey: the batch would have ended it.
+	//
+	// A UniqueActiveKey can be let go of just as its row meets it, when its holder finishes or
+	// an expiry pass ends it. InsertMany skips the row then too, and there may be no holder to
+	// name: another transaction may have the key already, and to wait for that could deadlock.
+	// An Insert of that one job lands.
 	ExistingIDs []string
 	// Inserted and Skipped partition the input: Inserted counts rows that landed,
 	// Skipped counts rows dropped by a unique-key collision (and only when
@@ -177,10 +188,12 @@ type BatchResult struct {
 // collision is never fatal. The colliding row is skipped, its entry in IDs is
 // left empty, and the batch continues. With BatchOpts.SkipDuplicates false (the
 // default) the skip is counted in BatchResult.Skipped and the job holding the key
-// is named at the row's ExistingIDs entry — one more read per chunk that skipped
-// a row, on the executor the chunk ran on, after the chunk is written. This
-// matches the single-row contract, where a collision is a successful no-op the
-// caller distinguishes by the returned error, which names the holder.
+// is named at the row's ExistingIDs entry. A chunk that skipped a row costs one more read
+// for that, or two when some of its rows have a UniqueKey and some a UniqueActiveKey, on the
+// executor the chunk ran on. This matches the single-row contract, where a collision is a
+// successful no-op the caller distinguishes by the returned error, which names the holder.
+// A job past its expiry is no holder of a UniqueActiveKey: it is ended, and the row lands
+// (InsertOpts.UniqueActiveKey).
 //
 // When opts.Exec is a transaction, every chunk runs on the
 // caller's transaction and the batch opens none of its own, so the caller's
@@ -238,12 +251,15 @@ func InsertMany(ctx context.Context, c *Client, items []BatchItem, opts BatchOpt
 	res := BatchResult{IDs: ids, ExistingIDs: make([]string, len(items))}
 	for start := 0; start < len(ordered); start += chunkSize {
 		end := min(start+chunkSize, len(ordered))
-		var landed map[string]struct{}
-		err := target.rerun(ctx, func(ex Executor) error {
-			var chunkErr error
-			landed, chunkErr = conflictInsertChunk(ctx, ex, ordered[start:end])
-			return chunkErr
+		var chunk insertedChunk
+		err := target.rerun(ctx, func(ex Executor) (err error) {
+			chunk, err = c.insertChunk(ctx, ex, ordered[start:end])
+			return err
 		})
+		if err != nil && chunk.unread != nil {
+			// The chunk's own transaction didn't commit, since a read in it had failed.
+			err = fmt.Errorf("%w: %w", chunk.unread, err)
+		}
 		if err != nil {
 			// Partial progress: chunks before this one are committed (or, on the
 			// caller's transaction, stand or fall with its commit). Report what
@@ -257,7 +273,7 @@ func InsertMany(ctx context.Context, c *Client, items []BatchItem, opts BatchOpt
 		res.Chunks++
 		var skipped []int
 		for _, i := range at[start:end] {
-			if _, ok := landed[ids[i]]; ok {
+			if _, ok := chunk.landed[ids[i]]; ok {
 				res.Inserted++
 				continue
 			}
@@ -270,7 +286,7 @@ func InsertMany(ctx context.Context, c *Client, items []BatchItem, opts BatchOpt
 			}
 		}
 		if len(skipped) > 0 {
-			nameHolders(ctx, target.ex, rows, skipped, res.ExistingIDs)
+			nameHolders(ctx, target.ex, rows, skipped, chunk.holders, res.ExistingIDs)
 		}
 	}
 	return res, nil
@@ -325,7 +341,9 @@ func writeTargetFor(exec, fallback Executor) (writeTarget, error) {
 }
 
 // nameHolders fills existing[i], for each skipped row i, with the id of the job
-// holding that row's key, in one read on ex.
+// holding that row's key: the one known names for its active key, when it has no
+// UniqueKey, whose holder goes first (keyHolders.holderOf). The others are found in one
+// read on ex.
 //
 // It runs after the chunk is written — after the chunk's own transaction commits
 // when the batch has no caller transaction — so a failed read, which on
@@ -334,10 +352,19 @@ func writeTargetFor(exec, fallback Executor) (writeTarget, error) {
 // either way, and naming their holders is best effort. On a caller's transaction
 // there is no other connection to read on: a holder written earlier in it is
 // visible only there.
-func nameHolders(ctx context.Context, ex Executor, rows []jobRow, skipped []int, existing []string) {
+func nameHolders(
+	ctx context.Context, ex Executor, rows []jobRow, skipped []int, known map[string]string, existing []string,
+) {
 	keys := make([]string, 0, len(skipped))
 	activeKeys := make([]string, 0, len(skipped))
+	unnamed := make([]int, 0, len(skipped))
 	for _, i := range skipped {
+		if rows[i].UniqueKey == nil {
+			if existing[i] = known[deref(rows[i].UniqueActiveKey)]; existing[i] != "" {
+				continue
+			}
+		}
+		unnamed = append(unnamed, i)
 		if rows[i].UniqueKey != nil {
 			keys = append(keys, *rows[i].UniqueKey)
 		}
@@ -349,7 +376,7 @@ func nameHolders(ctx context.Context, ex Executor, rows []jobRow, skipped []int,
 	if err != nil {
 		return
 	}
-	for _, i := range skipped {
+	for _, i := range unnamed {
 		existing[i], _ = holders.holderOf(deref(rows[i].UniqueKey), deref(rows[i].UniqueActiveKey))
 	}
 }
@@ -375,6 +402,134 @@ func InsertManyTyped[A Args](
 	return InsertMany(ctx, c, items, batch)
 }
 
+// insertedChunk is what insertChunk did with the rows of a chunk.
+type insertedChunk struct {
+	// landed are the ids of the rows that landed.
+	landed map[string]struct{}
+	// holders are the jobs that may still run and hold the active key of a skipped row, by
+	// the key: those that it had to look for.
+	holders map[string]string
+	// unread is why it couldn't be read who holds the keys, when it couldn't. A skipped row
+	// may then be one that would have landed, once the holder that has expired was ended.
+	unread error
+}
+
+// insertChunk is conflictInsertChunk for rows that may have an active key, as InsertMany's
+// and InsertBatch's may. It ends the expired jobs that hold the keys of skipped rows, and inserts
+// the next row of each key that is free then, in the order they came. That row can have expired
+// as well, and is ended for the one after it. So this goes on until a job that may run has the
+// key, or no row waits for it, and sends no row more than twice. A chunk of which no row with
+// an active key was skipped costs its insert alone.
+//
+// No row is inserted again whose key merely has no holder any more. Another transaction may
+// have inserted that key and not committed yet. To wait for that, with the jobs that this one
+// has ended still locked, could be a deadlock: the other one may be about to end them too. The
+// keys it freed itself nobody else can have.
+//
+// A read of the holders that fails is no error here, since the other rows have landed:
+// it is the chunk's unread.
+func (c *Client) insertChunk(ctx context.Context, ex Executor, rows []jobRow) (insertedChunk, error) {
+	landed, err := conflictInsertChunk(ctx, ex, rows)
+	if err != nil {
+		return insertedChunk{}, err
+	}
+	chunk := insertedChunk{landed: landed, holders: map[string]string{}}
+	waiting := map[string][]jobRow{} // the rows that wait for each active key, in order
+	for i := range rows {
+		if _, ok := landed[rows[i].ID]; !ok && rows[i].UniqueActiveKey != nil {
+			waiting[*rows[i].UniqueActiveKey] = append(waiting[*rows[i].UniqueActiveKey], rows[i])
+		}
+	}
+	free := map[string]bool{} // the keys that this chunk has freed, and no row has taken since
+	for len(waiting) > 0 {
+		if err = c.freeActiveKeys(ctx, ex, &chunk, waiting, free); err != nil || chunk.unread != nil {
+			return chunk, err
+		}
+		var next []jobRow
+		for _, key := range slices.Sorted(maps.Keys(free)) {
+			next = append(next, waiting[key][0])
+			dropFirst(waiting, key)
+		}
+		again, err := conflictInsertChunk(ctx, ex, next)
+		if err != nil {
+			return insertedChunk{}, err
+		}
+		maps.Copy(landed, again)
+		for i := range next {
+			if _, ok := again[next[i].ID]; ok {
+				delete(free, *next[i].UniqueActiveKey)
+			}
+		}
+		maps.DeleteFunc(free, func(key string, _ bool) bool { return len(waiting[key]) == 0 })
+	}
+	return chunk, nil
+}
+
+// freeActiveKeys ends the expired jobs that hold the keys rows of a chunk wait for, all but
+// those that are free already, and marks the keys as free. It leaves out of waiting what can't
+// land: every row of a key whose holder may still run, or that has none any more, and the next
+// one of a key when its UniqueKey is held, which no end of a job frees. It adds the holders
+// that may still run to chunk, and the failure of a read.
+func (c *Client) freeActiveKeys(
+	ctx context.Context, ex Executor, chunk *insertedChunk, waiting map[string][]jobRow, free map[string]bool,
+) error {
+	var keys, activeKeys []string
+	for key, rows := range waiting {
+		if !free[key] {
+			keys, activeKeys = append(keys, deref(rows[0].UniqueKey)), append(activeKeys, key)
+		}
+	}
+	if len(activeKeys) == 0 {
+		return nil
+	}
+	holders, err := readKeyHolders(ctx, ex, keys, activeKeys)
+	switch {
+	case isTxConflict(err):
+		return err // the transaction is made again
+	case err != nil:
+		chunk.unread = err
+		return nil
+	}
+	keyOf := map[string]string{} // that of each job to end
+	for i, key := range activeKeys {
+		id := holders.byActiveKey[key]
+		switch {
+		case id == "":
+			delete(waiting, key)
+		case !holders.expired[id]:
+			chunk.holders[key] = id
+			delete(waiting, key)
+		case holders.byKey[keys[i]] != "":
+			dropFirst(waiting, key)
+		default:
+			keyOf[id] = key
+		}
+	}
+	if len(keyOf) == 0 {
+		return nil
+	}
+	ended, err := c.endHolders(ctx, ex, slices.Collect(maps.Keys(keyOf)), nil)
+	if err = unlessOutsideTx(err); err != nil {
+		return err
+	}
+	for _, id := range ended {
+		free[keyOf[id]] = true
+	}
+	for _, key := range keyOf {
+		if !free[key] { // somebody else ended the job first, or gave it time again
+			delete(waiting, key)
+		}
+	}
+	return nil
+}
+
+// dropFirst takes the first of the rows that wait for key out of waiting.
+func dropFirst(waiting map[string][]jobRow, key string) {
+	if waiting[key] = waiting[key][1:]; len(waiting[key]) == 0 {
+		delete(waiting, key)
+	}
+}
+
 // conflictInsertChunk inserts one chunk of pre-built job rows on ex and reports
 // which landed. It is the one conflict-insert primitive InsertMany, the finalize's
 // follow-up fan-out and the continuations share; the chunk iteration and the
@@ -383,7 +538,8 @@ func InsertManyTyped[A Args](
 // Every row is completed and checked first (completeRow), so a refused row fails
 // its chunk before any SQL runs. The chunk is then one statement, insertJobsSQL
 // with insertArgsOn's values, so a time a row leaves zero is the database's
-// now() when the database decides:
+// now() when the database decides, and the column of the expiry is in it only when
+// a row has one:
 // a targetless ON CONFLICT DO NOTHING skips any row that collides on a unique
 // index — with an existing job, or with a row earlier in the same statement —
 // without raising an error, so a collision never aborts the transaction the chunk
@@ -402,16 +558,20 @@ func conflictInsertChunk(ctx context.Context, ex Executor, rows []jobRow) (map[s
 	if len(rows) == 0 {
 		return map[string]struct{}{}, nil
 	}
-	now := clockOf(ctx, ex)
-	args := make([]any, 0, len(rows)*insertJobColumnCount)
+	expiry := false
 	for i := range rows {
 		if err := completeRow(&rows[i]); err != nil {
 			return nil, err
 		}
-		args = append(args, insertArgsOn(&rows[i], now)...)
+		expiry = expiry || rows[i].expires()
+	}
+	now, d := clockOf(ctx, ex), dialectOf(ex)
+	args := make([]any, 0, len(rows)*insertJobBinds(d, expiry))
+	for i := range rows {
+		args = append(args, insertArgsOn(&rows[i], now, expiry)...)
 	}
 	landed := make(map[string]struct{}, len(rows))
-	if err := queryEach(ctx, ex, insertJobsSQL(len(rows), dialectOf(ex)), args, func(returned Rows) error {
+	if err := queryEach(ctx, ex, insertJobsSQL(len(rows), d, expiry), args, func(returned Rows) error {
 		var id string
 		if err := returned.Scan(&id); err != nil {
 			return fmt.Errorf("jobs: batch: read the landed ids: %w", err)

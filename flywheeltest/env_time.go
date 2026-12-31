@@ -20,16 +20,22 @@ const defaultMaxSteps = 1000
 // was enqueued during the call, by a server that a worker called for example, runs
 // too.
 //
-// With Config.Scheduler it first fires each schedule that is due. The jobs then run
-// in the order a runner claims them: by priority, then by the time they were due.
-// Two that are alike in both may run in either order.
+// It first ends the jobs whose expiry has passed, a paused one and another runner's too, as a
+// scheduler does within seconds, and what follows them is enqueued. With Config.Scheduler it
+// then fires each schedule that is due. The jobs then run in the order a runner claims them:
+// by priority, then by the time they were due. Two that are alike in both may run in either
+// order.
+//
+// The expired jobs are ended by Config.Scheduler, so that its Client's InsertHook and its
+// Observer see it, as in production. Without one, or on another database than the scheduler's,
+// the runner ends them, as RunUntilIdle does.
 //
 // A job the runner can't take stays where it is: one that is paused, or for another
 // runner. A call that makes 1,000 attempts and is not done fails the test, which
 // catches a job that enqueues itself for ever.
 func (e *Env) RunDue() []Attempt {
 	e.t.Helper()
-	p := &progress{call: "RunDue", scheduler: e.scheduler, follows: true}
+	p := &progress{call: "RunDue", scheduler: e.scheduler, follows: true, everyExpiry: true}
 	e.runDue(p)
 	e.logLeft(p)
 	return p.attempts
@@ -38,15 +44,16 @@ func (e *Env) RunDue() []Attempt {
 // Advance moves the Env's clock on by d, and runs what comes due on the way, as
 // RunDue does. It returns each attempt in order.
 //
-// The clock stops at each moment a job is due, a retry included, or a schedule of
-// Config.Scheduler fires, so every job runs at its own time, and a daily schedule
+// The clock stops at each moment a job is due, a retry included, or expires, or a schedule
+// of Config.Scheduler fires, so every job runs at its own time, and a daily schedule
 // fires seven times in a week. It ends exactly d after its first reading, which is
 // the real time if the clock follows that and was behind: a job due then has run, and
 // one due a microsecond later has not. No time passes for real.
 //
 // A call stops, and fails the test, at 1,000 steps: the attempts it made and the
-// moments when no job ran, counted together. Move a schedule that fires each minute
-// by hours, not weeks. A negative d fails the test too.
+// moments when no job ran, though a schedule fired or a job expired, counted together.
+// Move a schedule that fires each minute by hours, not weeks. A negative d fails the
+// test too.
 func (e *Env) Advance(d time.Duration) []Attempt {
 	e.t.Helper()
 	if d < 0 {
@@ -54,7 +61,7 @@ func (e *Env) Advance(d time.Duration) []Attempt {
 	}
 	e.followRealTime()
 	target := e.Now().Add(d).Truncate(time.Microsecond)
-	p := &progress{call: "Advance", scheduler: e.scheduler}
+	p := &progress{call: "Advance", scheduler: e.scheduler, everyExpiry: true}
 	e.runThrough(p, func(next time.Time) bool { return !next.After(target) })
 	e.clock.Set(target)
 	e.logLeft(p)
@@ -69,11 +76,16 @@ func (e *Env) Advance(d time.Duration) []Attempt {
 // It fires no schedule, since a schedule never ends. The next RunDue or Advance
 // fires the ones it moved past, at once, by their catch-up policy.
 //
-// An unfinished job that this runner can't run, such as a paused one, is left alone,
-// and logged with the reason. A job of a kind the runner has no worker for is put off
-// again and again, and discarded once RunnerConfig.UnknownKindGrace is over, as in
-// production: that is logged too. A call that makes 1,000 attempts and is not done
-// fails the test.
+// A job of this runner's that expires before it can start is ended at its expiry, and what
+// follows it runs.
+//
+// An unfinished job that this runner can't run, such as a paused one, is left alone, and
+// logged with the reason. The clock doesn't move to its expiry. When another job takes the
+// clock past that, the job is ended all the same.
+//
+// A job of a kind the runner has no worker for is put off again and again, and discarded
+// once RunnerConfig.UnknownKindGrace is over, as in production: that is logged too. A call
+// that is not done after 1,000 steps, as Advance counts them, fails the test.
 //
 // It has nothing to do with Runner.Drain, which stops a runner.
 func (e *Env) Drain() []Attempt {
@@ -82,6 +94,7 @@ func (e *Env) Drain() []Attempt {
 	p := &progress{call: "Drain"}
 	e.runThrough(p, func(time.Time) bool { return true })
 	e.logDiscarded(p)
+	e.logExpired(p)
 	e.logUnfinished()
 	return p.attempts
 }
@@ -91,9 +104,14 @@ type progress struct {
 	call      string          // its name, for a message
 	scheduler *core.Scheduler // whose schedules fire, or nil
 	follows   bool            // whether a clock that follows the real time does so between passes
-	attempts  []Attempt
-	idle      int            // the moments when no job ran, though a schedule was due
-	due       map[string]int // those moments by the schedule that was due
+	// everyExpiry is whether the expiry of a job that the runner can't run, such as a paused
+	// one, is something to do. That of a job it could run always is.
+	everyExpiry bool
+	attempts    []Attempt
+	expired     map[string]int // the jobs that expired, by kind
+	idle        int            // the moments when no job ran, though a schedule was due or a job expired
+	due         map[string]int // those moments by the schedule that was due
+	expiring    int            // those moments at which a job expired
 }
 
 // spent reports whether the call has done all that one call may.
@@ -109,10 +127,10 @@ func (e *Env) runThrough(p *progress, within func(time.Time) bool) {
 		if err != nil {
 			e.t.Fatal(failedReadMessage(e.schedules, "the schedules", err))
 		}
-		before := len(p.attempts)
+		attempts, expired := len(p.attempts), total(p.expired)
 		next, ok := e.runDue(p)
-		if len(p.attempts) == before && len(due) > 0 {
-			p.idled(due)
+		if expired = total(p.expired) - expired; len(p.attempts) == attempts && len(due)+expired > 0 {
+			p.idled(due, expired > 0)
 		}
 		if !ok || !within(next) {
 			return
@@ -124,8 +142,10 @@ func (e *Env) runThrough(p *progress, within func(time.Time) bool) {
 	}
 }
 
-// runDue fires what is due and runs it, and what that makes due, and returns the
-// next moment there is something to do, if there is one.
+// runDue ends the jobs whose expiry has passed, fires what is due and runs the due jobs, and
+// what that makes due, and returns the next moment there is something to do, if there is
+// one. The expired jobs come first: one of a schedule that skips while its last job is live
+// would cost it a fire.
 //
 // Something may be due although a pass has just run nothing: another goroutine
 // enqueued it after the pass had looked, or another runner is about to claim it. So
@@ -138,11 +158,11 @@ func (e *Env) runDue(p *progress) (next time.Time, ok bool) {
 		if p.follows {
 			e.followRealTime()
 		}
-		if e.fire(p)+e.runJobs(p) > 0 {
+		if e.expire(p)+e.fire(p)+e.runJobs(p) > 0 {
 			idle = 0
 			continue
 		}
-		next, ok = e.nextDue(p.scheduler)
+		next, ok = e.nextDue(p)
 		if !ok || next.After(e.Now()) {
 			return next, ok
 		}
@@ -162,7 +182,7 @@ type leftover struct {
 }
 
 // leftDue returns the first job that is due and that nothing about it stops the
-// runner from claiming, or else the first schedule that is due.
+// runner from claiming, or else the first schedule that is due, or a job that has expired.
 func (e *Env) leftDue(p *progress) leftover {
 	e.t.Helper()
 	for _, job := range e.servedJobs() {
@@ -172,6 +192,9 @@ func (e *Env) leftDue(p *progress) leftover {
 	}
 	if due, err := e.dueSchedules(p); err == nil && len(due) > 0 {
 		return leftover{fmt.Sprintf("the schedule %q", due[0]), "next_run_at", isSQLite(e.schedules)}
+	}
+	if job, ok := e.nextExpiry(); ok && !job.ExpiresAt.After(e.Now()) {
+		return leftover{fmt.Sprintf("job %s (%s)", job.JobID, job.Kind), "expires_at", isSQLite(e.db)}
 	}
 	return leftover{}
 }
@@ -204,13 +227,38 @@ func (e *Env) fire(p *progress) int {
 	return fired
 }
 
+// expire ends the jobs whose expiry has passed, and returns how many.
+func (e *Env) expire(p *progress) int {
+	e.t.Helper()
+	kinds, err := core.StepExpire(e.ctx, e.runner, e.scheduler)
+	if err != nil {
+		e.t.Fatalf("the runtime failed to end the expired jobs: %v%s", err, e.adviceFor(err))
+	}
+	if p.expired == nil {
+		p.expired = map[string]int{}
+	}
+	for kind, n := range kinds {
+		p.expired[kind] += n
+	}
+	return total(kinds)
+}
+
+// total returns the sum of the counts.
+func total(counts map[string]int) int {
+	sum := 0
+	for _, n := range counts {
+		sum += n
+	}
+	return sum
+}
+
 // runJobs runs the due jobs one at a time, and returns how many. Each attempt is
 // read before the next one, which may change its job.
 func (e *Env) runJobs(p *progress) int {
 	e.t.Helper()
 	for ran := 0; ; ran++ {
 		if e.spent(p) {
-			if next, ok := e.nextDue(nil); ok && !next.After(e.Now()) {
+			if next, ok := e.nextDue(&progress{}); ok && !next.After(e.Now()) {
 				e.t.Fatal(p.tooMuchMessage())
 			}
 		}
@@ -228,15 +276,30 @@ func (e *Env) runJobs(p *progress) int {
 	}
 }
 
-// nextDue returns the next moment a job of the runner's is due, or a schedule of
-// scheduler fires when it is not nil.
-func (e *Env) nextDue(scheduler *core.Scheduler) (time.Time, bool) {
+// nextDue returns the next moment a job of the runner's is due or expires, or a schedule of
+// p.scheduler fires when it is not nil, or, with p.everyExpiry, any other job expires.
+func (e *Env) nextDue(p *progress) (time.Time, bool) {
 	e.t.Helper()
-	next, ok, err := core.NextDue(e.ctx, e.runner, scheduler)
+	next, ok, err := core.NextDue(e.ctx, e.runner, p.scheduler)
 	if err != nil {
 		e.t.Fatalf("can't read what is due next: %v%s", err, e.adviceFor(err))
 	}
+	if p.everyExpiry {
+		if job, expires := e.nextExpiry(); expires && (!ok || job.ExpiresAt.Before(next)) {
+			return job.ExpiresAt, true
+		}
+	}
 	return next, ok
+}
+
+// nextExpiry returns the waiting job that expires first, if one has an expiry.
+func (e *Env) nextExpiry() (core.ExpiredJob, bool) {
+	e.t.Helper()
+	job, ok, err := core.NextExpiry(e.ctx, e.runner)
+	if err != nil {
+		e.t.Fatalf("can't read which job expires next: %v%s", err, e.adviceFor(err))
+	}
+	return job, ok
 }
 
 // dueSchedules returns the slugs of the schedules that are due now.
@@ -257,9 +320,12 @@ func (e *Env) dueSchedules(p *progress) ([]string, error) {
 	return due, nil
 }
 
-// idled counts a moment when these schedules were due and no job ran.
-func (p *progress) idled(due []string) {
+// idled counts a moment when no job ran, though these schedules were due, or jobs expired.
+func (p *progress) idled(due []string, expired bool) {
 	p.idle++
+	if expired {
+		p.expiring++
+	}
 	if p.due == nil {
 		p.due = map[string]int{}
 	}
@@ -269,13 +335,14 @@ func (p *progress) idled(due []string) {
 }
 
 // logLeft logs what a call of RunDue or Advance did or left without a word: the jobs
-// it discarded; those enqueued by a clock ahead of the Env's, by code that was not
-// given Env.Context; and, when it ran nothing, those that are due and that this runner
-// can't run. A job that the test scheduled for later was enqueued by the Env's own
-// clock.
+// it discarded; those it ended at their expiry; those enqueued by a clock ahead of the
+// Env's, by code that was not given Env.Context; and, when it ran nothing, those that
+// are due and that this runner can't run. A job that the test scheduled for later was
+// enqueued by the Env's own clock.
 func (e *Env) logLeft(p *progress) {
 	e.t.Helper()
 	e.logDiscarded(p)
+	e.logExpired(p)
 	count, first := 0, time.Time{}
 	for _, job := range e.servedJobs() {
 		if !job.EnqueuedAt.After(e.Now()) {
@@ -311,6 +378,14 @@ func (e *Env) logDiscarded(p *progress) {
 	}
 	if count > 0 {
 		e.t.Log(discardedMessage(p.call, count, kinds))
+	}
+}
+
+// logExpired logs the jobs that a call ended because their expiry had passed, by kind.
+func (e *Env) logExpired(p *progress) {
+	e.t.Helper()
+	if len(p.expired) > 0 {
+		e.t.Log(expiredMessage(p.call, p.expired))
 	}
 }
 

@@ -73,18 +73,24 @@ const (
 	// so no runner picks it up, and it stays held until a resume returns it to
 	// available. It is the one state that is neither claimable nor terminal — a
 	// paused batch is unfinished work, so it keeps RunUntilIdle polling, but no
-	// claim will ever advance it. See PauseByParent/ResumeByParent.
+	// claim will ever advance it. A pause doesn't stop a job's expiry: at that it is
+	// ended, held or not. See PauseByParent/ResumeByParent.
 	StatePaused    JobState = "paused"
 	StateSucceeded JobState = "succeeded"
 	StateCancelled JobState = "cancelled"
 	StateDiscarded JobState = "discarded"
+	// StateExpired is a job that was still waiting to start at its expiry, and was ended
+	// without starting again. It is a finished state, and no failure of the job's worker:
+	// the job may never have run. One that did run had an attempt that failed, or that was
+	// snoozed, interrupted or lost, and expired while it waited for the next.
+	StateExpired JobState = "expired"
 )
 
 // Valid reports whether s is a recognized JobState.
 func (s JobState) Valid() bool {
 	switch s {
 	case StateAvailable, StateRunning, StateRetryable, StateScheduled, StatePaused,
-		StateSucceeded, StateCancelled, StateDiscarded:
+		StateSucceeded, StateCancelled, StateDiscarded, StateExpired:
 		return true
 	default:
 		return false
@@ -164,12 +170,13 @@ type Classifier interface {
 }
 
 // Defaults is an optional worker interface that declares a kind's routing once, on its
-// worker, and what follows its jobs. Register calls Defaults once and keeps seven of
-// the fields it returns: Queue, Priority, MaxAttempts, Timeout, ExecutorClass, Tags,
-// and OnEnd. Every other field (UniqueKey, UniqueActiveKey, ScheduleAt, Parent, Exec,
-// RequestID, Metadata) is ignored.
+// worker, and what follows its jobs. Register calls Defaults once and keeps eight of
+// the fields it returns: Queue, Priority, MaxAttempts, Timeout, ExpiresIn,
+// ExecutorClass, Tags, and OnEnd. Every other field (UniqueKey, UniqueActiveKey,
+// ScheduleAt, ExpiresAt, Parent, Exec, RequestID, Metadata) is ignored: use ExpiresIn
+// for a kind.
 //
-// An insert that knows the worker's Registry fills each of the first six it leaves
+// An insert that knows the worker's Registry fills each of the first seven it leaves
 // zero from them, so a field the call sets always wins. These inserts know it:
 //   - Registry.Enqueue, through any Client;
 //   - every insert through a Client built with ClientOpts.Registry: Insert,
@@ -184,10 +191,11 @@ type Classifier interface {
 //
 // A field resolves in this order: the call's own value, then the kind's
 // Defaults, then the runtime's default (queue "default", priority 100, 25
-// attempts, no timeout, AnyClass, no tags). Tags count as left zero when the
-// call names none, and the kind's then replace them whole, never merged. A
-// FollowUp names no max attempts or timeout, so a follow-up takes those from its
-// kind's Defaults or the runtime's. A continuation's queue, executor class, and
+// attempts, no timeout, no expiry, AnyClass, no tags). Tags count as left zero when
+// the call names none, and the kind's then replace them whole, never merged. ExpiresIn
+// counts as set when the call sets ExpiresAt, or a negative ExpiresIn for no expiry. A
+// FollowUp names no max attempts, timeout or expiry, so a follow-up takes those from
+// its kind's Defaults or the runtime's. A continuation's queue, executor class, and
 // priority take its own value, then the kind's Defaults, then the followed job's
 // (see Continuation). A Timeout is stored on the job like
 // InsertOpts.Timeout, so it overrides the worker's Timeouter. Since a zero field
@@ -381,12 +389,12 @@ type Result struct {
 	// set, or the result is refused with ErrNoChildren, and is read of a success alone.
 	//
 	// The job and its children are a group, and it ends once: with the last child still
-	// pending, in the transaction that ends it, whether that is a finalize, a cancel or
-	// the lease sweep. EndSuccess holds when every child succeeded, and EndFailure when
-	// one was cancelled or discarded. All of the job's children count, those of an earlier
-	// run included. A child whose UniqueKey a job outside the group holds is not inserted,
-	// and is not waited for: EndedJob.Skipped counts those, and when they are all there
-	// is, the group ends with the job itself, as a success.
+	// pending, in the transaction that ends it, whether that is a finalize, a cancel, the
+	// lease sweep or the expiry pass. EndSuccess holds when every child succeeded, and
+	// EndFailure when one was cancelled, was discarded or expired. All of the job's children
+	// count, those of an earlier run included. A child whose UniqueKey a job outside the group
+	// holds is not inserted, and is not waited for: EndedJob.Skipped counts those, and when
+	// they are all there is, the group ends with the job itself, as a success.
 	//
 	// A cancelled child counts as ended at the cancel, so a continuation can start while
 	// that child's worker is still running (EndedJob.AttemptMayRun). A group can end more
@@ -406,8 +414,8 @@ type Result struct {
 //
 // A field it leaves zero (Queue, Priority, ExecutorClass, Tags) takes its kind's
 // Defaults in the Runner's Registry, then the runtime's default. It names no max
-// attempts or timeout, so the follow-up takes those from the same Defaults, or the
-// runtime's. A kind the Runner's Registry does not register takes the runtime's
+// attempts, timeout or expiry, so the follow-up takes those from the same Defaults, or
+// the runtime's. A kind the Runner's Registry does not register takes the runtime's
 // defaults alone.
 type FollowUp struct {
 	Kind string
@@ -449,8 +457,8 @@ type FollowUp struct {
 // InsertOpts configures a single Insert.
 //
 // Through Registry.Enqueue, or a Client built with ClientOpts.Registry, each of
-// Queue, Priority, MaxAttempts, Timeout, ExecutorClass, and Tags left zero takes
-// the kind's Defaults; see Defaults.
+// Queue, Priority, MaxAttempts, Timeout, ExpiresIn, ExecutorClass, and Tags left zero
+// takes the kind's Defaults; see Defaults.
 //
 // For worked recipes and a decision table covering UniqueKey, UniqueActiveKey,
 // the bucketed-key pattern, and correlating side effects to an attempt, see
@@ -488,6 +496,9 @@ type InsertOpts struct {
 	// reaches a terminal state. Use it for "at most one in-flight job for this
 	// subject", where a later run is expected once the current one finishes.
 	//
+	// An insert ends a job that still waits past its expiry (ExpiresAt), with what follows it,
+	// and takes the key. With a transaction in Exec, both are part of that.
+	//
 	// For "at most once" across terminal states — colliding even with a terminal
 	// job, until it is deleted — use UniqueKey instead.
 	//
@@ -513,6 +524,31 @@ type InsertOpts struct {
 	// the worker's ctx after it elapses. It overrides the worker's Timeouter and
 	// the runner's DefaultTimeout.
 	Timeout time.Duration
+	// ExpiresAt, when set, is when the job stops being worth starting: no attempt, the first
+	// or a retry, starts at or after it. One that is running then goes on; Timeout bounds that.
+	//
+	// A job that still waits then, paused or not, ends as StateExpired, and what follows a
+	// failure is enqueued (OnEnd), with EndedJob.Reason ReasonExpired. The leading Scheduler
+	// ends it, normally within five seconds; without a Scheduler, call ExpireJobs.
+	//
+	// A time that has passed is accepted, and the job ends without running. The zero time, one
+	// not after ScheduleAt, and one past the year 9999 are refused with a *ValidationError. The
+	// clock is the one ScheduleAt is compared with.
+	//
+	// A retry, replay or reschedule by hand clears an expiry that the new due time reaches, or
+	// that has passed, and sets no other (RetryJobWithOptions).
+	//
+	// Set this or ExpiresIn; both are refused. With neither, an insert that knows the kind's
+	// Registry takes its ExpiresIn (Defaults). Any other job never expires.
+	ExpiresAt *time.Time
+	// ExpiresIn is ExpiresAt as a time after the job is due: after ScheduleAt, or after the
+	// insert when that is nil. A job due tomorrow with ten minutes has ten minutes tomorrow.
+	// It is counted once, at the insert: the runtime's own retries and snoozes don't move the
+	// expiry, and no job control counts it again.
+	//
+	// Zero takes the kind's, as above. A negative one, such as -1, means no expiry, whatever
+	// the kind's Defaults say.
+	ExpiresIn time.Duration
 	// Exec, when set, writes the job row through the caller's executor — a pgx or
 	// database/sql transaction or pool, adapted by pgxexec.Wrap or WrapSQL — so
 	// the job commits or rolls back with the caller's own writes (outbox).
@@ -527,7 +563,19 @@ type InsertOpts struct {
 	// a caller already has to retry; the retried transaction sees the holder and
 	// gets the *AlreadyEnqueuedError. A failure of the read that names the holder
 	// aborts a PostgreSQL transaction like any failed statement; the collision is
-	// still reported.
+	// still reported, but for one with a UniqueActiveKey (AlreadyEnqueuedError).
+	//
+	// On PostgreSQL an executor that is neither a pool nor a transaction, such as a wrapper of
+	// a pool that leaves out Begin, can end no job. One past its expiry then holds its
+	// UniqueActiveKey against the insert until the Scheduler ends it. On SQLite pass no such
+	// executor: what the runtime takes for one transaction could run on two connections.
+	//
+	// On PostgreSQL your transaction holds until it ends each unique key it inserts, and each
+	// expired job it ended for a UniqueActiveKey, with the job's parent. So two transactions
+	// that make several inserts each can deadlock: when they take their keys in different
+	// orders, and in one order too when the holders of their active keys have expired, which
+	// may have a parent in common. PostgreSQL then fails one of the two: make it again from the
+	// start.
 	//
 	// With a Wakeups hub (ClientOpts.Wakeups, or WithWakeups), an insert on the
 	// caller's transaction cannot wake runners itself: the runtime cannot see the

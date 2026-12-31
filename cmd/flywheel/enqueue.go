@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strings"
 	"time"
 
 	flywheel "github.com/mrz1836/go-flywheel"
@@ -17,19 +18,31 @@ import (
 // so an operator can inspect or wait on that job instead of hunting for it.
 func newEnqueueCmd(configPath *string) *cobra.Command {
 	var (
-		queue    string
-		unique   string
-		at       string
-		priority int
+		queue, unique string
+		times         jobTimeFlags
+		priority      int
 	)
 	cmd := &cobra.Command{
 		Use:   "enqueue <kind> <json-args>",
 		Short: "Enqueue a single job from a JSON payload",
-		Args:  cobra.ExactArgs(2),
+		Long: `The job runs once a runner that serves its queue is free, or from --at on. With
+--expires-at or --expires-in it is not started at that time or later, and ends as
+expired instead.
+
+The command knows nothing of what a kind's worker declares: a job never expires
+without one of the two flags, and has the runtime's own queue, priority and attempts,
+whatever the worker's Defaults say.`,
+		Example: `  flywheel enqueue exec '{"command":"backup.sh"}' --at 2026-06-22T02:00:00Z
+  flywheel enqueue code.send '{"to":"a@example.com"}' --expires-in 10m`,
+		Args: cobra.ExactArgs(2),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			kind, payload := args[0], []byte(args[1])
 			if !json.Valid(payload) {
 				return fmt.Errorf("the args argument must be valid JSON")
+			}
+			opts := flywheel.InsertOpts{Queue: queue, UniqueKey: unique, Priority: priority}
+			if err := times.apply(&opts); err != nil {
+				return err
 			}
 
 			_, db, err := loadAndOpen(cmd.Context(), *configPath)
@@ -38,18 +51,9 @@ func newEnqueueCmd(configPath *string) *cobra.Command {
 			}
 			defer db.close()
 
-			opts := flywheel.InsertOpts{Queue: queue, UniqueKey: unique, Priority: priority}
-			if at != "" {
-				ts, perr := time.Parse(time.RFC3339, at)
-				if perr != nil {
-					return fmt.Errorf("invalid --at (want RFC3339): %w", perr)
-				}
-				opts.ScheduleAt = &ts
-			}
-
 			id, err := flywheel.Enqueue(cmd.Context(), flywheel.NewClient(db.ex), kind, payload, opts)
 			if err != nil {
-				return describeCollision(err)
+				return describeCollision(nameExpiryFlag(err))
 			}
 			_, _ = fmt.Fprintln(cmd.OutOrStdout(), id)
 			return nil
@@ -58,8 +62,62 @@ func newEnqueueCmd(configPath *string) *cobra.Command {
 	cmd.Flags().StringVar(&queue, "queue", "", "queue to enqueue on (default: default)")
 	cmd.Flags().StringVar(&unique, "unique", "", "unique key for an idempotent enqueue")
 	cmd.Flags().IntVar(&priority, "priority", 0, "priority; lower runs first")
-	cmd.Flags().StringVar(&at, "at", "", "schedule for a future RFC3339 time")
+	cmd.Flags().StringVar(&times.at, "at", "", "schedule for a future RFC3339 time")
+	cmd.Flags().StringVar(&times.expiresAt, "expires-at", "", "don't start the job at or after this RFC3339 time")
+	cmd.Flags().StringVar(&times.expiresIn, "expires-in", "",
+		"don't start the job more than this long after it is due (e.g. 90s, 10m, 2d)")
 	return cmd
+}
+
+// jobTimeFlags are the flags that say when an enqueued job may start, as typed.
+type jobTimeFlags struct{ at, expiresAt, expiresIn string }
+
+// apply parses the flags given into opts. Whether the times fit each other is the library's to
+// check, and nameExpiryFlag words its refusal.
+func (f jobTimeFlags) apply(opts *flywheel.InsertOpts) error {
+	if f.expiresAt != "" && f.expiresIn != "" {
+		return errors.New("--expires-at and --expires-in: give one of them")
+	}
+	if f.at != "" {
+		at, err := time.Parse(time.RFC3339, f.at)
+		if err != nil {
+			return fmt.Errorf("invalid --at (want RFC3339): %w", err)
+		}
+		opts.ScheduleAt = &at
+	}
+	if f.expiresAt != "" {
+		at, err := time.Parse(time.RFC3339, f.expiresAt)
+		if err != nil {
+			return fmt.Errorf("invalid --expires-at (want RFC3339): %w", err)
+		}
+		if at.IsZero() {
+			return errors.New("invalid --expires-at: it is the zero time: leave the flag out for no expiry")
+		}
+		opts.ExpiresAt = &at
+	}
+	if f.expiresIn != "" {
+		in, err := parseHumanDuration(f.expiresIn)
+		if err != nil {
+			return fmt.Errorf("invalid --expires-in %q: %w", f.expiresIn, err)
+		}
+		// The library takes one below zero for no expiry, which no kind gives a job here.
+		if in <= 0 {
+			return fmt.Errorf("invalid --expires-in %q: must be positive", f.expiresIn)
+		}
+		opts.ExpiresIn = in
+	}
+	return nil
+}
+
+// nameExpiryFlag words the library's refusal of an expiry with the flags that gave it. Any
+// other error is returned as it is.
+func nameExpiryFlag(err error) error {
+	var refused *flywheel.ValidationError
+	if !errors.As(err, &refused) || !strings.HasPrefix(refused.Field, "expires_") {
+		return err
+	}
+	flags := strings.NewReplacer("expires_at", "--expires-at", "expires_in", "--expires-in", "schedule_at", "--at")
+	return fmt.Errorf("invalid %s: it %s", flags.Replace(refused.Field), flags.Replace(refused.Message))
 }
 
 // describeCollision adds the holder's id and key to a unique-key collision, so

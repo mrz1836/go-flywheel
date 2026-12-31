@@ -54,11 +54,16 @@ var ErrAlreadyEnqueued = errors.New("jobs: already enqueued")
 // caller's transaction when InsertOpts.Exec is one. ExistingID is empty only when the
 // holder could not be identified: it left the key's scope before the read (a
 // UniqueActiveKey holder reached a terminal state, which frees the key, or a delete or
-// retention freed a UniqueKey holder's), or the read itself failed. A failed read never
-// masks the collision it follows. DeleteJob clears the keys of the job it deletes, but
-// a job a host soft-deleted with an UPDATE of its own still holds its key, since
-// neither unique index excludes deleted_at, so ExistingID can then name a job FindJob
-// reports as not found.
+// retention freed a UniqueKey holder's), or the read itself failed. DeleteJob clears the
+// keys of the job it deletes, but a job a host soft-deleted with an UPDATE of its own still
+// holds its key, since neither unique index excludes deleted_at, so ExistingID can then name
+// a job FindJob reports as not found.
+//
+// A failed read never masks a collision on a UniqueKey. For an insert with a
+// UniqueActiveKey, an item of InsertBatch included, the read's failure is the error, and
+// isn't ErrAlreadyEnqueued: the job that holds that key may have expired, and then the new
+// one takes its place (InsertOpts.UniqueActiveKey), so nothing says that the work is
+// enqueued.
 type AlreadyEnqueuedError struct {
 	// ExistingID is the id of the job holding Key, or empty when it could not be
 	// identified.
@@ -497,19 +502,18 @@ var errPeriodicNoSchedule = errors.New("jobs: periodic has no schedule")
 var ErrPeriodicNotFound = errors.New("flywheel: periodic not found")
 
 // ErrJobTerminal is returned when an operator action targets a job that has
-// already reached a terminal state (succeeded, cancelled, discarded). The
+// already reached a terminal state (succeeded, cancelled, discarded, expired). The
 // runtime refuses the write rather than overwriting a recorded outcome and its
 // finalized_at stamp. A bulk Replay whose States name StateSucceeded without
 // Force is refused with it too: re-running succeeded work must be deliberate.
 var ErrJobTerminal = errors.New("flywheel: job has already reached a terminal state")
 
 // ErrJobRunning is returned when a retry targets a job whose attempt is still
-// running: a running job, or, with RetryOpts.Force, a cancelled job whose
-// attempt has not returned (a cancel fences a running attempt without awaiting
-// it). Re-queueing it would let a runner start a second attempt while the first
-// still runs, so the job's work would run twice at once. The runtime refuses the
-// write and leaves the job and its lease as they were: wait for the attempt to
-// finish, or set RetryOpts.AllowRunning to re-queue it anyway.
+// running: a running job, or, with RetryOpts.Force, a finished one whose attempt has
+// not returned (see there). Re-queueing it would let a runner start a second attempt
+// while the first still runs, so the job's work would run twice at once. The runtime
+// refuses the write and leaves the job and its lease as they were: wait for the
+// attempt to finish, or set RetryOpts.AllowRunning to re-queue it anyway.
 var ErrJobRunning = errors.New("flywheel: job is running")
 
 // ErrJobStateChanged is returned, wrapped with the state found, when a retry

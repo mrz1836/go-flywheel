@@ -73,13 +73,17 @@ break in a release that is compatible by these rules. Avoid them in code that sh
 - **Embedding one of this module's types** in your own, or **a dot import**, can collide with a field,
   method or name a release adds.
 - **Code that depends on a type's exact layout or method set** through reflection or `unsafe`.
+- **A list of your own of every job state, outcome or end reason,** or a `switch` over one without a `default`. A release can
+  add one, if possible only for a feature that you turn on. `TerminalStates` and `NonTerminalStates` list the states, and
+  [the data contract](INTEGRATING.md#tables-and-columns) says how to ask in SQL whether a job has finished.
 
 **Interfaces never gain a method.** Every exported interface in this module is one a host implements, or
 satisfies with a value of its own: `Worker` and the optional interfaces a worker may add (`Retryable`,
 `Classifier`, `Defaults`, `Timeouter`, and the rest), `Observer`, `observers.MetricsRecorder`, `Limiter`,
 `HTTPDoer`, `Driver`, the `Executor` family, `SQLConn`, and `pgxexec.Querier`. A new method would break
 every implementation, so a new capability goes in a new optional interface, which
-the runtime detects with a type assertion: `DialectProvider` extends `Executor` that way. What a method must do can
+the runtime detects with a type assertion: `DialectProvider` extends `Executor` that way, and `ExpiryObserver` extends
+`Observer`. What a method must do can
 change, as [a change that can't be staged](#a-change-that-cant-be-staged).
 
 **Types from other modules follow their own promise.** Some signatures carry types this module does not
@@ -281,7 +285,9 @@ A release that changes the schema only adds to it: a new table, or a column that
 a default, in a new numbered schema file.
 [Upgrading an existing database](INTEGRATING.md#upgrading-an-existing-database) says how to apply it, and
 it is part of this promise: a database migrated for a release keeps working with the previous release's
-binaries. So both can run on it during a deploy, on one SQLite file too: no job goes to two of them.
+binaries. So both can run on it during a deploy, on one SQLite file too: no job goes to two of them. Use what the
+release adds only once the older one is gone, such as [an
+expiry](UPGRADING.md#no-expiry-before-every-process-is-replaced).
 
 Two upgrades are exceptions. Stop every process of the older release before them:
 
