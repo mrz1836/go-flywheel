@@ -444,8 +444,9 @@ func keyedInserts() map[string]keyedInsert {
 	}
 	many := func(opts BatchOpts) keyedInsert {
 		return func(ctx context.Context, c *Client, exec Executor, key string) (string, string, error) {
-			opts.Exec = exec
-			res, err := InsertMany(ctx, c, items(key), opts)
+			on := opts // its own: the subtests that share this insert run at once, each on its own executor
+			on.Exec = exec
+			res, err := InsertMany(ctx, c, items(key), on)
 			if err != nil {
 				return "", "", err
 			}
