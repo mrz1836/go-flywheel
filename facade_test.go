@@ -29,6 +29,9 @@ var facadeExempt = map[string]string{
 		"outside the core, such as the node registry",
 	"SetLeaderHolder": "makes a Scheduler campaign under a registering Node's id, so the node registry can mark " +
 		"the leading node; a Node calls it before Run",
+	"TrustRunnerSchema": "has a Runner's startup check pass over a database that its Node has just read the " +
+		"catalog of; a Node calls it before Run",
+	"TrustSchedulerSchema": "is TrustRunnerSchema for the Node's Scheduler",
 	"LeaderScope": "runs a pass only on the Scheduler that leads, under its fence, for go-flywheel's own " +
 		"packages outside the core, such as the node registry's prune",
 	"StepRunner": "runs the next due job once on the caller's goroutine, for go-flywheel's own packages outside " +

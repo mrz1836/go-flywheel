@@ -349,12 +349,8 @@ func (n *Node) Run(ctx context.Context) error {
 	n.interrupt = interrupt
 	n.mu.Unlock()
 
-	// A registering node checks its table before anything starts, so a node that
-	// cannot register claims nothing.
-	if n.registry != nil {
-		if err := n.registry.checkSchema(stopping); err != nil {
-			return err
-		}
+	if err := n.checkSchema(stopping); err != nil {
+		return err
 	}
 
 	// fail records a component's first real (non-cancellation) error and has the node stop,
@@ -492,6 +488,39 @@ func (n *Node) ReplacePeriodicsWithOptions(
 			&core.ValidationError{Field: "Scheduler", Message: "is required: this node has none"})
 	}
 	return n.scheduler.ReplacePeriodicsWithOptions(ctx, specs, opts)
+}
+
+// checkSchema reads the catalog of the node's database once, before anything
+// starts, and answers for every component with it. A registering node whose
+// table lacks something is refused here, so a node that cannot register claims
+// nothing. Where the database lacks nothing at all, the runners the node has now
+// and its scheduler don't read the catalog again for that database, which each
+// would do for itself, all at the same moment (core.TrustRunnerSchema). Where it
+// lacks anything, or can't be read, each checks the tables it uses, as it does
+// outside a node, and so does a runner added to a running node.
+//
+// A node of one component that doesn't register has nothing to share, and leaves
+// the check to it.
+func (n *Node) checkSchema(ctx context.Context) error {
+	runners := n.hostedRunners()
+	if n.registry == nil && len(runners) < 2 && (len(runners) == 0 || n.scheduler == nil) {
+		return nil
+	}
+	db := nodeDB(n.cfg)
+	drift, err := core.InspectSchema(ctx, db)
+	if n.registry != nil {
+		if refused := n.registry.judgeSchema(ctx, drift, err); refused != nil {
+			return refused
+		}
+	}
+	if err != nil || len(drift) > 0 {
+		return nil
+	}
+	for _, hr := range runners {
+		core.TrustRunnerSchema(hr.runner, db)
+	}
+	core.TrustSchedulerSchema(n.scheduler, db)
+	return nil
 }
 
 // serveHealth runs the liveness/readiness server until ctx is cancelled, then

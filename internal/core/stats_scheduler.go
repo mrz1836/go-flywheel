@@ -108,8 +108,12 @@ func runPathTables() []string {
 // election on, so must job_leaders, whose lease every leader-only pass checks.
 // A gap fails Run before any activity starts, rather than logging the same
 // failure every tick. See probeSchema for why an unreachable database is not a
-// failure here.
+// failure here. A database a Node has already found whole isn't read again
+// (TrustSchedulerSchema).
 func (s *Scheduler) checkSchema(ctx context.Context) error {
+	if isSameHandle(s.db, s.trusted) {
+		return nil
+	}
 	tables := append(runPathTables(), "job_periodics")
 	if s.statsInterval > 0 {
 		tables = append(tables, "job_stats_hourly", "job_stats_progress", "job_error_groups_hourly")

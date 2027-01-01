@@ -1605,9 +1605,13 @@ release has put back (`SchemaDriftObsolete`), from the same catalog query and th
 `InspectSchemaWithOptions` with `Strict` also reports each type, default, nullability and primary-key difference, with
 `Compatible` set by the table above. Neither needs `job_schema_migrations`, so both serve a host-owned schema too. The
 startup check a Runner, a Scheduler and a Node run is the same comparison, over only the tables each one writes, and
-stops with `ErrSchemaOutdated` on a gap or an obsolete column. `flywheel serve` and `flywheel doctor` look for an
-obsolete column before they migrate, and stop with the same error rather than convert it under a release that may
-still run.
+stops with `ErrSchemaOutdated` on a gap or an obsolete column. A Node reads the catalog once as it starts, for its
+runners and its Scheduler too, where they share its first runner's database handle and the database lacks nothing.
+Each reads it for itself where it lacks something, on any other handle, and when `AddRunner` adds a runner to a
+running node. Give every runner, the `DBLimiter` and the Scheduler one executor, or `WrapSQL` over one `*sql.DB`: on
+a small server, a read for each of a dozen runners at once can take every CPU for seconds. `flywheel serve` and
+`flywheel doctor` look for an obsolete column before they migrate, and stop with the same error rather than convert it
+under a release that may still run.
 
 ## How the schema ships
 
