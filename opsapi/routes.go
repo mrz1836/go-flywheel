@@ -718,7 +718,7 @@ func writeRoutes() []route {
 			method: http.MethodPost, path: "/v1/jobs/{id}/retry", action: ActionJobsRetry, op: "retryJob", fn: "RetryJobWithOptions",
 			summary: "Retry one job",
 			description: "Returns the job to available, so a runner claims it again: a waiting job (available, retryable, " +
-				"scheduled or paused), and with force a finished one too, a succeeded one included. A running job is refused, " +
+				"scheduled, paused or held), and with force a finished one too, a succeeded one included. A running job is refused, " +
 				"and with force so is a cancelled one whose attempt is still running; /retry-running re-queues those. " +
 				"reset_attempts restores the job's retry budget, and delay defers the re-run. Under force, a finished job " +
 				"whose unique key a newer live job holds stays as it is, and the answer names that job.",

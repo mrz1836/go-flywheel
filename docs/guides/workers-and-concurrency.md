@@ -226,6 +226,8 @@ A job moves between these states. A runner claims it from `available`, `retryabl
 stateDiagram-v2
     direction LR
     [*] --> available: Insert
+    [*] --> held: Insert, under a limit
+    held --> available: let in
     available --> running: claimed
     running --> succeeded: the worker returns
     running --> retryable: an error, attempts left
@@ -238,16 +240,18 @@ stateDiagram-v2
     available --> expired: not started in time
     retryable --> expired
     scheduled --> expired
+    held --> expired
     succeeded --> [*]
     discarded --> [*]
     cancelled --> [*]
     expired --> [*]
 ```
 
-Operators move jobs too: a waiting job can be paused, which holds it until it is resumed as `available`, and any
-unfinished job can be cancelled ([Job controls](job-controls.md)). A job enqueued for a later time is `available`
+Operators move jobs too: a waiting job can be paused until it is resumed as `available`, and any
+unfinished job can be cancelled ([Job controls](job-controls.md)). The runtime itself keeps a `held` job out of the claim, for
+the reason in [`JobView.Hold`](job-controls.md#paused-or-held). A job enqueued for a later time is `available`
 with a due time in the future, not `scheduled`. Only a job that was given [an expiry](expiring-jobs.md) can end as
-`expired`, a paused one too.
+`expired`, a paused or held one too.
 
 **An error is retried unless its class says otherwise.** Every failed attempt is recorded with an error class:
 

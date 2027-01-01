@@ -102,7 +102,7 @@ default:
 
 **What `RunUntilIdle` guarantees.** It returns `nil` only when no job in the database is in a non-terminal
 state, on any queue and of any class, not merely when this runner found nothing to claim. A job another pool is
-still running, one waiting out a retry backoff, one scheduled for later, and a paused one all keep it looping. One that
+still running, one waiting out a retry backoff, one scheduled for later, and a paused or held one all keep it looping. One that
 has [expired](expiring-jobs.md) doesn't: `RunUntilIdle` ends such jobs itself, on every queue. What follows them is a job like
 any other: this runner runs it on a queue it serves, and is kept waiting by it on any other.
 So in a shared database the deadline is the usual way it ends, and `context.DeadlineExceeded` means the budget

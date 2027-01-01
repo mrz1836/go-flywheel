@@ -1021,9 +1021,9 @@ func (r *Runner) stopped(untilIdle bool, err error) error {
 }
 
 // pendingCount reports how many jobs keep RunUntilIdle polling: those in a non-terminal
-// state (countActive). paused is among them deliberately: a paused batch is unfinished
-// work, not a drained queue, so RunUntilIdle waits for it to be resumed or cancelled
-// rather than reporting the queue idle around it.
+// state (countActive). paused and held are among them deliberately: a paused batch is
+// unfinished work, not a drained queue, so RunUntilIdle waits for it to be resumed or
+// cancelled, as it waits for a hold to end, rather than reporting the queue idle around it.
 func (r *Runner) pendingCount(ctx context.Context) (int64, error) {
 	count, err := countActive(ctx, r.cfg.DB)
 	if err != nil {

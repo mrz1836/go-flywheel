@@ -3,18 +3,22 @@ idx_jobs_deleted_at	CREATE INDEX idx_jobs_deleted_at ON jobs (deleted_at) WHERE 
 job_audit_created	CREATE INDEX job_audit_created ON job_audit (created_at, id)
 job_audit_target	CREATE INDEX job_audit_target ON job_audit (target_type, target_id, created_at, id)
 job_error_groups_fingerprint	CREATE INDEX job_error_groups_fingerprint ON job_error_groups_hourly (kind, fingerprint, bucket_start_unix)
+job_keys_wake	CREATE INDEX job_keys_wake ON job_keys (wake_at) WHERE wake_at IS NOT NULL
 job_nodes_heartbeat	CREATE INDEX job_nodes_heartbeat ON job_nodes (heartbeat_at)
 job_queue_samples_time	CREATE INDEX job_queue_samples_time ON job_queue_samples (sampled_at)
 job_run_logs_job	CREATE INDEX job_run_logs_job ON job_run_logs (job_id)
 job_runs_job_attempt	CREATE UNIQUE INDEX job_runs_job_attempt ON job_runs (job_id, attempt)
-jobs_expiring	CREATE INDEX jobs_expiring ON jobs (expires_at) WHERE expires_at IS NOT NULL AND state IN ('available', 'retryable', 'scheduled', 'paused') AND deleted_at IS NULL
+jobs_active_key	CREATE UNIQUE INDEX jobs_active_key ON jobs (unique_active_key) WHERE unique_active_key IS NOT NULL AND state IN ('available', 'running', 'retryable', 'scheduled', 'paused', 'held')
+jobs_expiry	CREATE INDEX jobs_expiry ON jobs (expires_at) WHERE expires_at IS NOT NULL AND state IN ('available', 'retryable', 'scheduled', 'paused', 'held') AND deleted_at IS NULL
 jobs_finished	CREATE INDEX jobs_finished ON jobs (state, finalized_at, id) WHERE finalized_at IS NOT NULL
+jobs_held	CREATE INDEX jobs_held ON jobs (queue, hold_until) WHERE held_at IS NOT NULL AND deleted_at IS NULL
+jobs_limit_held	CREATE INDEX jobs_limit_held ON jobs (limit_name, limit_key, queue, priority, scheduled_at) WHERE hold_reason = 'limit' AND deleted_at IS NULL
+jobs_limit_used	CREATE INDEX jobs_limit_used ON jobs (limit_name, limit_key, scheduled_at, state) WHERE limit_name IS NOT NULL AND state || '' IN ('available', 'running', 'retryable', 'scheduled') AND deleted_at IS NULL
 jobs_parent_state	CREATE INDEX jobs_parent_state ON jobs (parent_job_id, state) WHERE parent_job_id IS NOT NULL AND deleted_at IS NULL
 jobs_ready	CREATE INDEX jobs_ready ON jobs (queue, priority, scheduled_at) WHERE state IN ('available', 'retryable', 'scheduled') AND deleted_at IS NULL
 jobs_running_leased	CREATE INDEX jobs_running_leased ON jobs (leased_until) WHERE state = 'running'
 jobs_source	CREATE INDEX jobs_source ON jobs (source_job_id, state) WHERE source_job_id IS NOT NULL AND deleted_at IS NULL
 jobs_state	CREATE INDEX jobs_state ON jobs (state) WHERE deleted_at IS NULL
-jobs_unique_active_key	CREATE UNIQUE INDEX jobs_unique_active_key ON jobs (unique_active_key) WHERE unique_active_key IS NOT NULL AND state IN ('available', 'running', 'retryable', 'scheduled', 'paused')
 jobs_unique_key	CREATE UNIQUE INDEX jobs_unique_key ON jobs (unique_key) WHERE unique_key IS NOT NULL
 limiter_holds_expiry	CREATE INDEX limiter_holds_expiry ON limiter_holds (expires_at)
 limiter_holds_resource	CREATE INDEX limiter_holds_resource ON limiter_holds (resource, expires_at)

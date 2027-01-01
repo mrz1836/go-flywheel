@@ -56,6 +56,11 @@ type JobView struct {
 	// ListRunning reads the attempt's own started_at for that.
 	UpdatedAt time.Time `json:"updated_at"`
 	Tags      []string  `json:"tags"`
+	// Limit is the limit the job is under, and whose budget of it the job counts against; nil
+	// for a job under no limit.
+	Limit *LimitKey `json:"limit,omitempty"`
+	// Hold says why a held job is held, and since when; nil in any other state.
+	Hold *JobHold `json:"hold,omitempty"`
 }
 
 // JobRunView is the public read projection of a single job attempt — one
@@ -307,7 +312,8 @@ func jobViewColumns() []string {
 
 // jobViewSelect is jobViewColumns as a select list.
 const jobViewSelect = "id, kind, queue, state, parent_job_id, created_at, attempt, max_attempts, " +
-	"priority, executor_class, scheduled_at, expires_at, finalized_at, updated_at, tags"
+	"priority, executor_class, scheduled_at, expires_at, finalized_at, updated_at, tags, " +
+	"limit_name, limit_key, hold_reason, hold_until, held_at"
 
 // jobViewDest returns where a row selected as jobViewColumns scans to: r's
 // fields, in the list's order. An id scans into a string, so a uuid id reads as
@@ -316,6 +322,7 @@ func jobViewDest(r *jobRow) []any {
 	return []any{
 		&r.ID, &r.Kind, &r.Queue, &r.State, &r.ParentJobID, &r.CreatedAt, &r.Attempt, &r.MaxAttempts,
 		&r.Priority, &r.ExecutorClass, &r.ScheduledAt, &r.ExpiresAt, &r.FinalizedAt, &r.UpdatedAt, (*[]byte)(&r.Tags),
+		&r.LimitName, &r.LimitKey, &r.HoldReason, &r.HoldUntil, &r.HeldAt,
 	}
 }
 
@@ -539,6 +546,8 @@ func jobViewFromRow(r jobRow) JobView {
 		FinalizedAt:   r.FinalizedAt,
 		UpdatedAt:     r.UpdatedAt,
 		Tags:          tags,
+		Limit:         limitOf(r),
+		Hold:          holdOf(r),
 	}
 }
 

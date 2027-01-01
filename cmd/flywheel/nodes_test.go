@@ -34,6 +34,9 @@ func TestNodesAndQueuesCommands(t *testing.T) {
 	defer db.close()
 	_, err = flywheel.Enqueue(ctx, flywheel.NewClient(db.ex), "report.daily", []byte(`{}`), flywheel.InsertOpts{})
 	require.NoError(t, err)
+	held, err := flywheel.Enqueue(ctx, flywheel.NewClient(db.ex), "report.daily", []byte(`{}`), flywheel.InsertOpts{})
+	require.NoError(t, err)
+	mustExec(t, db.ex, `UPDATE jobs SET state = 'held', hold_reason = 'due', held_at = created_at WHERE id = $1`, held)
 
 	out, err := runRoot(ctx, "--config", cfg, "queues", "pause", "mail", "--reason", "provider outage")
 	require.NoError(t, err)
@@ -42,10 +45,10 @@ func TestNodesAndQueuesCommands(t *testing.T) {
 	require.NoError(t, err)
 	lines := strings.Split(strings.TrimSpace(out), "\n")
 	require.Len(t, lines, 3, out)
-	assert.Equal(t, []string{"QUEUE", "READY", "AHEAD", "RUNNING", "PAUSED-JOBS", "PAUSED", "BY", "REASON"},
+	assert.Equal(t, []string{"QUEUE", "READY", "AHEAD", "RUNNING", "PAUSED-JOBS", "HELD", "PAUSED", "BY", "REASON"},
 		strings.Fields(lines[0]))
-	assert.Equal(t, []string{"default", "1", "0", "0", "0", "-", "-", "-"}, strings.Fields(lines[1]))
-	assert.Equal(t, []string{"mail", "0", "0", "0", "0", "yes", cliActorLabel(), "provider", "outage"},
+	assert.Equal(t, []string{"default", "1", "0", "0", "0", "1", "-", "-", "-"}, strings.Fields(lines[1]))
+	assert.Equal(t, []string{"mail", "0", "0", "0", "0", "0", "yes", cliActorLabel(), "provider", "outage"},
 		strings.Fields(lines[2]))
 
 	page, err := flywheel.ListAudit(ctx, db.ex, flywheel.ListAuditParams{

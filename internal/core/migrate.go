@@ -15,8 +15,9 @@ import (
 // writes, job_error_groups_hourly, the error groups the stats rollup writes,
 // job_queue_samples, the queue depths a Scheduler samples, job_nodes, the rows a
 // registering Node heartbeats, job_queues, the queues an operator paused,
-// job_run_logs, the lines a Runner with CaptureLogs captures, and job_leaders,
-// the lease the Schedulers elect their leader through — with their
+// job_run_logs, the lines a Runner with CaptureLogs captures, job_leaders,
+// the lease the Schedulers elect their leader through, job_limits, the rules of
+// the limits per key, and job_keys, the keys in use — with their
 // NOT-NULL constraints, column defaults, and the jobs soft-delete
 // column, plus the partial and unique indexes and the storage parameters. A
 // host in this mode calls Migrate(ctx, db) and nothing else. The limiter tables are
@@ -24,7 +25,7 @@ import (
 //
 // # Choosing an install mode
 //
-// The runtime owns sixteen tables and there are two ways to install them. They are
+// The runtime owns eighteen tables and there are two ways to install them. They are
 // not layers. A host picks exactly one; running both means two migration
 // authorities against one database.
 //
@@ -77,8 +78,8 @@ import (
 // The indexes it applies are IndexSet for db's dialect, in that order, through
 // the same apply path [InstallIndexes] uses, and the storage parameters are
 // StorageParameterSet for it, through the path [InstallStorageParameters]
-// uses. On PostgreSQL those tune the jobs table for its update rate; on SQLite
-// there are none to apply.
+// uses. On PostgreSQL those tune jobs and job_keys for their update rate; on
+// SQLite there are none to apply.
 //
 // Migrate is idempotent against an up-to-date schema: every schema file is
 // recorded, no table lacks a column, and every index already matches, so
@@ -132,7 +133,7 @@ type MigrateOpts struct {
 	//
 	// Each step commits on its own: every schema file, every table whose missing
 	// columns are added, every storage parameter statement, and every plain index
-	// build runs in its own short transaction under SET LOCAL lock_timeout. That
+	// build or drop runs in its own short transaction under SET LOCAL lock_timeout. That
 	// is what keeps the timeout from lengthening the very stall it guards against
 	// — a lock is held only for the statement that needed it, so the ACCESS
 	// EXCLUSIVE lock an ADD COLUMN takes on job_runs is released the moment
@@ -162,7 +163,9 @@ type MigrateOpts struct {
 // The index step reconciles by definition, not by name: it creates an absent
 // index, leaves a matching one alone, and — with opts.Reconcile unset — fails
 // with an IndexDriftError on one whose definition has drifted rather than
-// silently keeping the stale index. Set opts.Reconcile to rebuild it in place.
+// silently keeping the stale index. Set opts.Reconcile to rebuild it in place. Once
+// every index is in place, it drops those that earlier releases installed and this one
+// has replaced.
 //
 // # Upgrading
 //

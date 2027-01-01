@@ -15,20 +15,20 @@ type BulkAction string
 
 // The actions BulkJobs takes.
 const (
-	// BulkCancel moves an available, retryable, scheduled, or paused job to
+	// BulkCancel moves an available, retryable, scheduled, paused, or held job to
 	// cancelled, as CancelJob does.
 	BulkCancel BulkAction = "cancel"
-	// BulkRetry returns an available, retryable, scheduled, or paused job, and
+	// BulkRetry returns an available, retryable, scheduled, paused, or held job, and
 	// with Retry.Force a terminal one, to available, as RetryJobWithOptions does. It
 	// clears an expiry that the new due time reaches.
 	BulkRetry BulkAction = "retry"
 	// BulkDelete soft-deletes a succeeded, cancelled, discarded, or expired job, as
 	// DeleteJob does: RestoreJob brings one back, and PurgeJob erases one.
 	BulkDelete BulkAction = "delete"
-	// BulkReschedule moves an available, retryable, scheduled, or paused job's
+	// BulkReschedule moves an available, retryable, scheduled, paused, or held job's
 	// scheduled_at, as RescheduleJob does, and clears an expiry that this reaches.
 	BulkReschedule BulkAction = "reschedule"
-	// BulkPause moves an available, retryable, or scheduled job to paused, as
+	// BulkPause moves an available, retryable, scheduled, or held job to paused, as
 	// PauseJob does.
 	BulkPause BulkAction = "pause"
 	// BulkResume moves a paused job to available, as ResumeJob does.
@@ -52,10 +52,10 @@ const (
 	// batch (BatchKind) too.
 	BulkSkipTerminal BulkSkipReason = "terminal"
 	// BulkSkipNotTerminal is a job a delete left alone because it has not
-	// finished: available, retryable, scheduled, or paused.
+	// finished: available, retryable, scheduled, paused, or held.
 	BulkSkipNotTerminal BulkSkipReason = "not_terminal"
 	// BulkSkipState is a job already in the action's target state: a pause of a
-	// paused job, or a resume of one that is available, retryable, or scheduled.
+	// paused job, or a resume of one that is available, retryable, scheduled, or held.
 	BulkSkipState BulkSkipReason = "state"
 	// BulkSkipActiveKey is a terminal job a forced retry left terminal because
 	// another live job holds its UniqueActiveKey, or an earlier job in the run
@@ -807,7 +807,7 @@ func (r *bulkRun) wakes(ctx context.Context) bool {
 // noteRunnable wakes, once the batch on ex commits, the queues of the changed
 // jobs now claimable, as moved, by id, read them back. A resumed job keeps its
 // scheduled_at, so one due later wakes nothing; a rescheduled job that was
-// paused stays paused.
+// paused or held stays so.
 func (r *bulkRun) noteRunnable(ctx context.Context, ex Executor, changed []bulkCandidate, moved map[string]changedJob) {
 	now := processNow(ctx)
 	var due []changedJob
@@ -815,7 +815,7 @@ func (r *bulkRun) noteRunnable(ctx context.Context, ex Executor, changed []bulkC
 		switch {
 		case r.spec.Action == BulkResume && c.ScheduledAt.After(now):
 			continue
-		case r.spec.Action == BulkReschedule && JobState(c.State) == StatePaused:
+		case r.spec.Action == BulkReschedule && !slices.Contains(claimableStates, c.State):
 			continue
 		}
 		due = append(due, moved[c.ID])
@@ -1198,7 +1198,7 @@ func newBulkRun(ctx context.Context, dialect Dialect, spec BulkSpec) (*bulkRun, 
 // bulkSources returns the states spec's action changes a job from, each the
 // single-job control's: a cancel, a retry, and a reschedule change a waiting
 // job (a retry also a terminal one under Force, never a running one), a delete
-// a terminal one, a pause a claimable one, and a resume a paused one.
+// a terminal one, a pause a waiting one that isn't paused, and a resume a paused one.
 func bulkSources(spec BulkSpec) []string {
 	switch spec.Action {
 	case BulkRetry:
@@ -1206,7 +1206,7 @@ func bulkSources(spec BulkSpec) []string {
 	case BulkDelete:
 		return terminalStateStrings()
 	case BulkPause:
-		return claimableStates
+		return stateStrings(pausableStates())
 	case BulkResume:
 		return []string{string(StatePaused)}
 	default:

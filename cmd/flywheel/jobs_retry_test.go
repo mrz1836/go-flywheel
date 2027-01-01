@@ -71,7 +71,7 @@ func TestCLIJobsRetryHelpExplainsBothFlags(t *testing.T) {
 	require.NoError(t, err)
 	help := strings.Join(strings.Fields(out), " ")
 	for _, want := range []string{
-		"A waiting, failed, or paused job returns to available.",
+		"A waiting, failed, paused, or held job returns to available.",
 		"A terminal job (succeeded, cancelled, discarded, expired) needs --force.",
 		"A cancelled or expired job whose attempt still runs is refused until that attempt returns.",
 		"An expiry that has passed is cleared, so that the job can run.",

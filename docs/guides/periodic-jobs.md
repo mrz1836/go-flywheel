@@ -249,7 +249,7 @@ spec := flywheel.PeriodicSpec{
 
 | Field | Values | Default | What it does |
 |---|---|---|---|
-| `Overlap` | `OverlapAllow`, `OverlapSkip` | `OverlapAllow` | `OverlapSkip` skips a bucket that comes due while an earlier fire of the definition is live (available, scheduled, running, retryable, or paused), and moves on to the next fire. A fire past its [expiry](expiring-jobs.md) doesn't count: the bucket takes its place. |
+| `Overlap` | `OverlapAllow`, `OverlapSkip` | `OverlapAllow` | `OverlapSkip` skips a bucket that comes due while an earlier fire of the definition is live (available, scheduled, running, retryable, paused, or held), and moves on to the next fire. A fire past its [expiry](expiring-jobs.md) doesn't count: the bucket takes its place. |
 | `CatchUp` | `CatchUpMissed`, `CatchUpLatest`, `CatchUpNone` | `CatchUpMissed` | Which missed buckets fire when the definition is next due: the most recent ones, up to `MaxCatchUp`; only the newest; or the newest only while it is barely late. |
 | `MaxCatchUp` | 0 to 1,000 | 0: `SchedulerConfig.BackfillCap` (10) | The most missed buckets `CatchUpMissed` fires at once, each due at its own time. Refused with the other catch-up policies, which fire one bucket at most. |
 

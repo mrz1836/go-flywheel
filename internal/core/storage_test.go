@@ -9,26 +9,28 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// TestStorageParameterSetTargetsOnlyTheChurningTable pins which tables get
+// TestStorageParameterSetTargetsOnlyTheChurningTables pins which tables get
 // parameters and which deliberately do not.
 //
-// jobs is the only table with update churn the settings act on: every job
-// transitions available → running → terminal, plus a pair per retry, and none of
-// those updates is HOT. job_runs takes one update per run, and that update is
-// HOT-eligible (it writes no indexed column), so it is pruned on its own page;
-// job_periodics holds one row per schedule. A lower fillfactor on either would
-// reserve free space for churn that is not there.
-func TestStorageParameterSetTargetsOnlyTheChurningTable(t *testing.T) {
+// jobs has update churn the settings act on: every job transitions available →
+// running → terminal, plus a pair per retry, and none of those updates is HOT. So has
+// job_keys, a few rows that are written each time a key's jobs are looked at. job_runs
+// takes one update per run, and that update is HOT-eligible (it writes no indexed
+// column), so it is pruned on its own page; job_periodics holds one row per schedule. A
+// lower fillfactor on either would reserve free space for churn that is not there.
+func TestStorageParameterSetTargetsOnlyTheChurningTables(t *testing.T) {
 	t.Parallel()
 
 	set, err := StorageParameterSet("postgres")
 	require.NoError(t, err)
 	require.NotEmpty(t, set)
 
+	var tables []string
 	for _, p := range set {
-		assert.Equal(t, "jobs", p.Table, "only jobs has the update churn these settings act on")
-		assert.Contains(t, strings.ToLower(p.DDL), "alter table jobs set (")
+		tables = append(tables, p.Table)
+		assert.Contains(t, strings.ToLower(p.DDL), "alter table "+p.Table+" set (")
 	}
+	assert.Equal(t, []string{"jobs", "jobs", "job_keys"}, tables)
 }
 
 // TestStorageParameterSetCarriesTheMeasuredSettings pins the two settings the

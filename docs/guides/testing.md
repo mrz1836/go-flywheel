@@ -364,7 +364,7 @@ func TestApprovedInvoiceIsEmailed(t *testing.T) {
 ```
 
 Only that job runs, even when others are due before it. The test fails, with the reason, if your runner could not take
-the job now: it is finished or paused, it is due later or has expired, or it is on a queue the runner doesn't serve.
+the job now: it is finished, paused or held, it is due later or has expired, or it is on a queue the runner doesn't serve.
 
 - **`env.Context()` is the test's context with [the `Env`'s clock](#set-the-clock) on it.** Pass it to the code that
   enqueues.

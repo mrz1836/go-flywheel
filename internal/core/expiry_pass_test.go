@@ -591,7 +591,7 @@ func expiryReads(t *testing.T, db Executor) []boundStatement {
 	return reads
 }
 
-// TestExpiryPassReadsItsIndex proves that a pass on SQLite finds its jobs in jobs_expiring,
+// TestExpiryPassReadsItsIndex proves that a pass on SQLite finds its jobs in jobs_expiry,
 // whether the database has statistics or not: it has none unless somebody runs ANALYZE. Of
 // many waiting jobs that never expire it reads none.
 func TestExpiryPassReadsItsIndex(t *testing.T) {
@@ -606,7 +606,7 @@ func TestExpiryPassReadsItsIndex(t *testing.T) {
 				mustExec(t, db, `ANALYZE`)
 			}
 			for _, read := range expiryReads(t, db) {
-				assert.Equal(t, "SEARCH jobs USING INDEX jobs_expiring (expires_at<?)\n",
+				assert.Equal(t, "SEARCH jobs USING INDEX jobs_expiry (expires_at<?)\n",
 					sqlitePlan(t, db, read.query, read.args...), read.query)
 			}
 		})

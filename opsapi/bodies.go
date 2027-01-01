@@ -52,7 +52,7 @@ type retryRequest struct {
 type rescheduleRequest struct {
 	reasonRequest
 	// At is when the job becomes due, an RFC 3339 time. A time in the past
-	// makes an available job claimable at once; a paused job stays paused.
+	// makes an available job claimable at once; a paused or held job stays so.
 	At time.Time `json:"at"`
 }
 

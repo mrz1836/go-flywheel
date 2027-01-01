@@ -138,7 +138,7 @@ func assertCatalogDDLRebuildsTheBaseline(t *testing.T, files, generated Executor
 }
 
 // reduceCatalog reduces a full catalog read to an expectedSchema: each table's
-// columns with their types, nullability, defaults, lengths and precisions, and
+// columns with their types, nullability, defaults, lengths, precisions and collations, and
 // its primary key, read on PostgreSQL from the primary-key constraint's
 // definition and on SQLite from each column's position in the key. It is the
 // test's own reader, independent of readTableColumns, so a fault in either one
@@ -155,7 +155,7 @@ func reduceCatalog(t *testing.T, c schemaCatalog, d Dialect) expectedSchema {
 		for _, col := range table.Columns {
 			rt.Columns = append(rt.Columns, expectedColumn{
 				Name: col.Name, Type: col.Type, NotNull: col.NotNull, Default: col.Default,
-				Length: col.Length.Int64, Precision: col.Precision.Int64,
+				Length: col.Length.Int64, Precision: col.Precision.Int64, Collation: col.Collation,
 			})
 			if col.PrimaryKey > 0 {
 				positions[col.PrimaryKey] = col.Name

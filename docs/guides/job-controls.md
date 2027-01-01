@@ -20,7 +20,7 @@ history that records who changed what, and why.
 
 ## Changing one job
 
-**A waiting job can be moved, reprioritized, held, released, or cancelled in place, and a finished one retried, deleted,
+**A waiting job can be moved, reprioritized, paused, resumed, or cancelled in place, and a finished one retried, deleted,
 restored, or erased.** Each of these controls changes one job by its id and keeps its id, its lineage, and its history,
 which a fresh enqueue would lose:
 
@@ -41,18 +41,23 @@ case err != nil:
 ```
 
 **Moving and reprioritizing.** `RescheduleJob` sets the `scheduled_at` of a waiting job — `available`,
-`retryable`, `scheduled`, or `paused` — to the time you give, as `InsertOpts.ScheduleAt` does, and keeps
+`retryable`, `scheduled`, `paused`, or `held` — to the time you give, as `InsertOpts.ScheduleAt` does, and keeps
 its state: a time in the past makes an available job due at once, and a paused job stays paused. An
 [expiry](expiring-jobs.md#bringing-a-job-back) that the new time reaches, or that has passed, is cleared.
 `SetJobPriority` gives a waiting job another priority, at least 1; runners claim the lowest first. Setting
 the priority a job already has changes nothing.
 
-**Holding and releasing.** `PauseJob` holds an `available`, `retryable`, or `scheduled` job in `paused`, where
+**Pausing and resuming.** `PauseJob` moves an `available`, `retryable`, `scheduled`, or `held` job to `paused`, where
 no runner claims it, and `ResumeJob` returns a paused job to `available` with its `scheduled_at` kept, so a job
 paused while deferred stays deferred. Pausing a paused job, or resuming one that isn't paused, changes nothing.
 A pause doesn't stop a job's expiry: [to keep one that has an expiry](expiring-jobs.md#pausing-and-keeping-a-job), reschedule
 it.
 `PauseByParent` and `ResumeByParent` do the same for all of a parent's children.
+
+<a name="paused-or-held"></a>**Paused or held.** `paused` is an operator's word, and only an operator resumes the job. `held`
+is the runtime's own: it keeps the job out of the claim, and lets it go by itself. `JobView.Hold` says why, what the job waits
+for, since when, and when the runtime looks at it again. Both are unfinished work, and both still expire. Each control here
+takes a held job as it takes one that is `available`. One that moves it to another state ends its hold.
 
 **Cancelling and retrying.** `CancelJob` ends a job that hasn't finished, a running one too ([Cancelling a running
 job](leases-and-cancellation.md#cancelling-a-running-job)), and whatever [follows a failure of it](what-runs-next.md)

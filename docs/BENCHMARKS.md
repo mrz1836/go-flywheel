@@ -892,7 +892,7 @@ by the byte should weigh that against the bloat and throughput it buys.
   the two with a mechanism that plainly applies here.
 - **`fillfactor` does not enable HOT updates on this table**, and the common claim that it does is
   false here. A HOT update requires that no index-relevant column change, and `state` sits in the
-  *predicate* of `jobs_ready`, `jobs_unique_active_key`, and `jobs_running_leased`, and is a key of
+  *predicate* of `jobs_ready`, `jobs_active_key`, and `jobs_running_leased`, and is a key of
   `jobs_state`, `jobs_finished`, and `jobs_parent_state`. A predicate or key column is index-relevant, so
   every state transition is non-HOT whatever the fillfactor is — before these settings, and before
   `jobs_state` existed. What fillfactor buys is same-page placement for the new tuple version.

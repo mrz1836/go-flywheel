@@ -2,6 +2,7 @@ package core
 
 import (
 	"context"
+	"slices"
 	"testing"
 	"time"
 
@@ -12,8 +13,8 @@ import (
 )
 
 // previousReleaseGapSuite proves the parity checks name exactly what this
-// release adds to a schema the previous release installed: when a job expires, its
-// kind's default for that, and an index.
+// release adds to a schema the previous release installed, and the two indexes that it
+// retires there.
 func previousReleaseGapSuite(t *testing.T, db Executor) {
 	t.Helper()
 	installPreviousReleaseSchema(t, db)
@@ -26,14 +27,23 @@ func previousReleaseGapSuite(t *testing.T, db Executor) {
 		want = append(want, table+" (table)")
 	}
 	assert.Equal(t, want, schemaDriftNames(drift))
-	idx, err := InspectIndexes(ctx, db)
+	assertIndexGaps(t, db, previousReleaseIndexNames, []string{"jobs_unique_active_key", "jobs_expiring"})
+}
+
+// assertIndexGaps asserts that InspectIndexes names, of db, exactly the indexes that are
+// missing and then those that the runtime has retired, in order.
+func assertIndexGaps(t *testing.T, db Executor, missing, retired []string) {
+	t.Helper()
+	drift, err := InspectIndexes(t.Context(), db)
 	require.NoError(t, err)
-	missing := make([]string, len(idx))
-	for i, d := range idx {
-		missing[i] = d.Name
-		assert.Empty(t, d.Installed, "%s is absent", d.Name)
+	names := make([]string, len(drift))
+	for i, d := range drift {
+		names[i] = d.Name
+		assert.Equal(t, i >= len(missing), d.Retired, d.Name)
+		assert.Equal(t, d.Retired, d.Installed != "", "%s is there", d.Name)
+		assert.Equal(t, d.Retired, d.Expected == "", "%s is declared", d.Name)
 	}
-	assert.ElementsMatch(t, previousReleaseIndexNames, missing)
+	assert.Equal(t, append(slices.Clone(missing), retired...), names)
 }
 
 // TestInspectSchemaReportsWhatThePreviousReleaseLacks is the parity check
@@ -44,24 +54,22 @@ func TestInspectSchemaReportsWhatThePreviousReleaseLacks(t *testing.T) {
 }
 
 // olderReleaseGapSuite is previousReleaseGapSuite against the release before the
-// continuations, which lacks two indexes as well as columns: all are named.
+// continuations, which lacks more indexes and columns, and had one of the two retired
+// indexes: all are named.
 func olderReleaseGapSuite(t *testing.T, db Executor) {
 	t.Helper()
 	installReleaseByMigrate(t, db, beforeContinuations)
 	drift, err := InspectSchema(t.Context(), db)
 	require.NoError(t, err)
 	assert.Equal(t, []string{
-		"jobs.on_end", "jobs.on_children_end", "jobs.source_job_id", "jobs.expires_at", "job_stats_hourly.interrupted",
-		"job_kinds.on_end", "job_kinds.expires_in_ms",
+		"jobs.on_end", "jobs.on_children_end", "jobs.source_job_id", "jobs.expires_at",
+		"jobs.limit_name", "jobs.limit_key", "jobs.hold_reason", "jobs.hold_until", "jobs.held_at",
+		"job_stats_hourly.interrupted", "job_kinds.on_end", "job_kinds.expires_in_ms", "job_kinds.limit_name",
+		"job_queue_samples.held", "job_limits (table)", "job_keys (table)",
 	}, schemaDriftNames(drift))
-	missing, err := InspectIndexes(t.Context(), db)
-	require.NoError(t, err)
-	require.Len(t, missing, 2)
-	for i, name := range []string{"jobs_source", "jobs_expiring"} {
-		assert.Equal(t, name, missing[i].Name)
-		assert.Empty(t, missing[i].Installed, "it is absent")
-		assert.NotEmpty(t, missing[i].Expected)
-	}
+	assertIndexGaps(t, db, []string{
+		"jobs_active_key", "jobs_source", "jobs_expiry", "jobs_held", "jobs_limit_held", "jobs_limit_used", "job_keys_wake",
+	}, []string{"jobs_unique_active_key"})
 }
 
 // TestInspectNamesTheIndexAnOlderReleaseLacks runs the check on SQLite.
@@ -220,8 +228,9 @@ func TestMigrateUpgradesThePreviousReleaseSchema(t *testing.T) {
 // installReleaseByMigrate builds, on a bare database, what the Migrate of an earlier
 // release that carried the first count schema files left: those files, each applied and
 // recorded in job_schema_migrations by the runtime's own step, then the storage
-// parameters and its indexes: IndexSet, but for the ones that came with
-// 0004_continuations.sql and 0006_job_expiry.sql when the release had no such file.
+// parameters and its indexes: IndexSet, but for the ones that came with a file the release
+// did not have, and the retired ones that it did. An earlier release than the limits had no
+// storage parameters for their table.
 func installReleaseByMigrate(t *testing.T, db Executor, count int) {
 	t.Helper()
 	ctx := context.Background()
@@ -232,15 +241,22 @@ func installReleaseByMigrate(t *testing.T, db Executor, count int) {
 			return applySchemaFile(ctx, tx, f, i == 0, 0)
 		}), "apply %s", f.name)
 	}
-	require.NoError(t, applyStorageParameters(ctx, db, 0))
-	var later []string
+	if dialectOf(db) == DialectPostgres {
+		for _, p := range runtimeStorageParameters() {
+			if p.Table == "jobs" {
+				mustExec(t, db, p.DDL)
+			}
+		}
+	}
+	later := slices.Clone(previousReleaseIndexNames)
 	if count < continuationsVersion {
 		later = append(later, "jobs_source")
 	}
-	if count <= beforeExpiry {
-		later = append(later, "jobs_expiring")
-	}
 	installIndexesBut(t, db, later)
+	installRetiredIndexes(t, db, "jobs_unique_active_key")
+	if count > beforeExpiry {
+		installRetiredIndexes(t, db, "jobs_expiring")
+	}
 }
 
 // beforePolicies is how many schema files the release before the schedule policies

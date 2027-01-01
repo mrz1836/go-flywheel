@@ -406,6 +406,22 @@ func wakePaths() []wakePath {
 			},
 		},
 		{
+			name: "a reschedule to now of a held job", queue: "mail", setup: seed(StateHeld, future),
+			act: func(ctx context.Context, t *testing.T, env *wakePathEnv) {
+				require.NoError(t, RescheduleJob(env.hubCtx(ctx), env.db, env.id, past()))
+			},
+		},
+		{
+			name: "a bulk reschedule to now of a held job", queue: "mail", setup: seed(StateHeld, future),
+			act: func(ctx context.Context, t *testing.T, env *wakePathEnv) {
+				res, err := BulkJobs(env.hubCtx(ctx), env.db, BulkSpec{
+					Action: BulkReschedule, IDs: []string{env.id}, RescheduleAt: past(),
+				})
+				require.NoError(t, err)
+				require.EqualValues(t, 1, res.Changed)
+			},
+		},
+		{
 			name: "a resume of a job still deferred", queue: "mail", setup: seed(StatePaused, future),
 			act: func(ctx context.Context, t *testing.T, env *wakePathEnv) {
 				require.NoError(t, ResumeJob(env.hubCtx(ctx), env.db, env.id))
@@ -469,7 +485,7 @@ func ownCommitsWakeSuite(t *testing.T, open dbOpener, driverFor func(Executor) D
 			p.act(ctx, t, env)
 
 			if !p.wake {
-				assert.False(t, woken(ch), "work due later must not wake its queue")
+				assert.False(t, woken(ch), "work that no runner can claim yet must not wake its queue")
 				return
 			}
 			require.True(t, woken(ch), "the path must wake its queue after it commits")

@@ -109,7 +109,7 @@ const (
 	// ActionJobsCancel cancels one job that has not finished (POST
 	// /v1/jobs/{id}/cancel).
 	ActionJobsCancel Action = "jobs.cancel"
-	// ActionJobsPause holds one waiting job in the paused state (POST
+	// ActionJobsPause pauses one waiting job, so that no runner claims it (POST
 	// /v1/jobs/{id}/pause).
 	ActionJobsPause Action = "jobs.pause"
 	// ActionJobsResume returns one paused job to available (POST

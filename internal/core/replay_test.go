@@ -786,7 +786,7 @@ func TestReplayUpdateRechecksTheActiveKey(t *testing.T) {
 
 // loseKeyRaces makes each UPDATE on db whose 1-based attempt number lose
 // reports fail as an UPDATE that loses a key race does: with a real unique
-// violation of jobs_unique_active_key. Just before it, a statement on the
+// violation of jobs_active_key. Just before it, a statement on the
 // UPDATE's own transaction (stmtConn) tries to put two jobs outside the
 // cohort live on one key, and the UPDATE fails with that statement's error, the
 // driver's. On PostgreSQL the failed statement aborts the transaction, as a lost
@@ -967,7 +967,7 @@ func recordHolderLookups(t *testing.T, db Executor) *[]holderLookup {
 }
 
 // TestReplayHolderLookupReachesTheActiveKeyIndexSQLite proves the holder lookup
-// in the replay's SELECT and in its UPDATE's guard probes jobs_unique_active_key
+// in the replay's SELECT and in its UPDATE's guard probes jobs_active_key
 // instead of scanning jobs once per row. It explains the two statements a replay
 // actually issues, recorded with their bound values. The literal state list in
 // activeKeyHeld is what allows the probe: SQLite matches a partial index's WHERE
@@ -983,7 +983,7 @@ func TestReplayHolderLookupReachesTheActiveKeyIndexSQLite(t *testing.T) {
 	require.Len(t, *issued, 2, "the batch's SELECT and its UPDATE carry the holder lookup")
 	for _, st := range *issued {
 		plan := sqlitePlan(t, db, st.sql, st.vars...)
-		assert.Contains(t, plan, "holder USING INDEX jobs_unique_active_key", "%s\n%s", st.sql, plan)
+		assert.Contains(t, plan, "holder USING INDEX jobs_active_key", "%s\n%s", st.sql, plan)
 		assert.NotContains(t, plan, "SCAN holder", "%s\n%s", st.sql, plan)
 	}
 }

@@ -78,16 +78,16 @@ type scopeTransition struct {
 	wakes bool
 }
 
-// PauseByParent holds every claimable child of a parent — available, retryable,
-// or scheduled — in the paused state, so no further child is claimed. It is
+// PauseByParent pauses every waiting child of a parent — available, retryable,
+// scheduled, or held — so no further child is claimed. It is
 // state-guarded: a terminal child is never touched (counted in SkippedTerminal),
 // and a running child is left to finalize (counted in SkippedRunning). A running
 // attempt is not interrupted, and its job is not paused: if it is retried or
-// snoozed, it is claimed again. Call again to hold it. A held child still expires
+// snoozed, it is claimed again. Call again to pause it. A paused child still expires
 // at its expiry, as PauseJob says.
 //
 // The work is bounded — one transaction per batch, BatchSize children each —
-// exactly like the lease sweep. A held child leaves the claimable scope, so the
+// exactly like the lease sweep. A paused child leaves the scope, so the
 // loop terminates on a short batch with no cursor. Cancellation is checked between
 // batches and committed batches are kept, so a cancelled pause is partial progress,
 // returned alongside the wrapped context error. A batch that deadlocks with another
@@ -105,7 +105,7 @@ func PauseByParent(ctx context.Context, db Executor, parentJobID string, opts Sc
 	return scopeByParent(ctx, db, parentJobID, opts, scopeTransition{
 		op:      "pause",
 		action:  AuditPaused,
-		source:  claimableStates,
+		source:  stateStrings(pausableStates()),
 		updates: func(now dbClock) map[string]any { return stateUpdates(StatePaused, now) },
 	})
 }
@@ -130,7 +130,7 @@ func ResumeByParent(ctx context.Context, db Executor, parentJobID string, opts S
 }
 
 // CancelByParent moves every non-running, non-terminal child of a parent — paused,
-// available, retryable, or scheduled — to the terminal cancelled state, stamping
+// held, available, retryable, or scheduled — to the terminal cancelled state, stamping
 // finalized_at and releasing any lease. A running child is left to finalize
 // (SkippedRunning) and a terminal child is left exactly as it is (SkippedTerminal),
 // so a succeeded child's state and finalized_at are never overwritten.

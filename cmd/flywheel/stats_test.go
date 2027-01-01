@@ -414,17 +414,18 @@ func TestCLIJobsRunningAndStatsFailOnUnopenableDB(t *testing.T) {
 	}
 }
 
-func TestCLIStatusListsPausedJobs(t *testing.T) {
+func TestCLIStatusListsPausedAndHeldJobs(t *testing.T) {
 	t.Parallel()
 	cfg := migratedCLIConfig(t)
 	db := openCLIConfigDB(t, cfg)
-	insertStatsJob(t, db.ex, "held", "exec", "default", "paused", statusAnchor, nil)
+	insertStatsJob(t, db.ex, "waits", "exec", "default", "paused", statusAnchor, nil)
+	insertStatsJob(t, db.ex, "limited", "exec", "default", "held", statusAnchor, nil)
 
 	out, err := runRoot(statusClockCtx(), "--config", cfg, "status")
 	require.NoError(t, err)
-	assert.Regexp(t, `paused\s+1`, out, "a paused job is counted in the per-state breakdown")
+	assert.Regexp(t, `paused\s+1\n\s+held\s+1`, out, "each is counted in the per-state breakdown")
 	assert.Less(t, strings.Index(out, "scheduled "), strings.Index(out, "paused"),
-		"paused is listed after scheduled, with the other non-terminal states")
+		"both are listed after scheduled, with the other non-terminal states")
 }
 
 // newBareCLITestDB opens a SQLite database through the CLI's own openDB with no

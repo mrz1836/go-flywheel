@@ -899,7 +899,7 @@ func seedQueueSamples(t testing.TB, db Executor, from time.Time) {
 		{Queue: "hist-q", SampledAt: from.Add(-time.Minute), Ready: 99},
 		{Queue: "hist-q", SampledAt: from, Ready: 3, OldestReadyMs: 1000},
 		{Queue: "hist-q", SampledAt: from.Add(2 * time.Minute), Ready: 7, Running: 1, OldestReadyMs: 500},
-		{Queue: "hist-q", SampledAt: from.Add(11 * time.Minute), ScheduledAhead: 2, Running: 4, Paused: 1},
+		{Queue: "hist-q", SampledAt: from.Add(11 * time.Minute), ScheduledAhead: 2, Running: 4, Paused: 1, Held: 5},
 		{Queue: "hist-q", SampledAt: from.Add(20 * time.Minute), Ready: 50},
 		{Queue: "other-q", SampledAt: from.Add(time.Minute), Ready: 40},
 	}...)
@@ -921,7 +921,7 @@ func checkQueueHistoryReads(t *testing.T, db Executor) {
 	assert.Equal(t, []QueueDepthPoint{
 		{Start: from, Samples: 2, Ready: 7, Running: 1, OldestReadyAge: time.Second},
 		{Start: from.Add(5 * time.Minute)},
-		{Start: from.Add(10 * time.Minute), Samples: 1, ScheduledAhead: 2, Running: 4, Paused: 1},
+		{Start: from.Add(10 * time.Minute), Samples: 1, ScheduledAhead: 2, Running: 4, Paused: 1, Held: 5},
 		{Start: from.Add(15 * time.Minute)},
 	}, points)
 }

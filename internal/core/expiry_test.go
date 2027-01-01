@@ -49,7 +49,7 @@ func storedExpirySuite(t *testing.T, open dbOpener) {
 	assert.Nil(t, loadJob(t, db, id).ExpiresAt, "a job has no expiry unless it is given one")
 }
 
-// TestExpiringIndexListsTheWaitingStates pins the condition of jobs_expiring, read from
+// TestExpiringIndexListsTheWaitingStates pins the condition of jobs_expiry, read from
 // IndexSet rather than copied, to the one a statement on it spells: SQLite uses a partial
 // index only for a query that has the index's own terms, so a state that is added to
 // waitingStates, or moved in it, has to change the index too.
@@ -62,8 +62,8 @@ func TestExpiringIndexListsTheWaitingStates(t *testing.T) {
 		for _, idx := range set {
 			found[idx.Name] = idx
 		}
-		require.Contains(t, found, "jobs_expiring", dialect)
-		idx := found["jobs_expiring"]
+		require.Contains(t, found, "jobs_expiry", dialect)
+		idx := found["jobs_expiry"]
 		assert.Equal(t, IndexPerformance, idx.Kind, dialect)
 		assert.True(t, strings.HasSuffix(idx.DDL, " ON jobs (expires_at) WHERE expires_at IS NOT NULL AND state IN "+
 			statesSQL(stateStrings(waitingStates()))+" AND deleted_at IS NULL"), "%s: %s", dialect, idx.DDL)
@@ -121,7 +121,7 @@ func TestUpgradeRestoresADroppedKindCatalog(t *testing.T) {
 // dropped. Migrate puts a table that is missing back, so no schema file may need it there.
 func droppedCatalogSuite(t *testing.T, bare dbOpener) {
 	t.Helper()
-	for _, version := range []int{continuationsVersion, beforeExpiry} {
+	for _, version := range []int{continuationsVersion, beforeExpiry, beforeHolds} {
 		t.Run(fmt.Sprintf("version %d", version), func(t *testing.T) {
 			t.Parallel()
 			db := bare(t)
@@ -130,7 +130,8 @@ func droppedCatalogSuite(t *testing.T, bare dbOpener) {
 
 			require.NoError(t, Migrate(t.Context(), db))
 			assertNoSchemaOrIndexDrift(t, db)
-			assert.Zero(t, countRows(t, db, "job_kinds WHERE expires_in_ms IS NOT NULL OR on_end IS NOT NULL"), "both columns are there")
+			assert.Zero(t, countRows(t, db, "job_kinds WHERE expires_in_ms IS NOT NULL OR on_end IS NOT NULL OR limit_name IS NOT NULL"),
+				"each column that a later file adds is there")
 			reg := NewRegistry()
 			Register(reg, stampTestWorker{kind: "report"})
 			require.NoError(t, PublishKinds(t.Context(), db, reg))

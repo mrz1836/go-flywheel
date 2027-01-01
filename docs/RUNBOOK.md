@@ -438,7 +438,7 @@ This finds them:
 
 ```sql
 SELECT kind, queue, state, count(*), min(expires_at) AS since FROM jobs
-WHERE expires_at <= now() AND state IN ('available', 'retryable', 'scheduled', 'paused') AND deleted_at IS NULL
+WHERE expires_at <= now() AND state IN ('available', 'retryable', 'scheduled', 'paused', 'held') AND deleted_at IS NULL
 GROUP BY kind, queue, state ORDER BY since;
 ```
 
@@ -662,7 +662,7 @@ priority it already has — changes nothing and records nothing.
   belongs to the attempt in flight. Wait for the attempt to finish, or cancel the job
   (`flywheel jobs cancel`), after which it can be retried or deleted.
 - **Refused with `flywheel: job has already reached a terminal state` (`ErrJobTerminal`).** The job has
-  finished, so there is nothing to move, reprioritize, hold, or release. Retry it with `--force` to run it
+  finished, so there is nothing to move, reprioritize, pause, or resume. Retry it with `--force` to run it
   again, or delete it.
 - **`delete`, with or without `--purge`, refused with `flywheel: job has not reached a terminal state`
   (`ErrJobNotTerminal`).** Only a finished job is deleted or purged. Cancel it first.
@@ -767,9 +767,9 @@ finished:
 
 ```bash
 flywheel jobs ls --source <parent-id or job-id> \
-  --state available --state running --state retryable --state scheduled --state paused
+  --state available --state running --state retryable --state scheduled --state paused --state held
 flywheel jobs ls --parent <parent-id> \
-  --state available --state running --state retryable --state scheduled --state paused
+  --state available --state running --state retryable --state scheduled --state paused --state held
 ```
 
 **2. See why it waits.** Usually it runs by itself within moments, and the delete then works. If it doesn't, it is paused,
@@ -808,8 +808,8 @@ batch, whose own row has finished. So cancel its items, 200 at a time:
 
 ```bash
 live() {
-  flywheel jobs ls "$@" --state available --state scheduled --state retryable --state paused --state running \
-    --limit 200 --json | jq -r '.items[].id'
+  flywheel jobs ls "$@" --state available --state scheduled --state retryable --state paused --state held \
+    --state running --limit 200 --json | jq -r '.items[].id'
 }
 while [ -n "$(live --parent "$batch")" ]; do
   live --parent "$batch" | xargs -n 1 flywheel jobs cancel --reason "the batch was given up"
@@ -2053,14 +2053,14 @@ Two things an operator may look for don't exist. Each has a workaround.
 res, err := flywheel.BulkJobs(ctx, db, flywheel.BulkSpec{
     Query: flywheel.JobQuery{
         Kinds:  []string{"charge_card"},
-        States: []flywheel.JobState{flywheel.StateAvailable, flywheel.StateRetryable, flywheel.StateScheduled},
+        States: []flywheel.JobState{flywheel.StateAvailable, flywheel.StateRetryable, flywheel.StateScheduled, flywheel.StateHeld},
     },
     Action: flywheel.BulkPause,
 })
 ```
 
-Over HTTP it is `POST /v1/bulk/pause`. It holds only the jobs waiting when it runs: one enqueued later is
-claimed as usual, and one running then is skipped. Release them with the same filter, `States` set to
+Over HTTP it is `POST /v1/bulk/pause`. It pauses only the jobs waiting when it runs: one enqueued later is
+claimed as usual, and one running then is skipped. Resume them with the same filter, `States` set to
 `StatePaused`, and `BulkResume`, which also releases any job of the kind that someone paused on its own.
 
 **Replay and bulk actions from the CLI.** `flywheel jobs retry` takes one job. For more, run the Go in

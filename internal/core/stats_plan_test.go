@@ -144,12 +144,13 @@ var (
 )
 
 // fullScans returns the plan's full-scan lines, excusing an ordered index walk
-// in a statement that stops at a LIMIT.
+// in a statement that stops at a LIMIT, and a walk of jobs_held, which has no job
+// in it but those a count of the held ones is of.
 func fullScans(plan, stmt string) []string {
 	limited := strings.Contains(strings.ToUpper(stmt), " LIMIT ")
 	var out []string
 	for _, line := range fullScanRe.FindAllString(plan, -1) {
-		if limited && indexWalkRe.MatchString(line) {
+		if limited && indexWalkRe.MatchString(line) || strings.HasSuffix(line, " INDEX jobs_held") {
 			continue
 		}
 		out = append(out, line)

@@ -64,7 +64,7 @@ func TestStateAndOutcomeColors(t *testing.T) {
 	t.Parallel()
 	for state, want := range map[flywheel.JobState]sgr{
 		flywheel.StateAvailable: "", flywheel.StateScheduled: "", flywheel.StateRunning: sgrCyan,
-		flywheel.StateRetryable: sgrYellow, flywheel.StatePaused: sgrMagenta, flywheel.StateSucceeded: sgrGreen,
+		flywheel.StateRetryable: sgrYellow, flywheel.StatePaused: sgrMagenta, flywheel.StateHeld: "", flywheel.StateSucceeded: sgrGreen,
 		flywheel.StateCancelled: sgrFaint, flywheel.StateDiscarded: sgrRed, flywheel.StateExpired: sgrFaint, "unknown": "",
 	} {
 		assert.Equal(t, want, stateColor(state), state)

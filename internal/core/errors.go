@@ -525,7 +525,7 @@ var ErrJobStateChanged = errors.New("flywheel: job state changed")
 
 // ErrJobNotTerminal is returned when an operator action that needs a finished
 // job, such as DeleteJob or PurgeJob, targets one that hasn't finished: a job that is
-// available, retryable, scheduled, or paused. (A running one is refused with
+// available, retryable, scheduled, paused, or held. (A running one is refused with
 // ErrJobRunning.) The runtime refuses the write and leaves the job as it was:
 // cancel it first, or wait for it to finish.
 var ErrJobNotTerminal = errors.New("flywheel: job has not reached a terminal state")

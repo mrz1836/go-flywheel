@@ -99,6 +99,9 @@ one the runtime installs — exactly the failure mode the definition-level recon
 reintroduced in the test that is meant to guard against it. Source the DDL from the one place that owns
 it, and a re-keyed index updates every test that asserts on it for free.
 
+The exception is an index that the runtime has retired. `IndexSet` has it no more, so the upgrade tests keep its DDL as the
+last release that had it wrote it, in `retiredIndexes` (`holds_upgrade_test.go`).
+
 <br>
 
 ## Retained public seams

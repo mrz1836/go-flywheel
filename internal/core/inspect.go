@@ -411,9 +411,11 @@ type QueueDepth struct {
 	// past its expiry counts until a pass ends it, as in QueueHealth.
 	Ready          int64 `json:"ready"`
 	ScheduledAhead int64 `json:"scheduled_ahead"`
-	// Running is claimed and not yet finalized; Paused is held by an operator.
+	// Running is claimed and not yet finalized; Paused waits for an operator to resume it;
+	// Held is kept out of the claim by the runtime until its hold ends (JobView.Hold).
 	Running int64 `json:"running"`
 	Paused  int64 `json:"paused"`
+	Held    int64 `json:"held"`
 	// OldestReadyAge is how long the queue's oldest ready job has been claimable
 	// — the queue's lag. Zero when nothing is ready. It counts a job that went back to
 	// the queue as QueueHealth.OldestReadyAge does.
@@ -423,8 +425,9 @@ type QueueDepth struct {
 // QueueDepths returns every queue's depth, sorted by queue, with the same
 // access paths and cost profile as SampleQueueHealth: the ready and
 // scheduled-ahead counts are grouped reads of the jobs_ready index, whose key
-// leads with queue; running and paused are read through jobs_state; and the lag
-// is one ordered single-row read per queue with ready work.
+// leads with queue; running and paused are read through jobs_state, and held through
+// jobs_held, whose key leads with queue too; and the lag is one ordered single-row
+// read per queue with ready work.
 //
 // A queue appears once it holds any non-terminal job. It is a sample, not a
 // transaction — see SampleQueueHealth.
@@ -456,7 +459,7 @@ func QueueDepths(ctx context.Context, db Executor) ([]QueueDepth, error) {
 	if err != nil {
 		return nil, fmt.Errorf("flywheel: QueueDepths: scheduled-ahead: %w", err)
 	}
-	held, err := queryGroupCounts(ctx, ex, heldCountsSQL, string(StateRunning), string(StatePaused))
+	others, err := queryGroupCounts(ctx, ex, unclaimableCountsSQL, string(StateRunning), string(StatePaused))
 	if err != nil {
 		return nil, fmt.Errorf("flywheel: QueueDepths: running: %w", err)
 	}
@@ -466,11 +469,14 @@ func QueueDepths(ctx context.Context, db Executor) ([]QueueDepth, error) {
 	for _, c := range ahead {
 		get(c.queue).ScheduledAhead = c.n
 	}
-	for _, c := range held {
-		if c.state == string(StateRunning) {
-			get(c.group).Running = int64(c.n)
-		} else {
-			get(c.group).Paused = int64(c.n)
+	for _, c := range others {
+		switch d := get(c.group); JobState(c.state) { //nolint:exhaustive // the statement counts these three
+		case StateRunning:
+			d.Running = int64(c.n)
+		case StatePaused:
+			d.Paused = int64(c.n)
+		case StateHeld:
+			d.Held = int64(c.n)
 		}
 	}
 
@@ -524,10 +530,15 @@ func queryQueueCounts(ctx context.Context, ex Executor, query string, args ...an
 	return queryAll(ctx, ex, func(c *queueCount) []any { return []any{&c.queue, &c.n} }, query, args...)
 }
 
-// heldCountsSQL counts each queue's jobs in either of two states, running and
-// paused, by state, soft-deleted ones aside.
-const heldCountsSQL = "SELECT queue, state, count(*) AS n FROM jobs WHERE state IN ($1,$2) AND deleted_at IS NULL " +
-	"GROUP BY queue, state"
+// unclaimableCountsSQL counts each queue's live jobs that no claim looks at, by state,
+// soft-deleted ones aside: those in either of two states, running and paused, and the held.
+const unclaimableCountsSQL = "SELECT queue, state, count(*) AS n FROM jobs WHERE state IN ($1,$2) AND deleted_at IS NULL " +
+	"GROUP BY queue, state UNION ALL " + heldCountsSQL
+
+// heldCountsSQL counts each queue's held jobs. It says held as jobs_held does, and not by the
+// state, so that it walks that index, in the order of the queues: a limit can hold a million
+// jobs, and jobs_state knows no queue.
+const heldCountsSQL = "SELECT queue, 'held', count(*) FROM jobs WHERE held_at IS NOT NULL AND deleted_at IS NULL GROUP BY queue"
 
 // ActiveCount is the number of jobs of one kind, on one queue, in one
 // non-terminal state.

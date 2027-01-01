@@ -70,35 +70,44 @@ type legacyJobPeriodicRow struct {
 // tables: the analytics release's, the two on the audit history's table, the
 // two on the error-group and queue-sample tables, the one on the node
 // registry's, the one on the run-log table, the one on the jobs that follow
-// another, and the one on the jobs that expire. A legacy schema is the current
-// IndexSet minus these — derived, never hand-written.
+// another, and the ones on held jobs and their limits, with the two that took the
+// place of older ones there. A legacy schema is the current IndexSet minus these —
+// derived, never hand-written — and the one of retiredIndexes that it had.
 //
 //nolint:gochecknoglobals // shared fixture
-var legacyIndexNames = []string{
+var legacyIndexNames = append([]string{
 	"jobs_finished", "job_audit_target", "job_audit_created", "job_error_groups_fingerprint", "job_queue_samples_time",
-	"job_nodes_heartbeat", "job_run_logs_job", "jobs_source", "jobs_expiring",
-}
+	"job_nodes_heartbeat", "job_run_logs_job", "jobs_source",
+}, previousReleaseIndexNames...)
 
 // previousReleaseTableNames, previousReleaseColumns, and
 // previousReleaseIndexNames are what this release adds: the previous release's
-// schema is every schema file but the last and IndexSet minus the indexes named
-// here — derived, never hand-written. This release adds, in its own schema
-// file, one jobs column, when a job expires, and one job_kinds column, its kind's
-// default, and one index.
+// schema is every schema file but the last, IndexSet minus the indexes named
+// here — derived, never hand-written — and retiredIndexes. This release adds, in its own
+// schema file, the limit a job is under and why it is held, a kind's limit, a sample's
+// held jobs, and the two tables of the limits. And it adds six indexes, of which the first
+// two take the place of the retired ones.
 //
 //nolint:gochecknoglobals // shared fixture
 var (
-	previousReleaseTableNames = []string{}
+	previousReleaseTableNames = []string{"job_limits", "job_keys"}
 	previousReleaseColumns    = []SchemaDrift{
-		{Table: "jobs", Column: "expires_at"},
-		{Table: "job_kinds", Column: "expires_in_ms"},
+		{Table: "jobs", Column: "limit_name"},
+		{Table: "jobs", Column: "limit_key"},
+		{Table: "jobs", Column: "hold_reason"},
+		{Table: "jobs", Column: "hold_until"},
+		{Table: "jobs", Column: "held_at"},
+		{Table: "job_kinds", Column: "limit_name"},
+		{Table: "job_queue_samples", Column: "held"},
 	}
-	previousReleaseIndexNames = []string{"jobs_expiring"}
+	previousReleaseIndexNames = []string{
+		"jobs_active_key", "jobs_expiry", "jobs_held", "jobs_limit_held", "jobs_limit_used", "job_keys_wake",
+	}
 )
 
 // beforeRunLogsTableNames, beforeRunLogsIndexNames, and beforeRunLogsColumns are
 // what the release that added the run-log table added: the schema of the release
-// before it is the first schema file and IndexSet minus these, and minus the two
+// before it is the first schema file and IndexSet minus these, and minus the
 // indexes later releases added. It added one
 // table, job_run_logs, the lines a captured attempt logged, and its one index; it
 // added no column to a table the release before it had.
@@ -106,7 +115,7 @@ var (
 //nolint:gochecknoglobals // shared fixture
 var (
 	beforeRunLogsTableNames = []string{"job_run_logs"}
-	beforeRunLogsIndexNames = []string{"job_run_logs_job", "jobs_source", "jobs_expiring"}
+	beforeRunLogsIndexNames = append([]string{"job_run_logs_job", "jobs_source"}, previousReleaseIndexNames...)
 	beforeRunLogsColumns    = []SchemaDrift{}
 )
 
@@ -157,11 +166,13 @@ func installLegacySchema(t *testing.T, db Executor) {
 		_, err := db.Exec(context.Background(), idx.DDL)
 		require.NoError(t, err, "legacy index %s", idx.Name)
 	}
+	installRetiredIndexes(t, db, "jobs_unique_active_key")
 }
 
 // installPreviousReleaseSchema builds, on a bare database, the schema the
 // previous release installed: every schema file but the last, and every index
-// in IndexSet but previousReleaseIndexNames, with no job_schema_migrations, as
+// in IndexSet but previousReleaseIndexNames, for which it had retiredIndexes, with no
+// job_schema_migrations, as
 // a host's migration tool leaves it. A released schema file never changes, so
 // its statements are as frozen as a captured fixture.
 func installPreviousReleaseSchema(t *testing.T, db Executor) {
@@ -176,6 +187,7 @@ func installPreviousReleaseSchema(t *testing.T, db Executor) {
 		}
 	}
 	installIndexesBut(t, db, previousReleaseIndexNames)
+	installRetiredIndexes(t, db, "jobs_unique_active_key", "jobs_expiring")
 }
 
 // recordSchemaVersions creates job_schema_migrations on db, whose tables some
@@ -276,6 +288,7 @@ func installBeforeRunLogsSchema(t *testing.T, db Executor) {
 	}
 	dropColumns(t, db, beforeRunLogsColumns...)
 	installIndexesBut(t, db, beforeRunLogsIndexNames)
+	installRetiredIndexes(t, db, "jobs_unique_active_key")
 }
 
 // installIndexesBut runs every index in IndexSet on db but those named in skip.
@@ -370,7 +383,8 @@ func schemaDriftNames(drift []SchemaDrift) []string {
 // the error groups' and queue samples', the node registry's and queue state's,
 // the schedule columns', the progress and limit columns' (job_queues is absent
 // whole, so its cap is not named apart), the run-log table, the leader table,
-// the schedule policy columns, the columns of what follows a job, and a job's expiry.
+// the schedule policy columns, the columns of what follows a job, a job's expiry, its
+// limit and its hold, and the tables of the limits.
 //
 //nolint:gochecknoglobals // shared expectation fixture
 var olderSchemaGaps = []string{
@@ -384,6 +398,8 @@ var olderSchemaGaps = []string{
 	"limiter_buckets.rate_override", "limiter_buckets.burst_override", "job_run_logs (table)",
 	"job_leaders (table)", "job_periodics.overlap_policy", "job_periodics.catch_up_policy",
 	"job_periodics.max_catch_up", "jobs.on_end", "jobs.on_children_end", "jobs.source_job_id", "jobs.expires_at",
+	"jobs.limit_name", "jobs.limit_key", "jobs.hold_reason", "jobs.hold_until", "jobs.held_at",
+	"job_limits (table)", "job_keys (table)",
 }
 
 // TestInspectSchemaReportsWhatAnOlderSchemaLacks proves the parity check names
@@ -640,7 +656,9 @@ func TestOldRowsAreAcceptedByTheNewSchemaDefaults(t *testing.T) {
 		row     any
 		columns []string
 	}{
-		{table: "jobs", row: &jobRow{}, columns: []string{"expires_at"}},
+		{table: "jobs", row: &jobRow{}, columns: []string{
+			"expires_at", "limit_name", "limit_key", "hold_reason", "hold_until", "held_at",
+		}},
 		{table: "job_runs", row: &jobRunRow{}, columns: []string{
 			"kind", "queue", "queue_wait_ms", "job_state", "superseded", "error_fingerprint", "progress", "progress_at",
 		}},
@@ -652,6 +670,8 @@ func TestOldRowsAreAcceptedByTheNewSchemaDefaults(t *testing.T) {
 			"max_concurrent_override", "rate_override", "burst_override",
 		}},
 		{table: "job_queues", row: &jobQueueRow{}, columns: []string{"max_concurrency"}},
+		{table: "job_kinds", row: &jobKindRow{}, columns: []string{"expires_in_ms", "limit_name"}},
+		{table: "job_queue_samples", row: &jobQueueSampleRow{}, columns: []string{"held"}},
 	} {
 		require.Equal(t, reflect.Struct, reflect.TypeOf(model.row).Elem().Kind(), model.table)
 		for _, col := range model.columns {

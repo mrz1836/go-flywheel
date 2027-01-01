@@ -413,7 +413,7 @@ type bulkSkipCase struct {
 func bulkSkipCases() []bulkSkipCase {
 	live := func(waiting, paused, terminal BulkSkipReason) map[JobState]BulkSkipReason {
 		return map[JobState]BulkSkipReason{
-			StateAvailable: waiting, StateRetryable: waiting, StateScheduled: waiting, StatePaused: paused,
+			StateAvailable: waiting, StateRetryable: waiting, StateScheduled: waiting, StateHeld: waiting, StatePaused: paused,
 			StateRunning:   BulkSkipRunning,
 			StateSucceeded: terminal, StateCancelled: terminal, StateDiscarded: terminal, StateExpired: terminal,
 		}

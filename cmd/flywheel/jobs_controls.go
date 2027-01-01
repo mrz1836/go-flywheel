@@ -18,7 +18,7 @@ func newJobsRescheduleCmd(configPath *string) *cobra.Command {
 	cmd := &cobra.Command{
 		Use:   "reschedule <job-id>",
 		Short: "Move a waiting job to another time",
-		Long: `A waiting job (available, retryable, scheduled, or paused) keeps its state
+		Long: `A waiting job (available, retryable, scheduled, paused, or held) keeps its state
 and runs at --at instead. A time in the past makes it due now. An expiry that the
 new time reaches, or that has passed, is cleared. A running job and a finished one
 are refused.`,
@@ -46,7 +46,7 @@ func newJobsPriorityCmd(configPath *string) *cobra.Command {
 	cmd := &cobra.Command{
 		Use:   "priority <job-id> <priority>",
 		Short: "Change a waiting job's priority",
-		Long: `A waiting job (available, retryable, scheduled, or paused) takes the
+		Long: `A waiting job (available, retryable, scheduled, paused, or held) takes the
 priority given, at least 1; lower runs first. A running job and a finished one
 are refused.`,
 		Args: cobra.ExactArgs(2),
@@ -65,13 +65,13 @@ are refused.`,
 	return cmd
 }
 
-// newJobsPauseCmd holds one job through PauseJob.
+// newJobsPauseCmd pauses one job through PauseJob.
 func newJobsPauseCmd(configPath *string) *cobra.Command {
 	var reason string
 	cmd := &cobra.Command{
 		Use:   "pause <job-id>",
-		Short: "Hold a waiting job so no runner claims it",
-		Long: `An available, retryable, or scheduled job is paused until resumed; a paused
+		Short: "Pause a waiting job so no runner claims it",
+		Long: `An available, retryable, scheduled, or held job is paused until resumed; a paused
 job is left as it is. A paused job still ends at its expiry, if it has one. A running
 job and a finished one are refused.`,
 		Args: cobra.ExactArgs(1),

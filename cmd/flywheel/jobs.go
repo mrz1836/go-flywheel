@@ -621,7 +621,7 @@ func newJobsRetryCmd(configPath *string) *cobra.Command {
 	cmd := &cobra.Command{
 		Use:   "retry <job-id>",
 		Short: "Return a job to available so it runs again",
-		Long: `A waiting, failed, or paused job returns to available. A terminal job
+		Long: `A waiting, failed, paused, or held job returns to available. A terminal job
 (succeeded, cancelled, discarded, expired) needs --force. A cancelled or expired
 job whose attempt still runs is refused until that attempt returns. A running job is
 refused: wait for it to finish, or pass --allow-running to re-queue it while its

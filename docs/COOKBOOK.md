@@ -87,7 +87,7 @@ in a table of your own under a unique constraint, written in the same transactio
 
 One open order per account, one active investigation per person, one sync in flight per repository.
 `UniqueActiveKey` collides only with a
-*still-live* job carrying the same key (available, running, retryable, scheduled, or paused) and frees
+*still-live* job carrying the same key (available, running, retryable, scheduled, paused, or held) and frees
 once that job reaches a terminal state, so the next request after the current one finishes enqueues
 normally. A job that has [expired](guides/expiring-jobs.md#unique-keys) doesn't hold it either: the insert ends that job and
 lands.
@@ -114,7 +114,7 @@ as recipe 3 shows.
 ```go
 // ANTI-PATTERN: reads and decodes every live job of the kind.
 rows, err := db.Query(ctx, `SELECT args FROM jobs WHERE kind = $1 AND deleted_at IS NULL
-    AND state IN ('available', 'running', 'retryable', 'scheduled', 'paused')`, "sync_repo")
+    AND state IN ('available', 'running', 'retryable', 'scheduled', 'paused', 'held')`, "sync_repo")
 if err != nil {
     return err
 }

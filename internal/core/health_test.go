@@ -115,6 +115,7 @@ func seedQueueHealthOnTwoQueues(t *testing.T, db Executor, now time.Time) {
 	seed("mail-ahead", "mail", StateScheduled, now.Add(10*time.Minute))
 	seed("mail-running", "mail", StateRunning, now.Add(-2*time.Minute))
 	seed("mail-paused", "mail", StatePaused, now.Add(-time.Minute))
+	seed("mail-held", "mail", StateHeld, now.Add(-time.Hour))
 	seed("mail-cancelled", "mail", StateCancelled, now.Add(-time.Hour))
 	seed("mail-discarded", "mail", StateDiscarded, now.Add(-time.Hour))
 	seed("mail-expired", "mail", StateExpired, now.Add(-time.Hour))
@@ -130,6 +131,8 @@ func seedQueueHealthOnTwoQueues(t *testing.T, db Executor, now time.Time) {
 	seed("bulk-running-2", "bulk", StateRunning, now.Add(-2*time.Minute))
 	seed("bulk-paused-1", "bulk", StatePaused, now.Add(-time.Minute))
 	seed("bulk-paused-2", "bulk", StatePaused, now.Add(-time.Minute))
+	seed("bulk-held-1", "bulk", StateHeld, now.Add(-time.Hour))
+	seed("bulk-held-2", "bulk", StateHeld, now.Add(-time.Hour))
 	seed("bulk-cancelled-1", "bulk", StateCancelled, now.Add(-time.Hour))
 	seed("bulk-cancelled-2", "bulk", StateCancelled, now.Add(-time.Hour))
 	seed("bulk-discarded-1", "bulk", StateDiscarded, now.Add(-time.Hour))
@@ -341,10 +344,11 @@ func TestRecentFailuresErrorsOnClosedDB(t *testing.T) {
 func TestSampleQueueHealthSurfacesReadyQueryError(t *testing.T) {
 	t.Parallel()
 	db := newDB(t)
-	// jobs_ready covers scheduled_at, and SQLite refuses to drop a column an index
-	// still references — so the index goes first. Needed since the fixture gained
-	// the full production schema; before that, jobs_ready did not exist here.
-	mustExec(t, db, "DROP INDEX jobs_ready")
+	// Three indexes cover scheduled_at, and SQLite refuses to drop a column an index
+	// still references — so the indexes go first.
+	for _, name := range []string{"jobs_ready", "jobs_limit_held", "jobs_limit_used"} {
+		mustExec(t, db, "DROP INDEX "+name)
+	}
 	// Drop scheduled_at so the by-state count still succeeds but the ready query —
 	// which filters on scheduled_at — errors, proving a mid-snapshot query failure
 	// is surfaced rather than yielding a half-built gauge.

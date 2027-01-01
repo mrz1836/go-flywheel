@@ -576,7 +576,7 @@ func readKeyHolders(ctx context.Context, ex Executor, keys, activeKeys []string)
 // keyHoldersSQL returns the read of the jobs holding any of keys or
 // activeKeys, with its arguments, and false when both lists are empty and there is
 // nothing to read. It binds one placeholder per distinct key, in sorted order. The live
-// states are SQL literals, not bound values, so jobs_unique_active_key, a partial index
+// states are SQL literals, not bound values, so jobs_active_key, a partial index
 // over them, can serve the active-key half.
 //
 // The last column is 1 for a job that has expired by now, as expireDue judges it, so that an

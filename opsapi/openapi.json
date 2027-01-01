@@ -93,6 +93,7 @@
                             "retryable",
                             "scheduled",
                             "paused",
+                            "held",
                             "succeeded",
                             "cancelled",
                             "discarded",
@@ -401,6 +402,7 @@
                             "retryable",
                             "scheduled",
                             "paused",
+                            "held",
                             "succeeded",
                             "cancelled",
                             "discarded",
@@ -410,11 +412,11 @@
                         "type": "string"
                     },
                     "pending": {
-                        "description": "Terminal is the number of children that can no longer progress (succeeded, cancelled, discarded, expired); Pending is Total - Terminal, and includes running and paused. A batch is complete when Pending is zero. A child past its expiry is pending until a pass ends it (SchedulerConfig.ExpiryInterval).",
+                        "description": "Terminal is the number of children that can no longer progress (succeeded, cancelled, discarded, expired); Pending is Total - Terminal, and includes running, paused and held. A batch is complete when Pending is zero. A child past its expiry is pending until a pass ends it (SchedulerConfig.ExpiryInterval).",
                         "type": "integer"
                     },
                     "terminal": {
-                        "description": "Terminal is the number of children that can no longer progress (succeeded, cancelled, discarded, expired); Pending is Total - Terminal, and includes running and paused. A batch is complete when Pending is zero. A child past its expiry is pending until a pass ends it (SchedulerConfig.ExpiryInterval).",
+                        "description": "Terminal is the number of children that can no longer progress (succeeded, cancelled, discarded, expired); Pending is Total - Terminal, and includes running, paused and held. A batch is complete when Pending is zero. A child past its expiry is pending until a pass ends it (SchedulerConfig.ExpiryInterval).",
                         "type": "integer"
                     },
                     "total": {
@@ -608,6 +610,7 @@
                                 "retryable",
                                 "scheduled",
                                 "paused",
+                                "held",
                                 "succeeded",
                                 "cancelled",
                                 "discarded",
@@ -958,6 +961,7 @@
                             "retryable",
                             "scheduled",
                             "paused",
+                            "held",
                             "succeeded",
                             "cancelled",
                             "discarded",
@@ -1239,6 +1243,10 @@
                         "format": "date-time",
                         "type": "string"
                     },
+                    "hold": {
+                        "$ref": "#/components/schemas/JobHold",
+                        "description": "Hold says why a held job is held, and since when; nil in any other state."
+                    },
                     "id": {
                         "type": "string"
                     },
@@ -1253,6 +1261,10 @@
                         "description": "LeasedUntil is when the running attempt's lease expires; nil when no attempt holds the job.",
                         "format": "date-time",
                         "type": "string"
+                    },
+                    "limit": {
+                        "$ref": "#/components/schemas/LimitKey",
+                        "description": "Limit is the limit the job is under, and whose budget of it the job counts against; nil for a job under no limit."
                     },
                     "max_attempts": {
                         "type": "integer"
@@ -1342,6 +1354,38 @@
                 ],
                 "type": "object"
             },
+            "JobHold": {
+                "description": "Says why a job is held, and since when.",
+                "properties": {
+                    "name": {
+                        "description": "Name is what the job waits for, as LimitKey.String writes it for HoldLimit. It is empty for HoldDue, which waits for the time in Until.",
+                        "type": "string"
+                    },
+                    "reason": {
+                        "enum": [
+                            "due",
+                            "limit",
+                            ""
+                        ],
+                        "type": "string"
+                    },
+                    "since": {
+                        "description": "Since is when this hold began. A job that is held for one reason after another has a new one each time.",
+                        "format": "date-time",
+                        "type": "string"
+                    },
+                    "until": {
+                        "description": "Until is when the runtime looks at the job again by itself, nil when it waits for something else to happen first.",
+                        "format": "date-time",
+                        "type": "string"
+                    }
+                },
+                "required": [
+                    "reason",
+                    "since"
+                ],
+                "type": "object"
+            },
             "JobListItem": {
                 "description": "One job of a QueryJobs page: its JobView, its metadata as stored, and a summary of its current attempt's run. It never carries the args.",
                 "properties": {
@@ -1371,6 +1415,10 @@
                         "format": "date-time",
                         "type": "string"
                     },
+                    "hold": {
+                        "$ref": "#/components/schemas/JobHold",
+                        "description": "Hold says why a held job is held, and since when; nil in any other state."
+                    },
                     "id": {
                         "type": "string"
                     },
@@ -1380,6 +1428,10 @@
                     "latest_run": {
                         "$ref": "#/components/schemas/RunSummary",
                         "description": "LatestRun summarizes the run of the attempt the job names (jobs.attempt); nil before the first claim, or when that claim wrote no run."
+                    },
+                    "limit": {
+                        "$ref": "#/components/schemas/LimitKey",
+                        "description": "Limit is the limit the job is under, and whose budget of it the job counts against; nil for a job under no limit."
                     },
                     "max_attempts": {
                         "type": "integer"
@@ -1629,11 +1681,19 @@
                         "format": "date-time",
                         "type": "string"
                     },
+                    "hold": {
+                        "$ref": "#/components/schemas/JobHold",
+                        "description": "Hold says why a held job is held, and since when; nil in any other state."
+                    },
                     "id": {
                         "type": "string"
                     },
                     "kind": {
                         "type": "string"
+                    },
+                    "limit": {
+                        "$ref": "#/components/schemas/LimitKey",
+                        "description": "Limit is the limit the job is under, and whose budget of it the job counts against; nil for a job under no limit."
                     },
                     "max_attempts": {
                         "type": "integer"
@@ -1735,11 +1795,19 @@
                         "format": "date-time",
                         "type": "string"
                     },
+                    "hold": {
+                        "$ref": "#/components/schemas/JobHold",
+                        "description": "Hold says why a held job is held, and since when; nil in any other state."
+                    },
                     "id": {
                         "type": "string"
                     },
                     "kind": {
                         "type": "string"
+                    },
+                    "limit": {
+                        "$ref": "#/components/schemas/LimitKey",
+                        "description": "Limit is the limit the job is under, and whose budget of it the job counts against; nil for a job under no limit."
                     },
                     "max_attempts": {
                         "type": "integer"
@@ -2005,6 +2073,23 @@
                     "renewed_at",
                     "expires_at",
                     "expired"
+                ],
+                "type": "object"
+            },
+            "LimitKey": {
+                "description": "A limit, and whose budget of it: the rule called Name, counted separately for each Key.",
+                "properties": {
+                    "key": {
+                        "description": "Key is whose budget it is. Empty is one budget for the whole name.",
+                        "type": "string"
+                    },
+                    "name": {
+                        "description": "Name is the rule's name.",
+                        "type": "string"
+                    }
+                },
+                "required": [
+                    "name"
                 ],
                 "type": "object"
             },
@@ -2325,6 +2410,7 @@
                             "retryable",
                             "scheduled",
                             "paused",
+                            "held",
                             "succeeded",
                             "cancelled",
                             "discarded",
@@ -2440,23 +2526,28 @@
             "QueueDepthPoint": {
                 "description": "One bucket of a queue's depth history: what the samples taken in [Start, Start + Step) saw at most.",
                 "properties": {
+                    "held": {
+                        "description": "Ready, ScheduledAhead, Running, Paused, Held, and OldestReadyAge are each the bucket's maximum over its samples, so a spike shows rather than averaging away. Each sample is QueueDepth's reading at its instant.",
+                        "format": "int64",
+                        "type": "integer"
+                    },
                     "oldest_ready_age": {
-                        "description": "Ready, ScheduledAhead, Running, Paused, and OldestReadyAge are each the bucket's maximum over its samples, so a spike shows rather than averaging away. Each sample is QueueDepth's reading at its instant. In nanoseconds.",
+                        "description": "Ready, ScheduledAhead, Running, Paused, Held, and OldestReadyAge are each the bucket's maximum over its samples, so a spike shows rather than averaging away. Each sample is QueueDepth's reading at its instant. In nanoseconds.",
                         "format": "int64",
                         "type": "integer"
                     },
                     "paused": {
-                        "description": "Ready, ScheduledAhead, Running, Paused, and OldestReadyAge are each the bucket's maximum over its samples, so a spike shows rather than averaging away. Each sample is QueueDepth's reading at its instant.",
+                        "description": "Ready, ScheduledAhead, Running, Paused, Held, and OldestReadyAge are each the bucket's maximum over its samples, so a spike shows rather than averaging away. Each sample is QueueDepth's reading at its instant.",
                         "format": "int64",
                         "type": "integer"
                     },
                     "ready": {
-                        "description": "Ready, ScheduledAhead, Running, Paused, and OldestReadyAge are each the bucket's maximum over its samples, so a spike shows rather than averaging away. Each sample is QueueDepth's reading at its instant.",
+                        "description": "Ready, ScheduledAhead, Running, Paused, Held, and OldestReadyAge are each the bucket's maximum over its samples, so a spike shows rather than averaging away. Each sample is QueueDepth's reading at its instant.",
                         "format": "int64",
                         "type": "integer"
                     },
                     "running": {
-                        "description": "Ready, ScheduledAhead, Running, Paused, and OldestReadyAge are each the bucket's maximum over its samples, so a spike shows rather than averaging away. Each sample is QueueDepth's reading at its instant.",
+                        "description": "Ready, ScheduledAhead, Running, Paused, Held, and OldestReadyAge are each the bucket's maximum over its samples, so a spike shows rather than averaging away. Each sample is QueueDepth's reading at its instant.",
                         "format": "int64",
                         "type": "integer"
                     },
@@ -2465,7 +2556,7 @@
                         "type": "integer"
                     },
                     "scheduled_ahead": {
-                        "description": "Ready, ScheduledAhead, Running, Paused, and OldestReadyAge are each the bucket's maximum over its samples, so a spike shows rather than averaging away. Each sample is QueueDepth's reading at its instant.",
+                        "description": "Ready, ScheduledAhead, Running, Paused, Held, and OldestReadyAge are each the bucket's maximum over its samples, so a spike shows rather than averaging away. Each sample is QueueDepth's reading at its instant.",
                         "format": "int64",
                         "type": "integer"
                     },
@@ -2481,6 +2572,7 @@
                     "scheduled_ahead",
                     "running",
                     "paused",
+                    "held",
                     "oldest_ready_age"
                 ],
                 "type": "object"
@@ -2488,6 +2580,11 @@
             "QueueInfo": {
                 "description": "One queue's depth, whether an operator has paused it, and its concurrency cap.",
                 "properties": {
+                    "held": {
+                        "description": "Running is claimed and not yet finalized; Paused waits for an operator to resume it; Held is kept out of the claim by the runtime until its hold ends (JobView.Hold).",
+                        "format": "int64",
+                        "type": "integer"
+                    },
                     "is_paused": {
                         "description": "IsPaused reports that PauseQueue paused the queue and no ResumeQueue has resumed it since, so no Runner claims its jobs.",
                         "type": "boolean"
@@ -2502,7 +2599,7 @@
                         "type": "integer"
                     },
                     "paused": {
-                        "description": "Running is claimed and not yet finalized; Paused is held by an operator.",
+                        "description": "Running is claimed and not yet finalized; Paused waits for an operator to resume it; Held is kept out of the claim by the runtime until its hold ends (JobView.Hold).",
                         "format": "int64",
                         "type": "integer"
                     },
@@ -2524,7 +2621,7 @@
                         "type": "integer"
                     },
                     "running": {
-                        "description": "Running is claimed and not yet finalized; Paused is held by an operator.",
+                        "description": "Running is claimed and not yet finalized; Paused waits for an operator to resume it; Held is kept out of the claim by the runtime until its hold ends (JobView.Hold).",
                         "format": "int64",
                         "type": "integer"
                     },
@@ -2540,6 +2637,7 @@
                     "scheduled_ahead",
                     "running",
                     "paused",
+                    "held",
                     "oldest_ready_age",
                     "is_paused"
                 ],
@@ -2609,6 +2707,7 @@
                                 "retryable",
                                 "scheduled",
                                 "paused",
+                                "held",
                                 "succeeded",
                                 "cancelled",
                                 "discarded",
@@ -2626,7 +2725,7 @@
                 "description": "The body of a single-job reschedule.",
                 "properties": {
                     "at": {
-                        "description": "At is when the job becomes due, an RFC 3339 time. A time in the past makes an available job claimable at once; a paused job stays paused.",
+                        "description": "At is when the job becomes due, an RFC 3339 time. A time in the past makes an available job claimable at once; a paused or held job stays so.",
                         "format": "date-time",
                         "type": "string"
                     },
@@ -2674,6 +2773,7 @@
                             "retryable",
                             "scheduled",
                             "paused",
+                            "held",
                             "succeeded",
                             "cancelled",
                             "discarded",
@@ -4309,6 +4409,7 @@
                                     "retryable",
                                     "scheduled",
                                     "paused",
+                                    "held",
                                     "succeeded",
                                     "cancelled",
                                     "discarded",
@@ -4615,6 +4716,7 @@
                                     "retryable",
                                     "scheduled",
                                     "paused",
+                                    "held",
                                     "succeeded",
                                     "cancelled",
                                     "discarded",
@@ -4900,6 +5002,7 @@
                                     "retryable",
                                     "scheduled",
                                     "paused",
+                                    "held",
                                     "succeeded",
                                     "cancelled",
                                     "discarded",
@@ -5254,6 +5357,7 @@
                                     "retryable",
                                     "scheduled",
                                     "paused",
+                                    "held",
                                     "succeeded",
                                     "cancelled",
                                     "discarded",
@@ -5797,6 +5901,7 @@
                                     "retryable",
                                     "scheduled",
                                     "paused",
+                                    "held",
                                     "succeeded",
                                     "cancelled",
                                     "discarded",
@@ -5868,7 +5973,7 @@
         },
         "/v1/jobs/{id}/children/cancel": {
             "post": {
-                "description": "Moves every non-running, non-terminal child of a parent — paused, available, retryable, or scheduled — to the terminal cancelled state, stamping finalized_at and releasing any lease. A running child is left to finalize (SkippedRunning) and a terminal child is left exactly as it is (SkippedTerminal), so a succeeded child's state and finalized_at are never overwritten.",
+                "description": "Moves every non-running, non-terminal child of a parent — paused, held, available, retryable, or scheduled — to the terminal cancelled state, stamping finalized_at and releasing any lease. A running child is left to finalize (SkippedRunning) and a terminal child is left exactly as it is (SkippedTerminal), so a succeeded child's state and finalized_at are never overwritten.",
                 "operationId": "cancelByParent",
                 "parameters": [
                     {
@@ -5954,7 +6059,7 @@
         },
         "/v1/jobs/{id}/children/pause": {
             "post": {
-                "description": "Holds every claimable child of a parent — available, retryable, or scheduled — in the paused state, so no further child is claimed. It is state-guarded: a terminal child is never touched (counted in SkippedTerminal), and a running child is left to finalize (counted in SkippedRunning). A running attempt is not interrupted, and its job is not paused: if it is retried or snoozed, it is claimed again. Call again to hold it. A held child still expires at its expiry, as PauseJob says.",
+                "description": "Pauses every waiting child of a parent — available, retryable, scheduled, or held — so no further child is claimed. It is state-guarded: a terminal child is never touched (counted in SkippedTerminal), and a running child is left to finalize (counted in SkippedRunning). A running attempt is not interrupted, and its job is not paused: if it is retried or snoozed, it is claimed again. Call again to pause it. A paused child still expires at its expiry, as PauseJob says.",
                 "operationId": "pauseByParent",
                 "parameters": [
                     {
@@ -6318,7 +6423,7 @@
         },
         "/v1/jobs/{id}/pause": {
             "post": {
-                "description": "Holds one claimable job — available, retryable, or scheduled — in the paused state, so no runner claims it until ResumeJob: it sets state and updated_at, and keeps scheduled_at. Pausing a job that is already paused changes nothing, updated_at included, and records nothing. It is the single-job twin of PauseByParent.",
+                "description": "Pauses one waiting job — available, retryable, scheduled, or held — so no runner claims it until ResumeJob: it sets state and updated_at, and keeps scheduled_at. A held job's hold ends with it (JobView.Hold). Pausing a job that is already paused changes nothing, updated_at included, and records nothing. It is the single-job twin of PauseByParent.",
                 "operationId": "pauseJob",
                 "parameters": [
                     {
@@ -6417,7 +6522,7 @@
         },
         "/v1/jobs/{id}/priority": {
             "put": {
-                "description": "Gives a waiting job — available, retryable, scheduled, or paused — another priority, keeping its state: it sets priority and updated_at. A runner claims the lowest priority first, as it does for InsertOpts.Priority. A priority below 1 is refused with a *ValidationError naming \"priority\". Setting the priority the job already has changes nothing, updated_at included, and records nothing. The job's expiry stays as it is.",
+                "description": "Gives a waiting job — available, retryable, scheduled, paused, or held — another priority, keeping its state: it sets priority and updated_at. A runner claims the lowest priority first, as it does for InsertOpts.Priority. A priority below 1 is refused with a *ValidationError naming \"priority\". Setting the priority the job already has changes nothing, updated_at included, and records nothing. The job's expiry stays as it is.",
                 "operationId": "setJobPriority",
                 "parameters": [
                     {
@@ -6671,7 +6776,7 @@
         },
         "/v1/jobs/{id}/reschedule": {
             "post": {
-                "description": "Moves a waiting job — available, retryable, scheduled, or paused — to another time, keeping its state: it sets scheduled_at to at, as given (as InsertOpts.ScheduleAt is), and updated_at. A time in the past makes an available job claimable at once; a paused job stays paused until ResumeJob. A zero at is refused with a *ValidationError naming \"at\".",
+                "description": "Moves a waiting job — available, retryable, scheduled, paused, or held — to another time, keeping its state: it sets scheduled_at to at, as given (as InsertOpts.ScheduleAt is), and updated_at. A time in the past makes an available job claimable at once; a paused job stays paused until ResumeJob. A zero at is refused with a *ValidationError naming \"at\".",
                 "operationId": "rescheduleJob",
                 "parameters": [
                     {
@@ -6859,7 +6964,7 @@
         },
         "/v1/jobs/{id}/resume": {
             "post": {
-                "description": "Returns a paused job to available: it sets state and updated_at, and keeps scheduled_at, so a job paused while deferred stays deferred rather than becoming claimable early. Resuming a job that is available, retryable, or scheduled changes nothing, updated_at included, and records nothing. It is the single-job twin of ResumeByParent.",
+                "description": "Returns a paused job to available: it sets state and updated_at, and keeps scheduled_at, so a job paused while deferred stays deferred rather than becoming claimable early. Resuming a job that is available, retryable, scheduled, or held changes nothing, updated_at included, and records nothing. It is the single-job twin of ResumeByParent.",
                 "operationId": "resumeJob",
                 "parameters": [
                     {
@@ -6958,7 +7063,7 @@
         },
         "/v1/jobs/{id}/retry": {
             "post": {
-                "description": "Returns the job to available, so a runner claims it again: a waiting job (available, retryable, scheduled or paused), and with force a finished one too, a succeeded one included. A running job is refused, and with force so is a cancelled one whose attempt is still running; /retry-running re-queues those. reset_attempts restores the job's retry budget, and delay defers the re-run. Under force, a finished job whose unique key a newer live job holds stays as it is, and the answer names that job.",
+                "description": "Returns the job to available, so a runner claims it again: a waiting job (available, retryable, scheduled, paused or held), and with force a finished one too, a succeeded one included. A running job is refused, and with force so is a cancelled one whose attempt is still running; /retry-running re-queues those. reset_attempts restores the job's retry budget, and delay defers the re-run. Under force, a finished job whose unique key a newer live job holds stays as it is, and the answer names that job.",
                 "operationId": "retryJob",
                 "parameters": [
                     {
@@ -9060,6 +9165,7 @@
                                     "retryable",
                                     "scheduled",
                                     "paused",
+                                    "held",
                                     "succeeded",
                                     "cancelled",
                                     "discarded",

@@ -382,7 +382,7 @@ func (r *Runner) whyNotClaimed(ctx context.Context, id string, queues []string) 
 	switch {
 	case isTerminalStateString(row.State):
 		return fmt.Errorf("jobs: job %s is already %s", id, row.State)
-	case !slices.Contains(claimableStates, row.State): // running or paused
+	case !slices.Contains(claimableStates, row.State): // running, paused or held
 		return fmt.Errorf("jobs: job %s is %s", id, row.State)
 	case !slices.Contains(r.cfg.Queues, row.Queue):
 		return fmt.Errorf("jobs: job %s is on queue %q, which this runner doesn't serve: it serves %s",

@@ -736,9 +736,9 @@ func TestExpiredHolderReadUsesTheKeysIndex(t *testing.T) {
 		if analyzed {
 			mustExec(t, db, `ANALYZE`)
 		}
-		assert.Equal(t, "SEARCH jobs USING INDEX jobs_unique_active_key (unique_active_key=?)\n", sqlitePlan(t, db, reads[0].query, reads[0].args...))
+		assert.Equal(t, "SEARCH jobs USING INDEX jobs_active_key (unique_active_key=?)\n", sqlitePlan(t, db, reads[0].query, reads[0].args...))
 		both := sqlitePlan(t, db, reads[1].query, reads[1].args...)
-		assert.Contains(t, both, "SEARCH jobs USING INDEX jobs_unique_active_key (unique_active_key=?)")
+		assert.Contains(t, both, "SEARCH jobs USING INDEX jobs_active_key (unique_active_key=?)")
 		assert.Contains(t, both, "SEARCH jobs USING INDEX jobs_unique_key (unique_key=?)")
 		assert.NotContains(t, both, "SCAN jobs")
 	}

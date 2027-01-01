@@ -166,7 +166,7 @@ func postgresGenericPlan(t *testing.T, db Executor, query string, vars []any) st
 }
 
 // TestHolderReadReachesTheUniqueIndexesPostgres pins the holder read's generic
-// plan: PostgreSQL can use jobs_unique_active_key only when it can prove the
+// plan: PostgreSQL can use jobs_active_key only when it can prove the
 // query's state condition implies the index's, which a bound state list never
 // lets a generic plan do.
 func TestHolderReadReachesTheUniqueIndexesPostgres(t *testing.T) {

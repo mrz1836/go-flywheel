@@ -69,13 +69,16 @@ const (
 	StateRunning   JobState = "running"
 	StateRetryable JobState = "retryable"
 	StateScheduled JobState = "scheduled"
-	// StatePaused is non-terminal but not claimable: an operator has held the job
-	// so no runner picks it up, and it stays held until a resume returns it to
-	// available. It is the one state that is neither claimable nor terminal — a
-	// paused batch is unfinished work, so it keeps RunUntilIdle polling, but no
-	// claim will ever advance it. A pause doesn't stop a job's expiry: at that it is
-	// ended, held or not. See PauseByParent/ResumeByParent.
-	StatePaused    JobState = "paused"
+	// StatePaused is non-terminal but not claimable: an operator has paused the job
+	// so no runner picks it up, and it stays so until a resume returns it to
+	// available. A paused batch is unfinished work, so it keeps RunUntilIdle polling,
+	// but no claim will ever advance it. A pause doesn't stop a job's expiry: at that it
+	// is ended, paused or not. See PauseByParent/ResumeByParent.
+	StatePaused JobState = "paused"
+	// StateHeld is a live job that the runtime itself keeps out of the claim until its hold
+	// ends, as paused is one that an operator does. It is unfinished work too, and expires
+	// like any job that waits. JobView.Hold says why it is held, and since when.
+	StateHeld      JobState = "held"
 	StateSucceeded JobState = "succeeded"
 	StateCancelled JobState = "cancelled"
 	StateDiscarded JobState = "discarded"
@@ -89,7 +92,7 @@ const (
 // Valid reports whether s is a recognized JobState.
 func (s JobState) Valid() bool {
 	switch s {
-	case StateAvailable, StateRunning, StateRetryable, StateScheduled, StatePaused,
+	case StateAvailable, StateRunning, StateRetryable, StateScheduled, StatePaused, StateHeld,
 		StateSucceeded, StateCancelled, StateDiscarded, StateExpired:
 		return true
 	default:
@@ -491,7 +494,7 @@ type InsertOpts struct {
 	// constraint, in the same transaction as the enqueue (Exec).
 	UniqueKey string
 	// UniqueActiveKey enforces idempotency only while a job is active (available,
-	// running, retryable, scheduled, or paused): an insert collides only with a
+	// running, retryable, scheduled, paused, or held): an insert collides only with a
 	// still-live job carrying the same key, and the key frees up once that job
 	// reaches a terminal state. Use it for "at most one in-flight job for this
 	// subject", where a later run is expected once the current one finishes.
@@ -527,7 +530,7 @@ type InsertOpts struct {
 	// ExpiresAt, when set, is when the job stops being worth starting: no attempt, the first
 	// or a retry, starts at or after it. One that is running then goes on; Timeout bounds that.
 	//
-	// A job that still waits then, paused or not, ends as StateExpired, and what follows a
+	// A job that still waits then, paused, held or neither, ends as StateExpired, and what follows a
 	// failure is enqueued (OnEnd), with EndedJob.Reason ReasonExpired. The leading Scheduler
 	// ends it, normally within five seconds; without a Scheduler, call ExpireJobs.
 	//

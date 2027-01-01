@@ -351,7 +351,7 @@ the claim, whatever you set.
   of its queue until the pass has ended them, 1,000 to a transaction. If you enqueue a large batch with one `ExpiresAt`,
   spread it, or give the batch a queue of its own.
 - **A job without an expiry costs nothing more** ([measured](BENCHMARKS.md#jobs-that-expire)). One with an expiry has an entry
-  in `jobs_expiring` while it waits: one more index write at its insert, and one at each retry.
+  in `jobs_expiry` while it waits: one more index write at its insert, and one at each retry.
 - **Expiries cap the lag, and can hide a shortage of slots.** The lag climbs to about the time the jobs have to start in, and
   stays there: the rest is dropped. When `flywheel_jobs_expired_total` rises day after day, add slots
   ([the runbook](RUNBOOK.md#symptom-jobs-end-without-running)).
@@ -373,7 +373,7 @@ not keep pace (two passes in two minutes).
   count points at the scale factor, and it is the setting with a mechanism that plainly applies here.
 - **`fillfactor` does not enable HOT updates on this table** — the common belief that it does is false
   here. A HOT update needs no index-relevant column to change, but `state` sits in the *predicate* of
-  four partial indexes (`jobs_ready`, `jobs_unique_active_key`, `jobs_running_leased`, `jobs_expiring`) and is a key of
+  four partial indexes (`jobs_ready`, `jobs_active_key`, `jobs_running_leased`, `jobs_expiry`) and is a key of
   four more (`jobs_state`, `jobs_finished`, `jobs_parent_state`, `jobs_source`), so every state transition is non-HOT
   whatever the fillfactor is. What fillfactor buys is same-page placement for the new tuple version.
 - **The cost is real: WAL per job rose 54 %** (7.0 → 10.8 KB) under tuning, because vacuuming more often
@@ -422,7 +422,7 @@ and autovacuum ran at least three times on `jobs` in the final third.
    `job_run_logs`, so retention drops a whole partition instead of deleting rows. All three already order by
    time: run ids are UUIDv7, and `job_run_finishes` is keyed `(finished_at, run_id)`.
 5. **`jobs` stays unpartitioned either way.** Live and finished jobs share it, and its partial indexes rely
-   on that: `jobs_ready`, `jobs_unique_active_key`, `jobs_running_leased` and `jobs_expiring` select live rows from the
+   on that: `jobs_ready`, `jobs_active_key`, `jobs_running_leased` and `jobs_expiry` select live rows from the
    same table the finished ones sit in, and a unique index on a partitioned table must include the partition
    key, which would split a job's identity across partitions.
 

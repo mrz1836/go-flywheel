@@ -22,7 +22,7 @@ var supportedDialects = []string{"postgres", "sqlite"}
 //nolint:gochecknoglobals // shared expectation fixture for the index tests
 var correctnessIndexes = []string{
 	"jobs_unique_key",
-	"jobs_unique_active_key",
+	"jobs_active_key",
 	"job_runs_job_attempt",
 	"idx_job_periodics_slug",
 }

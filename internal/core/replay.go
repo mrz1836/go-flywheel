@@ -446,7 +446,7 @@ type replayCandidate struct {
 // advancing a keyset cursor over id.
 //
 // No job goes live while another holds its UniqueActiveKey, because
-// jobs_unique_active_key allows one live job per key and a violation would fail
+// jobs_active_key allows one live job per key and a violation would fail
 // the batch. The SELECT reads, with each row, whether another job holds its key
 // live (activeKeyHeld), and
 // liveReplayCandidates keeps the rows that may go live: every unkeyed row and, per
@@ -603,7 +603,7 @@ func liveReplayCandidates(rows []replayCandidate) []string {
 
 // activeKeyHeld is a correlated SQL predicate over the row the query names outer,
 // a jobs row or a projection of its id and unique_active_key: true when another
-// job holds that row's UniqueActiveKey live. It is jobs_unique_active_key's own
+// job holds that row's UniqueActiveKey live. It is jobs_active_key's own
 // predicate — the key, in exactly the index's live states, on an aliased jobs with
 // no deleted_at condition, since the index has none — so it is true exactly when
 // the index would reject the row going live. A row with no key matches nothing.

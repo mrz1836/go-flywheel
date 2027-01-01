@@ -46,7 +46,7 @@ const regenerate = "FLYWHEEL_UPDATE_GOLDEN=1 go test -run TestOpenAPIDocumentIsC
 func closedEnums() []string {
 	return []string{
 		"ActorType", "AnomalySignal", "AuditAction", "AuditOrder", "AuditTarget", "EndCondition", "EndReason", "ErrorClass",
-		"JobSort", "JobState", "RunOutcome", "SeriesInterval", "StatsGroupBy",
+		"HoldReason", "JobSort", "JobState", "RunOutcome", "SeriesInterval", "StatsGroupBy",
 	}
 }
 

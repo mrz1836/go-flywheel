@@ -418,7 +418,7 @@ func replayLosesAKeyDeadlock(t *testing.T) bool {
 }
 
 // TestReplayHolderLookupReachesTheActiveKeyIndexPostgres proves the holder lookup
-// can probe jobs_unique_active_key under a generic plan, the plan a cached
+// can probe jobs_active_key under a generic plan, the plan a cached
 // prepared statement settles on, where only literals prove a partial index's
 // predicate. It explains the two statements the replay actually sends, recorded
 // as they were sent, with the sequential scan disabled.
@@ -434,7 +434,7 @@ func TestReplayHolderLookupReachesTheActiveKeyIndexPostgres(t *testing.T) {
 	for i, st := range *issued {
 		plan := genericPlan(t, db, fmt.Sprintf("replay_stmt_%d", i), st)
 		t.Logf("%s\n%s", st.sql, plan)
-		assert.Contains(t, plan, "jobs_unique_active_key", "%s\n%s", st.sql, plan)
+		assert.Contains(t, plan, "jobs_active_key", "%s\n%s", st.sql, plan)
 		assert.NotContains(t, plan, "Seq Scan on jobs holder", "%s\n%s", st.sql, plan)
 	}
 }

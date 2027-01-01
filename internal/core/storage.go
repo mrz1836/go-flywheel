@@ -40,7 +40,7 @@ type StorageParameter struct {
 // available → running → terminal, plus one extra pair per retry, and none of
 // those updates can be HOT: a HOT update requires that no index-relevant column
 // change, and `state` appears in the predicate of jobs_ready,
-// jobs_unique_active_key, jobs_running_leased, jobs_expiring, and jobs_state. So every
+// jobs_active_key, jobs_running_leased, jobs_expiry, and jobs_state. So every
 // transition writes a new tuple version and maintains indexes, and PostgreSQL's
 // cluster-wide autovacuum defaults are not tuned for that rate.
 //
@@ -53,6 +53,9 @@ type StorageParameter struct {
 // 7.0 KB to 10.8 KB per job. Vacuuming more often writes more WAL, and a
 // fillfactor below 100 puts fewer tuples on a page. A deployment paying for
 // replication bandwidth by the byte should know that before it adopts this.
+//
+// job_keys is small, a row for each key of a limit in use, and is written whenever
+// the runtime looks at a key. It is empty where no job is under a limit.
 func StorageParameterSet(dialect string) ([]StorageParameter, error) {
 	switch dialect {
 	case "sqlite":
@@ -343,6 +346,14 @@ func runtimeStorageParameters() []StorageParameter {
 			// Every state transition is therefore non-HOT whatever the fillfactor is.
 			Table: "jobs",
 			DDL:   `ALTER TABLE jobs SET (fillfactor = 80)`,
+		},
+		{
+			// A few rows that change often: room on each page for the next version of a row,
+			// which is HOT unless wake_at, the one column of it in an index, changes, and a
+			// vacuum by the number of dead rows rather than by a share of the table.
+			Table: "job_keys",
+			DDL: `ALTER TABLE job_keys SET (fillfactor = 50, autovacuum_vacuum_scale_factor = 0.01, ` +
+				`autovacuum_vacuum_threshold = 200, autovacuum_vacuum_cost_limit = 1000)`,
 		},
 	}
 }

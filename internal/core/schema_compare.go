@@ -48,6 +48,8 @@ type expectedTable struct {
 // expectedColumn is one column of an expectedTable, spelled the way the
 // database's catalog reads it back.
 type expectedColumn struct {
+	// Collation is PostgreSQL's collation_name, empty for the database's own.
+	Collation string `json:"collation,omitempty"`
 	// Default is the default as the catalog reads it back ('{}'::jsonb on
 	// PostgreSQL), empty when there is none.
 	Default string `json:"default,omitempty"`
@@ -181,7 +183,7 @@ func readTableColumns(ctx context.Context, ex Executor, tables []string) (map[st
 			}
 			c.Default = sqliteDefaultText(c.Default)
 		} else {
-			if err := rows.Scan(&table, &c.Name, &c.Type, &nullable, &c.Default, &c.Length, &c.Precision, &pk); err != nil {
+			if err := rows.Scan(&table, &c.Name, &c.Type, &nullable, &c.Default, &c.Collation, &c.Length, &c.Precision, &pk); err != nil {
 				return err
 			}
 			c.NotNull = nullable == "NO"
@@ -220,7 +222,7 @@ func readTableColumns(ctx context.Context, ex Executor, tables []string) (map[st
 // information_schema, each with its position in the table's primary key (0
 // outside it), read from pg_index. %s is the list's placeholders.
 const postgresColumnsSQL = `SELECT c.table_name, c.column_name, c.udt_name, c.is_nullable,
-	COALESCE(c.column_default, ''), COALESCE(c.character_maximum_length, 0),
+	COALESCE(c.column_default, ''), COALESCE(c.collation_name, ''), COALESCE(c.character_maximum_length, 0),
 	COALESCE(c.datetime_precision, 0), COALESCE(pk.position, 0)
 FROM information_schema.columns c
 LEFT JOIN (
@@ -384,7 +386,8 @@ func compareType(d Dialect, column string, want, found expectedColumn, mixedIDs 
 		return true, sqliteTypeCompatible(column, want.Type, found.Type)
 	}
 	if want.Type == found.Type && want.Length == found.Length && want.Precision == found.Precision {
-		return false, false
+		// The runtime puts a limit's keys in order itself, so another collation serves too.
+		return want.Collation != "" && want.Collation != found.Collation, true
 	}
 	if want.Type != "text" {
 		return true, false
@@ -489,7 +492,8 @@ func normalizeDefault(d Dialect, def string) string {
 }
 
 // renderType renders a column's type as DDL spells it: the catalog's name, with
-// a PostgreSQL length, and a time precision other than the default 6.
+// a PostgreSQL length, a time precision other than the default 6, and a collation
+// other than the database's own.
 func renderType(d Dialect, c expectedColumn) string {
 	if d != DialectPostgres {
 		return c.Type
@@ -499,6 +503,8 @@ func renderType(d Dialect, c expectedColumn) string {
 		return c.Type + "(" + strconv.FormatInt(c.Length, 10) + ")"
 	case c.Precision != defaultTimePrecision && isPostgresTimeType(c.Type):
 		return c.Type + "(" + strconv.FormatInt(c.Precision, 10) + ")"
+	case c.Collation != "":
+		return c.Type + " COLLATE " + quoteIdent(c.Collation)
 	}
 	return c.Type
 }

@@ -53,12 +53,21 @@ type jobRow struct {
 	// none. jobs_source is its index.
 	SourceJobID *string
 	// ExpiresAt is when the job stops being worth starting, nil for never. No attempt
-	// starts at or after it; one that is running then is left alone. jobs_expiring is its
+	// starts at or after it; one that is running then is left alone. jobs_expiry is its
 	// index.
 	ExpiresAt *time.Time
 	// ExpiresIn is the expiry of a row that is being inserted, as a time after the insert,
 	// when the database is to stamp it (setExpiry). ExpiresAt is nil then. It is no column.
 	ExpiresIn time.Duration
+	// LimitName and LimitKey are the limit the job is under, and whose budget of it the job
+	// counts against (LimitKey), both nil for a job under no limit.
+	LimitName *string
+	LimitKey  *string
+	// HoldReason, HoldUntil and HeldAt are why the job is held, until when and since when
+	// (JobHold). All three are nil in any state but held. jobs_held is their index.
+	HoldReason *string
+	HoldUntil  *time.Time
+	HeldAt     *time.Time
 	// DeletedAt is when the job was soft-deleted, nil while it is live. Only the
 	// reads that reach deleted jobs, and the locks of the single-job controls,
 	// select it.
@@ -350,8 +359,9 @@ type jobAuditRow struct {
 // registry reported for it, who published it last and when, and when it was
 // first published. PublishKinds upserts it and never deletes it, so a kind no
 // release registers any more stays listed with an old published_at. TimeoutMs
-// is NULL when the kind declares no timeout, and OnEnd, a list of ContinuationView, when
-// it declares nothing to follow its jobs. The times are UTC.
+// is NULL when the kind declares no timeout, OnEnd, a list of ContinuationView, when
+// it declares nothing to follow its jobs, and LimitName when it puts its jobs under no
+// limit. The times are UTC.
 type jobKindRow struct {
 	Kind             string
 	Description      string
@@ -370,6 +380,7 @@ type jobKindRow struct {
 	FirstPublishedAt time.Time
 	PublishedAt      time.Time
 	OnEnd            jsonText
+	LimitName        *string
 }
 
 // jobErrorGroupHourlyRow is one hour of one error group: the failed attempts of
@@ -408,6 +419,7 @@ type jobQueueSampleRow struct {
 	Running        int64
 	Paused         int64
 	OldestReadyMs  int64
+	Held           int64
 }
 
 // jobNodeRow is one process lifetime of a registering Node: the id it mints at

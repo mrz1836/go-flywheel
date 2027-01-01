@@ -71,7 +71,7 @@ func stateColor(state flywheel.JobState) sgr {
 		return sgrFaint
 	case flywheel.StateDiscarded:
 		return sgrRed
-	case flywheel.StateAvailable, flywheel.StateScheduled:
+	case flywheel.StateAvailable, flywheel.StateScheduled, flywheel.StateHeld:
 	}
 	return ""
 }

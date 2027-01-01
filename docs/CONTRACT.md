@@ -80,7 +80,7 @@ job was purged, cancelled or reclaimed between its claim and its start, there is
 <a name="no-start-after-the-expiry"></a>**No attempt starts at or after a job's [expiry](guides/expiring-jobs.md).** The
 statement that claims jobs leaves out one whose `expires_at` has come, so this rests on no scheduler. It holds for the first
 attempt and for every later one: a retry, the end of a snooze, a job that a shutdown handed back, one whose process died. A
-job that still waits then, paused or not, ends as `expired`. Its state and what follows it are written in one transaction, and
+job that still waits then, paused, held or neither, ends as `expired`. Its state and what follows it are written in one transaction, and
 of a claim and that end only one gets the job. Nor does a job past its expiry hold its `UniqueActiveKey` against an insert,
 which ends it first. Its limits:
 
@@ -229,7 +229,7 @@ skips a fire while an earlier one is live, and a fire past its kind's expiry isn
 
 **A periodic schedule with `OverlapSkip` has at most one live fire.** Each of its fires carries the unique
 active key `flywheel:periodic:` plus its slug, beside the bucket's unique key, so the database's unique index
-refuses a second fire while one is available, scheduled, running, retryable or paused: across any number of
+refuses a second fire while one is available, scheduled, running, retryable, paused or held: across any number of
 Schedulers ticking the schedule at once, with or without the election, and against a manual run, since
 `TriggerPeriodic` carries the key too. A bucket refused this way is skipped, never queued for later. A fire that has
 [expired](#no-start-after-the-expiry) refuses nothing: the next one ends it. What the

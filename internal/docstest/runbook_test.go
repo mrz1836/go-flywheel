@@ -346,7 +346,7 @@ func runbookHoldKind(ctx context.Context, db flywheel.Executor) error {
 	res, err := flywheel.BulkJobs(ctx, db, flywheel.BulkSpec{
 		Query: flywheel.JobQuery{
 			Kinds:  []string{"charge_card"},
-			States: []flywheel.JobState{flywheel.StateAvailable, flywheel.StateRetryable, flywheel.StateScheduled},
+			States: []flywheel.JobState{flywheel.StateAvailable, flywheel.StateRetryable, flywheel.StateScheduled, flywheel.StateHeld},
 		},
 		Action: flywheel.BulkPause,
 	})

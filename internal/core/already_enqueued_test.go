@@ -478,16 +478,14 @@ func TestHolderLookupMirrorsTheUniqueIndexes(t *testing.T) {
 			ddl[idx.Name] = idx.DDL
 		}
 		require.Contains(t, ddl, "jobs_unique_key")
-		require.Contains(t, ddl, "jobs_unique_active_key")
+		require.Contains(t, ddl, "jobs_active_key")
 
 		assert.True(t, strings.HasSuffix(ddl["jobs_unique_key"], "WHERE unique_key IS NOT NULL"),
 			"%s: jobs_unique_key carries no state condition: %s", dialect, ddl["jobs_unique_key"])
-		assert.True(t, strings.HasSuffix(ddl["jobs_unique_active_key"], "WHERE "+livePredicate),
-			"%s: jobs_unique_active_key is partial on exactly the live states: %s", dialect, ddl["jobs_unique_active_key"])
-		for name, def := range ddl {
-			if strings.HasPrefix(name, "jobs_unique") {
-				assert.NotContains(t, def, "deleted_at", "%s: %s does not exclude soft-deleted rows", dialect, name)
-			}
+		assert.True(t, strings.HasSuffix(ddl["jobs_active_key"], "WHERE "+livePredicate),
+			"%s: jobs_active_key is partial on exactly the live states: %s", dialect, ddl["jobs_active_key"])
+		for _, name := range []string{"jobs_unique_key", "jobs_active_key"} {
+			assert.NotContains(t, ddl[name], "deleted_at", "%s: %s does not exclude soft-deleted rows", dialect, name)
 		}
 	}
 }
@@ -581,8 +579,8 @@ type holderPlanCase struct {
 func holderPlanCases() []holderPlanCase {
 	return []holderPlanCase{
 		{"unique key only", []string{"uk-0"}, nil, []string{"jobs_unique_key"}},
-		{"active key only", nil, []string{"uak-1"}, []string{"jobs_unique_active_key"}},
-		{"both keys", []string{"uk-0"}, []string{"uak-1"}, []string{"jobs_unique_key", "jobs_unique_active_key"}},
+		{"active key only", nil, []string{"uak-1"}, []string{"jobs_active_key"}},
+		{"both keys", []string{"uk-0"}, []string{"uak-1"}, []string{"jobs_unique_key", "jobs_active_key"}},
 	}
 }
 
@@ -590,7 +588,7 @@ func holderPlanCases() []holderPlanCase {
 // lookup through each partial unique index, OR-ed when both keys are set, never a
 // scan of jobs. SQLite uses a partial index only when the query's WHERE repeats
 // the index's predicate term for term, so the live states must be SQL literals; a
-// bound list leaves jobs_unique_active_key unusable.
+// bound list leaves jobs_active_key unusable.
 func TestHolderReadReachesTheUniqueIndexes(t *testing.T) {
 	t.Parallel()
 	db := newDB(t)

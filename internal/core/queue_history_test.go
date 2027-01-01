@@ -22,7 +22,7 @@ func queueSampleRows(t testing.TB, db Executor) []jobQueueSampleRow {
 	for sqlRows.Next() {
 		var r jobQueueSampleRow
 		require.NoError(t, sqlRows.Scan(&r.Queue, &r.SampledAt, &r.Ready, &r.ScheduledAhead, &r.Running, &r.Paused,
-			&r.OldestReadyMs))
+			&r.OldestReadyMs, &r.Held))
 		rows = append(rows, r)
 	}
 	require.NoError(t, sqlRows.Err())
@@ -41,7 +41,7 @@ func insertQueueSampleRows(t testing.TB, ex Executor, rows ...jobQueueSampleRow)
 	writeValueRows(&b, len(rows), queueSampleColumnCount)
 	args := make([]any, 0, len(rows)*queueSampleColumnCount)
 	for _, r := range rows {
-		args = append(args, r.Queue, r.SampledAt, r.Ready, r.ScheduledAhead, r.Running, r.Paused, r.OldestReadyMs)
+		args = append(args, r.Queue, r.SampledAt, r.Ready, r.ScheduledAhead, r.Running, r.Paused, r.OldestReadyMs, r.Held)
 	}
 	mustExec(t, ex, b.String(), args...)
 }
@@ -134,7 +134,7 @@ func TestQueueDepthHistoryKeepsEachBucketsMaximum(t *testing.T) {
 		samples = append(samples, jobQueueSampleRow{
 			Queue: defaultQueue, SampledAt: base.Add(time.Duration(m) * time.Minute),
 			Ready: int64(m % 15), ScheduledAhead: int64(14 - m%15), Running: int64(m), Paused: int64(m % 2),
-			OldestReadyMs: int64(1000 * (m % 15)),
+			OldestReadyMs: int64(1000 * (m % 15)), Held: int64(m % 15 * 2),
 		})
 	}
 	samples = append(samples, jobQueueSampleRow{Queue: "other", SampledAt: base, Ready: 500})
@@ -158,6 +158,7 @@ func TestQueueDepthHistoryKeepsEachBucketsMaximum(t *testing.T) {
 		assert.EqualValues(t, 14, p.ScheduledAhead)
 		assert.EqualValues(t, 15*i+14, p.Running)
 		assert.EqualValues(t, 1, p.Paused)
+		assert.EqualValues(t, 28, p.Held)
 		assert.Equal(t, 14*time.Second, p.OldestReadyAge)
 	}
 

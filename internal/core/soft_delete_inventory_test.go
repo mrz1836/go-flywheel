@@ -125,13 +125,14 @@ func softDeleteInventory() map[string]softDeleteHandling {
 		"health.go finalAttemptErrorsSQL": {
 			unscoped: "the job ids come from a read of failed jobs scoped to live ones",
 		},
-		"inspect.go CountActiveByKind":  {filters: true},
-		"inspect.go QueueDepths":        {filters: true},
-		"inspect.go claimableCountsSQL": {filters: true},
-		"inspect.go finishedPage":       {filters: true},
-		"inspect.go heldCountsSQL":      {filters: true},
-		"inspect.go listRunning":        {filters: true},
-		"job_locks.go lockJobSQL":       {filters: true},
+		"inspect.go CountActiveByKind":    {filters: true},
+		"inspect.go QueueDepths":          {filters: true},
+		"inspect.go claimableCountsSQL":   {filters: true},
+		"inspect.go finishedPage":         {filters: true},
+		"inspect.go heldCountsSQL":        {filters: true},
+		"inspect.go listRunning":          {filters: true},
+		"inspect.go unclaimableCountsSQL": {filters: true},
+		"job_locks.go lockJobSQL":         {filters: true},
 		"job_locks.go lockAnyJobSQL": {
 			unscoped: "RestoreJob and PurgeJob act on soft-deleted jobs",
 		},
@@ -163,7 +164,7 @@ func softDeleteInventory() map[string]softDeleteHandling {
 		"replay.go countReplayScope":          {filters: true},
 		"replay.go readReplayBatch":           {filters: true},
 		"replay.go activeKeyHeld": {
-			unscoped: "jobs_unique_active_key has no deleted_at condition, so a soft-deleted holder still blocks",
+			unscoped: "jobs_active_key has no deleted_at condition, so a soft-deleted holder still blocks",
 		},
 		"retention.go readFinishedPage #1": {
 			unscoped: "retention reclaims storage: a soft-deleted finished job is pruned too, so its history does not orphan",

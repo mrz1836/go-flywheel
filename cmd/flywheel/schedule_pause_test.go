@@ -132,6 +132,7 @@ func TestCLIScheduleTriggerWhileAFireIsLive(t *testing.T) {
 		flywheel.StateRunning:   " is running. Wait until it has finished: a cancel would free the schedule, but the job's command runs on",
 		flywheel.StateRetryable: " failed and waits for its next attempt. To make that now: flywheel jobs retry " + live,
 		flywheel.StatePaused:    " is paused. To let it run: flywheel jobs resume " + live,
+		flywheel.StateHeld:      " waits to run. Wait for it, or drop it: flywheel jobs cancel " + live,
 	} {
 		mustExec(t, db.ex, `UPDATE jobs SET state = $1 WHERE id = $2`, string(state), live)
 		_, err = run("schedule", "trigger", "nightly")

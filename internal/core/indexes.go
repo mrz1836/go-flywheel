@@ -43,7 +43,7 @@ type Index struct {
 // InstallIndexes; Migrate applies exactly this set.
 //
 // Omitting an IndexCorrectness entry does not degrade performance, it removes a
-// guarantee: without jobs_unique_key and jobs_unique_active_key the database
+// guarantee: without jobs_unique_key and jobs_active_key the database
 // accepts duplicate enqueues and ErrAlreadyEnqueued is never returned.
 //
 // # This is an install-time step, not a source for migration files
@@ -128,8 +128,9 @@ type IndexOpts struct {
 	// PostgreSQL, which builds it without blocking the table's writers. A plain
 	// CREATE INDEX holds a SHARE lock for the whole build, and on a live jobs table
 	// that stalls every claim and finalize until it finishes — seconds at a million
-	// rows. It has no effect on SQLite, which has no concurrent build and takes one
-	// write at a time anyway.
+	// rows. An index that this release has replaced is dropped the same way. It has no
+	// effect on SQLite, which has no concurrent build and takes one write at a time
+	// anyway.
 	//
 	// A concurrent build cannot run inside a transaction, so db must not be one. A
 	// concurrent build that fails part-way — a deadlock, a cancelled deploy — leaves
@@ -150,7 +151,7 @@ type IndexOpts struct {
 	// queued behind a long-running transaction blocks every later query on the
 	// table while it waits; with a timeout it fails instead, and the install can be
 	// retried at a quieter moment. Zero waits indefinitely, as PostgreSQL does by
-	// default. It does not apply to a concurrent build, whose waits block no one.
+	// default. It does not apply to a concurrent build or drop, whose waits block no one.
 	LockTimeout time.Duration
 
 	// ExtraIndexes are indexes the host chooses to install beside IndexSet's —
@@ -310,7 +311,9 @@ func InstallIndexesWithOptions(ctx context.Context, db Executor, opts IndexOpts)
 // caller opted in, or collected and returned as an IndexDriftError when it did
 // not: the library never takes the rebuild's ACCESS EXCLUSIVE lock uninvited. A
 // retired index — one the runtime once installed and no longer declares — is
-// dropped unconditionally, since that takes no lock worth deferring.
+// dropped without an opt-in, but only when nothing has drifted: the index that
+// replaces it may be the one that did, left invalid by a build that was cut short,
+// and until that is settled the old one is all that holds the unique keys.
 //
 // opts.ExtraIndexes follow IndexSet's entries through the same steps, so a
 // host's extra index is created, repaired, and reconciled by the same rules; a
@@ -333,12 +336,13 @@ func applyIndexes(ctx context.Context, ex Executor, opts IndexOpts) error {
 	for _, d := range drift {
 		switch {
 		case d.Retired:
-			// A superseded index the runtime no longer declares, still installed.
-			// Drop it unconditionally — DROP INDEX IF EXISTS is cheap, idempotent,
-			// and loses no data, so unlike a drift rebuild it needs no opt-in. It runs
-			// after the desired-set entries above, so any covering replacement is
-			// created before its predecessor is dropped.
-			if _, err := ex.Exec(ctx, `DROP INDEX IF EXISTS `+quoteIdent(d.Name)); err != nil {
+			// A superseded index the runtime no longer declares, still installed. It
+			// comes after the desired-set entries above, so its replacement has been
+			// created by now, or is in drifted.
+			if len(drifted) > 0 {
+				continue
+			}
+			if err := dropIndex(ctx, ex, d.Name, concurrent, opts.LockTimeout); err != nil {
 				return fmt.Errorf("drop retired index %s: %w", d.Name, err)
 			}
 		case d.Installed == "":
@@ -412,6 +416,21 @@ func createIndex(ctx context.Context, ex Executor, ddl string, concurrent bool, 
 			return err
 		}
 		_, err := tx.Exec(ctx, ddl)
+		return err
+	})
+}
+
+// dropIndex drops a retired index. A plain drop needs an ACCESS EXCLUSIVE lock on the
+// table for an instant, but while it waits for the transactions that are open, every later
+// query on the table waits behind it: hence the lock timeout. A concurrent drop, which runs
+// as a bare statement as a concurrent build does, holds nobody up.
+func dropIndex(ctx context.Context, ex Executor, name string, concurrent bool, lockTimeout time.Duration) error {
+	if concurrent {
+		_, err := ex.Exec(ctx, `DROP INDEX CONCURRENTLY IF EXISTS `+quoteIdent(name))
+		return err
+	}
+	return withLockTimeout(ctx, ex, lockTimeout, func(tx Executor) error {
+		_, err := tx.Exec(ctx, `DROP INDEX IF EXISTS `+quoteIdent(name))
 		return err
 	})
 }
@@ -527,9 +546,9 @@ type IndexDrift struct {
 	Expected string
 	// Retired is true when this is not a drifted runtime index but a superseded one
 	// the runtime once installed and no longer declares (retiredIndexNames). The
-	// installer drops it; InspectIndexes surfaces it so a host that hand-applies DDL
-	// sees the straggler, but it is never counted as drift and never fails an
-	// install.
+	// installer drops it once every declared index is in place; InspectIndexes surfaces
+	// it so a host that hand-applies DDL sees the straggler, but it is never counted as
+	// drift and never fails an install.
 	Retired bool
 	// Invalid is true when the index is installed but PostgreSQL marks it invalid
 	// (pg_index.indisvalid is false) — the leftover of a CREATE INDEX CONCURRENTLY
@@ -667,7 +686,7 @@ func readInstalledIndexDefs(ctx context.Context, ex Executor, extraNames []strin
 		var a sqlArgs
 		tables := `i.tablename IN ('jobs', 'job_runs', 'job_periodics', 'limiter_buckets', 'limiter_holds',
 			                      'job_run_finishes', 'job_stats_hourly', 'job_audit', 'job_error_groups_hourly',
-			                      'job_queue_samples', 'job_nodes', 'job_run_logs')`
+			                      'job_queue_samples', 'job_nodes', 'job_run_logs', 'job_keys')`
 		if len(extraNames) > 0 {
 			tables = "(" + tables + " OR i.indexname IN " + a.bindList(extraNames) + ")"
 		}
@@ -774,10 +793,10 @@ func normalizeIndexDef(def string) string {
 }
 
 // retiredIndexNames lists indexes the runtime once installed and no longer wants.
-// applyIndexes drops each — DROP INDEX IF EXISTS — whenever it is found installed,
-// on every Migrate and InstallIndexes (not gated on the reconcile opt-in, unlike a
-// drift rebuild: dropping a superseded index takes no lock worth deferring and
-// loses no data, so there is nothing for a host to opt into). InspectIndexes
+// applyIndexes drops each whenever it is found installed and every declared index is
+// in place, on every Migrate and InstallIndexes (not gated on the reconcile opt-in,
+// unlike a drift rebuild: dropping a superseded index needs its lock for an instant
+// and loses no data, so there is nothing for a host to opt into). InspectIndexes
 // surfaces any that survive as an informational straggler.
 //
 // It is an explicit, hardcoded list, and must never become "drop anything not in
@@ -785,11 +804,11 @@ func normalizeIndexDef(def string) string {
 // from IndexSet but absent from here too is left strictly alone, so an index a host
 // added for its own purposes on the same table is never touched.
 //
-// The list is currently empty: the runtime declares no superseded index. It stays
-// as the seam a future retirement adds a name to — until then applyIndexes drops
-// nothing here and InspectIndexes reports no straggler.
+// jobs_unique_active_key and jobs_expiring don't cover the state held. jobs_active_key
+// and jobs_expiry took their places. A release that still declares the old two builds
+// them again when it migrates the database, and the next Migrate of this one drops them.
 func retiredIndexNames() []string {
-	return nil
+	return []string{"jobs_unique_active_key", "jobs_expiring"}
 }
 
 // runtimeIndexes is the dialect-independent index set. PostgreSQL and SQLite
@@ -812,10 +831,10 @@ func runtimeIndexes() []Index {
 			// Correctness: at most one active job per key. Unlike jobs_unique_key
 			// the constraint is scoped to live states, so the key frees up once
 			// the job reaches a terminal state and the same key can enqueue again.
-			// paused is one of the live states: a held job still owns its key, so a
-			// second active enqueue of that key is still refused while it is paused.
-			Name: "jobs_unique_active_key", Kind: IndexCorrectness, Table: "jobs",
-			DDL: `CREATE UNIQUE INDEX IF NOT EXISTS jobs_unique_active_key ON jobs (unique_active_key) WHERE unique_active_key IS NOT NULL AND state IN ('available', 'running', 'retryable', 'scheduled', 'paused')`,
+			// paused and held are live states: such a job still owns its key, so a
+			// second active enqueue of that key is refused while it waits.
+			Name: "jobs_active_key", Kind: IndexCorrectness, Table: "jobs",
+			DDL: `CREATE UNIQUE INDEX IF NOT EXISTS jobs_active_key ON jobs (unique_active_key) WHERE unique_active_key IS NOT NULL AND state IN ('available', 'running', 'retryable', 'scheduled', 'paused', 'held')`,
 		},
 		{
 			// Performance: the claim hot path.
@@ -880,8 +899,35 @@ func runtimeIndexes() []Index {
 			// any, SQLite takes jobs_state for such a query, and reads and sorts every waiting
 			// job. The query must also say that few of them are past their expiry, with
 			// likelihood(expires_at <= …, 0.000001).
-			Name: "jobs_expiring", Kind: IndexPerformance, Table: "jobs",
-			DDL: `CREATE INDEX IF NOT EXISTS jobs_expiring ON jobs (expires_at) WHERE expires_at IS NOT NULL AND state IN ('available', 'retryable', 'scheduled', 'paused') AND deleted_at IS NULL`,
+			Name: "jobs_expiry", Kind: IndexPerformance, Table: "jobs",
+			DDL: `CREATE INDEX IF NOT EXISTS jobs_expiry ON jobs (expires_at) WHERE expires_at IS NOT NULL AND state IN ('available', 'retryable', 'scheduled', 'paused', 'held') AND deleted_at IS NULL`,
+		},
+		{
+			// Performance: a queue's held jobs, how many there are, and which holds are up.
+			//
+			// This index and the two after it name no bare state in their predicates, and the
+			// queries they serve name none either. PostgreSQL could otherwise take jobs_state
+			// for such a query: with statistics from before the first job was held, a scan of
+			// every held job looks as cheap to it as a probe for one. held_at is set in a held
+			// job and in no other, and a job under no limit fails each predicate at its first
+			// test for NULL, which is all that these indexes cost it.
+			Name: "jobs_held", Kind: IndexPerformance, Table: "jobs",
+			DDL: `CREATE INDEX IF NOT EXISTS jobs_held ON jobs (queue, hold_until) WHERE held_at IS NOT NULL AND deleted_at IS NULL`,
+		},
+		{
+			// Performance: a key's best jobs held for its limit, on one queue, and which queues
+			// it has any on.
+			Name: "jobs_limit_held", Kind: IndexPerformance, Table: "jobs",
+			DDL: `CREATE INDEX IF NOT EXISTS jobs_limit_held ON jobs (limit_name, limit_key, queue, priority, scheduled_at) WHERE hold_reason = 'limit' AND deleted_at IS NULL`,
+		},
+		{
+			// Performance: how many slots of a key are in use. The lock on the key's row makes
+			// the count right, and this makes it fast. A job is due when it is let in, so the
+			// slots in use are at the end of the key's range, and job_keys.used_from says where
+			// they begin: what lies before are the entries of jobs that have finished, which
+			// PostgreSQL can't remove while some old transaction could still see them.
+			Name: "jobs_limit_used", Kind: IndexPerformance, Table: "jobs",
+			DDL: `CREATE INDEX IF NOT EXISTS jobs_limit_used ON jobs (limit_name, limit_key, scheduled_at, state) WHERE limit_name IS NOT NULL AND state || '' IN ('available', 'running', 'retryable', 'scheduled') AND deleted_at IS NULL`,
 		},
 		{
 			// Performance: counts by state, the telemetry read.
@@ -992,6 +1038,12 @@ func runtimeIndexes() []Index {
 			// of which the table's key, the node id, can serve.
 			Name: "job_nodes_heartbeat", Kind: IndexPerformance, Table: "job_nodes",
 			DDL: `CREATE INDEX IF NOT EXISTS job_nodes_heartbeat ON job_nodes (heartbeat_at)`,
+		},
+		{
+			// Performance: the keys the runtime should look at again. A key that waits for
+			// nothing but the end of one of its jobs is not in it.
+			Name: "job_keys_wake", Kind: IndexPerformance, Table: "job_keys",
+			DDL: `CREATE INDEX IF NOT EXISTS job_keys_wake ON job_keys (wake_at) WHERE wake_at IS NOT NULL`,
 		},
 		{
 			// Performance: deleting a job's run-log lines with its runs, by job_id,

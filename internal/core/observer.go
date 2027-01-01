@@ -275,8 +275,8 @@ type ExpiredJob struct {
 	// ran. Zero is a job that still waited for its first attempt, and any other expired while
 	// it waited for the next.
 	Attempt int
-	// From is the state the job waited in: StateAvailable, StateScheduled, StateRetryable, or
-	// StatePaused.
+	// From is the state the job waited in: StateAvailable, StateScheduled, StateRetryable,
+	// StatePaused, or StateHeld.
 	From JobState
 	// ExpiresAt is the expiry it waited past.
 	ExpiresAt time.Time

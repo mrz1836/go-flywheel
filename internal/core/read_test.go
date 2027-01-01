@@ -279,6 +279,11 @@ func fullJobRow() jobRow {
 		OnChildrenEnd:   jsonText(`{"next":[{"on":"any","kind":"after.kind"}]}`),
 		SourceJobID:     ptr("source-1"),
 		ExpiresAt:       &expires,
+		LimitName:       ptr("customer"),
+		LimitKey:        ptr("42"),
+		HoldReason:      ptr(string(HoldLimit)),
+		HoldUntil:       &expires,
+		HeldAt:          &at,
 		Tags:            jsonText(`["a","b"]`),
 	}
 }

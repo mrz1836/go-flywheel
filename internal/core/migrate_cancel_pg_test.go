@@ -146,7 +146,7 @@ func TestMigrateCancelledInAConcurrentBuildPostgres(t *testing.T) {
 func TestMigrateStartsNoBuildOnceCancelledPostgres(t *testing.T) {
 	t.Parallel()
 	db := NewPostgresIsolatedDB(t)
-	mustExec(t, db, `DROP INDEX jobs_unique_key, jobs_unique_active_key`)
+	mustExec(t, db, `DROP INDEX jobs_unique_key, jobs_active_key`)
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
 	session := testDBOf(t, db).session()

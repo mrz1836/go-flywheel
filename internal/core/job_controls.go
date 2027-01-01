@@ -8,8 +8,8 @@ import (
 	"time"
 )
 
-// RescheduleJob moves a waiting job — available, retryable, scheduled, or
-// paused — to another time, keeping its state: it sets scheduled_at to at, as
+// RescheduleJob moves a waiting job — available, retryable, scheduled, paused, or
+// held — to another time, keeping its state: it sets scheduled_at to at, as
 // given (as InsertOpts.ScheduleAt is), and updated_at. A time in the past makes
 // an available job claimable at once; a paused job stays paused until
 // ResumeJob. A zero at is refused with a *ValidationError naming "at".
@@ -40,8 +40,8 @@ func RescheduleJob(ctx context.Context, db Executor, id string, at time.Time) er
 	}
 	return controlJob(ctx, db, actor, "reschedule", AuditRescheduled, id, waitingStates(),
 		func(ex Executor, job jobRow, now dbClock) (map[string]any, bool, error) {
-			// A paused job stays paused, and a job due later is found by polling.
-			wakes := wakeupsFrom(ctx) != nil && JobState(job.State) != StatePaused && !at.After(processNow(ctx))
+			// A paused or held job stays so, and a job due later is found by polling.
+			wakes := wakeupsFrom(ctx) != nil && slices.Contains(claimableStates, job.State) && !at.After(processNow(ctx))
 			upd := map[string]any{"updated_at": now.value()}
 			setDue(upd, at, now)
 			changed, err := updateLockedJob(ctx, ex, job, upd, wakes)
@@ -61,8 +61,8 @@ func RescheduleJob(ctx context.Context, db Executor, id string, at time.Time) er
 		})
 }
 
-// SetJobPriority gives a waiting job — available, retryable, scheduled, or
-// paused — another priority, keeping its state: it sets priority and
+// SetJobPriority gives a waiting job — available, retryable, scheduled, paused, or
+// held — another priority, keeping its state: it sets priority and
 // updated_at. A runner claims the lowest priority first, as it does for
 // InsertOpts.Priority. A priority below 1 is refused with a *ValidationError
 // naming "priority". Setting the priority the job already has changes nothing,
@@ -96,11 +96,11 @@ func SetJobPriority(ctx context.Context, db Executor, id string, priority int) e
 		})
 }
 
-// PauseJob holds one claimable job — available, retryable, or scheduled — in
-// the paused state, so no runner claims it until ResumeJob: it sets state and
-// updated_at, and keeps scheduled_at. Pausing a job that is already paused
-// changes nothing, updated_at included, and records nothing. It is the
-// single-job twin of PauseByParent.
+// PauseJob pauses one waiting job — available, retryable, scheduled, or held — so
+// no runner claims it until ResumeJob: it sets state and updated_at, and keeps
+// scheduled_at. A held job's hold ends with it (JobView.Hold). Pausing a job that
+// is already paused changes nothing, updated_at included, and records nothing. It
+// is the single-job twin of PauseByParent.
 //
 // A pause leaves the job's expiry (InsertOpts.ExpiresAt) as it is and doesn't stop its
 // clock: a paused job that reaches it ends as expired. To keep such a job, move it with
@@ -133,8 +133,8 @@ func PauseJob(ctx context.Context, db Executor, id string) error {
 // ResumeJob returns a paused job to available: it sets state and updated_at,
 // and keeps scheduled_at, so a job paused while deferred stays deferred rather
 // than becoming claimable early. Resuming a job that is available, retryable,
-// or scheduled changes nothing, updated_at included, and records nothing. It is
-// the single-job twin of ResumeByParent.
+// scheduled, or held changes nothing, updated_at included, and records nothing. It
+// is the single-job twin of ResumeByParent.
 //
 // It leaves the job's expiry as it is too, so one that has passed still ends the job.
 // RetryJob clears it.
@@ -191,7 +191,7 @@ func ResumeJob(ctx context.Context, db Executor, id string) error {
 //
 // It deletes only a finished job, and never touches a running one: a running
 // job is refused with ErrJobRunning, and a job that is available, retryable,
-// scheduled, or paused with ErrJobNotTerminal, each left exactly as it was. So is
+// scheduled, paused, or held with ErrJobNotTerminal, each left exactly as it was. So is
 // a finished job that its group or what follows it still needs, with ErrStillNeeded.
 // It returns ErrJobNotFound when no live job has the id; a job already deleted is
 // left as it is.
@@ -227,10 +227,11 @@ func softDeleteUpdates(now dbClock) map[string]any {
 	}
 }
 
-// stateUpdates is the column map that moves a job to the state to at now and leaves the
-// rest of it as it is: a pause's, to paused, and a resume's, to available.
+// stateUpdates is the column map that moves a job to the state to at now, which ends its
+// hold, and leaves the rest of it as it is: a pause's, to paused, and a resume's, to
+// available.
 func stateUpdates(to JobState, now dbClock) map[string]any {
-	return map[string]any{"state": string(to), "updated_at": now.value()}
+	return clearHold(map[string]any{"state": string(to), "updated_at": now.value()})
 }
 
 // cancelUpdates is the column map a cancel writes at now. A running attempt is not
@@ -238,10 +239,10 @@ func stateUpdates(to JobState, now dbClock) map[string]any {
 // finalize from overwriting the cancel, and what a cooperative Runner's heartbeat
 // notices.
 func cancelUpdates(now dbClock) map[string]any {
-	return map[string]any{
+	return clearHold(map[string]any{
 		"state": string(StateCancelled), "leased_until": nil, "lease_token": nil,
 		"finalized_at": now.value(), "updated_at": now.value(),
-	}
+	})
 }
 
 // deleteDetails is the details a delete records: the state and kind of the job,
@@ -332,7 +333,7 @@ func RestoreJob(ctx context.Context, db Executor, id string) error {
 // (Observer.OnSupersede, with no state).
 //
 // It never touches a job that has not finished: a running job is refused with
-// ErrJobRunning, and a job that is available, retryable, scheduled, or paused
+// ErrJobRunning, and a job that is available, retryable, scheduled, paused, or held
 // with ErrJobNotTerminal, each left exactly as it was. A finished job that its
 // group or what follows it still needs is refused with ErrStillNeeded: to remove it
 // now, cancel what is live in its group, and then what follows. It returns
@@ -491,8 +492,8 @@ type RetryOpts struct {
 	IfState JobState
 }
 
-// RetryJob returns a waiting job — available, retryable, scheduled, or paused — to
-// available so a runner claims it on the next poll, clearing any lease and
+// RetryJob returns a waiting job — available, retryable, scheduled, paused, or held — to
+// available so a runner claims it on the next poll, clearing any hold, lease and
 // finalization. It is the operator action behind a "retry now".
 //
 // It clears an expiry (InsertOpts.ExpiresAt) that has passed, since a retry by hand means the
@@ -639,7 +640,7 @@ func refuseIfState(opts RetryOpts) error {
 // at once, or deferred, gated by the claim's scheduled_at <= now. A bulk retry and a replay
 // write the map as well, with a time they spread across their jobs.
 func retryUpdates(now dbClock, due any, opts RetryOpts) map[string]any {
-	upd := map[string]any{
+	upd := clearHold(map[string]any{
 		"state":        string(StateAvailable),
 		"leased_until": nil,
 		// Under AllowRunning an attempt may still be running against this job.
@@ -648,7 +649,7 @@ func retryUpdates(now dbClock, due any, opts RetryOpts) map[string]any {
 		"lease_token":  nil,
 		"finalized_at": nil,
 		"updated_at":   now.value(),
-	}
+	})
 	setDue(upd, due, now)
 	applyRetryBudget(upd, opts)
 	return upd
@@ -690,7 +691,7 @@ func attemptStillRuns(ctx context.Context, ex Executor, job jobRow) (bool, error
 }
 
 // retryStateStrings returns the states a retry with opts may move a job out of:
-// the waiting states (available, retryable, scheduled, paused) always, the
+// the waiting states (available, retryable, scheduled, paused, held) always, the
 // terminal states with Force, and running with AllowRunning.
 func retryStateStrings(opts RetryOpts) []string {
 	states := waitingStates()
@@ -723,7 +724,7 @@ func fencedAttemptStillRuns(outer string) string {
 }
 
 // retryHolder builds the collision error for a retry whose UPDATE hit a unique
-// index. Only jobs_unique_active_key can reject it — the retry writes no
+// index. Only jobs_active_key can reject it — the retry writes no
 // unique_key — and only when the job was terminal and a newer live job holds its
 // UniqueActiveKey, so the holder is read through the same predicate an insert's
 // collision uses; the retried job, still terminal, cannot match it. Either read

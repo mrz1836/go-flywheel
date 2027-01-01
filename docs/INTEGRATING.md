@@ -38,7 +38,7 @@ If your database is behind the release you run, start with
 | Question | API | Served by | Median at 1M runs |
 |---|---|---|---|
 | What is running now, for how long, is it stuck? | `ListRunning` | `jobs_running_leased` + `job_runs` PK | 1.9 ms |
-| How deep is each queue, how far behind? | `QueueDepths` | `jobs_ready`, `jobs_state` | 2.1 ms |
+| How deep is each queue, how far behind? | `QueueDepths` | `jobs_ready`, `jobs_state`, `jobs_held` | 2.1 ms |
 | What is in flight, per kind? | `CountActiveByKind` | `jobs_state` | 1.6 ms |
 | What just finished, and how? | `ListFinished`, `RecentFailures` | `jobs_finished` | 0.6–0.7 ms |
 | What finished since the last poll? | `ListRunFinishes` | `job_run_finishes` PK + `job_runs` PK | 9 ms |
@@ -206,9 +206,10 @@ a live database give your tool's connection the lock timeout you give your own m
 leave the timeout to you on purpose: a `SET` in a file would override yours. The columns that
 `0003_periodic_policies.sql` adds to `job_periodics` and `0005_interrupted_attempts.sql` to `job_stats_hourly` carry
 constant defaults, which PostgreSQL 11 and later apply from the catalog without rewriting the table, so the lock is held
-only while each statement runs, once it has it. The two that `0006_job_expiry.sql` adds are nullable, with no default. Apply
-the files before step 3: the indexes `jobs_source` and `jobs_expiring` are on columns that `0004_continuations.sql` and
-`0006_job_expiry.sql` add.
+only while each statement runs, once it has it. So does the one that `0007_keyed_limits.sql` adds to `job_queue_samples`. What
+it adds to `jobs`, and the two columns of `0006_job_expiry.sql`, are nullable, with no default. Apply
+the files before step 3: some indexes, `jobs_source`, `jobs_expiry` and `jobs_held` among them, are on columns that a later
+file than the first adds.
 
 **3. Install the storage parameters and the indexes at deploy**, from your install or deploy path:
 
@@ -226,7 +227,8 @@ err := flywheel.InstallIndexesWithOptions(ctx, db, flywheel.IndexOpts{
 The files leave both out on purpose. `InstallIndexes` compares each installed index's definition with the
 runtime's, where `CREATE INDEX IF NOT EXISTS` matches on the name alone; with `Concurrently` it builds a
 missing one with `CREATE INDEX CONCURRENTLY`, which can't run inside a migration's transaction; and it
-repairs a build an interruption left invalid. A concurrent build waits for the transactions already open when it starts — it
+repairs a build an interruption left invalid. Once all are in place it drops an index that they replaced, with
+`Concurrently` by a `DROP INDEX CONCURRENTLY`. A concurrent build waits for the transactions already open when it starts — it
 blocks no one, but it cannot finish before a long-running transaction does. If one is interrupted it leaves
 an *invalid* index behind; `InspectIndexes` reports it (`IndexDrift.Invalid`), and re-running
 `InstallIndexesWithOptions` with `Concurrently` replaces it. Both calls are idempotent, so run them at
@@ -237,8 +239,8 @@ the storage drift are empty, and the strict report has no entry with `Compatible
 
 ```go
 schemaGaps, _ := flywheel.InspectSchema(ctx, db)              // missing tables and columns, and obsolete columns
-indexDrift, _ := flywheel.InspectIndexes(ctx, db)             // missing, drifted, or invalid indexes
-storageDrift, _ := flywheel.InspectStorageParameters(ctx, db) // the jobs table's storage parameters
+indexDrift, _ := flywheel.InspectIndexes(ctx, db)             // missing, drifted, invalid, or retired indexes
+storageDrift, _ := flywheel.InspectStorageParameters(ctx, db) // the storage parameters of jobs and job_keys
 // Also each column whose type, default or nullability differs, and each table whose primary key does,
 // with Compatible set where the runtime works with it unchanged (a uuid id column, say).
 strict, _ := flywheel.InspectSchemaWithOptions(ctx, db, flywheel.InspectSchemaOpts{Strict: true})
@@ -444,15 +446,19 @@ building a Scheduler, calls `SweepWithOptions` with its runners' driver, and for
 `priority`, `executor_class`, `parent_job_id`, `source_job_id` (the job this one
 [follows](guides/what-runs-next.md), `NULL` for most), `created_at` (enqueue time), `scheduled_at` (claimable at;
 moves on retry and snooze), `expires_at` (no attempt starts at or after it; `NULL` for a job that never
-[expires](guides/expiring-jobs.md)), `finalized_at` (set once, on reaching a terminal state), `updated_at` (moves on
+[expires](guides/expiring-jobs.md)), `limit_name` and `limit_key` (the limit the job is under, and whose budget of it; `NULL`
+under none), `finalized_at` (set once, on reaching a terminal state), `updated_at` (moves on
 every transition, *on every lease renewal*, and on a finished parent when a child ends and something is to follow —
 a liveness signal, not a start time), `deleted_at` (set while the job is deleted, `NULL` otherwise: say
 `deleted_at IS NULL` to read live jobs).
 
-- **`state` is one of nine.** `available`, `scheduled` and `retryable` wait for a runner, `paused` for a resume, and
-  `running` is at work. `succeeded`, `cancelled`, `discarded` and `expired` are finished, and stay so unless somebody retries
-  the job. In Go, `flywheel.TerminalStates()` and `NonTerminalStates()` have the two lists. In SQL that asks whether a job
+- **`state` is one of ten.** `available`, `scheduled` and `retryable` wait for a runner, `paused` for a resume, `held` for
+  the runtime to let the job go, and `running` is at work. `succeeded`, `cancelled`, `discarded` and `expired` are finished,
+  and stay so unless somebody retries the job. In Go, `flywheel.TerminalStates()` and `NonTerminalStates()` have the two lists. In SQL that asks whether a job
   has finished, `finalized_at IS NOT NULL` needs no list.
+- **Why a job is `held`** is in `hold_reason`: `due` while it waits for its time, `limit` while its limit has no room.
+  `held_at` is since when, and `hold_until` when the runtime looks at it again by itself, if it does. All three are stable
+  for SQL, and `NULL` in every other state.
 - **A job past its `expires_at` that still reads as waiting** is about to be ended by the scheduler. Nothing starts it any
   more.
 - **A row of the kind `flywheel:batch` is no work.** It stands for a [batch](guides/what-runs-next.md#batches), as the
@@ -592,7 +598,7 @@ Stable for SQL; `QueueDepthHistory` reads them in buckets:
 | Column | Meaning |
 |---|---|
 | `queue`, `sampled_at` | the queue and the instant, in UTC; the primary key |
-| `ready`, `scheduled_ahead`, `running`, `paused` | what `QueueDepths` reported for the queue at that instant |
+| `ready`, `scheduled_ahead`, `running`, `paused`, `held` | what `QueueDepths` reported for the queue at that instant |
 | `oldest_ready_ms` | how long the queue's oldest ready job had been claimable, in milliseconds; 0 when nothing was ready |
 
 **`job_nodes`** — the node registry: one row per process lifetime of a Node with `RegistryInterval` set,
@@ -714,7 +720,7 @@ percent, a message, and up to eight counters, or nil until the first write. It i
 behind the worker, and a run that ends keeps its last one, which `ListRuns`, `LatestRun`, and `GetJob`
 return as `JobRunView.Progress` with `ProgressAt`.
 
-**`QueueDepths(ctx, db)`** — per queue: ready now, scheduled ahead, running, paused, and the oldest ready
+**`QueueDepths(ctx, db)`** — per queue: ready now, scheduled ahead, running, paused, held, and the oldest ready
 job's age (the lag). The same access paths as `SampleQueueHealth`, the whole-queue gauge snapshot behind
 `/metrics`, which counts every state but `succeeded`: succeeded jobs are most of a retained table, and a
 sample that counted them would read it all on every scrape. Both count a job past its [expiry](guides/expiring-jobs.md) as
@@ -1077,7 +1083,7 @@ wrote error groups hold none until `RebuildStats` re-rolls them.
 **`QueueDepthHistory(ctx, db, QueueHistoryParams{Queue, From, To, Step})`** — one queue's depth over
 `[From, To)` (`To` zero is now), one `QueueDepthPoint` per bucket, empty buckets included. Each point holds
 the bucket's `Start`, how many `Samples` fell in it, and the maximum of each of `Ready`, `ScheduledAhead`,
-`Running`, `Paused`, and `OldestReadyAge` over them, so a spike shows rather than averaging away. A
+`Running`, `Paused`, `Held`, and `OldestReadyAge` over them, so a spike shows rather than averaging away. A
 bucket with no sample — the sampler was off, or the queue held no live job — has `Samples` 0. `Step` is a
 whole number of minutes; zero selects the smallest that keeps the points at or under `MaxHistoryPoints`
 (1,440): a day reads one-minute buckets, a month thirty-minute ones. Buckets start on `Step` boundaries of
@@ -1157,7 +1163,7 @@ Node per process. To take a node out of service, `RequestDrain(ctx, db, nodeID)`
 recording who asked and why in the control history; the node reports `Draining`, then `Drained`.
 
 **`ListQueues(ctx, db)`** — every queue that holds an unfinished job or has ever been paused or capped,
-sorted by name: `QueueDepths`' figures (ready, scheduled ahead, running, paused jobs, and the oldest ready
+sorted by name: `QueueDepths`' figures (ready, scheduled ahead, running, paused, held jobs, and the oldest ready
 job's age), zero for a queue no job holds, the queue's own pause — `IsPaused`, `PausedAt`, and `PausedBy`,
 the type, id, and reason of the actor who paused it — and `MaxConcurrency`, its concurrency cap, nil with
 none. It costs what `QueueDepths` costs, plus one read of `job_queues`, a row per queue ever paused or
@@ -1194,7 +1200,7 @@ holds a row per process lifetime, pruned at `NodeRetention`, which is also how f
 |---|---|---|---|
 | Running now | `ListRunning(WithBaseline)` | 5–10 s | one indexed read of the running set + one rollup read |
 | One job, until it finishes | `WaitForJob` | 0.5 s doubling to 5 s (built in) | one primary-key read |
-| Queue depth | `QueueDepths` | 10–30 s | three grouped index reads + one ordered read per queue with ready work |
+| Queue depth | `QueueDepths` | 10–30 s | four grouped index reads + one ordered read per queue with ready work |
 | Recently finished | `ListFinished` | 10–30 s | three `LIMIT n` index range scans |
 | An activity feed | `ListRunFinishes`, from its cursor | the view's refresh, 5–60 s | one range of the finish log, at most 1,000 entries, each joined to its run by key |
 | The latest finishes | `RecentRunFinishes`, its first page | 5–60 s | one backward range of the finish log, at most 1,000 entries, each joined to its run by key |

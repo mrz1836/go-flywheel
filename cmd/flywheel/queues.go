@@ -16,8 +16,8 @@ func newQueuesCmd(configPath *string) *cobra.Command {
 		Use:   "queues",
 		Short: "List queues with their depth and pause; pause, resume, or cap one",
 		Long: "List every queue that holds an unfinished job or was ever paused or capped: its ready,\n" +
-			"scheduled-ahead, running, and paused jobs, and whether the queue itself is paused, by whom, and\n" +
-			"why. --json also reports each queue's concurrency cap, as max_concurrency.",
+			"scheduled-ahead, running, paused, and held jobs, and whether the queue itself is paused, by\n" +
+			"whom, and why. --json also reports each queue's concurrency cap, as max_concurrency.",
 		Args: cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			_, db, err := loadAndOpen(cmd.Context(), *configPath)
@@ -33,7 +33,7 @@ func newQueuesCmd(configPath *string) *cobra.Command {
 			if asJSON {
 				return writeJSON(cmd.OutOrStdout(), queues)
 			}
-			t := newTable(cmd.OutOrStdout(), "QUEUE", "READY", "AHEAD", "RUNNING", "PAUSED-JOBS", "PAUSED", "BY", "REASON")
+			t := newTable(cmd.OutOrStdout(), "QUEUE", "READY", "AHEAD", "RUNNING", "PAUSED-JOBS", "HELD", "PAUSED", "BY", "REASON")
 			for _, q := range queues {
 				paused, by, reason := "-", "-", "-"
 				if q.IsPaused {
@@ -42,7 +42,7 @@ func newQueuesCmd(configPath *string) *cobra.Command {
 						by, reason = actorLabel(*q.PausedBy), orDash(q.PausedBy.Reason)
 					}
 				}
-				t.row(q.Queue, q.Ready, q.ScheduledAhead, q.Running, q.Paused, paused, by, reason)
+				t.row(q.Queue, q.Ready, q.ScheduledAhead, q.Running, q.Paused, q.Held, paused, by, reason)
 			}
 			return t.flush()
 		},

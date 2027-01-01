@@ -515,7 +515,7 @@ res, err := flywheel.CancelByParent(ctx, db, parentID, flywheel.ScopeOpts{})
 // res.Changed cancelled; res.SkippedRunning left in flight; res.SkippedTerminal left as they were.
 ```
 
-`PauseByParent` holds every claimable child in `paused`, where no runner claims it, and `ResumeByParent` returns the paused
+`PauseByParent` moves every waiting child to `paused`, where no runner claims it, and `ResumeByParent` returns the paused
 ones to `available`, preserving a deferred child's schedule. `paused` is unfinished work, so rollups count it as pending
 and it keeps `RunUntilIdle` polling. To cancel a child that runs, use `CancelJob` on its id
 ([Cancelling a running job](leases-and-cancellation.md#cancelling-a-running-job)).

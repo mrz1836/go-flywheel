@@ -178,6 +178,7 @@ type (
 	Grant                 = core.Grant
 	HTTPDoer              = core.HTTPDoer
 	HealthConfig          = node.HealthConfig
+	HoldReason            = core.HoldReason
 	Index                 = core.Index
 	IndexDrift            = core.IndexDrift
 	IndexDriftError       = core.IndexDriftError
@@ -192,6 +193,7 @@ type (
 	JobCount              = core.JobCount
 	JobDetail             = core.JobDetail
 	JobEvent              = core.JobEvent
+	JobHold               = core.JobHold
 	JobListItem           = core.JobListItem
 	JobPage               = core.JobPage
 	JobQuery              = core.JobQuery
@@ -207,6 +209,7 @@ type (
 	KindRecord            = core.KindRecord
 	KindStats             = core.KindStats
 	LeaseRenewal          = core.LeaseRenewal
+	LimitKey              = core.LimitKey
 	LeaderView            = core.LeaderView
 	Limiter               = core.Limiter
 	LimiterBudget         = core.LimiterBudget
@@ -369,6 +372,8 @@ const (
 	ErrorTimeout             = core.ErrorTimeout
 	ErrorTransient           = core.ErrorTransient
 	ErrorValidation          = core.ErrorValidation
+	HoldDue                  = core.HoldDue
+	HoldLimit                = core.HoldLimit
 	IndexCorrectness         = core.IndexCorrectness
 	IndexPerformance         = core.IndexPerformance
 	InsertSourceClient       = core.InsertSourceClient
@@ -434,6 +439,7 @@ const (
 	StateCancelled           = core.StateCancelled
 	StateDiscarded           = core.StateDiscarded
 	StateExpired             = core.StateExpired
+	StateHeld                = core.StateHeld
 	StatePaused              = core.StatePaused
 	StateRetryable           = core.StateRetryable
 	StateRunning             = core.StateRunning
