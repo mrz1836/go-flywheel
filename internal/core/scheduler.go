@@ -23,6 +23,7 @@ const (
 // the definitions the host declares and keeps them present.
 type Scheduler struct {
 	db                   Executor
+	trusted              Executor // a handle whose database is known to lack nothing (TrustSchedulerSchema)
 	client               *Client
 	driver               Driver
 	logger               *slog.Logger

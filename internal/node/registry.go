@@ -148,17 +148,17 @@ func newRegistration(
 	}
 }
 
-// checkSchema refuses a database whose job_nodes lacks a table or column the
+// judgeSchema refuses a database whose job_nodes lacks a table or column the
 // runtime declares, and one that an older release has migrated since, before any
-// component starts and before the row says that one runs. An inspection that cannot run
+// component starts and before the row says that one runs. drift and err are
+// InspectSchema's answer on the node's database. An inspection that cannot run
 // is not a verdict: it is logged, and the row's writes retry at each beat.
-func (g *registration) checkSchema(ctx context.Context) error {
-	drift, err := core.InspectSchema(ctx, g.db)
+func (g *registration) judgeSchema(ctx context.Context, drift []core.SchemaDrift, err error) error {
 	if err != nil {
 		g.logger.WarnContext(ctx, "flywheel: node registry schema check failed", "error", err)
 		return nil
 	}
-	drift = slices.DeleteFunc(drift, func(d core.SchemaDrift) bool {
+	drift = slices.DeleteFunc(slices.Clone(drift), func(d core.SchemaDrift) bool {
 		return d.Table != "job_nodes" && d.Kind != core.SchemaDriftObsolete
 	})
 	if len(drift) == 0 {

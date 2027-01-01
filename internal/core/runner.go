@@ -403,6 +403,9 @@ type Runner struct {
 	// schemaChecked records that the startup schema probe ran and found every
 	// column the run path writes, so a Runner reused across invocations probes once.
 	schemaChecked atomic.Bool
+	// trusted is a handle whose database is known to lack nothing, so the probe
+	// passes it over (TrustRunnerSchema).
+	trusted Executor
 	// queueState is the paused set the Runner last read, and when. Its zero
 	// value is ready, which keeps a Runner built as a bare struct literal
 	// working.
@@ -943,7 +946,8 @@ func (r *Runner) idle(
 // reclaim the same jobs forever; and a limiter whose every Acquire fails would
 // either claim nothing or, failing open, claim past its limit. A probe that
 // cannot reach the database is not a verdict and is retried on the next run —
-// see probeSchema.
+// see probeSchema. A handle a Node has already found whole is passed over
+// (TrustRunnerSchema).
 func (r *Runner) checkSchema(ctx context.Context) error {
 	if r.schemaChecked.Load() {
 		return nil
@@ -955,11 +959,14 @@ func (r *Runner) checkSchema(ctx context.Context) error {
 	if r.cfg.CaptureLogs != nil {
 		tables = append(tables, "job_run_logs")
 	}
-	checked, err := probeSchema(ctx, r.cfg.DB, tables...)
-	if err != nil {
-		return fmt.Errorf("jobs: runner schema check: %w", err)
+	checked := true
+	if !isSameHandle(r.cfg.DB, r.trusted) {
+		var err error
+		if checked, err = probeSchema(ctx, r.cfg.DB, tables...); err != nil {
+			return fmt.Errorf("jobs: runner schema check: %w", err)
+		}
 	}
-	if limiter, ok := r.cfg.Limiter.(*DBLimiter); ok {
+	if limiter, ok := r.cfg.Limiter.(*DBLimiter); ok && !isSameHandle(limiter.db, r.trusted) {
 		limiterChecked, err := probeSchema(ctx, limiter.db, "limiter_buckets")
 		if err != nil {
 			return fmt.Errorf("jobs: runner schema check: %w", err)

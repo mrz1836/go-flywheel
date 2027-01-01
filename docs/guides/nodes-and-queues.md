@@ -47,6 +47,10 @@ deletes the rows of nodes silent for longer than `SchedulerConfig.NodeRetention`
 outside a registering Node deletes none. With `RegistryInterval` set, `Run` refuses to start, with
 `ErrSchemaOutdated`, until `job_nodes` exists; keep the interval well below `StaleAfter`.
 
+**One read of the catalog.** As it starts, a Node checks that the database has what this release needs, once for all its
+runners and its Scheduler, so that a process with many runners doesn't burden the database just when it replaces another.
+For that, [give them one database handle](../DATABASE.md#comparing-a-database-with-the-schema-files).
+
 **Node starts, for deploy markers.** Each process start is a node row, so the registry is also a record of
 deploys. `ListNodeStarts` pages through every start in a window, live or stopped, oldest first, behind an
 opaque `ns1.` cursor that never skips or repeats a row, with each start's version, commit, and first

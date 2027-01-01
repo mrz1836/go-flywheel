@@ -68,11 +68,13 @@ func registryOutageSuite(t *testing.T, open registryOpener) {
 		t.Parallel()
 		g, logs, down := outage(t)
 		down.Store(true)
-		require.NoError(t, g.checkSchema(context.Background()), "no answer is not a verdict on the schema")
+		drift, err := core.InspectSchema(context.Background(), g.db)
+		require.NoError(t, g.judgeSchema(context.Background(), drift, err), "no answer is not a verdict on the schema")
 		warned(t, logs, "flywheel: node registry schema check failed")
 
 		down.Store(false)
-		require.NoError(t, g.checkSchema(context.Background()))
+		drift, err = core.InspectSchema(context.Background(), g.db)
+		require.NoError(t, g.judgeSchema(context.Background(), drift, err))
 		assert.Empty(t, logs.String(), "a schema check that runs and finds nothing missing logs nothing")
 	})
 
