@@ -115,3 +115,14 @@ func statesSQL(states []string) string {
 // were gathered before the jobs started, an index on state looks as good as the primary key,
 // and the statement would read every running job.
 const runningSQL = `state || '' = 'running'`
+
+// inStatesSQL is the condition that a job is in one of states, each bound on a, in a statement
+// that finds its jobs by their ids or through their parent. The state is an expression for the
+// reason runningSQL is. An upgrade is when it matters most: with statistics from before the first
+// job was held, a statement that names a held job by its id would read every held job.
+//
+// SQLite has no statistics unless someone runs ANALYZE. Without them it takes the index on state
+// for a list of ids as well, unless the state is an expression.
+func inStatesSQL(a *sqlArgs, states []string) string {
+	return "state || '' IN " + a.bindList(states)
+}

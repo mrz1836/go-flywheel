@@ -718,7 +718,7 @@ func fencedStates() []JobState { return []JobState{StateCancelled, StateExpired}
 // can start a second attempt beside one still running. The states are the
 // runtime's own constants, so inlining them carries no injection risk.
 func fencedAttemptStillRuns(outer string) string {
-	return "(" + outer + ".state IN " + statesSQL(stateStrings(fencedStates())) + " AND EXISTS (SELECT 1 FROM job_runs AS r" +
+	return "(" + outer + ".state || '' IN " + statesSQL(stateStrings(fencedStates())) + " AND EXISTS (SELECT 1 FROM job_runs AS r" +
 		" WHERE r.job_id = " + outer + ".id AND r.attempt = " + outer + ".attempt" +
 		" AND r.outcome = '" + string(OutcomeStarted) + "'))"
 }

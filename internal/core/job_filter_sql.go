@@ -19,17 +19,22 @@ import (
 // States, and the predicates a partial index carries, are written as SQL
 // literals rather than bound: a planner may use a partial index only when it
 // can prove the query's predicate implies the index's, which it cannot through
-// a bound value (see liveStatesSQL). The states are validated JobState values,
-// so inlining them carries no injection risk. Every value a caller supplies
+// a bound value (see liveStatesSQL). With ids, which find the jobs by themselves, the
+// state is an expression no index serves (inStatesSQL). The states are validated JobState
+// values, so inlining them carries no injection risk. Every value a caller supplies
 // otherwise is bound, a list one placeholder per element, and the created
 // window is bound as id values, so a host whose id column is a uuid compares it
 // as one.
 func jobFilterConds(a *sqlArgs, q JobQuery, d Dialect) []string {
 	var conds []string
+	state := "jobs.state"
+	if len(q.IDs) > 0 {
+		state += " || ''" // the ids find the jobs, as in inStatesSQL
+	}
 	if states := distinctStates(q.States); len(states) == 1 {
-		conds = append(conds, "jobs.state = '"+string(states[0])+"'")
+		conds = append(conds, state+" = '"+string(states[0])+"'")
 	} else if len(states) > 1 {
-		conds = append(conds, "jobs.state IN "+statesSQL(stateStrings(states)))
+		conds = append(conds, state+" IN "+statesSQL(stateStrings(states)))
 	}
 	if len(q.IDs) > 0 {
 		conds = append(conds, "jobs.id IN "+a.bindList(q.IDs))

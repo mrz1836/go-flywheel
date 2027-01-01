@@ -630,6 +630,10 @@ func (r *bulkRun) probe(ctx context.Context, ex Executor) (bool, error) {
 // (specConds), without the waiting continuations when the run leaves them alone
 // (sparesContinuations). Every statement of the walk selects through it, and adds
 // the soft-delete scope itself.
+//
+// With a chunk, it takes the jobs in it that the run still goes through: a batch's locked
+// re-read and its update pass the batch's ids, so a job that left the selection since the
+// batch read it is neither re-read nor changed.
 func (r *bulkRun) selectionConds(a *sqlArgs, chunk []string) []string {
 	conds := r.specConds(a, chunk)
 	if r.sparesContinuations() {
@@ -642,12 +646,19 @@ func (r *bulkRun) selectionConds(a *sqlArgs, chunk []string) []string {
 // spec selects, binding each value on a: the query's filter, through QueryJobs'
 // own code (jobFilterConds), or the given chunk of IDs; then past After and at or
 // below MaxID, each a bound value, or none at all under matchesNoID.
+//
+// Of a query's jobs, chunk takes those with the ids in it, which the query has found before:
+// so it stands in for the query's own ids, if it has any.
 func (r *bulkRun) specConds(a *sqlArgs, chunk []string) []string {
 	var conds []string
 	if r.ids != nil {
 		conds = append(conds, "jobs.id IN "+a.bindList(chunk))
 	} else {
-		conds = jobFilterConds(a, r.spec.Query, r.dialect)
+		q := r.spec.Query
+		if chunk != nil {
+			q.IDs = chunk
+		}
+		conds = jobFilterConds(a, q, r.dialect)
 	}
 	if r.spec.After != "" {
 		conds = append(conds, "jobs.id > "+a.bind(r.spec.After))
@@ -660,17 +671,6 @@ func (r *bulkRun) specConds(a *sqlArgs, chunk []string) []string {
 		conds = append(conds, "jobs.id <= "+a.bind(r.spec.MaxID))
 	}
 	return conds
-}
-
-// candidateConds narrows a statement on jobs to the jobs in ids that the
-// selection still selects: a batch's locked re-read and its update both go
-// through it, so a job that left the selection since the batch read it is
-// neither re-read nor changed.
-func (r *bulkRun) candidateConds(a *sqlArgs, ids []string) []string {
-	if r.ids != nil {
-		return r.selectionConds(a, ids)
-	}
-	return append(r.selectionConds(a, nil), "jobs.id IN "+a.bindList(ids))
 }
 
 // bulkApplied is what one apply batch's transaction did, merged into the
@@ -932,7 +932,7 @@ func (r *bulkRun) lockCandidates(ctx context.Context, ex Executor, ids []string)
 		dest = bulkFlaggedDest
 	}
 	var a sqlArgs
-	q := "SELECT " + cols + " FROM jobs WHERE " + strings.Join(r.candidateConds(&a, ids), " AND ") +
+	q := "SELECT " + cols + " FROM jobs WHERE " + strings.Join(r.selectionConds(&a, ids), " AND ") +
 		" AND jobs.deleted_at IS NULL ORDER BY jobs.id"
 	if r.dialect == DialectPostgres {
 		q += lockToUpdate
@@ -952,8 +952,7 @@ func (r *bulkRun) lockCandidates(ctx context.Context, ex Executor, ids []string)
 // available.
 //
 // The selection's conditions stand on the rows the update changes, and not in a subquery
-// that names them, for which PostgreSQL joins jobs with itself. How it finds the rows is
-// still its choice by the statistics.
+// that names them, for which PostgreSQL joins jobs with itself.
 func (r *bulkRun) write(
 	ctx context.Context, ex Executor, change []bulkCandidate, slots []string, now dbClock, readQueues bool,
 ) ([]changedJob, error) {
@@ -962,7 +961,7 @@ func (r *bulkRun) write(
 		ids[i] = c.ID
 	}
 	return updateJobs(ctx, ex, r.updates(slots, now), func(a *sqlArgs) string {
-		guard := strings.Join(r.candidateConds(a, ids), " AND ") + " AND state IN " + a.bindList(r.sources)
+		guard := strings.Join(r.selectionConds(a, ids), " AND ") + " AND " + inStatesSQL(a, r.sources)
 		if r.forced() {
 			guard += " AND NOT " + activeKeyHeld("jobs") + " AND NOT " + fencedAttemptStillRuns("jobs")
 		}

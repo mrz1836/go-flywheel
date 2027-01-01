@@ -502,8 +502,8 @@ const (
 	// holder that is soft-deleted counts as no child, as everywhere in a group.
 	groupKeyHoldersSQL = `SELECT unique_key, parent_job_id FROM jobs WHERE unique_key IN %s AND deleted_at IS NULL`
 	// openGroupsSQL reads which of some parents, by their ids (%[1]s), have a live child:
-	// %[2]s is the live states.
-	openGroupsSQL = `SELECT DISTINCT parent_job_id FROM jobs WHERE parent_job_id IN %[1]s AND state IN %[2]s ` +
+	// %[2]s is the live states. The state is an expression as in lockLiveChildrenSQL.
+	openGroupsSQL = `SELECT DISTINCT parent_job_id FROM jobs WHERE parent_job_id IN %[1]s AND state || '' IN %[2]s ` +
 		`AND deleted_at IS NULL`
 	// forgetGroupsSQL clears the list of some parents, by their ids.
 	forgetGroupsSQL = `UPDATE jobs SET on_children_end = NULL WHERE id IN %s AND on_children_end IS NOT NULL`

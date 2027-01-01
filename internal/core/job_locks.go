@@ -103,7 +103,7 @@ func updateLockedJob(
 ) (changedJob, error) {
 	var a sqlArgs
 	set := setList(&a, upd)
-	query := "UPDATE jobs SET " + set + " WHERE id = " + a.bind(job.ID) + " AND state = " + a.bind(job.State) +
+	query := "UPDATE jobs SET " + set + " WHERE id = " + a.bind(job.ID) + " AND " + inStatesSQL(&a, []string{job.State}) +
 		" AND deleted_at IS NULL"
 	changed, err := queryChangedJobs(ctx, ex, query, a.vals, readQueue)
 	if err != nil {

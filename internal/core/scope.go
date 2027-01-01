@@ -186,16 +186,17 @@ func scopeByParent(
 	// terminal children first is what keeps a cancel's own freshly-cancelled rows out
 	// of SkippedTerminal: after the loop those rows are terminal too, and a post-hoc
 	// count could not tell them from ones that were terminal all along.
-	if err := ex.QueryRow(ctx,
-		`SELECT count(*) FROM jobs WHERE parent_job_id = $1 AND state = $2 AND deleted_at IS NULL`,
-		parentJobID, string(StateRunning),
-	).Scan(&result.SkippedRunning); err != nil {
+	count := func(states []string) (n int64, err error) {
+		var a sqlArgs
+		query := "SELECT count(*) FROM jobs WHERE parent_job_id = " + a.bind(parentJobID) +
+			" AND " + inStatesSQL(&a, states) + " AND deleted_at IS NULL"
+		err = ex.QueryRow(ctx, query, a.vals...).Scan(&n)
+		return n, err
+	}
+	if result.SkippedRunning, err = count([]string{string(StateRunning)}); err != nil {
 		return ScopeResult{}, fmt.Errorf("flywheel: %s by parent: count running: %w", t.op, err)
 	}
-	var a sqlArgs
-	terminal := "SELECT count(*) FROM jobs WHERE parent_job_id = " + a.bind(parentJobID) +
-		" AND state IN " + a.bindList(terminalStateStrings()) + " AND deleted_at IS NULL"
-	if err := ex.QueryRow(ctx, terminal, a.vals...).Scan(&result.SkippedTerminal); err != nil {
+	if result.SkippedTerminal, err = count(terminalStateStrings()); err != nil {
 		return ScopeResult{}, fmt.Errorf("flywheel: %s by parent: count terminal: %w", t.op, err)
 	}
 
@@ -259,8 +260,8 @@ func scopeBatch(
 			id, parent string
 			ids        []string
 		)
-		q := "SELECT id, parent_job_id FROM jobs WHERE parent_job_id = " + a.bind(parentJobID) + " AND state IN " +
-			a.bindList(t.source) + " AND deleted_at IS NULL " + limitSQL(&a, dialectOf(ex), batchSize)
+		q := "SELECT id, parent_job_id FROM jobs WHERE parent_job_id = " + a.bind(parentJobID) + " AND " +
+			inStatesSQL(&a, t.source) + " AND deleted_at IS NULL " + limitSQL(&a, dialectOf(ex), batchSize)
 		if e := scanEach(ctx, ex, []any{&id, &parent}, func() { ids = append(ids, id) }, q, a.vals...); e != nil {
 			return e
 		}
@@ -275,7 +276,7 @@ func scopeBatch(
 		now := clockOf(ctx, ex)
 		wakes := t.wakes && wakeupsFrom(ctx) != nil
 		moved, e := updateJobs(ctx, ex, t.updates(now), func(a *sqlArgs) string {
-			return "id IN " + a.bindList(ids) + " AND state IN " + a.bindList(t.source)
+			return "id IN " + a.bindList(ids) + " AND " + inStatesSQL(a, t.source)
 		}, wakes)
 		if e != nil {
 			return e

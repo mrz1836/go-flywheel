@@ -150,7 +150,7 @@ func filterCases() []filterCase {
 				ErrorClasses: []ErrorClass{ErrorTransient}, Fingerprint: "0123456789abcdef", ErrorContains: "boom",
 			},
 			pg: []string{
-				"jobs.state IN ('succeeded', 'discarded')",
+				"jobs.state || '' IN ('succeeded', 'discarded')",
 				"jobs.id IN ($1)", "jobs.kind IN ($2)", "jobs.queue IN ($3,$4)", "jobs.parent_job_id = $5",
 				"jobs.source_job_id = $6",
 				"jobs.priority >= $7", "jobs.priority <= $8", "jobs.attempt >= $9", "jobs.attempt <= $10",
