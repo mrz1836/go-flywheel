@@ -231,8 +231,9 @@ repairs a build an interruption left invalid. Once all are in place it drops an 
 `Concurrently` by a `DROP INDEX CONCURRENTLY`. A concurrent build waits for the transactions already open when it starts — it
 blocks no one, but it cannot finish before a long-running transaction does. If one is interrupted it leaves
 an *invalid* index behind; `InspectIndexes` reports it (`IndexDrift.Invalid`), and re-running
-`InstallIndexesWithOptions` with `Concurrently` replaces it. Both calls are idempotent, so run them at
-every deploy, after the files.
+`InstallIndexesWithOptions` with `Concurrently` [builds it again](DATABASE.md#an-invalid-index), a unique one in its place,
+without freeing a key it holds. Two installs at the same moment can fail one of them with `deadlock detected`, and that
+one's next run completes what is missing. Both calls are idempotent, so run them at every deploy, after the files.
 
 **4. Keep the parity check in CI.** For a schema that matches this release, the gaps, the index drift and
 the storage drift are empty, and the strict report has no entry with `Compatible` false:
@@ -347,7 +348,7 @@ later release starts.
 On a library-owned install:
 
 ```bash
-flywheel doctor # schema: up to date · version: 6 · differences: none · indexes: in sync · …
+flywheel doctor # schema: up to date · version: 7 · differences: none · indexes: in sync · …
 ```
 
 On a host-owned one, the parity check of step 4 above: empty gaps, index drift and storage drift, and no

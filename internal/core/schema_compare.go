@@ -50,6 +50,9 @@ type expectedTable struct {
 type expectedColumn struct {
 	// Collation is PostgreSQL's collation_name, empty for the database's own.
 	Collation string `json:"collation,omitempty"`
+	// foldsText is whether the collation is a nondeterministic one of PostgreSQL's, by which two
+	// texts can be equal that aren't the same, as Ada and ada. No schema file declares one.
+	foldsText bool
 	// Default is the default as the catalog reads it back ('{}'::jsonb on
 	// PostgreSQL), empty when there is none.
 	Default string `json:"default,omitempty"`
@@ -183,7 +186,8 @@ func readTableColumns(ctx context.Context, ex Executor, tables []string) (map[st
 			}
 			c.Default = sqliteDefaultText(c.Default)
 		} else {
-			if err := rows.Scan(&table, &c.Name, &c.Type, &nullable, &c.Default, &c.Collation, &c.Length, &c.Precision, &pk); err != nil {
+			if err := rows.Scan(&table, &c.Name, &c.Type, &nullable, &c.Default, &c.Collation, &c.foldsText,
+				&c.Length, &c.Precision, &pk); err != nil {
 				return err
 			}
 			c.NotNull = nullable == "NO"
@@ -222,8 +226,10 @@ func readTableColumns(ctx context.Context, ex Executor, tables []string) (map[st
 // information_schema, each with its position in the table's primary key (0
 // outside it), read from pg_index. %s is the list's placeholders.
 const postgresColumnsSQL = `SELECT c.table_name, c.column_name, c.udt_name, c.is_nullable,
-	COALESCE(c.column_default, ''), COALESCE(c.collation_name, ''), COALESCE(c.character_maximum_length, 0),
-	COALESCE(c.datetime_precision, 0), COALESCE(pk.position, 0)
+	COALESCE(c.column_default, ''), COALESCE(c.collation_name, ''),
+	EXISTS (SELECT 1 FROM pg_collation k JOIN pg_namespace n ON n.oid = k.collnamespace
+		WHERE k.collname = c.collation_name AND n.nspname = c.collation_schema AND NOT k.collisdeterministic),
+	COALESCE(c.character_maximum_length, 0), COALESCE(c.datetime_precision, 0), COALESCE(pk.position, 0)
 FROM information_schema.columns c
 LEFT JOIN (
 	SELECT t.relname AS table_name, a.attname AS column_name, k.n AS position
@@ -384,6 +390,10 @@ func compareType(d Dialect, column string, want, found expectedColumn, mixedIDs 
 			return false, false
 		}
 		return true, sqliteTypeCompatible(column, want.Type, found.Type)
+	}
+	if want.Collation != "" && found.foldsText {
+		// It would take two keys of a limit for one.
+		return true, false
 	}
 	if want.Type == found.Type && want.Length == found.Length && want.Precision == found.Precision {
 		// The runtime puts a limit's keys in order itself, so another collation serves too.

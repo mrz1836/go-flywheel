@@ -708,7 +708,8 @@ flywheel jobs inspect <job-id>
 ```
 
 **2. It is there, but hasn't run.** It is a job like any other: its queue is paused, no runner serves the queue or knows the
-kind, or it waits for a retry. An undo that is `scheduled` may be waiting for the first job's worker to run out of time.
+kind, it waits for a retry, or the runtime [holds](guides/job-controls.md#paused-or-held) it. An undo that is `scheduled` may
+be waiting for the first job's worker to run out of time.
 
 **3. It isn't there.** One of these is the reason:
 
@@ -773,8 +774,9 @@ flywheel jobs ls --parent <parent-id> \
 ```
 
 **2. See why it waits.** Usually it runs by itself within moments, and the delete then works. If it doesn't, it is paused,
-its queue is paused, no runner knows its kind, or it waits for a retry. Remove that cause, and let it finish: an undo that
-is cancelled undoes nothing.
+its queue is paused, no runner knows its kind, it waits for a retry, or the runtime
+[holds](guides/job-controls.md#paused-or-held) it, and `JobView.Hold` says what for. Remove that cause, and let it finish: an
+undo that is cancelled undoes nothing.
 
 **3. Or give it up.** When nobody needs the work that follows, cancel that, and delete the job then. A job of a batch takes
 the whole batch along, below.
@@ -2020,6 +2022,7 @@ each one is a real change in behavior. On PostgreSQL, run each fix in a quiet mo
 | `type timestamptz(3), expected timestamptz` | `ALTER TABLE … ALTER COLUMN … TYPE timestamptz;` |
 | `type int4, expected int8` | `ALTER TABLE … ALTER COLUMN … TYPE bigint;` |
 | `type varchar(n), expected text` | `ALTER TABLE … ALTER COLUMN … TYPE text;` |
+| `type text COLLATE "…", expected text COLLATE "C"` | `ALTER TABLE … ALTER COLUMN … TYPE text COLLATE "C";` |
 | `type uuid, expected text` on one of `jobs.id`, `job_runs.id`, `job_runs.job_id`, `job_run_finishes.run_id` | make all four `uuid`, or all four `text` (`ALTER … TYPE text`): the runtime joins them to one another |
 | `default …, expected …` | `ALTER TABLE … ALTER COLUMN … SET DEFAULT <expected>;`, or `DROP DEFAULT` where the expected is `none` |
 | `nullability NULL, expected NOT NULL` | backfill the `NULL`s, then `ALTER TABLE … ALTER COLUMN … SET NOT NULL;` |

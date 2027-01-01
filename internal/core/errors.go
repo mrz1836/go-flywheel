@@ -246,44 +246,46 @@ type IndexDriftError struct {
 // host can act without reading library source.
 //
 // An invalid index is described as what it is — the leftover of a concurrent
-// build that failed part-way — with its own fix, because its definition usually
-// matches exactly: printing two identical definitions under "drifted" and
-// advising reconciliation, which takes an ACCESS EXCLUSIVE lock, would send an
-// operator after the wrong problem. A performance index is repaired, without
-// blocking writers, by re-running the install with Concurrently; any other index
-// only through Reconcile, since dropping a unique index is a guarantee the host
-// gives up on purpose, and an index with no Kind may be one.
+// build that failed part-way, or of one still at work — with its own fix, because its
+// definition usually matches exactly: printing two identical definitions under "drifted"
+// and advising reconciliation, which takes an ACCESS EXCLUSIVE lock, would send an
+// operator after the wrong problem. Re-running the install with Concurrently repairs it
+// without blocking writers. Only one that is not a performance index and has another
+// definition too is left for reconciliation, since dropping a unique index is a guarantee
+// the host gives up on purpose, and an index with no Kind may be one.
+//
+// An index is missing here when somebody else dropped it while the install ran.
 func (e *IndexDriftError) Error() string {
 	var b strings.Builder
 	fmt.Fprintf(&b, "flywheel: %d installed index(es) do not match the runtime's:", len(e.Drift))
 	drifted := false
 	for _, d := range e.Drift {
-		if !d.Invalid {
-			drifted = true
-			fmt.Fprintf(&b, "\n  %s: definition has drifted\n    installed: %s\n    expected:  %s",
-				d.Name, d.Installed, d.Expected)
+		same := d.asDeclared()
+		switch {
+		case d.Installed == "":
+			fmt.Fprintf(&b, "\n  %s: missing; re-run `flywheel migrate` (InstallIndexes or Migrate) to build it", d.Name)
 			continue
-		}
-		fmt.Fprintf(&b, "\n  %s: invalid — a CREATE INDEX CONCURRENTLY that failed part-way left it unused by "+
-			"every query and maintained by every write; ", d.Name)
-		if d.Kind == IndexPerformance {
-			b.WriteString("re-run `flywheel migrate --concurrently` (IndexOpts.Concurrently or " +
-				"MigrateOpts.Concurrently) to rebuild it without blocking writers")
-		} else {
-			why := "it is not declared a performance index"
-			if d.Kind == IndexCorrectness {
-				why = "it is correctness-bearing"
+		case d.Invalid:
+			fmt.Fprintf(&b, "\n  %s: invalid — a CREATE INDEX CONCURRENTLY that failed part-way, or is still at work, "+
+				"left it unused by every query and maintained by every write", d.Name)
+			if same || d.Kind == IndexPerformance {
+				b.WriteString("; re-run `flywheel migrate --concurrently` (IndexOpts.Concurrently or " +
+					"MigrateOpts.Concurrently) to rebuild it without blocking writers")
+			} else {
+				drifted = true
+				b.WriteString("; its definition has drifted too")
 			}
-			b.WriteString(why + ", so rebuild it with reconciliation " +
-				"(IndexOpts.Reconcile or MigrateOpts.Reconcile, which locks the table for the rebuild)")
+		default:
+			drifted = true
+			fmt.Fprintf(&b, "\n  %s: definition has drifted", d.Name)
 		}
-		if d.Installed != d.Expected {
+		if !same {
 			fmt.Fprintf(&b, "\n    installed: %s\n    expected:  %s", d.Installed, d.Expected)
 		}
 	}
 	if drifted {
 		b.WriteString("\nenable reconciliation (IndexOpts.Reconcile or MigrateOpts.Reconcile) to rebuild drifted " +
-			"definitions, or correct them by hand")
+			"definitions, or drop each by hand and re-run `flywheel migrate`: a unique index holds no key in between")
 	}
 	return b.String()
 }

@@ -1463,6 +1463,26 @@ in between. While any index has drifted, or is invalid, the old one stays. Two a
 declares the old two migrates the database after this one, it builds them again, which does no harm, and the next `Migrate`
 of this release drops them. An index of your own is left alone.
 
+<a name="an-invalid-index"></a>**An index whose build was cut short is finished by the next run** of either call. A
+`CREATE INDEX CONCURRENTLY` that ends part-way, by a deadlock, a `statement_timeout` or a killed session, leaves an index that
+PostgreSQL calls invalid: every write maintains it, and no query uses it.
+
+- **A unique index is built again in its place,** by `REINDEX INDEX CONCURRENTLY` when the run has `Concurrently`, which
+  blocks no one. Without it a plain `REINDEX INDEX` holds the table's writers up for as long as it takes, as a plain build
+  does, and the queries that are planned meanwhile too. The invalid index is not dropped for it: it may refuse a duplicate
+  already, and goes on doing so until the new one is complete. An index that it replaces stays until then as well.
+- **A performance index is dropped and built again,** by a run with `Concurrently`. Another run returns an
+  `IndexDriftError` that names the command to use, since nothing but speed is lost until then.
+- **A unique index that also has another definition has drifted,** and only `Reconcile` replaces it.
+
+A concurrent rebuild that is cut short itself leaves a second index, named for the first with `_ccnew` or `_ccold` at the
+end. The next run that rebuilds the first drops it. If the first is complete already, no run does: drop a second one that
+PostgreSQL calls invalid by hand, with `DROP INDEX CONCURRENTLY`, once no `REINDEX` is at work.
+
+**Two installs at the same moment need no lock between them.** Each reads the catalog again when it has done its part, drops a
+replaced index only then, and returns `nil` only when every index is in place. PostgreSQL may fail one of two concurrent
+builds on a table with `deadlock detected`. Run that install again, and it completes what is missing.
+
 **The expected catalogs.** Beside the files, the module embeds what each file leaves in the database's
 catalog, one JSON file per schema file under the same name:
 
@@ -1543,11 +1563,11 @@ around a third of a second for 100,000 jobs on a busy laptop.
 **Cancelling it.** `Migrate` gives up when its context ends, also while it waits for the migration lock, and keeps the
 steps it committed; the next `Migrate` with the same options carries on from them. On PostgreSQL the statement in
 flight is cancelled, except the concurrent build of a correctness index, which finishes: cut short, it would leave an
-invalid unique index that `Migrate` doesn't replace on its own. That build waits for the transactions already open in
-the database, so a long one delays the stop; a log line names the index, and ending that transaction lets it finish.
-`Migrate` then returns the cancellation, and starts no other build. On SQLite the statement in flight finishes and the
-next one doesn't start, because cancelling a statement can close its connection, and an in-memory database goes with
-it.
+[invalid unique index](#an-invalid-index), which may let a duplicate in until the next `Migrate` has built it again. That
+build waits for the transactions already open in the database, so a long one delays the stop; a log line names the index,
+and ending that transaction lets it finish. `Migrate` then returns the cancellation, and starts no other build. On SQLite the
+statement in flight finishes and the next one doesn't start, because cancelling a statement can close its connection, and an
+in-memory database goes with it.
 
 ## A database without a version table
 
@@ -1592,6 +1612,7 @@ and each difference is compatible, when the runtime's SQL works on it unchanged,
 |---|---|---|
 | `varchar` without a length where the runtime declares `text` (PostgreSQL) | compatible | the same type by another name |
 | another collation than `C` on a limit's name or key (PostgreSQL) | compatible | the runtime puts them in order itself, and compares them only for equality |
+| a nondeterministic collation there, one that ignores case say | incompatible | two keys that it calls equal would share one budget |
 | `uuid`, or `varchar(n)` with n ≥ 36, on an id column (PostgreSQL) | compatible | the runtime writes UUIDv7 strings there and compares them only for equality and order, and a UUIDv7's text order matches its byte order |
 | `uuid` on some of `jobs.id`, `job_runs.id`, `job_runs.job_id`, `job_run_finishes.run_id` but not all | incompatible | the runtime joins these to one another, and PostgreSQL has no operator between `uuid` and `text` |
 | a default on a column the runtime declares `NOT NULL` without one, such as `gen_random_uuid()` on `jobs.id` | compatible | the runtime always writes the column, so the default is never used |

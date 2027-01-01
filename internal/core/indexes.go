@@ -133,17 +133,23 @@ type IndexOpts struct {
 	// anyway.
 	//
 	// A concurrent build cannot run inside a transaction, so db must not be one. A
-	// concurrent build that fails part-way — a deadlock, a cancelled deploy — leaves
-	// an index PostgreSQL marks invalid: present, maintained on every write, never
-	// used by a query. InspectIndexes reports it (IndexDrift.Invalid), and a re-run
-	// with Concurrently repairs an invalid performance index by dropping and
-	// rebuilding it concurrently. An invalid correctness index is reported as drift
-	// rather than repaired, because dropping a unique index — even an invalid one —
-	// is a guarantee the host gives up on purpose, through Reconcile. So that a
-	// cancelled context leaves none behind, the concurrent build of a correctness
+	// concurrent build that fails part-way — a deadlock, a statement timeout, a killed
+	// session — leaves an index PostgreSQL marks invalid: present, maintained on every
+	// write, never used by a query. InspectIndexes reports it (IndexDrift.Invalid), and
+	// the next run repairs it. A performance index is dropped and built again, with
+	// Concurrently alone: a run without it reports the index as drift. Any other is built
+	// again in its place, with REINDEX INDEX, concurrently or not as the run is, so that
+	// what it refuses already it refuses until the new one is complete.
+	//
+	// A unique index that is not complete is a guarantee that is not there. So that a
+	// cancelled context leaves none such behind, the concurrent build of a correctness
 	// index runs to its end once it has started, which can be a wait for a
 	// transaction another session holds open, and the cancellation is returned
 	// after it. A line logged through slog.Default() names the index meanwhile.
+	//
+	// Of two installs that build at once, PostgreSQL can fail one with a deadlock. Nothing is
+	// lost by it: an install returns nil only when every index is in place, and the next one
+	// completes what is not.
 	Concurrently bool
 
 	// LockTimeout, when positive, bounds how long each schema statement waits to
@@ -286,6 +292,7 @@ func InstallIndexes(ctx context.Context, db Executor) error {
 // runtime's is left alone. An index whose definition has drifted is, by default,
 // reported as an IndexDriftError and left in place; set IndexOpts.Reconcile to
 // drop and recreate it instead — see IndexOpts.Reconcile for the lock that takes.
+// One that a concurrent build left invalid is built again (IndexOpts.Concurrently).
 //
 // It creates no tables and alters no columns: on a database that lacks the
 // runtime's tables it fails on the first statement.
@@ -306,14 +313,19 @@ func InstallIndexesWithOptions(ctx context.Context, db Executor, opts IndexOpts)
 // the error so each entry point can prefix its own.
 //
 // It acts only on what needs action — inspectIndexes returns absent, drifted, and
-// retired indexes, and a matching index appears in none. An absent index is created
-// (the normal first install). A drifted index is dropped and recreated when the
-// caller opted in, or collected and returned as an IndexDriftError when it did
-// not: the library never takes the rebuild's ACCESS EXCLUSIVE lock uninvited. A
-// retired index — one the runtime once installed and no longer declares — is
-// dropped without an opt-in, but only when nothing has drifted: the index that
-// replaces it may be the one that did, left invalid by a build that was cut short,
-// and until that is settled the old one is all that holds the unique keys.
+// retired indexes, and a matching index appears in none (installIndex). Then it reads
+// the catalog again, and that reading decides the rest, not what its own statements
+// returned: another install may be at work, and CREATE INDEX IF NOT EXISTS passes over an
+// index of the name whether or not its build ever finished. Any index that is not in place
+// is returned as an IndexDriftError.
+//
+// A retired index — one the runtime once installed and no longer declares — is
+// dropped without an opt-in, but only when every other is in place: until the index that
+// replaces it is complete, the old one is all that holds the unique keys. That can't
+// change between the reading and the drop. An index that is valid stays so, and no install
+// drops one that holds a key except to replace it in the same transaction (reconcileIndex).
+// So two installs at once need no lock between them, for which one would wait as long as the
+// other builds, or as the server takes to notice that the other's host is gone.
 //
 // opts.ExtraIndexes follow IndexSet's entries through the same steps, so a
 // host's extra index is created, repaired, and reconciled by the same rules; a
@@ -328,53 +340,73 @@ func applyIndexes(ctx context.Context, ex Executor, opts IndexOpts) error {
 		return err
 	}
 	drift, err := inspectIndexes(ctx, ex, set, opts.ExtraIndexes)
-	if err != nil {
+	if err != nil || len(drift) == 0 {
 		return err
 	}
 	concurrent := opts.Concurrently && dialect == DialectPostgres
-	var drifted []IndexDrift
 	for _, d := range drift {
-		switch {
-		case d.Retired:
-			// A superseded index the runtime no longer declares, still installed. It
-			// comes after the desired-set entries above, so its replacement has been
-			// created by now, or is in drifted.
-			if len(drifted) > 0 {
-				continue
-			}
-			if err := dropIndex(ctx, ex, d.Name, concurrent, opts.LockTimeout); err != nil {
-				return fmt.Errorf("drop retired index %s: %w", d.Name, err)
-			}
-		case d.Installed == "":
-			// Absent: a first install, not drift. Create it. inspectIndexes preserves
-			// IndexSet order, so absent indexes are created in that order.
-			var err error
-			if concurrent && d.Kind == IndexCorrectness {
-				err = buildCorrectnessIndex(ctx, ex, d, slog.Default())
-			} else {
-				err = createIndex(ctx, ex, d.Expected, concurrent, opts.LockTimeout)
-			}
-			if err != nil {
-				return fmt.Errorf("create index %s: %w", d.Name, err)
-			}
-		case d.Invalid && concurrent && d.Kind == IndexPerformance:
-			// The leftover of a failed concurrent build. It serves no query, so
-			// replacing it concurrently gives up nothing and blocks no writer.
-			if err := repairInvalidIndex(ctx, ex, d); err != nil {
-				return err
-			}
-		case opts.Reconcile:
-			if err := reconcileIndex(ctx, ex, d, opts.LockTimeout); err != nil {
-				return err
-			}
-		default:
-			drifted = append(drifted, d)
+		if err := installIndex(ctx, ex, d, opts, concurrent); err != nil {
+			return err
 		}
 	}
-	if len(drifted) > 0 {
-		return &IndexDriftError{Drift: drifted}
+
+	if drift, err = inspectIndexes(ctx, ex, set, opts.ExtraIndexes); err != nil {
+		return err
+	}
+	var missing, retired []IndexDrift
+	for _, d := range drift {
+		if d.Retired {
+			retired = append(retired, d)
+		} else {
+			missing = append(missing, d)
+		}
+	}
+	if len(missing) > 0 {
+		return &IndexDriftError{Drift: missing}
+	}
+	for _, d := range retired {
+		if err := dropIndex(ctx, ex, d.Name, concurrent, opts.LockTimeout); err != nil {
+			return fmt.Errorf("drop retired index %s: %w", d.Name, err)
+		}
 	}
 	return nil
+}
+
+// installIndex puts one index that inspectIndexes returned in place, if it may. An absent
+// index is created (the normal first install). One that a build cut short left invalid is
+// built again. A drifted index is dropped and recreated when the caller opted in, and left
+// alone when it did not: the library never takes the rebuild's ACCESS EXCLUSIVE lock
+// uninvited. A retired one is left for applyIndexes to drop.
+func installIndex(ctx context.Context, ex Executor, d IndexDrift, opts IndexOpts, concurrent bool) error {
+	switch {
+	case d.Retired:
+		return nil
+	case d.Installed == "":
+		// Absent: a first install, not drift. inspectIndexes preserves IndexSet order, so
+		// absent indexes are created in that order.
+		var err error
+		if concurrent && d.Kind == IndexCorrectness {
+			err = buildCorrectnessIndex(ctx, ex, d, slog.Default())
+		} else {
+			err = createIndex(ctx, ex, d.Expected, concurrent, opts.LockTimeout)
+		}
+		if err != nil {
+			return fmt.Errorf("create index %s: %w", d.Name, err)
+		}
+		return nil
+	case d.Invalid && d.Kind == IndexPerformance && concurrent:
+		// It serves no query, so replacing it concurrently gives up nothing and blocks no writer.
+		return repairInvalidIndex(ctx, ex, d)
+	case d.Invalid && d.Kind != IndexPerformance && d.asDeclared():
+		if err := rebuildInvalidIndex(ctx, ex, d, concurrent, opts.LockTimeout); err != nil {
+			return fmt.Errorf("rebuild invalid index %s: %w", d.Name, err)
+		}
+		return nil
+	case opts.Reconcile:
+		return reconcileIndex(ctx, ex, d, opts.LockTimeout)
+	default:
+		return nil
+	}
 }
 
 // reconcileIndex drops and recreates one drifted index inside a single
@@ -435,11 +467,11 @@ func dropIndex(ctx context.Context, ex Executor, name string, concurrent bool, l
 	})
 }
 
-// buildCorrectnessIndex builds one absent correctness index concurrently. Once it
-// has started, the build is not cancelled with ctx: an interrupted one leaves an
-// invalid index, which the next run reports as drift instead of finishing. When
-// ctx ends during it, it says on logger what it is waiting for, and returns ctx's
-// error once the index is built.
+// buildCorrectnessIndex builds one correctness index concurrently, an absent one or, in its
+// place, one that is invalid. Once it has started, the build is not cancelled with ctx: an
+// interrupted one leaves an invalid index, and until the next run finishes it the database may
+// accept a duplicate. When ctx ends during it, it says on logger what it is waiting for, and
+// returns ctx's error once the index is built.
 //
 // ctx does end the wait to start it, a pool's for a connection included, so the
 // build runs on a connection taken first when ex can lend one (ConnPinner).
@@ -461,11 +493,57 @@ func buildCorrectnessIndex(ctx context.Context, ex Executor, d IndexDrift, logge
 			"index", d.Name)
 	})
 	defer stop()
-	if err := createIndex(context.WithoutCancel(ctx), ex, d.Expected, true, 0); err != nil {
+	build := concurrentIndexDDL(d.Expected)
+	if d.Invalid {
+		build = `REINDEX INDEX CONCURRENTLY ` + quoteIdent(d.Name)
+	}
+	if _, err := ex.Exec(context.WithoutCancel(ctx), build); err != nil {
 		return err
 	}
 	return ctx.Err()
 }
+
+// rebuildInvalidIndex builds an index that a failed concurrent build left invalid again, in
+// its place. REINDEX never leaves the name without an index. An invalid unique index may already
+// refuse a duplicate of the jobs it knows, and one of its name that another session has
+// completed by now may be all that holds the keys: dropping it, as repairInvalidIndex does,
+// could free one.
+//
+// The concurrent form blocks nobody, and builds a second index that then takes the name. The
+// plain one holds the table's writers up for as long as it takes, as a plain CREATE INDEX does,
+// and with them the readers that plan a query on the table meanwhile.
+//
+// The second index of a rebuild that was itself cut short is dropped first, so that a rebuild
+// which never gets to its end leaves one index for every write to maintain, and not one more
+// each time. That is done here and nowhere else: while the index itself is valid, such a name
+// may well be that of an operator's REINDEX at work.
+func rebuildInvalidIndex(ctx context.Context, ex Executor, d IndexDrift, concurrent bool, lockTimeout time.Duration) error {
+	left, err := queryStrings(ctx, ex, rebuildLeftoversSQL, quoteIdent(d.Name), d.Name+"_cc")
+	if err != nil {
+		return fmt.Errorf("look for what an earlier rebuild left: %w", err)
+	}
+	for _, name := range left {
+		if err := dropIndex(ctx, ex, name, concurrent, lockTimeout); err != nil {
+			return fmt.Errorf("drop %s, which an earlier rebuild left: %w", name, err)
+		}
+	}
+	if concurrent {
+		return buildCorrectnessIndex(ctx, ex, d, slog.Default())
+	}
+	return withLockTimeout(ctx, ex, lockTimeout, func(tx Executor) error {
+		_, err := tx.Exec(ctx, `REINDEX INDEX `+quoteIdent(d.Name))
+		return err
+	})
+}
+
+// rebuildLeftoversSQL finds the indexes that a REINDEX INDEX CONCURRENTLY of the index $1, a
+// quoted name, left behind: the one it was building, or the one it had replaced and not dropped
+// yet. PostgreSQL names them for the index, with _ccnew or _ccold and perhaps a number: $2 is
+// the name as far as _cc.
+const rebuildLeftoversSQL = `SELECT c.relname FROM pg_index x JOIN pg_class c ON c.oid = x.indexrelid
+	WHERE x.indrelid = (SELECT indrelid FROM pg_index WHERE indexrelid = to_regclass($1)) AND NOT x.indisvalid
+	  AND starts_with(c.relname, $2) AND c.relname ~ '_cc(new|old)[0-9]*$'
+	ORDER BY c.relname`
 
 // repairInvalidIndex replaces an index a failed concurrent build left invalid,
 // without blocking writers: DROP INDEX CONCURRENTLY, then a fresh concurrent
@@ -532,10 +610,9 @@ type IndexDrift struct {
 	// Name is the index name, as both the runtime and the catalog call it.
 	Name string
 	// Kind is what the index is declared to be, by the runtime or by the host
-	// that passed it in ExtraIndexes. An invalid index is rebuilt concurrently only
-	// when it is IndexPerformance, and otherwise through reconciliation. It is
-	// empty for a retired index, which nothing declares, and for a host's index
-	// passed without one.
+	// that passed it in ExtraIndexes. It decides how an install repairs an invalid index
+	// (IndexOpts.Concurrently). It is empty for a retired index, which nothing declares,
+	// and for a host's index passed without one.
 	Kind IndexKind
 	// Installed is the definition the catalog reports, or the empty string when
 	// the index is absent.
@@ -552,11 +629,17 @@ type IndexDrift struct {
 	Retired bool
 	// Invalid is true when the index is installed but PostgreSQL marks it invalid
 	// (pg_index.indisvalid is false) — the leftover of a CREATE INDEX CONCURRENTLY
-	// that failed part-way. Its definition may match exactly, which is why a check
-	// that compared definitions alone would pass it; but the planner never uses it,
-	// while every write still pays to maintain it. It is drift: see
+	// that failed part-way, or the index of one that is still at work. Its definition may
+	// match exactly, which is why a check that compared definitions alone would pass it; but
+	// the planner never uses it, while every write still pays to maintain it. It is drift: see
 	// IndexOpts.Concurrently for how a re-install repairs it.
 	Invalid bool
+}
+
+// asDeclared reports whether the installed definition is the declared one, in the reduction
+// that makes the two comparable (normalizeIndexDef).
+func (d IndexDrift) asDeclared() bool {
+	return normalizeIndexDef(d.Installed) == normalizeIndexDef(d.Expected)
 }
 
 // InspectIndexes reports every runtime index that is absent from db or whose

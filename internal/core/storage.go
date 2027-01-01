@@ -40,7 +40,8 @@ type StorageParameter struct {
 // available → running → terminal, plus one extra pair per retry, and none of
 // those updates can be HOT: a HOT update requires that no index-relevant column
 // change, and `state` appears in the predicate of jobs_ready,
-// jobs_active_key, jobs_running_leased, jobs_expiry, and jobs_state. So every
+// jobs_active_key, jobs_running_leased, jobs_expiry, and jobs_limit_used, and in the
+// key of jobs_state, jobs_finished, jobs_parent_state, and jobs_source. So every
 // transition writes a new tuple version and maintains indexes, and PostgreSQL's
 // cluster-wide autovacuum defaults are not tuned for that rate.
 //
@@ -342,7 +343,7 @@ func runtimeStorageParameters() []StorageParameter {
 			// It does *not* enable HOT updates here, and the common claim that
 			// fillfactor "enables HOT" is false for this table: a HOT update
 			// requires that no index-relevant column change, and `state` is in the
-			// predicate of three of the runtime's indexes and a key of three more.
+			// predicate of five of the runtime's indexes and a key of four more.
 			// Every state transition is therefore non-HOT whatever the fillfactor is.
 			Table: "jobs",
 			DDL:   `ALTER TABLE jobs SET (fillfactor = 80)`,

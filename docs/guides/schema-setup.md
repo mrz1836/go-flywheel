@@ -158,6 +158,9 @@ what is expected.
 **To correct a drifted index,** set `IndexOpts{Reconcile: true}` or `MigrateOpts{Reconcile: true}`, which drops
 and recreates it. The rebuild takes an `ACCESS EXCLUSIVE` lock on the table, so it is off by default.
 
+**An index that a concurrent build left invalid,** cut short by a timeout or a killed session, is built again by the next
+install ([An invalid index](../DATABASE.md#an-invalid-index)).
+
 **An index that a release replaced is dropped** by the same two calls, once every index that the release declares is in
 place ([A retired index](../DATABASE.md#a-retired-index)). Until then `InspectIndexes` lists it with `Retired` set.
 

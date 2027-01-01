@@ -95,6 +95,13 @@ func TestCompareSchemaRules(t *testing.T) {
 			want: []SchemaDrift{typeDrift("jobs.limit_key", `text COLLATE "C"`, "text", true)},
 		},
 		{
+			name: "a collation that merges a limit's keys", dialect: DialectPostgres,
+			change: func(f map[string]expectedTable) {
+				setColumn(f, "job_keys.key", func(c *expectedColumn) { c.Collation, c.foldsText = "ignore_case", true })
+			},
+			want: []SchemaDrift{typeDrift("job_keys.key", `text COLLATE "C"`, `text COLLATE "ignore_case"`, false)},
+		},
+		{
 			name: "a collation where the runtime declares none", dialect: DialectPostgres,
 			change: func(f map[string]expectedTable) {
 				setColumn(f, "jobs.queue", func(c *expectedColumn) { c.Collation = "C" })

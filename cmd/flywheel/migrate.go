@@ -88,9 +88,10 @@ func newMigrateCmd(configPath *string) *cobra.Command {
 // lock on its table for the whole build, and the first new-release `serve`
 // against a loaded jobs table would stall every claim and finalize until the
 // build finished. Concurrently is a no-op on SQLite, harmless on an empty
-// database, and also repairs an invalid performance index an interrupted
-// `flywheel migrate --concurrently` left behind — which a plain Migrate reports as
-// drift, failing the start until someone re-ran the migration by hand.
+// database, and also repairs an invalid index that an interrupted
+// `flywheel migrate --concurrently` left behind. A plain Migrate reports one that is there
+// for speed alone as drift, which would fail the start until someone re-ran the migration
+// by hand.
 //
 // It sets no LockTimeout: a daemon that failed its start whenever a long
 // transaction held a table for a few seconds would crash-loop at exactly the

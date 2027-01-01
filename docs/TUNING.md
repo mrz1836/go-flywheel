@@ -373,8 +373,8 @@ not keep pace (two passes in two minutes).
   count points at the scale factor, and it is the setting with a mechanism that plainly applies here.
 - **`fillfactor` does not enable HOT updates on this table** — the common belief that it does is false
   here. A HOT update needs no index-relevant column to change, but `state` sits in the *predicate* of
-  four partial indexes (`jobs_ready`, `jobs_active_key`, `jobs_running_leased`, `jobs_expiry`) and is a key of
-  four more (`jobs_state`, `jobs_finished`, `jobs_parent_state`, `jobs_source`), so every state transition is non-HOT
+  five partial indexes (`jobs_ready`, `jobs_active_key`, `jobs_running_leased`, `jobs_expiry`, `jobs_limit_used`) and is a
+  key of four more (`jobs_state`, `jobs_finished`, `jobs_parent_state`, `jobs_source`), so every state transition is non-HOT
   whatever the fillfactor is. What fillfactor buys is same-page placement for the new tuple version.
 - **The cost is real: WAL per job rose 54 %** (7.0 → 10.8 KB) under tuning, because vacuuming more often
   writes more WAL and a sub-100 fillfactor puts fewer tuples per page. A deployment paying for

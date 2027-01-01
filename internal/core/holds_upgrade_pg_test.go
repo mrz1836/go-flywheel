@@ -30,11 +30,13 @@ func TestAnOlderReleaseMayMigrateInBetweenPostgres(t *testing.T) {
 	onBothIDTypes(t, olderMigrateSuite)
 }
 
-// TestARetiredIndexStaysWhileItsReplacementIsNotReadyPostgres leaves the new index as a
-// concurrent build that was cut short does: there, and invalid.
+// TestARetiredIndexStaysWhileItsReplacementIsNotReadyPostgres leaves the new index invalid, and
+// of another definition. One that is invalid alone is built again (index_rebuild_pg_test.go).
 func TestARetiredIndexStaysWhileItsReplacementIsNotReadyPostgres(t *testing.T) {
 	t.Parallel()
 	retirementWaitsSuite(t, NewPostgresIsolatedDB(t), func(db Executor) {
+		mustExec(t, db, `DROP INDEX jobs_active_key`)
+		mustExec(t, db, `CREATE UNIQUE INDEX jobs_active_key ON jobs (unique_active_key) WHERE state = 'available'`)
 		mustExec(t, db, `UPDATE pg_index SET indisvalid = false WHERE indexrelid = to_regclass('jobs_active_key')`)
 	})
 }

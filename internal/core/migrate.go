@@ -222,8 +222,8 @@ type MigrateOpts struct {
 // On PostgreSQL the statement in flight is cancelled too, with one exception: a
 // concurrent build of a correctness index (IndexCorrectness) that has started
 // runs to its end, and Migrate returns ctx's error after it. Cancelled, it would
-// leave an invalid unique index, which Migrate reports rather than replaces (see
-// IndexOpts.Concurrently).
+// leave an invalid unique index, and the database could accept a duplicate until the next
+// Migrate built it again (see IndexOpts.Concurrently).
 //
 // On SQLite the statement in flight finishes first, and Migrate gives up before
 // the next one: cancelling a statement can close its connection, and with it an
