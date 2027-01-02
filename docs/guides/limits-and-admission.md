@@ -455,7 +455,9 @@ There is no time after which a place lapses, and none to choose. It goes by the 
 **On PostgreSQL, a transaction that stays open slows a limited key down more than anything else in the queue,** any transaction in
 the database, whatever it does. PostgreSQL can't clear away old versions of rows while it is open. A job under a limit is
 written once more than another, and each start of a key looks at the others of that key. So a key with many short jobs runs
-slower and slower until the transaction ends. Jobs without a limit feel it much less.
+slower and slower until the transaction ends: one that ran 6,300 jobs a second was down to 217 after [five
+minutes](../BENCHMARKS.md#limits-per-key). It goes by how many jobs have run since the transaction began, so with a few jobs
+a second it takes far longer to show. Jobs without a limit feel it less.
 
 Look for a forgotten `BEGIN`, a long report or a backup:
 

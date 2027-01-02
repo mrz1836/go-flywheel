@@ -448,7 +448,7 @@ type Config struct {
 	// injects none, leaving only the failovers FailoverAt schedules.
 	FaultEvery time.Duration
 	// FaultKinds is the comma list of faults FaultEvery rotates through, in order:
-	// any of SoakFaultKinds. Empty selects all three.
+	// any of SoakFaultKinds. Empty selects them all.
 	FaultKinds string
 	// FailoverCmd is a shell command the soak runs, under sh -c, at each offset in
 	// FailoverAt: a managed database's failover command, or a container restart
@@ -462,6 +462,12 @@ type Config struct {
 	// scheduler to recover after a failover before it records the failover as not
 	// recovered. Zero selects ten minutes.
 	RecoverTimeout time.Duration
+	// LimitKeys puts the soak's jobs under a limit, each with one of this many keys, and
+	// LimitCap is how many jobs of a key may run at once. While the soak runs, it also
+	// pauses, resumes, reschedules and cancels some of them, key by key. Zero, which goes
+	// with a zero LimitCap, is no limit.
+	LimitKeys int
+	LimitCap  int
 }
 
 // ExplorerIndexNames lists the names Config.ExplorerIndexes accepts, in the
@@ -757,7 +763,7 @@ func (c Config) validate() (Config, error) {
 	if c.soakFieldsSet() {
 		return Config{}, fmt.Errorf(
 			"loadtest: Processes, ReclaimGrace, SweepInterval, CheckInterval, FaultEvery, FaultKinds, "+
-				"FailoverCmd, FailoverAt and RecoverTimeout apply only to the soak mix, got %q: %w",
+				"FailoverCmd, FailoverAt, RecoverTimeout, LimitKeys and LimitCap apply only to the soak mix, got %q: %w",
 			c.Mix, ErrInvalidConfig,
 		)
 	}

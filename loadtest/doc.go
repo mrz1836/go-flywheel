@@ -63,9 +63,11 @@
 // system that applies each idempotency key once, an outage probe, and a fault
 // loop that injects one fault at a time: SIGKILL of a worker process, SIGKILL
 // of the scheduler process, the termination of every database backend the run
-// opened, and Config.FailoverCmd at the offsets Config.FailoverAt names. Each fault
-// opens a window that closes when the system is seen to have recovered, and the
-// next fault waits for it.
+// opened, the suspension of a worker process, and Config.FailoverCmd at the offsets
+// Config.FailoverAt names. Each fault opens a window that closes when the system is
+// seen to have recovered, and the next fault waits for it. With Config.LimitKeys the
+// jobs are under a limit, and an operator pauses, resumes, reschedules and cancels
+// some of them.
 //
 // # The ledger
 //
@@ -83,7 +85,9 @@
 // disappears sooner than retention could have removed it), no job runs twice at
 // once, every effect key is applied once, every transactional enqueue agrees
 // with its transaction, every fan-out and group parent got exactly its
-// children, every fault recovered, and no process exited unexplained. It also
+// children, every fault recovered, no process exited unexplained, and, on a run
+// with a limit, no key ever had more jobs running than its cap, and PostgreSQL
+// broke no deadlock. It also
 // judges whether each pruned table stopped growing, by comparing its high-water
 // mark in the run's final third with the one in its middle third. Each check is
 // pass, fail or inconclusive, and the report says why.

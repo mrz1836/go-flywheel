@@ -112,6 +112,7 @@ To test the jobs of your own program, see [Testing your jobs](guides/testing.md)
 | [The scheduler and retention](guides/scheduler-and-retention.md) | Leader election, bounded maintenance, retention windows, and the queue-health line. Read it before the tables grow large. |
 | [Benchmarks](BENCHMARKS.md) | The measured baseline, its environment, and the commands behind every number. Read it when you size a deployment. |
 | [One-hour soak report](benchmarks/soak-1h-local.md) | The generated report of one local soak run. Read it to see what the soak harness checks. |
+| [Soak report with limits](benchmarks/limits-soak-30m.md) | The same for half an hour with 1,000 keys of a limit. Read it to see how a limit holds while processes die. |
 
 <br>
 

@@ -268,6 +268,7 @@ func TestParseFlagsMapsEverySoakFlag(t *testing.T) {
 		"-failover-cmd", "docker restart pg",
 		"-failover-at", "12m,28m",
 		"-recover-timeout", "4m",
+		"-limit-keys", "1000", "-limit-cap", "2",
 		"-summary-out", "soak.md",
 	}, io.Discard)
 	if err != nil {
@@ -287,6 +288,8 @@ func TestParseFlagsMapsEverySoakFlag(t *testing.T) {
 		{"FailoverCmd", opts.cfg.FailoverCmd, "docker restart pg"},
 		{"FailoverAt", opts.cfg.FailoverAt, "12m,28m"},
 		{"RecoverTimeout", opts.cfg.RecoverTimeout, 4 * time.Minute},
+		{"LimitKeys", opts.cfg.LimitKeys, 1000},
+		{"LimitCap", opts.cfg.LimitCap, 2},
 		{"summaryOut", opts.summaryOut, "soak.md"},
 	}
 	for _, c := range checks {

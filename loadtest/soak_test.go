@@ -60,9 +60,9 @@ func TestSoakFailoverHelper(t *testing.T) {
 }
 
 // TestSoakShortRunPostgres is the soak end to end against a real server, sized
-// to fit a CI job: two worker processes and a scheduler process for about two
-// and a half minutes, with every fault kind injected at least once and a failover
-// command run part way through.
+// to fit a CI job: two worker processes and a scheduler process for about three
+// minutes, with every fault kind injected at least once and a failover command run
+// part way through. Its jobs are under a limit, of few enough keys that it binds.
 //
 // It asserts every invariant passes, every process exit is explained, every fault
 // window recovers inside the envelope, and the workload really exercised what the
@@ -83,7 +83,8 @@ func TestSoakShortRunPostgres(t *testing.T) {
 		Lease: 8 * time.Second, ReclaimGrace: 8 * time.Second, SweepInterval: time.Second,
 		RetentionMaxAge: 30 * time.Second, RetentionInterval: 5 * time.Second,
 		CheckInterval: 2 * time.Second, SampleInterval: 5 * time.Second,
-		Duration: 150 * time.Second, Timeout: 8 * time.Minute,
+		LimitKeys: 10, LimitCap: 2,
+		Duration: 180 * time.Second, Timeout: 8 * time.Minute,
 		FaultEvery: 15 * time.Second,
 		FaultKinds: strings.Join(SoakFaultKinds(), ","),
 		FailoverCmd: shellQuote(exe) +
@@ -114,8 +115,8 @@ func TestSoakShortRunPostgres(t *testing.T) {
 			t.Errorf("check %s = %s (%d of %d): %s", c.Name, c.Verdict, c.Violations, c.Checked, c.Detail)
 		}
 	}
-	if len(s.Checks) != 8 {
-		t.Errorf("got %d checks, want 8", len(s.Checks))
+	if len(s.Checks) != 10 {
+		t.Errorf("got %d checks, want 10", len(s.Checks))
 	}
 
 	kinds := map[string]int{}

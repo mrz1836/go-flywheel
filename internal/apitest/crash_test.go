@@ -196,6 +196,7 @@ func TestCrashChild(t *testing.T) {
 	registerStopScenarios()
 	registerExpiryScenario()
 	registerLimitScenario()
+	registerCappedScenario()
 	crashtest.RunChild(t)
 }
 

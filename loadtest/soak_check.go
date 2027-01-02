@@ -57,7 +57,9 @@ type soakAttempt struct {
 	Behavior    string
 	Parent      string
 	ChildIndex  int
-	StartedAt   time.Time
+	// LimitKey is the job's key under the soak's limit, empty for none.
+	LimitKey  string
+	StartedAt time.Time
 	// EndedAt is zero while the attempt is open: its worker has not returned, or
 	// its process died before it could.
 	EndedAt time.Time
@@ -130,6 +132,70 @@ func scanOverlaps(attempts []soakAttempt, deaths map[string]time.Time) (found []
 		}
 	}
 	return found, pending
+}
+
+// startsOverCap counts the attempts of one key, in the order they started, that
+// started while limit others of the key still ran. An attempt left open by a killed
+// process ran until that process's death at the latest. Those of a job in cancelled
+// don't count: a cancel gives the job's place away at once, while its worker may
+// still run.
+func startsOverCap(attempts []soakAttempt, limit int, deaths map[string]time.Time, cancelled map[string]bool) int {
+	over := 0
+	var running []time.Time // when each ends
+	for _, a := range attempts {
+		if cancelled[a.JobID] {
+			continue
+		}
+		end, open := attemptEnd(a, deaths)
+		if open {
+			end = a.StartedAt.Add(math.MaxInt64)
+		}
+		running = slices.DeleteFunc(running, func(t time.Time) bool { return !t.After(a.StartedAt) })
+		if running = append(running, end); len(running) > limit {
+			over++
+		}
+	}
+	return over
+}
+
+// limitCheck judges what startsOverCap counted over attempts of limited jobs.
+func limitCheck(keys, limit int, over, attempts int64, err error) SoakCheck {
+	c := SoakCheck{Name: checkLimitHeld, Verdict: VerdictPass, Checked: attempts, Violations: over}
+	switch {
+	case over > 0:
+		c.Verdict = VerdictFail
+		c.Detail = fmt.Sprintf("%d attempts started while %d others of their key ran", over, limit)
+	case err != nil:
+		c.Verdict = VerdictInconclusive
+		c.Detail = "the ledger could not be read: " + err.Error()
+	case attempts == 0:
+		c.Verdict = VerdictInconclusive
+		c.Detail = "no job under the limit ran"
+	default:
+		c.Detail = fmt.Sprintf("never more than %d of a key at once, across %d attempts of %d keys", limit, attempts, keys)
+	}
+	return c
+}
+
+// deadlockCheck judges PostgreSQL's count of the deadlocks it broke in the
+// database, before the run and after it: everybody's, so the run needs a database
+// to itself. A server that crashed has lost the count.
+func deadlockCheck(before, after int64, err error) SoakCheck {
+	c := SoakCheck{Name: checkNoDeadlock, Verdict: VerdictPass, Violations: max(after-before, 0)}
+	switch {
+	case err != nil:
+		c.Verdict = VerdictInconclusive
+		c.Detail = "the server's count could not be read: " + err.Error()
+	case after < before:
+		c.Verdict = VerdictInconclusive
+		c.Detail = "the server lost its count during the run"
+	case after > before:
+		c.Verdict = VerdictFail
+		c.Detail = fmt.Sprintf("PostgreSQL broke %d deadlocks in the database, the run's or those of whatever else used it", after-before)
+	default:
+		c.Detail = "PostgreSQL broke no deadlock in the database"
+	}
+	return c
 }
 
 // clockStepNearby is how close to an overlap a clock step must be to explain it.

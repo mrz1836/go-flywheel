@@ -369,14 +369,15 @@ What there is to choose is the size of each [limit](guides/limits-and-admission.
 - **Wire a [hub](#wake-ups), and new jobs start at once.** Without one, a job under a limit waits for the scheduler's next pass, each
   `TickInterval` (1 s). The jobs behind it don't: a runner lets the next one in as soon as one of the key has ended.
 - **A job without a limit costs next to nothing more.** While no job has one, a scheduler makes one small read each second, and a runner
-  one every five.
+  one every five. Nor do held jobs slow a claim: a million of them cost it [no more than a million finished
+  ones](BENCHMARKS.md#limits-per-key).
 - **A job under a limit is written once or twice more:** when it is let in, and before that when its time came and there was no
   room. At the end of one, the runner lets the next in by a short transaction of its own, for all that ended since the last.
-- **Starts of one key take turns.** That shows only where hundreds of short jobs a second share one key. Keys don't hold each
-  other up. One that is in use has a row of its own, which the sweep removes when it has rested, so a customer without work costs
+- **Starts of one key take turns.** That shows only where thousands of very short jobs a second share one key: with a cap of 50, one
+  key ran 6,300 jobs a second that did nothing. Keys don't hold each other up. One that is in use has a row of its own, which the sweep removes when it has rested, so a customer without work costs
   nothing.
 - **Close old transactions.** While one is open anywhere in a PostgreSQL database, a busy key slows down, and the more the longer
-  it stays ([how to find it](guides/limits-and-admission.md#old-transactions-slow-a-limit-down)).
+  it stays: that same key fell to 217 jobs a second in five minutes ([how to find it](guides/limits-and-admission.md#old-transactions-slow-a-limit-down)).
 
 <br>
 

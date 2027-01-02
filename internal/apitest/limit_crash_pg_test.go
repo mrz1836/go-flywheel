@@ -14,3 +14,8 @@ func TestReleaseWithoutCommitSeenIsRepairedBySweepPostgres(t *testing.T) {
 	db, dsn := newCrashPostgres(t)
 	missedReleaseIsRepaired(t, db, dsn)
 }
+
+func TestLimitHoldsThroughFaultsPostgres(t *testing.T) {
+	t.Parallel()
+	limitHoldsThroughFaults(t, newCrashPostgres)
+}

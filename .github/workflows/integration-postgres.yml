@@ -351,11 +351,11 @@ jobs:
       # again and succeeds; the second gives every job one attempt, so each job the
       # kill caught on its last attempt must end discarded, never claimed again.
       #
-      # The short soak runs two worker processes and a scheduler process for two
-      # and a half minutes, SIGKILLs each kind of process, terminates every backend
-      # the run opened, and runs a failover command, while checking that no job is
-      # lost or runs twice at once, every effect key is applied once and every
-      # transactional enqueue matches its transaction.
+      # The short soak runs two worker processes and a scheduler process for three
+      # minutes, SIGKILLs each kind of process, suspends a worker process, terminates
+      # every backend the run opened, and runs a failover command, while checking that
+      # no job is lost or runs twice at once, no key goes over its limit, every effect
+      # key is applied once and every transactional enqueue matches its transaction.
       #
       # All are sized as assertions rather than measurements so they fit this job's
       # budget; the measurements live in the benchmarks, which never run here.

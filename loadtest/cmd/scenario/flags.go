@@ -151,13 +151,16 @@ func parseFlags(args []string, stderr io.Writer) (options, error) {
 		"soak mix: inject the next fault of -fault-kinds this often (0 injects none)")
 	fs.StringVar(&opts.cfg.FaultKinds, "fault-kinds", "",
 		"soak mix: the faults -fault-every rotates through, a comma list of "+
-			strings.Join(loadtest.SoakFaultKinds(), ", ")+" (default all three)")
+			strings.Join(loadtest.SoakFaultKinds(), ", ")+" (default all)")
 	fs.StringVar(&opts.cfg.FailoverCmd, "failover-cmd", "",
 		"soak mix: a shell command that fails the database over, run under sh -c at each -failover-at")
 	fs.StringVar(&opts.cfg.FailoverAt, "failover-at", "",
 		"soak mix: comma list of offsets into the run at which to run -failover-cmd, such as 2h,8h,14h")
 	fs.DurationVar(&opts.cfg.RecoverTimeout, "recover-timeout", 0,
 		"soak mix: how long recovery from a failover may take before it counts as a failure (0 selects 10m)")
+	fs.IntVar(&opts.cfg.LimitKeys, "limit-keys", 0,
+		"soak mix: put the jobs under a limit with this many keys, with -limit-cap, and control some of them (0 is no limit)")
+	fs.IntVar(&opts.cfg.LimitCap, "limit-cap", 0, "soak mix: how many jobs of one key may run at once")
 	fs.StringVar(&opts.summaryOut, "summary-out", "", "soak mix: write the Markdown summary here")
 
 	if err := fs.Parse(args); err != nil {

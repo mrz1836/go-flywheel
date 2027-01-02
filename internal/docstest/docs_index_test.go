@@ -129,7 +129,7 @@ func TestGuidesLeadToTheNext(t *testing.T) {
 }
 
 // generatedPages are written by a tool, which would drop a header added by hand.
-var generatedPages = map[string]bool{"docs/benchmarks/soak-1h-local.md": true}
+var generatedPages = map[string]bool{"docs/benchmarks/soak-1h-local.md": true, "docs/benchmarks/limits-soak-30m.md": true}
 
 // TestPagesOpenWithTheLogo expects every page to start with the logo, linked to
 // the README, with an image for each theme that exists.
