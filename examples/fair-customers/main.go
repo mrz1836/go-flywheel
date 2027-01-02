@@ -114,9 +114,9 @@ func newService(
 				return
 			}
 		}
-		reports := make([]BuildReport, count)
-		for i := range reports {
-			reports[i] = BuildReport{Customer: customer, Number: i + 1}
+		var reports []BuildReport
+		for i := range count {
+			reports = append(reports, BuildReport{Customer: customer, Number: i + 1})
 		}
 		if _, err := flywheel.InsertManyTyped(r.Context(), client, reports, flywheel.InsertOpts{
 			Queue: "reports",
