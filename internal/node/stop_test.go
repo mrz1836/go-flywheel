@@ -434,6 +434,7 @@ func TestANodeWithNothingRunningStopsAtOnce(t *testing.T) {
 		close(work.release)
 		r := startSQLite(t, work, NodeConfig{RegistryInterval: time.Hour})
 		ft.WaitForJobState(t, r.db, r.job.ID, core.StateSucceeded, nodeHung)
+		synctest.Wait() // the job has succeeded a moment before its slot is free
 		began := time.Now()
 		r.cancel()
 		assertAbout(t, 0, r.awaitInBubble(t, began))
