@@ -17,32 +17,46 @@ import (
 // for a statement that names no state.
 func TestControlsReadOnlyTheJobsTheyNamePostgres(t *testing.T) {
 	t.Parallel()
+	check := func(t *testing.T, db Executor, sent map[string][]boundStatement) {
+		t.Helper()
+		for name, statements := range sent {
+			for _, s := range statements {
+				tx := beginTx(t, db)
+				mustExec(t, tx, `PREPARE control AS `+s.query)
+				for _, mode := range []string{"force_custom_plan", "force_generic_plan"} {
+					mustExec(t, tx, `SET LOCAL plan_cache_mode = `+mode)
+					lines, err := queryStrings(t.Context(), tx,
+						inlineSQL(`EXPLAIN (COSTS OFF) EXECUTE control(`+placeholderList(len(s.args))+`)`, s.args))
+					require.NoError(t, err)
+					plan := strings.Join(lines, "\n")
+					for _, wide := range widePlans("Seq Scan on jobs") {
+						assert.NotContains(t, plan, wide, "%s, %s: %s\n%s", name, mode, s.query, plan)
+					}
+				}
+				mustExec(t, tx, `DEALLOCATE control`)
+				require.NoError(t, tx.Rollback(t.Context()))
+			}
+		}
+	}
 	onBothIDTypes(t, func(t *testing.T, open dbOpener) {
 		t.Helper()
+		unwatched := func(t *testing.T) *testDB {
+			t.Helper()
+			db := open(t)
+			mustExec(t, db, `ALTER TABLE jobs SET (autovacuum_enabled = false)`)
+			return db
+		}
 		for _, when := range []string{statsQuiet, statsLive} {
 			t.Run(when, func(t *testing.T) {
 				t.Parallel()
-				db := open(t)
-				mustExec(t, db, `ALTER TABLE jobs SET (autovacuum_enabled = false)`)
-				for name, statements := range controlsOnHeldJobs(t, db, when, `ANALYZE jobs`) {
-					for _, s := range statements {
-						tx := beginTx(t, db)
-						mustExec(t, tx, `PREPARE control AS `+s.query)
-						for _, mode := range []string{"force_custom_plan", "force_generic_plan"} {
-							mustExec(t, tx, `SET LOCAL plan_cache_mode = `+mode)
-							lines, err := queryStrings(t.Context(), tx,
-								inlineSQL(`EXPLAIN (COSTS OFF) EXECUTE control(`+placeholderList(len(s.args))+`)`, s.args))
-							require.NoError(t, err)
-							plan := strings.Join(lines, "\n")
-							for _, wide := range []string{"jobs_state", "jobs_finished", "Seq Scan on jobs"} {
-								assert.NotContains(t, plan, wide, "%s, %s: %s\n%s", name, mode, s.query, plan)
-							}
-						}
-						mustExec(t, tx, `DEALLOCATE control`)
-						require.NoError(t, tx.Rollback(t.Context()))
-					}
-				}
+				db := unwatched(t)
+				check(t, db, controlsOnHeldJobs(t, db, when, `ANALYZE jobs`))
 			})
 		}
+		t.Run("and so do others", func(t *testing.T) {
+			t.Parallel()
+			db := unwatched(t)
+			check(t, db, statementsByID(t, db, `ANALYZE jobs`))
+		})
 	})
 }

@@ -71,9 +71,10 @@ const (
 	StateScheduled JobState = "scheduled"
 	// StatePaused is non-terminal but not claimable: an operator has paused the job
 	// so no runner picks it up, and it stays so until a resume returns it to
-	// available. A paused batch is unfinished work, so it keeps RunUntilIdle polling,
-	// but no claim will ever advance it. A pause doesn't stop a job's expiry: at that it
-	// is ended, paused or not. See PauseByParent/ResumeByParent.
+	// available, or to held under a limit. A paused batch is unfinished work, so it
+	// keeps RunUntilIdle polling, but no claim will ever advance it. A pause doesn't
+	// stop a job's expiry: at that it is ended, paused or not. See
+	// PauseByParent/ResumeByParent.
 	StatePaused JobState = "paused"
 	// StateHeld is a live job that the runtime itself keeps out of the claim until its hold
 	// ends, as paused is one that an operator does. It is unfinished work too, and expires
@@ -173,13 +174,13 @@ type Classifier interface {
 }
 
 // Defaults is an optional worker interface that declares a kind's routing once, on its
-// worker, and what follows its jobs. Register calls Defaults once and keeps eight of
+// worker, and what follows its jobs. Register calls Defaults once and keeps nine of
 // the fields it returns: Queue, Priority, MaxAttempts, Timeout, ExpiresIn,
-// ExecutorClass, Tags, and OnEnd. Every other field (UniqueKey, UniqueActiveKey,
+// ExecutorClass, Tags, Limit, and OnEnd. Every other field (UniqueKey, UniqueActiveKey,
 // ScheduleAt, ExpiresAt, Parent, Exec, RequestID, Metadata) is ignored: use ExpiresIn
 // for a kind.
 //
-// An insert that knows the worker's Registry fills each of the first seven it leaves
+// An insert that knows the worker's Registry fills each of the first eight it leaves
 // zero from them, so a field the call sets always wins. These inserts know it:
 //   - Registry.Enqueue, through any Client;
 //   - every insert through a Client built with ClientOpts.Registry: Insert,
@@ -194,7 +195,7 @@ type Classifier interface {
 //
 // A field resolves in this order: the call's own value, then the kind's
 // Defaults, then the runtime's default (queue "default", priority 100, 25
-// attempts, no timeout, no expiry, AnyClass, no tags). Tags count as left zero when
+// attempts, no timeout, no expiry, AnyClass, no tags, no limit). Tags count as left zero when
 // the call names none, and the kind's then replace them whole, never merged. ExpiresIn
 // counts as set when the call sets ExpiresAt, or a negative ExpiresIn for no expiry. A
 // FollowUp names no max attempts, timeout or expiry, so a follow-up takes those from
@@ -205,6 +206,16 @@ type Classifier interface {
 // is one the call left unset, a call cannot choose AnyClass for a kind whose
 // Defaults name an ExecutorClass, or no tags for a kind whose Defaults name some.
 // The Defaults tags meet the limits InsertOpts.Tags does, at each insert.
+//
+// Limit holds for every job of the kind, whoever inserts it. It gives the Name alone, and an
+// insert may give only the Key: Register panics for a Limit with a Key, which would be that of
+// every job. A job that was inserted by somebody who doesn't know the Registry, by plain SQL or
+// before the worker named a limit is under none. The Runner that claims it doesn't start it then,
+// but puts it under the limit, with no key, and holds it until the limit lets it in. That takes
+// one claim more, which counts in Job.Attempt, but it spends no attempt and leaves no run. A job
+// whose insert named another limit keeps that. In a rolling deploy that first gives a kind a limit,
+// the runners of the older build start the jobs that were inserted without it, and more of the kind
+// may run at once than the limit allows until the last of them has stopped.
 //
 // OnEnd is not a default but an addition: every job of the kind has it, beside the OnEnd
 // of its insert. An insert that knows the Registry writes it, or else the Runner that
@@ -247,8 +258,9 @@ type Job[A Args] struct {
 	// more on every claim after it. Every claim counts, including one that ended
 	// in a snooze, which raises MaxAttempts by one so it spends none of the retry
 	// budget, a deferral by a runner that does not register the kind (see
-	// RunnerConfig.UnknownKindGrace), which is a snooze too, and an attempt that a
-	// shutdown interrupted, which raises it as well. So a worker's first
+	// RunnerConfig.UnknownKindGrace), which is a snooze too, an attempt that a
+	// shutdown interrupted, which raises it as well, and a claim that only put the job
+	// under the limit of its kind (Defaults), which does so too. So a worker's first
 	// run of a job can see an Attempt above 1, and a retry backoff keyed on it
 	// (the Runner's, or a Retryable's) starts from that rung. What each of them
 	// preserves is the headroom, MaxAttempts - Attempt.
@@ -337,14 +349,18 @@ type RawJob struct {
 	ParentJobID *string
 	Tags        []string
 	// CreatedAt is when the job was inserted; the Runner hands it to the worker
-	// as Job.EnqueuedAt and measures RunnerConfig.UnknownKindGrace from it. A
-	// Driver that leaves it zero opts every job out of that grace.
+	// as Job.EnqueuedAt and measures RunnerConfig.UnknownKindGrace from it, but
+	// for a job under a limit. A Driver that leaves it zero opts every job out of
+	// that grace.
 	CreatedAt time.Time
 	// ScheduledAt is when this attempt became claimable. A retry or a snooze
 	// moves it forward, so it is not the enqueue time. A job that a shutdown handed
 	// back, or the lease sweep, keeps it, so it can lie before the attempt that was
 	// stopped.
 	ScheduledAt time.Time
+	// Limit is the limit the job is under (InsertOpts.Limit), zero for none. The finalize
+	// goes by it to give the job's slot back.
+	Limit LimitKey
 	// Metadata is the raw jobs.metadata JSON blob. The Runner threads its request_id
 	// through to the worker's ctx and slog attrs, hands the whole object to the worker
 	// as Job.Metadata and to every Middleware as Attempt.Metadata, and the finalize
@@ -452,6 +468,10 @@ type FollowUp struct {
 	// merged object past MaxMetadataBytes is left out.
 	Tags     []string
 	Metadata map[string]any
+	// Limit puts the follow-up under a limit, as InsertOpts.Limit does, and one that leaves its
+	// Name empty takes its kind's (Defaults). A refused one discards the job that returns it, as
+	// a refused tag does.
+	Limit LimitKey
 	// OnEnd lists what to enqueue when the follow-up ends, as InsertOpts.OnEnd does. A refused
 	// entry discards the job that returns it, as a refused tag does.
 	OnEnd []Continuation
@@ -460,8 +480,8 @@ type FollowUp struct {
 // InsertOpts configures a single Insert.
 //
 // Through Registry.Enqueue, or a Client built with ClientOpts.Registry, each of
-// Queue, Priority, MaxAttempts, Timeout, ExpiresIn, ExecutorClass, and Tags left zero
-// takes the kind's Defaults; see Defaults.
+// Queue, Priority, MaxAttempts, Timeout, ExpiresIn, ExecutorClass, Tags, and the Name of
+// Limit left zero takes the kind's Defaults; see Defaults.
 //
 // For worked recipes and a decision table covering UniqueKey, UniqueActiveKey,
 // the bucketed-key pattern, and correlating side effects to an attempt, see
@@ -518,7 +538,25 @@ type InsertOpts struct {
 	// on SQLite it is compared with the claiming process's clock. A time computed
 	// from your own clock (time.Now().Add(d)) carries that clock's error with it.
 	// Nil makes the job claimable at once.
-	ScheduleAt    *time.Time
+	ScheduleAt *time.Time
+	// Limit bounds how many jobs of one Key run at once, and how fast they start, across all
+	// queues and processes on the database. Name is the rule, a row of the table job_limits. A
+	// change to the rule counts for the jobs that wait already. The zero value is no limit, and
+	// so is a Name without a rule.
+	//
+	// The job is StateHeld until it is due and the limit has room for it (JobView.Hold). The
+	// lowest Priority goes first, and among equals the one due first. ScheduledAt then becomes
+	// the time at which the job may start.
+	//
+	// From then on the job counts against the limit, until it ends, fails or snoozes. It does
+	// so even if no runner serves its queue or executor class, and the other jobs of its Key
+	// wait for it. Pausing its queue frees its place at the next lease sweep.
+	//
+	// A kind can name the limit of its jobs (Defaults). Then give the Key alone, or nothing.
+	//
+	// A *ValidationError means a Key without a Name, given here or by the kind, a Name with "="
+	// in it, or a Name or Key that is longer than 256 bytes or holds a NUL or invalid UTF-8.
+	Limit         LimitKey
 	Parent        *string
 	Priority      int
 	ExecutorClass ExecutorClass

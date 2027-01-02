@@ -146,8 +146,9 @@
                     "type": "TEXT"
                 },
                 {
+                    "default": "''",
                     "name": "limit_key",
-                    "not_null": false,
+                    "not_null": true,
                     "type": "TEXT"
                 },
                 {
@@ -1320,6 +1321,29 @@
                 "scope",
                 "name",
                 "key"
+            ]
+        },
+        {
+            "columns": [
+                {
+                    "name": "id",
+                    "not_null": false,
+                    "type": "INTEGER"
+                },
+                {
+                    "name": "name",
+                    "not_null": true,
+                    "type": "TEXT"
+                },
+                {
+                    "name": "key",
+                    "not_null": true,
+                    "type": "TEXT"
+                }
+            ],
+            "name": "job_key_nudges",
+            "primary_key": [
+                "id"
             ]
         }
     ]

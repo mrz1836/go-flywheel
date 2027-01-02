@@ -131,6 +131,7 @@ The table is empty when the code returned before it enqueued anything, when it e
 | `Queue`, `Priority`, `MaxAttempts`, `ExecutorClass`, `UniqueKey`, `UniqueActiveKey`, `Parent` | it has the same value |
 | `Timeout` | it has the same timeout, in whole milliseconds, which is how it is stored |
 | `ScheduleAt`, `ExpiresAt` | it is due, or expires, at the same time, to the microsecond |
+| `Limit` | it is under that limit, with the same key. With a `Key` alone, whatever the name of the limit, which its kind can give |
 | `ExpiresIn` | it expires that long after it is due, whichever of the two options the insert was given. It may be later by a tenth, or by a second if that is more, since on PostgreSQL a job inserted late in a transaction is due from the start of that. A negative one matches a job that never expires |
 | `Tags` | it has every tag you name. It may have more |
 | `Metadata` | it has every key you name, with an equal value. It may have more |
@@ -364,7 +365,8 @@ func TestApprovedInvoiceIsEmailed(t *testing.T) {
 ```
 
 Only that job runs, even when others are due before it. The test fails, with the reason, if your runner could not take
-the job now: it is finished, paused or held, it is due later or has expired, or it is on a queue the runner doesn't serve.
+the job now: it is finished or paused, its limit has no room for it, it is due later or has expired, or it is on a queue
+the runner doesn't serve.
 
 - **`env.Context()` is the test's context with [the `Env`'s clock](#set-the-clock) on it.** Pass it to the code that
   enqueues.
@@ -372,6 +374,8 @@ the job now: it is finished, paused or held, it is due later or has expired, or 
   `Work` refuses `InsertOpts.Exec`.
 - **A job that is to be retried is not due yet,** so a second `RunJob` fails. [`Drain` or `Advance`](#move-time) moves the
   clock and runs it.
+- **A job under a limit that is to run again is `flywheel.StateHeld`,** and not `StateRetryable` or `StateScheduled`, which
+  `got.Run.JobState` says all the same.
 
 ### What follows a job, such as an undo
 
@@ -510,8 +514,8 @@ func TestEmailInvoiceIsSentOnceTheServerIsBack(t *testing.T) {
 }
 ```
 
-A snooze, a job scheduled for next week, a follow-up and [what runs after it](what-runs-next.md) are run the same way. A
-retry's delay is partly random, so check that the retry ran, not when.
+A snooze, a job scheduled for next week, a follow-up, [what runs after it](what-runs-next.md) and a job that waits for a start
+under the rate of its limit are run the same way. A retry's delay is partly random, so check that the retry ran, not when.
 
 **A job that waits past its [expiry](expiring-jobs.md) is ended,** as by a scheduler in production, whether you gave the
 `Env` one or not, and each call logs how many it ended. What follows them runs with the other jobs. A paused job
@@ -634,8 +638,8 @@ each minute also gets there within a day, so advance it by hours.
 - **Shorten real time.** A timeout, `time.Sleep` and a network call in a worker take as long as they take. To test a
   timeout, give the job a short one: `flywheel.InsertOpts{Timeout: 20 * time.Millisecond}`.
 - **Time an attempt.** The duration that its run records is zero, because the clock stands still.
-- **Run several jobs at once.** It runs one at a time, whatever `Concurrency` says, and it doesn't ask the `Limiter`. To
-  find a race, [start a real node](#test-with-a-real-node).
+- **Run several jobs at once.** It runs one at a time, whatever `Concurrency` says, and it doesn't ask the `Limiter`. The
+  rules of limits that are in the test's database do hold. To find a race, [start a real node](#test-with-a-real-node).
 - **Be several runners.** Each `Env` has a clock of its own, so one for each runner would be several clocks. If your runners
   share a registry, copy the config of one, and set `Queues` to all the queues the test needs.
 - **Add what surrounds your runner.** The `Observer` and the `Wakeups` that a `Node` fills in aren't there, so set them on

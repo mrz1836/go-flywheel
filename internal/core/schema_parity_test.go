@@ -22,7 +22,7 @@ var parityFixtures = []struct {
 		"limiter_holds (table)", "job_run_finishes (table)", "job_stats_hourly (table)", "job_stats_progress (table)",
 		"job_audit (table)", "job_kinds (table)", "job_error_groups_hourly (table)", "job_queue_samples (table)",
 		"job_nodes (table)", "job_queues (table)", "job_run_logs (table)", "job_leaders (table)",
-		"job_limits (table)", "job_keys (table)",
+		"job_limits (table)", "job_keys (table)", "job_key_nudges (table)",
 	}},
 	{name: "legacy", install: installLegacySchema, want: []string{
 		"jobs.on_end", "jobs.on_children_end", "jobs.source_job_id", "jobs.expires_at",
@@ -35,11 +35,11 @@ var parityFixtures = []struct {
 		"limiter_buckets.rate_override", "limiter_buckets.burst_override", "job_run_finishes (table)",
 		"job_stats_hourly (table)", "job_stats_progress (table)", "job_audit (table)", "job_kinds (table)",
 		"job_error_groups_hourly (table)", "job_queue_samples (table)", "job_nodes (table)", "job_queues (table)",
-		"job_run_logs (table)", "job_leaders (table)", "job_limits (table)", "job_keys (table)",
+		"job_run_logs (table)", "job_leaders (table)", "job_limits (table)", "job_keys (table)", "job_key_nudges (table)",
 	}},
 	{name: "previous release", install: installPreviousReleaseSchema, want: []string{
 		"jobs.limit_name", "jobs.limit_key", "jobs.hold_reason", "jobs.hold_until", "jobs.held_at",
-		"job_kinds.limit_name", "job_queue_samples.held", "job_limits (table)", "job_keys (table)",
+		"job_kinds.limit_name", "job_queue_samples.held", "job_limits (table)", "job_keys (table)", "job_key_nudges (table)",
 	}},
 	{name: "before run logs, without the schedule, progress and limit columns", install: func(t *testing.T, db Executor) {
 		installBeforeRunLogsSchema(t, db)
@@ -54,7 +54,7 @@ var parityFixtures = []struct {
 		"limiter_buckets.max_concurrent_override", "limiter_buckets.rate_override", "limiter_buckets.burst_override",
 		"job_stats_hourly.interrupted", "job_kinds.on_end", "job_kinds.expires_in_ms", "job_kinds.limit_name",
 		"job_queue_samples.held", "job_queues.max_concurrency",
-		"job_run_logs (table)", "job_leaders (table)", "job_limits (table)", "job_keys (table)",
+		"job_run_logs (table)", "job_leaders (table)", "job_limits (table)", "job_keys (table)", "job_key_nudges (table)",
 	}},
 	{name: "current with three gaps", install: func(t *testing.T, db Executor) {
 		require.NoError(t, Migrate(t.Context(), db))

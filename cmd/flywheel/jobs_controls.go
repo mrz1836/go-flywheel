@@ -18,10 +18,11 @@ func newJobsRescheduleCmd(configPath *string) *cobra.Command {
 	cmd := &cobra.Command{
 		Use:   "reschedule <job-id>",
 		Short: "Move a waiting job to another time",
-		Long: `A waiting job (available, retryable, scheduled, paused, or held) keeps its state
-and runs at --at instead. A time in the past makes it due now. An expiry that the
-new time reaches, or that has passed, is cleared. A running job and a finished one
-are refused.`,
+		Long: `A waiting job (available, retryable, scheduled, paused, or held) runs at --at
+instead. A time in the past makes it due now. A paused job stays paused, and any
+other under a limit is held until its time, and then until the limit has room. An
+expiry that the new time reaches, or that has passed, is cleared. A running job and
+a finished one are refused.`,
 		Args: cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			ts, err := time.Parse(time.RFC3339, at)

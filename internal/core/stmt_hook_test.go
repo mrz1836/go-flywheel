@@ -77,7 +77,7 @@ func beforeFirstUpdate(t testing.TB, db Executor, query string) *atomic.Bool {
 func isLockJobRead(query string) bool {
 	return strings.HasPrefix(strings.ReplaceAll(normalizeSQL(query), ", ", ","),
 		"SELECT id,state,kind,parent_job_id,priority,scheduled_at,expires_at,attempt,"+
-			"unique_key,unique_active_key,deleted_at FROM jobs ")
+			"unique_key,unique_active_key,deleted_at,limit_name,limit_key FROM jobs ")
 }
 
 // sqlVerb is a statement's first word in upper case: SELECT, UPDATE, WITH,
@@ -98,7 +98,7 @@ func normalizeSQL(query string) string {
 
 // pendingCountPrefix is how RunUntilIdle's pending count begins, as
 // normalizeSQL renders it.
-const pendingCountPrefix = "SELECT count(*) FROM jobs WHERE state IN"
+const pendingCountPrefix = "SELECT count(*), count(CASE WHEN state = 'held' THEN 1 END) FROM jobs WHERE state IN"
 
 // jobStateReadPrefix is how a read of one job's state by id begins, as
 // normalizeSQL renders it: the heartbeat's read after a lost claim, and a

@@ -173,7 +173,11 @@ func (r *Runner) startHeartbeat(
 					continue
 				case renewalCompleted:
 					// The attempt is over: nothing is left to renew, and nothing to
-					// cancel.
+					// cancel. A worker that has completed its job itself may go on for
+					// long, and the slot that the job had under a limit is free already.
+					if hooks.completion.done() {
+						r.owe(hooks.completion.freed...)
+					}
 					return
 				}
 				if hooks.cancel == nil {

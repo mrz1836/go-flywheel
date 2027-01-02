@@ -372,8 +372,8 @@ The ids it returns are the rows that landed. A row that collides — with an exi
 earlier in the same statement — is skipped and returns nothing, so a chunk costs one statement. When a row with a
 `UniqueKey` was skipped, and `BatchOpts.SkipDuplicates` is not set, one read names the holders. When a row with an active key
 was skipped, there is the read below, which names its holder too. Each row binds 20 values. When one of them has an
-[expiry](guides/expiring-jobs.md), each binds 22 on PostgreSQL and 21 on SQLite, inside the 24 the chunk maxima (2,730 and
-1,365 rows) are sized for.
+[expiry](guides/expiring-jobs.md), each binds 22 on PostgreSQL and 21 on SQLite, and two more when one of them has a
+`Limit`, inside the 24 the chunk maxima (2,730 and 1,365 rows) are sized for.
 
 <a name="a-unique-active-key-that-is-held"></a>**A `UniqueActiveKey` that is held is looked up,** for a chunk as for a single
 insert, since a job past its expiry holds nothing:
@@ -1403,13 +1403,15 @@ internal/core/migrations/
 - **`0006_job_expiry.sql`** adds to `jobs` when a job stops being worth starting (`expires_at`), and to `job_kinds` the
   default a kind gives its jobs for it (`expires_in_ms`). Both are nullable, and `NULL` is no expiry. The index
   `jobs_expiry` holds the waiting jobs that have one, so a database whose jobs have none writes nothing to it.
-- **`0007_keyed_limits.sql`** adds to `jobs` the limit a job is under and its key (`limit_name`, `limit_key`), and why, until
-  when and since when a job in the state `held` is held (`hold_reason`, `hold_until`, `held_at`). All five are nullable, and
-  `NULL` for a job that is under no limit and not held. `job_kinds` gets the limit a kind puts its jobs under (`limit_name`),
-  and `job_queue_samples` a count of the held jobs (`held`), with a default of zero. It creates `job_limits`, the rules, and
-  `job_keys`, a row for each key in use, which the runtime locks to let the key's jobs in. On PostgreSQL a limit's name and
-  key have the collation `C`, the order of their bytes. Four indexes come with it, `jobs_held`, `jobs_limit_held`,
-  `jobs_limit_used` and `job_keys_wake`. A job under no limit is in none of them.
+- **`0007_keyed_limits.sql`** adds to `jobs` the limit a job is under and its key (`limit_name`, `limit_key`), and why,
+  until when and since when a job in the state `held` is held (`hold_reason`, `hold_until`, `held_at`). `limit_key` is
+  `NOT NULL` and empty by default. The others are nullable, and `NULL` for a job that is under no limit and not held.
+  `job_kinds` gets the limit a kind puts its jobs under (`limit_name`), and `job_queue_samples` a count of the held
+  jobs (`held`), with a default of zero. It creates `job_limits`, the rules, and `job_keys`, a row for each key in use,
+  which the runtime locks to let the key's jobs in. In `job_key_nudges` a transaction of yours that has made room
+  under a key leaves a row, and the runtime looks at the key after your commit and deletes it. On PostgreSQL a limit's name and key have the collation `C`, the
+  order of their bytes. Four indexes come with it, `jobs_held`, `jobs_limit_held`, `jobs_limit_used` and
+  `job_keys_wake`. A job under no limit is in none of them.
 
 What the files build is held to the expected catalogs generated from them (below).
 

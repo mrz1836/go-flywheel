@@ -91,6 +91,10 @@ func PauseQueue(ctx context.Context, db Executor, queue string) error {
 // also wakes the queue's runners on that hub once it commits, and they read the
 // paused set again at once rather than at their next refresh.
 //
+// Jobs on the queue that wait for their limits (InsertOpts.Limit) are let in within about a second of
+// the commit, as far as those have room. The lease sweep sees to the rest: to the keys past the first
+// 10,000 that hold jobs, and to one whose first job came due while the transaction was open.
+//
 // In the same transaction — a savepoint when db is a caller's transaction — it
 // writes one AuditResumed entry for the queue to the control history,
 // attributed to the context's actor, and runs the context's audit hook.
@@ -120,11 +124,20 @@ func ResumeQueue(ctx context.Context, db Executor, queue string) error {
 		if err != nil || changed == 0 {
 			return err
 		}
+		if err := recordAudit(ctx, ex, actor, now,
+			[]auditChange{{target: AuditTargetQueue, targetID: queue, action: AuditResumed}}); err != nil {
+			return err
+		}
+		// A key whose jobs wait on this queue alone may have all its slots free, and then
+		// nothing ends that would have it looked at.
+		names, err := heldNames(ctx, ex)
+		if err != nil {
+			return err
+		}
 		// The wake also tells each Runner on the hub to read the paused set
 		// again, rather than keep the queue paused until its refresh.
-		noteWake(ctx, wakeupsFrom(ctx), ex, true, []string{queue})
-		return recordAudit(ctx, ex, actor, now,
-			[]auditChange{{target: AuditTargetQueue, targetID: queue, action: AuditResumed}})
+		noteWake(ctx, wakeupsFrom(ctx), ex, wakeKind{resume: true, held: len(names) > 0}, []string{queue})
+		return nudgeHeld(ctx, ex, names, queue)
 	})
 	if err != nil {
 		return fmt.Errorf("flywheel: resume queue %q: %w", queue, err)

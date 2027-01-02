@@ -293,10 +293,10 @@ func TestInsertBindsTheExpiryOnce(t *testing.T) {
 	const next = "COALESCE($43::timestamptz, statement_timestamp() + $44::bigint * interval '1 microsecond')"
 	assert.Contains(t, insertExpiringJobPostgresSQL, ", source_job_id, expires_at) VALUES ($1, ")
 	assert.Contains(t, insertExpiringJobPostgresSQL, ", $20, "+expiry+") ON CONFLICT")
-	assert.Contains(t, insertJobsSQL(2, DialectPostgres, true), expiry+"), ($23, ")
-	assert.Contains(t, insertJobsSQL(2, DialectPostgres, true), next+") ON CONFLICT")
+	assert.Contains(t, insertJobsSQL(2, DialectPostgres, insertWith{expiry: true}), expiry+"), ($23, ")
+	assert.Contains(t, insertJobsSQL(2, DialectPostgres, insertWith{expiry: true}), next+") ON CONFLICT")
 	assert.Contains(t, insertExpiringJobSQL, ", $20, $21) ON CONFLICT")
-	assert.Contains(t, insertJobsSQL(2, DialectSQLite, true), ", $20, $21), ($22, $23, ")
+	assert.Contains(t, insertJobsSQL(2, DialectSQLite, insertWith{expiry: true}), ", $20, $21), ($22, $23, ")
 
 	at := time.Date(2026, 3, 8, 9, 30, 0, 0, time.UTC)
 	due := at.Add(time.Hour)
@@ -320,10 +320,10 @@ func TestInsertBindsTheExpiryOnce(t *testing.T) {
 		"after the zero time, which is now": {dbClock{at: at}, InsertOpts{ScheduleAt: new(time.Time), ExpiresIn: time.Minute}, []any{&atExpires}},
 	} {
 		row := buildRow(tc.now, "k", nil, tc.opts)
-		args := insertArgsOn(&row, tc.now, true)
+		args := insertArgsOn(&row, tc.now, insertWith{expiry: true})
 		assert.Equal(t, tc.want, args[20:], name)
 		assert.Equal(t, !strings.HasPrefix(name, "none"), row.expires(), name)
-		assert.Len(t, insertArgsOn(&row, tc.now, false), 20, "%s, in a statement without an expiry", name)
+		assert.Len(t, insertArgsOn(&row, tc.now, insertWith{}), 20, "%s, in a statement without an expiry", name)
 	}
 }
 
@@ -340,7 +340,7 @@ func TestInsertWithoutAnExpiryIsTheShortStatement(t *testing.T) {
 	const next = "($21, COALESCE($22::timestamptz, now()), COALESCE($23::timestamptz, now()), $24, $25, $26, $27, $28, $29, $30, " +
 		"$31, $32, COALESCE($33::timestamptz, now()), $34, $35, $36, $37, $38, $39, $40)"
 	assert.Equal(t, head+row+tail, insertJobPostgresSQL)
-	assert.Equal(t, head+row+", "+next+tail, insertJobsSQL(2, DialectPostgres, false))
+	assert.Equal(t, head+row+", "+next+tail, insertJobsSQL(2, DialectPostgres, insertWith{}))
 	assert.Equal(t, head+"("+placeholderList(20)+")"+tail, insertJobSQL)
 }
 
@@ -1433,7 +1433,7 @@ func unusedExpirySuite(t *testing.T, open dbOpener) {
 	t.Helper()
 	db := open(t)
 	const plain = 20
-	expiring := insertJobBinds(dialectOf(db), true)
+	expiring := insertJobBinds(dialectOf(db), insertWith{expiry: true})
 	at := time.Now().Add(time.Hour).Truncate(time.Microsecond)
 	none, by := InsertOpts{ExpiresIn: -1}, InsertOpts{ExpiresAt: &at}
 	c := NewClientWithOptions(db, ClientOpts{Registry: welcomeRegistry()})

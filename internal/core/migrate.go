@@ -17,7 +17,8 @@ import (
 // registering Node heartbeats, job_queues, the queues an operator paused,
 // job_run_logs, the lines a Runner with CaptureLogs captures, job_leaders,
 // the lease the Schedulers elect their leader through, job_limits, the rules of
-// the limits per key, and job_keys, the keys in use — with their
+// the limits per key, job_keys, the keys in use, and job_key_nudges, those
+// that the runtime is to look at again — with their
 // NOT-NULL constraints, column defaults, and the jobs soft-delete
 // column, plus the partial and unique indexes and the storage parameters. A
 // host in this mode calls Migrate(ctx, db) and nothing else. The limiter tables are
@@ -25,7 +26,7 @@ import (
 //
 // # Choosing an install mode
 //
-// The runtime owns eighteen tables and there are two ways to install them. They are
+// The runtime owns nineteen tables and there are two ways to install them. They are
 // not layers. A host picks exactly one; running both means two migration
 // authorities against one database.
 //

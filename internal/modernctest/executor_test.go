@@ -3,6 +3,7 @@ package modernctest_test
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"path/filepath"
 	"sync"
 	"sync/atomic"
@@ -359,6 +360,43 @@ func TestModerncRunsJobsSideBySide(t *testing.T) {
 			requireEachRanOnce(t, ex, jobs)
 		})
 	}
+}
+
+// TestModerncKeepsToALimit proves that what lets held jobs in works on this driver, which gives
+// a time back by the column it is in: no more jobs of a key run at once than its rule allows,
+// they start no faster than that, and all run, one of them after a failure.
+func TestModerncKeepsToALimit(t *testing.T) {
+	t.Parallel()
+	_, ex := openMigrated(t, filepath.Join(t.TempDir(), "jobs.db"))
+	_, err := ex.Exec(t.Context(), `INSERT INTO job_limits (name, source, scope, limit_key, max_concurrent, rate, interval_ms, updated_at)
+		VALUES ('customer', 'declared', 'all', '', 2, 50, 1000, $1)`, time.Now().UTC())
+	require.NoError(t, err)
+	const jobs = 12
+	for range jobs {
+		_, err := flywheel.Insert(t.Context(), flywheel.NewClient(ex), sendReport{}, flywheel.InsertOpts{
+			Limit: flywheel.LimitKey{Name: "customer", Key: "42"},
+		})
+		require.NoError(t, err)
+	}
+	var calls, working, most atomic.Int32
+	began := time.Now()
+	require.NoError(t, drain(t, runner(t, ex, 4, func(context.Context) error {
+		if n := working.Add(1); n > most.Load() {
+			most.Store(n)
+		}
+		defer working.Add(-1)
+		time.Sleep(5 * time.Millisecond)
+		if calls.Add(1) == 1 {
+			return errors.New("not yet")
+		}
+		return nil
+	})))
+	assert.EqualValues(t, jobs+1, calls.Load())
+	assert.LessOrEqual(t, most.Load(), int32(2))
+	assert.Greater(t, time.Since(began), jobs*20*time.Millisecond, "a start each 20 ms")
+	reclaimed, err := flywheel.Sweep(t.Context(), ex)
+	require.NoError(t, err)
+	assert.Zero(t, reclaimed)
 }
 
 // TestModerncLosesNoFinalizeWithoutTxlock proves runners that share a file, each of

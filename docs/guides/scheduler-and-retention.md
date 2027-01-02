@@ -22,14 +22,15 @@ to turn on retention and choose its windows, and the queue-health line it can lo
 
 ## Maintenance activities
 
-The `Scheduler` runs up to eight maintenance activities, each on its own goroutine and its own
-cadence. Two always run, the expiry pass and the reconcile run unless you turn them off, and the rest run when you turn them
+The `Scheduler` runs up to nine maintenance activities, each on its own goroutine and its own
+cadence. Three always run, the expiry pass and the reconcile run unless you turn them off, and the rest run when you turn them
 on:
 
 | Activity | Cadence | Turned on by |
 |---|---|---|
 | The [periodic](periodic-jobs.md) tick | `TickInterval` (1 s) | always |
-| The lease sweep | `SweepInterval` (30 s) | always |
+| The pass that lets [held jobs](job-controls.md#paused-or-held) in when they are due and their limit has room | `TickInterval` (1 s) | always |
+| The lease sweep, and then a look at the keys of limits for jobs that were left behind | `SweepInterval` (30 s) | always |
 | The expiry pass, which ends [jobs that expired](expiring-jobs.md#how-an-expired-job-ends) | `ExpiryInterval` (5 s) | always, unless `ExpiryInterval` is negative |
 | The [retention](#retention) prune | `RetentionInterval` (1 h) | `RetentionMaxAge` or `AuditRetention` |
 | The [queue-health heartbeat](#the-queue-health-heartbeat) | `HealthSampleInterval` | `HealthSampleInterval` |
@@ -45,7 +46,7 @@ first pass runs one interval after the scheduler starts, so a scheduler that res
 it.
 
 The expiry pass costs a database without such jobs next to nothing: one read of an index that holds only the waiting jobs
-with an expiry. No `Driver` sees it.
+with an expiry. So does the pass over the held jobs where there are none. No `Driver` sees either.
 
 <!-- snippet:node-scheduler -->
 ```go

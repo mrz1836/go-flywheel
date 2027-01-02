@@ -92,7 +92,7 @@ const (
 // kind's Defaults, then the value of the job it follows. Its max attempts, its
 // timeout, and the Tags it leaves empty take its kind's Defaults, or the runtime's. Its
 // expiry is what its kind's ExpiresIn gives it, counted from when it is enqueued, and never
-// that of the job it follows.
+// that of the job it follows. Nor is its limit.
 // The Defaults are read from the Registry of the Client that inserts the job, or of
 // the Runner that records the Result, and again when the job ends, from the Registry
 // of whoever ends it: the Runner, the Scheduler, the Client of an
@@ -120,6 +120,10 @@ type Continuation struct {
 	ExecutorClass ExecutorClass
 	// Tags label it, as InsertOpts.Tags do, under the same limits.
 	Tags []string
+	// Limit puts it under a limit, as InsertOpts.Limit does. One that names no limit takes its
+	// kind's Defaults', never that of the job it follows. A Key alone is refused where nobody
+	// knows a name for it.
+	Limit LimitKey
 }
 
 // EndedJob is what a continuation follows, as it was when it ended (Job.Ended). For
@@ -307,6 +311,7 @@ type storedContinuation struct {
 	MaxAttempts   int             `json:"max_attempts,omitempty"`
 	TimeoutMs     int             `json:"timeout_ms,omitempty"`
 	ExpiresInMs   int64           `json:"expires_in_ms,omitempty"`
+	Limit         LimitKey        `json:"limit,omitzero"`
 	Tags          []string        `json:"tags,omitempty"`
 }
 
@@ -361,10 +366,10 @@ func (e *storedContinuation) fill(d *kindDefaults) {
 	o := d.applyTo(InsertOpts{
 		Queue: e.Queue, Priority: e.Priority, ExecutorClass: ExecutorClass(e.ExecutorClass),
 		MaxAttempts: e.MaxAttempts, Timeout: time.Duration(e.TimeoutMs) * time.Millisecond, Tags: e.Tags,
-		ExpiresIn: time.Duration(e.ExpiresInMs) * time.Millisecond,
+		ExpiresIn: time.Duration(e.ExpiresInMs) * time.Millisecond, Limit: e.Limit,
 	})
 	e.Queue, e.Priority, e.ExecutorClass = o.Queue, o.Priority, string(o.ExecutorClass)
-	e.MaxAttempts, e.TimeoutMs, e.Tags = o.MaxAttempts, int(o.Timeout.Milliseconds()), o.Tags
+	e.MaxAttempts, e.TimeoutMs, e.Tags, e.Limit = o.MaxAttempts, int(o.Timeout.Milliseconds()), o.Tags, o.Limit
 	e.ExpiresInMs = roundUp(o.ExpiresIn, time.Millisecond).Milliseconds()
 }
 
@@ -404,6 +409,9 @@ func (e *storedContinuation) refusal() string {
 			return "has tags: it " + refused.Message
 		}
 		return "has tags it can't store"
+	}
+	if refused, ok := errors.AsType[*ValidationError](e.Limit.check()); ok {
+		return "has a Limit that " + refused.Message
 	}
 	return ""
 }
@@ -456,7 +464,7 @@ func storeContinuations(field string, list []Continuation, regs ...*Registry) ([
 		}
 		e := storedContinuation{
 			On: c.On, Kind: c.Kind, Queue: c.Queue, ExecutorClass: string(c.ExecutorClass), Priority: c.Priority,
-			Tags: slices.Clone(c.Tags),
+			Tags: slices.Clone(c.Tags), Limit: c.Limit,
 		}
 		if c.Args != nil {
 			args, err := StoredArgs(c.Args)
@@ -805,6 +813,7 @@ func (b *continuationBuilder) row(ctx context.Context, e storedContinuation, j f
 		row.TimeoutMs = &e.TimeoutMs
 	}
 	row.setExpiry(b.now, nil, time.Duration(e.ExpiresInMs)*time.Millisecond)
+	row.setLimit(e.Limit)
 	return row
 }
 

@@ -1365,7 +1365,8 @@ func controlStatementSuite(t *testing.T, open dbOpener) {
 		}, []string{"SELECT", "SELECT"}},
 		{"PauseQueue", func() error { return PauseQueue(ctx, db, "ctl-stmt-q") }, tx("INSERT", "UPDATE", "INSERT")},
 		{"PauseQueue, paused", func() error { return PauseQueue(ctx, db, "ctl-stmt-q") }, tx("INSERT", "UPDATE")},
-		{"ResumeQueue", func() error { return ResumeQueue(ctx, db, "ctl-stmt-q") }, tx("UPDATE", "INSERT")},
+		// It asks which limits have held jobs, of which there are none.
+		{"ResumeQueue", func() error { return ResumeQueue(ctx, db, "ctl-stmt-q") }, tx("UPDATE", "INSERT", "WITH")},
 		{
 			"SetQueueConcurrency", func() error { return SetQueueConcurrency(ctx, db, "ctl-stmt-q", &two) },
 			tx("INSERT", "SELECT", "UPDATE", "INSERT"),

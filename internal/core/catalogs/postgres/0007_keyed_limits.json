@@ -155,8 +155,9 @@
                 },
                 {
                     "collation": "C",
+                    "default": "''::text",
                     "name": "limit_key",
-                    "not_null": false,
+                    "not_null": true,
                     "type": "text"
                 },
                 {
@@ -1374,6 +1375,32 @@
                 "scope",
                 "name",
                 "key"
+            ]
+        },
+        {
+            "columns": [
+                {
+                    "default": "uuidv7()",
+                    "name": "id",
+                    "not_null": true,
+                    "type": "uuid"
+                },
+                {
+                    "collation": "C",
+                    "name": "name",
+                    "not_null": true,
+                    "type": "text"
+                },
+                {
+                    "collation": "C",
+                    "name": "key",
+                    "not_null": true,
+                    "type": "text"
+                }
+            ],
+            "name": "job_key_nudges",
+            "primary_key": [
+                "id"
             ]
         }
     ]

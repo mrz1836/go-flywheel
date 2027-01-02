@@ -303,15 +303,21 @@ type attemptTimes struct {
 // built-in driver stamps the database's now(), or on SQLite the clock's once it has
 // the file, in place of at.finished, and measures duration_ms from at.started to
 // at.finished. It fills in at's finishedOn and finalizeDuration, which includes the
-// time it spent on tries that failed.
+// time it spent on tries that failed. The slot that it freed under a limit is the Runner's
+// to release (owe).
 func (r *Runner) finalize(
 	ctx context.Context, raw RawJob, runID string, result Result, finalErr error, at *attemptTimes, retry writeRetry,
 ) (FinalizeOutcome, error) {
 	var call *runtimeCall
 	var out FinalizeOutcome
 	err := retry.result(ctx, "finalize", func() (err error) {
-		call = &runtimeCall{started: at.started}
+		call = &runtimeCall{started: at.started, releases: true}
 		out, err = r.cfg.Driver.Finalize(withRuntimeCall(ctx, call), raw, runID, result, finalErr, at.finished)
+		if err != nil {
+			// It may have committed all the same, and then nothing else says that the slot is free. To
+			// release one that isn't changes nothing.
+			r.owe(raw.Limit)
+		}
 		return err
 	})
 	if err != nil {
@@ -322,6 +328,14 @@ func (r *Runner) finalize(
 	if !call.at.IsZero() {
 		at.finishedOn = call.at
 	}
+	if out.Held {
+		r.gate.learn()
+	}
+	freed := call.freed
+	if !out.Superseded && (out.Held || !usesSlot(out.State)) {
+		freed = append(freed, raw.Limit) // a Driver of the host's own says so by its outcome alone
+	}
+	r.owe(freed...)
 	return out, nil
 }
 

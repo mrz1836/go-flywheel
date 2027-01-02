@@ -119,22 +119,27 @@ func expireAll(ctx, stop, work context.Context, db Executor, batchSize int, obse
 		if err = stop.Err(); err != nil {
 			return ended, fmt.Errorf("jobs: expiry pass cancelled after %d expired: %w", ended, err)
 		}
-		start := processNow(ctx)
-		var batch []ExpiredJob
-		if err = rerunBatch(isTxConflict, func() (err error) {
-			batch, err = expireDue(work, db, expiryScope{Limit: size})
-			return err
-		}); err != nil {
-			return ended, err
-		}
-		ended += len(batch)
-		reportExpired(ctx, observer, processNow(ctx).Sub(start), batch)
+		n, err := expireBatch(ctx, work, db, size, observer)
 		// A short batch is the last. Another pass beside this one may hold more, and ends
 		// them itself.
-		if len(batch) < size {
-			return ended, nil
+		if ended += n; err != nil || n < size {
+			return ended, err
 		}
 	}
+}
+
+// expireBatch is one batch of expireAll, of at most size jobs, and returns how many it ended.
+func expireBatch(ctx, work context.Context, db Executor, size int, observer Observer) (int, error) {
+	start := processNow(ctx)
+	var batch []ExpiredJob
+	if err := rerunBatch(isTxConflict, func() (err error) {
+		batch, err = expireDue(work, db, expiryScope{Limit: size})
+		return err
+	}); err != nil {
+		return 0, err
+	}
+	reportExpired(ctx, observer, processNow(ctx).Sub(start), batch)
+	return len(batch), nil
 }
 
 // reportExpired tells observer of batch, the jobs that one transaction ended in took and that
@@ -237,16 +242,21 @@ type expiredRow struct {
 	ParentJobID *string
 	// HasNext is whether something follows the job (transition.HasNext).
 	HasNext bool
+	// LimitName and LimitKey are the limit the job is under, nil for none.
+	LimitName, LimitKey *string
 }
 
 // expiredRowDest returns where a row of a job's id, kind, queue, attempt, the state it was
-// in, expires_at, parent_job_id and hasNextSQL, in that order, scans to.
+// in, expires_at, parent_job_id, hasNextSQL, limit_name and limit_key, in that order, scans to.
 func expiredRowDest(r *expiredRow) []any {
-	return []any{&r.JobID, &r.Kind, &r.Queue, &r.Attempt, &r.From, &r.ExpiresAt, &r.ParentJobID, &r.HasNext}
+	return []any{
+		&r.JobID, &r.Kind, &r.Queue, &r.Attempt, &r.From, &r.ExpiresAt, &r.ParentJobID, &r.HasNext, &r.LimitName, &r.LimitKey,
+	}
 }
 
 // expireDue ends one batch of the jobs in scope that still wait past their expiry, with what
-// their end sets off (afterTransitions), and returns them, the one that expired first ahead.
+// their end sets off (afterTransitions, freeSlots), and returns them, the one that expired
+// first ahead.
 // It is one transaction on ex, or a savepoint when ex is a transaction already. When now is
 // past an expiry is decided inside it, by the database's clock on PostgreSQL and on SQLite by
 // the process's, read once the transaction has the file. The database's is the start of the
@@ -275,6 +285,7 @@ func expireDue(ctx context.Context, ex Executor, scope expiryScope) ([]ExpiredJo
 		reg := kindRegistryFrom(ctx)
 		ended = make([]ExpiredJob, len(rows))
 		moves := make([]transition, len(rows))
+		var freed []LimitKey
 		for i, r := range rows {
 			r.ExpiresAt = r.ExpiresAt.UTC()
 			ended[i] = r.ExpiredJob
@@ -282,8 +293,14 @@ func expireDue(ctx context.Context, ex Executor, scope expiryScope) ([]ExpiredJo
 				JobID: r.JobID, ParentJobID: r.ParentJobID, From: r.From, To: StateExpired, Reason: ReasonExpired,
 				HasNext: r.HasNext || reg.follows(r.Kind),
 			}
+			if usesSlot(r.From) {
+				freed = append(freed, limitKeyOf(r.LimitName, r.LimitKey))
+			}
 		}
-		return afterTransitions(ctx, ex, moves)
+		if err := afterTransitions(ctx, ex, moves); err != nil {
+			return err
+		}
+		return freeSlots(ctx, ex, freed...)
 	}); err != nil {
 		return nil, fmt.Errorf("jobs: expire: %w", err)
 	}
@@ -327,7 +344,8 @@ UPDATE jobs
 SET state = 'expired', finalized_at = %[4]s, updated_at = %[4]s, hold_reason = NULL, hold_until = NULL, held_at = NULL
 FROM due
 WHERE jobs.id = due.id
-RETURNING jobs.id, jobs.kind, jobs.queue, jobs.attempt, due.waited, jobs.expires_at, jobs.parent_job_id, %[5]s`,
+RETURNING jobs.id, jobs.kind, jobs.queue, jobs.attempt, due.waited, jobs.expires_at, jobs.parent_job_id, %[5]s,
+    jobs.limit_name, jobs.limit_key`,
 		pastExpirySQL(DialectPostgres, at), among, a.bind(scope.Limit), at, hasNextSQL, order, held), a.vals...)
 }
 
@@ -342,7 +360,7 @@ func endExpiredSQLite(ctx context.Context, ex Executor, scope expiryScope) ([]ex
 		where += " AND id IN " + a.bindList(scope.JobIDs)
 	}
 	rows, err := queryAll(ctx, ex, expiredRowDest,
-		"SELECT id, kind, queue, attempt, state, expires_at, parent_job_id, "+hasNextSQL+" FROM jobs WHERE "+where+
+		"SELECT id, kind, queue, attempt, state, expires_at, parent_job_id, "+hasNextSQL+", limit_name, limit_key FROM jobs WHERE "+where+
 			" AND deleted_at IS NULL ORDER BY expires_at LIMIT "+strconv.Itoa(scope.Limit), a.vals...)
 	if err != nil || len(rows) == 0 {
 		return nil, err

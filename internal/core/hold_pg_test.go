@@ -34,11 +34,6 @@ func TestQueueSamplesCountHeldJobsPostgres(t *testing.T) {
 	heldSamplesSuite(t, postgresOpener)
 }
 
-func TestWhatMovesAHeldJobEndsItsHoldPostgres(t *testing.T) {
-	t.Parallel()
-	onBothIDTypes(t, endedHoldSuite)
-}
-
 func TestEveryJobViewShowsTheHoldAndTheLimitPostgres(t *testing.T) {
 	t.Parallel()
 	onBothIDTypes(t, shownHoldSuite)

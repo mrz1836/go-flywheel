@@ -11,13 +11,13 @@ import (
 // lockJobColumns is what a single-job control reads of the job it locks, in the
 // order lockedJobDest scans it.
 const lockJobColumns = `id, state, kind, parent_job_id, priority, scheduled_at, expires_at, attempt, ` +
-	`unique_key, unique_active_key, deleted_at`
+	`unique_key, unique_active_key, deleted_at, limit_name, limit_key`
 
 // lockedJobDest returns where a row selected as lockJobColumns scans to.
 func lockedJobDest(job *jobRow) []any {
 	return []any{
 		&job.ID, &job.State, &job.Kind, &job.ParentJobID, &job.Priority, &job.ScheduledAt, &job.ExpiresAt, &job.Attempt,
-		&job.UniqueKey, &job.UniqueActiveKey, &job.DeletedAt,
+		&job.UniqueKey, &job.UniqueActiveKey, &job.DeletedAt, &job.LimitName, &job.LimitKey,
 	}
 }
 
@@ -95,9 +95,9 @@ func lockJobRow(ctx context.Context, ex Executor, q, lock, id string) (jobRow, e
 // make. Every caller's upd sets updated_at itself.
 //
 // It reads back, from the update itself, whether something follows the job (hasNextSQL),
-// for the step, the expiry it left (noteClearedExpiry), and with readQueue also the job's
-// queue, for the wake its control sends once it commits: a control reads the queue only when
-// it has a hub to wake.
+// for the step, the expiry it left (noteClearedExpiry), the job's limit (holdLimited), and
+// with readQueue also its queue, for the wake its control sends once it commits: a control
+// reads the queue only when it has a hub to wake.
 func updateLockedJob(
 	ctx context.Context, ex Executor, job jobRow, upd map[string]any, readQueue bool,
 ) (changedJob, error) {
@@ -122,6 +122,8 @@ type changedJob struct {
 	HasNext bool
 	// ExpiresAt is the job's expiry after the update, nil for none.
 	ExpiresAt *time.Time
+	// LimitName and LimitKey are the limit the job is under, nil for none.
+	LimitName, LimitKey *string
 	// Queue is empty when the control did not ask for it.
 	Queue string
 }
@@ -129,11 +131,15 @@ type changedJob struct {
 // queryChangedJobs runs update, an UPDATE of jobs without its RETURNING, on ex and reads
 // back each job it changed, with its queue when readQueue is set.
 func queryChangedJobs(ctx context.Context, ex Executor, update string, args []any, readQueue bool) ([]changedJob, error) {
-	update += " RETURNING id, " + hasNextSQL + ", expires_at"
-	dest := func(c *changedJob) []any { return []any{&c.ID, &c.HasNext, &c.ExpiresAt} }
+	update += " RETURNING id, " + hasNextSQL + ", expires_at, limit_name, limit_key"
+	dest := func(c *changedJob) []any {
+		return []any{&c.ID, &c.HasNext, &c.ExpiresAt, &c.LimitName, &c.LimitKey}
+	}
 	if readQueue {
 		update += ", queue"
-		dest = func(c *changedJob) []any { return []any{&c.ID, &c.HasNext, &c.ExpiresAt, &c.Queue} }
+		dest = func(c *changedJob) []any {
+			return []any{&c.ID, &c.HasNext, &c.ExpiresAt, &c.LimitName, &c.LimitKey, &c.Queue}
+		}
 	}
 	return queryAll(ctx, ex, dest, update, args...)
 }
@@ -157,8 +163,8 @@ func lockJobStates(ctx context.Context, ex Executor, ids []string) (map[string]J
 }
 
 // updateJobs runs upd on the live jobs rows where selects, on ex, and returns the jobs
-// it changed, in id order, each with whether something follows it and its expiry, and with
-// readQueues also its queue, as updateLockedJob does for one.
+// it changed, in id order, each with whether something follows it, its expiry and its limit,
+// and with readQueues also its queue, as updateLockedJob does for one.
 // where writes the statement's conditions, joined by AND, binding their values
 // on a after the SET list's, so the placeholders follow in the order their
 // values were bound. Every caller's upd sets updated_at itself.
@@ -177,15 +183,4 @@ func updateJobs(
 	}
 	slices.SortFunc(changed, func(x, y changedJob) int { return strings.Compare(x.ID, y.ID) })
 	return changed, nil
-}
-
-// queuesOf returns the queues of jobs without repeats, in first-seen order.
-func queuesOf(jobs []changedJob) []string {
-	var out []string
-	for _, j := range jobs {
-		if !slices.Contains(out, j.Queue) {
-			out = append(out, j.Queue)
-		}
-	}
-	return out
 }

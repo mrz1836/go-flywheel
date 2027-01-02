@@ -147,6 +147,7 @@ func checkEachOption(t *testing.T, db flywheel.Executor) {
 	}
 	refund := flywheel.Continuation{On: flywheel.EndFailure, Kind: "refund", Queue: "money", Priority: 5, Tags: []string{"eu", "vip"}}
 	alert := flywheel.Continuation{On: flywheel.EndAny, Kind: "alert", Args: map[string]any{"n": 1, "to": "ops"}}
+	limited := flywheel.Continuation{On: flywheel.EndAny, Kind: "digest", Args: struct{}{}, Limit: flywheel.LimitKey{Name: "customer", Key: "42"}}
 	for _, tc := range []optionCase{
 		{"queue", opts{Queue: "mail"}, opts{Queue: "mail"}, opts{Queue: "bulk mail"}, `queue: got mail, want "bulk mail"`},
 		{"queue by default", opts{}, opts{Queue: "default"}, opts{Queue: "mail"}, `queue: got default, want mail`},
@@ -203,6 +204,14 @@ func checkEachOption(t *testing.T, db flywheel.Executor) {
 			`on_end: got [{"on":"failure","kind":"refund","queue":"money","priority":5,"tags":["eu","vip"]}], ` +
 				`missing [{"on":"failure","kind":"refund","executor_class":"gpu"}]`,
 		},
+		{
+			"the limit of what follows it", onEnd(limited), onEnd(limited), onEnd(flywheel.Continuation{On: flywheel.EndAny, Kind: "digest", Args: struct{}{}, Limit: flywheel.LimitKey{Key: "7"}}),
+			`on_end: got [{"on":"any","kind":"digest","args":{},"limit":{"name":"customer","key":"42"}}], ` +
+				`missing [{"on":"any","kind":"digest","args":{},"limit":{"name":"","key":"7"}}]`,
+		},
+		{"limit", opts{Limit: limited.Limit}, opts{Limit: limited.Limit}, opts{Limit: flywheel.LimitKey{Name: "customer"}}, `limit: got customer=42, want customer`},
+		{"the key of a limit", opts{Limit: limited.Limit}, opts{Limit: flywheel.LimitKey{Key: "42"}}, opts{Limit: flywheel.LimitKey{Key: "7"}}, `limit: got customer=42, want =7`},
+		{"no limit", opts{}, opts{}, opts{Limit: flywheel.LimitKey{Key: "7"}}, `limit: got none, want =7`},
 		{"nothing follows it", opts{}, onEnd(), onEnd(flywheel.Continuation{On: flywheel.EndAny, Kind: "alert"}), `on_end: got none, missing [{"on":"any","kind":"alert"}]`},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -291,6 +300,7 @@ func sampleOption(t *testing.T, field reflect.StructField, db flywheel.Executor)
 		[]string{text},
 		map[string]any{text: 1},
 		[]flywheel.Continuation{{On: flywheel.EndAny, Kind: text}},
+		flywheel.LimitKey{Name: text, Key: text},
 	} {
 		if value := reflect.ValueOf(sample); value.Type() == field.Type {
 			return value

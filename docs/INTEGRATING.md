@@ -447,11 +447,11 @@ building a Scheduler, calls `SweepWithOptions` with its runners' driver, and for
 `priority`, `executor_class`, `parent_job_id`, `source_job_id` (the job this one
 [follows](guides/what-runs-next.md), `NULL` for most), `created_at` (enqueue time), `scheduled_at` (claimable at;
 moves on retry and snooze), `expires_at` (no attempt starts at or after it; `NULL` for a job that never
-[expires](guides/expiring-jobs.md)), `limit_name` and `limit_key` (the limit the job is under, and whose budget of it; `NULL`
-under none), `finalized_at` (set once, on reaching a terminal state), `updated_at` (moves on
-every transition, *on every lease renewal*, and on a finished parent when a child ends and something is to follow —
-a liveness signal, not a start time), `deleted_at` (set while the job is deleted, `NULL` otherwise: say
-`deleted_at IS NULL` to read live jobs).
+[expires](guides/expiring-jobs.md)), `limit_name` (the limit the job is under, `NULL` for none), `limit_key` (the key
+the limit counts it by, empty for a job without one), `finalized_at` (set once, on reaching a terminal state),
+`updated_at` (moves on every transition, *on every lease renewal*, and on a finished parent when a child ends
+and something is to follow — a liveness signal, not a start time), `deleted_at` (set while the job is deleted,
+`NULL` otherwise: say `deleted_at IS NULL` to read live jobs).
 
 - **`state` is one of ten.** `available`, `scheduled` and `retryable` wait for a runner, `paused` for a resume, `held` for
   the runtime to let the job go, and `running` is at work. `succeeded`, `cancelled`, `discarded` and `expired` are finished,

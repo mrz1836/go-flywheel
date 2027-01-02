@@ -20,6 +20,9 @@ import (
 // RetryOpts.IfState is refused with a *ValidationError: States chooses a replay's
 // jobs.
 //
+// A job under a limit (InsertOpts.Limit) is held where another would be available, until it is
+// due and its limit lets it in, as RetryJob leaves one.
+//
 // It clears an expiry (InsertOpts.ExpiresAt) that the job's new due time reaches, each by
 // its own under a Stagger, or that has passed, as RetryJobWithOptions does. A later one
 // stays. Its audit entries don't name what it cleared.
@@ -521,17 +524,23 @@ func replayBatch(
 			return e
 		}
 		b.changed = int64(len(replayed))
+		if err := holdLimited(ctx, ex, clockOf(ctx, ex), replayed...); err != nil {
+			return err
+		}
 		if wakes {
-			noteRunnable(ctx, ex, queuesOf(replayed)...)
+			noteBack(ctx, ex, replayed...)
 		}
 		moves := make([]transition, len(replayed))
 		for i, r := range replayed {
-			moves[i] = transition{JobID: r.ID, From: states[r.ID], To: StateAvailable, HasNext: r.HasNext}
+			moves[i] = transition{JobID: r.ID, From: states[r.ID], To: r.backAs(), HasNext: r.HasNext}
 		}
 		if err := afterTransitions(ctx, ex, moves); err != nil {
 			return err
 		}
-		return recordAudit(ctx, ex, actor, clockOf(ctx, ex), replayChanges(replayed, states, opts, audit))
+		if err := recordAudit(ctx, ex, actor, clockOf(ctx, ex), replayChanges(replayed, states, opts, audit)); err != nil {
+			return err
+		}
+		return freeSlotsOf(ctx, ex, replayed, states)
 	})
 	return b, err
 }

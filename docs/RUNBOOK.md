@@ -1434,10 +1434,10 @@ process on the file find work by polling. On PostgreSQL, give the hub a `DB` on 
 ## Symptom: jobs deferred or discarded as `jobs: unknown job kind`
 
 A runner that claims a job of a kind its `Registry` does not register runs nothing. While the job is younger than
-`RunnerConfig.UnknownKindGrace` (15 minutes from its enqueue by default) it defers the job, a snooze that spends none
-of its retry budget, for a runner that does register the kind; past the window it discards the job. Each deferral is
-due again after one second, doubling per claim up to a minute, so a job no runner registers writes at most 21
-`job_runs` rows over the default window. [Rolling deploys and new job
+`RunnerConfig.UnknownKindGrace` (15 minutes from its enqueue by default, and from its first run for a job under a
+limit) it defers the job, a snooze that spends none of its retry budget, for a runner that does register the kind;
+past the window it discards the job. Each deferral is due again after one second, doubling per claim up to a minute,
+so a job no runner registers writes at most 21 `job_runs` rows over the default window. [Rolling deploys and new job
 kinds](guides/deploys-and-kinds.md#rolling-deploys-and-new-job-kinds) covers the mechanism and how to ship a new kind.
 
 **Log lines.**

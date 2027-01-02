@@ -78,6 +78,12 @@ func TestOversizedBatchesStayUnderTheBindLimit(t *testing.T) {
 func oversizedBatchSuite(t *testing.T, open dbOpener, driver func(*testing.T, Executor, DriverOpts) Driver) {
 	t.Helper()
 	old := time.Now().UTC().Add(-time.Hour).Truncate(time.Second)
+	// limited seeds children that are each under a limit, which are held in a statement of its own.
+	limited := func(t *testing.T, db Executor, jobs int) {
+		t.Helper()
+		seedTerminalChildrenBulk(t, db, "P", jobs, StateDiscarded, 3, old)
+		mustExec(t, db, `UPDATE jobs SET limit_name = 'customer', limit_key = id`)
+	}
 	for _, tc := range []struct {
 		name string
 		// perJob is the most values one of its statements binds for each job.
@@ -92,6 +98,23 @@ func oversizedBatchSuite(t *testing.T, open dbOpener, driver func(*testing.T, Ex
 			},
 			run: func(t *testing.T, db Executor) error {
 				_, err := ReplayByParent(t.Context(), db, "P", ReplayOpts{Stagger: time.Hour, BatchSize: oversizedBatch})
+				return err
+			},
+		},
+		{
+			name: "a staggered replay of jobs under a limit", perJob: 5, seed: limited,
+			run: func(t *testing.T, db Executor) error {
+				_, err := ReplayByParent(t.Context(), db, "P", ReplayOpts{Stagger: time.Hour, BatchSize: oversizedBatch})
+				return err
+			},
+		},
+		{
+			name: "a staggered bulk retry of jobs under a limit", perJob: 5, seed: limited,
+			run: func(t *testing.T, db Executor) error {
+				_, err := BulkJobs(t.Context(), db, BulkSpec{
+					Action: BulkRetry, Query: JobQuery{Kinds: []string{"leaf"}}, Retry: RetryOpts{Force: true},
+					Stagger: time.Hour, BatchSize: oversizedBatch,
+				})
 				return err
 			},
 		},

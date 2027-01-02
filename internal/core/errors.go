@@ -135,10 +135,11 @@ var ErrRunAlreadyRecorded = errors.New("flywheel: run already recorded for this 
 
 // ErrUnknownKind is the error a Runner records for a claimed job whose kind its
 // Registry does not register. Within RunnerConfig.UnknownKindGrace of the job's
-// enqueue the job is deferred, a snooze that spends none of its retry budget,
-// with this error on its audit row and its FinishEvent, so a runner that
-// registers the kind can take it. Past the window it is the permanent error the
-// job is discarded with. Match it with errors.Is: the discard wraps it.
+// enqueue, or of its first run under a limit, the job is deferred, a snooze that
+// spends none of its retry budget, with this error on its audit row and its
+// FinishEvent, so a runner that registers the kind can take it. Past the window
+// it is the permanent error the job is discarded with. Match it with errors.Is:
+// the discard wraps it.
 var ErrUnknownKind = errors.New("jobs: unknown job kind")
 
 // ErrDecodeArgs reports that a job's stored args could not be decoded into its

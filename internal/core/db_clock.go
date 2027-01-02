@@ -305,6 +305,14 @@ type runtimeCall struct {
 	until time.Time
 	// queueWaitMs is the wait the stub recorded, nil when unknown.
 	queueWaitMs *int
+	// releases is set by a Runner, which has the next job of a limit let in itself once an
+	// attempt's end has committed (Runner.owe). freed are then the limits of which the driver
+	// has freed a slot, for the Runner to do so.
+	releases bool
+	freed    []LimitKey
+	// starts is how far ahead of now each job is due that a pass of the gate or a release has let
+	// in before its start (letIn).
+	starts []time.Duration
 }
 
 // withRuntimeCall returns ctx carrying call.

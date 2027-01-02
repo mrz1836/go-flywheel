@@ -71,11 +71,12 @@ type scopeTransition struct {
 	action  AuditAction
 	source  []string
 	updates func(now dbClock) map[string]any
-	// wakes wakes the queues of the children each batch changed, once it
-	// commits, when the context carries a hub: the resume. The batch reads no
+	// back is whether it puts the children back to work: the resume. Those under a
+	// limit are then held (holdLimited), and the queues of all that a batch changed
+	// are woken once it commits, when the context carries a hub. The batch reads no
 	// scheduled_at, so a child paused while deferred costs a woken runner one
 	// empty claim.
-	wakes bool
+	back bool
 }
 
 // PauseByParent pauses every waiting child of a parent — available, retryable,
@@ -114,7 +115,8 @@ func PauseByParent(ctx context.Context, db Executor, parentJobID string, opts Sc
 // only jobs paused by PauseByParent — its source state is paused alone — so a child
 // deferred to a future time by its own backoff is not disturbed. A resumed child
 // keeps its scheduled_at, so one paused while deferred stays deferred rather than
-// becoming claimable early, and its expiry, as ResumeJob says.
+// becoming claimable early, and its expiry, as ResumeJob says. One under a limit is
+// held, as ResumeJob leaves it too.
 //
 // It is bounded and cancellable on the same terms as PauseByParent, and records
 // one AuditResumed entry per child it changed the way PauseByParent records its
@@ -125,7 +127,7 @@ func ResumeByParent(ctx context.Context, db Executor, parentJobID string, opts S
 		action:  AuditResumed,
 		source:  []string{string(StatePaused)},
 		updates: func(now dbClock) map[string]any { return stateUpdates(StateAvailable, now) },
-		wakes:   true,
+		back:    true,
 	})
 }
 
@@ -274,7 +276,7 @@ func scopeBatch(
 			return e
 		}
 		now := clockOf(ctx, ex)
-		wakes := t.wakes && wakeupsFrom(ctx) != nil
+		wakes := t.back && wakeupsFrom(ctx) != nil
 		moved, e := updateJobs(ctx, ex, t.updates(now), func(a *sqlArgs) string {
 			return "id IN " + a.bindList(ids) + " AND " + inStatesSQL(a, t.source)
 		}, wakes)
@@ -285,8 +287,13 @@ func scopeBatch(
 		if changed == 0 {
 			return nil
 		}
+		if t.back {
+			if e := holdLimited(ctx, ex, now, moved...); e != nil {
+				return e
+			}
+		}
 		if wakes {
-			noteRunnable(ctx, ex, queuesOf(moved)...)
+			noteBack(ctx, ex, moved...)
 		}
 		if t.action == AuditCancelled {
 			moves := make([]transition, len(moved))
@@ -308,7 +315,10 @@ func scopeBatch(
 			}
 			changes[i] = auditChange{target: AuditTargetJob, targetID: m.ID, action: t.action, details: details}
 		}
-		return recordAudit(ctx, ex, actor, now, changes)
+		if e := recordAudit(ctx, ex, actor, now, changes); e != nil {
+			return e
+		}
+		return freeSlotsOf(ctx, ex, moved, states)
 	})
 	return selected, changed, err
 }

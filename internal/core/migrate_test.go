@@ -17,7 +17,7 @@ var (
 	migrateTables = []string{
 		"jobs", "job_runs", "job_periodics", "limiter_buckets", "limiter_holds", "job_run_finishes", "job_stats_hourly",
 		"job_audit", "job_kinds", "job_error_groups_hourly", "job_queue_samples", "job_nodes", "job_queues",
-		"job_run_logs", "job_limits", "job_keys",
+		"job_run_logs", "job_limits", "job_keys", "job_key_nudges",
 	}
 	// migrateJobColumns are jobs columns whose absence is silent rather than
 	// loud: the runtime writes them through a map-valued Updates, which a missing

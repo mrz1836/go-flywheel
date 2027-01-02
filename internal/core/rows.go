@@ -60,7 +60,8 @@ type jobRow struct {
 	// when the database is to stamp it (setExpiry). ExpiresAt is nil then. It is no column.
 	ExpiresIn time.Duration
 	// LimitName and LimitKey are the limit the job is under, and whose budget of it the job
-	// counts against (LimitKey), both nil for a job under no limit.
+	// counts against (LimitKey). LimitName is nil for a job under no limit, whose key says
+	// nothing. The column limit_key is never NULL: LimitKey is nil in a row still to insert.
 	LimitName *string
 	LimitKey  *string
 	// HoldReason, HoldUntil and HeldAt are why the job is held, until when and since when

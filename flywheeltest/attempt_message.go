@@ -84,7 +84,11 @@ func (a Attempt) whatFollowed() []string {
 	}
 	interrupted := core.RunOutcome(a.Run.Outcome) == core.OutcomeInterrupted
 	const spent = "the job was interrupted more often than DriverOpts.MaxInterruptions allows, so this spent an attempt"
-	switch core.JobState(a.Job.State) { //nolint:exhaustive // the others need no words
+	state := core.JobState(a.Job.State)
+	if state == core.StateHeld { // under a limit, and the run says what its attempt came to
+		state = core.JobState(a.Run.JobState)
+	}
+	switch state { //nolint:exhaustive // the others need no words
 	case core.StateAvailable:
 		if interrupted {
 			return []string{"the job went back to the queue, and no attempt was spent"}
@@ -135,7 +139,8 @@ func (a Attempt) because() string {
 	return ": " + indent(*a.Run.Error)
 }
 
-// nextDue says when the job is due again, and how long that is after the attempt.
+// nextDue says when the job is due again, and how long that is after the attempt, and which limit
+// it is under.
 func (a Attempt) nextDue() string {
 	at := showTime(a.Job.ScheduledAt.Round(time.Millisecond))
 	if a.Run.FinishedAt == nil {
@@ -145,7 +150,11 @@ func (a Attempt) nextDue() string {
 	if wait <= 0 {
 		return "due again at once"
 	}
-	return fmt.Sprintf("next due %s, in %s", at, wait.Round(time.Millisecond))
+	due := fmt.Sprintf("next due %s, in %s", at, wait.Round(time.Millisecond))
+	if a.Job.State == string(core.StateHeld) && a.Job.Limit != nil {
+		due += fmt.Sprintf(", once its limit %s lets it in", a.Job.Limit)
+	}
+	return due
 }
 
 // askedToSnooze reports whether the attempt itself asked to snooze its job. When it

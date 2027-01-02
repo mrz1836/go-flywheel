@@ -132,6 +132,13 @@ func wakePaths() []wakePath {
 			env.id = seedWakeJob(t, env.db, "mail", state, at())
 		}
 	}
+	// limited seeds a job under a limit, which a runner lets in itself once it is told.
+	limited := func(state JobState, at func() time.Time) func(context.Context, *testing.T, *wakePathEnv) {
+		return func(ctx context.Context, t *testing.T, env *wakePathEnv) {
+			seed(state, at)(ctx, t, env)
+			mustExec(t, env.db, `UPDATE jobs SET limit_name = 'customer', limit_key = '' WHERE id = $1`, env.id)
+		}
+	}
 	seedChild := func(state JobState, at func() time.Time) func(context.Context, *testing.T, *wakePathEnv) {
 		return func(_ context.Context, t *testing.T, env *wakePathEnv) {
 			env.parent = seedWakeJob(t, env.db, "src", StateSucceeded, past())
@@ -329,6 +336,22 @@ func wakePaths() []wakePath {
 			},
 		},
 		{
+			name: "a reschedule to now of a held job", queue: "mail", wake: true, setup: limited(StateHeld, future),
+			act: func(ctx context.Context, t *testing.T, env *wakePathEnv) {
+				require.NoError(t, RescheduleJob(env.hubCtx(ctx), env.db, env.id, past()))
+			},
+		},
+		{
+			name: "a bulk reschedule to now of a held job", queue: "mail", wake: true, setup: limited(StateHeld, future),
+			act: func(ctx context.Context, t *testing.T, env *wakePathEnv) {
+				res, err := BulkJobs(env.hubCtx(ctx), env.db, BulkSpec{
+					Action: BulkReschedule, IDs: []string{env.id}, RescheduleAt: past(),
+				})
+				require.NoError(t, err)
+				require.EqualValues(t, 1, res.Changed)
+			},
+		},
+		{
 			name: "a reschedule to now", queue: "mail", wake: true, setup: seed(StateScheduled, future),
 			act: func(ctx context.Context, t *testing.T, env *wakePathEnv) {
 				require.NoError(t, RescheduleJob(env.hubCtx(ctx), env.db, env.id, past()))
@@ -403,22 +426,6 @@ func wakePaths() []wakePath {
 			name: "a reschedule to later", queue: "mail", setup: seed(StateAvailable, past),
 			act: func(ctx context.Context, t *testing.T, env *wakePathEnv) {
 				require.NoError(t, RescheduleJob(env.hubCtx(ctx), env.db, env.id, future()))
-			},
-		},
-		{
-			name: "a reschedule to now of a held job", queue: "mail", setup: seed(StateHeld, future),
-			act: func(ctx context.Context, t *testing.T, env *wakePathEnv) {
-				require.NoError(t, RescheduleJob(env.hubCtx(ctx), env.db, env.id, past()))
-			},
-		},
-		{
-			name: "a bulk reschedule to now of a held job", queue: "mail", setup: seed(StateHeld, future),
-			act: func(ctx context.Context, t *testing.T, env *wakePathEnv) {
-				res, err := BulkJobs(env.hubCtx(ctx), env.db, BulkSpec{
-					Action: BulkReschedule, IDs: []string{env.id}, RescheduleAt: past(),
-				})
-				require.NoError(t, err)
-				require.EqualValues(t, 1, res.Changed)
 			},
 		},
 		{

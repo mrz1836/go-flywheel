@@ -110,7 +110,7 @@ was spent, not that something failed. A short database failure does not end it: 
 returns the error only once the [poll backoff](workers-and-concurrency.md#poll-and-retry-backoff) reaches its
 ceiling. It returns `flywheel.ErrRunnerStopped` if `Stop` ended it before the queue drained. A job of a kind
 this runner does not register is not an error: it keeps the loop going until `UnknownKindGrace` has passed since
-the job's enqueue, and is then discarded (see
+the job's enqueue, or since its first run when it is under a limit, and is then discarded (see
 [Rolling deploys and new job kinds](deploys-and-kinds.md#rolling-deploys-and-new-job-kinds)).
 
 **The deadline interrupts the jobs in flight, and a cancel of the context does the same.** Their workers' contexts end,

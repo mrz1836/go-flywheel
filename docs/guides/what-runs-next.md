@@ -338,6 +338,7 @@ that of a job, where `FromKind` marks its kind's entries.
 | `Queue`, `Priority`, `ExecutorClass` | the entry, then its kind's `Defaults`, then the job it follows. For a batch that is `BatchSpec.Queue` (or `default`), priority 100 and any executor class |
 | `Tags` | the entry, then its kind's `Defaults` |
 | Max attempts, timeout | its kind's `Defaults`, then the runtime's |
+| `Limit` | the entry, then its kind's `Defaults`, which name no key. Never that of the job it follows |
 | [Expiry](expiring-jobs.md) | its kind's `ExpiresIn`, counted from when the continuation is enqueued, and never that of the job it follows |
 | Request id, trace context | the job it follows |
 

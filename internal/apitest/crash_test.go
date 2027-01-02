@@ -195,6 +195,7 @@ func TestCrashChild(t *testing.T) {
 	registerSharedFileScenario()
 	registerStopScenarios()
 	registerExpiryScenario()
+	registerLimitScenario()
 	crashtest.RunChild(t)
 }
 

@@ -317,7 +317,8 @@ fails at depth: it binds one parameter per row, and PostgreSQL rejects a stateme
   statement under both databases' bind limits. A retention pass capped by `RetentionMaxBatches` therefore
   deletes at most 5,000 jobs for each batch it is allowed.
 - **`DriverOpts.FollowUpChunkSize` defaults to 500** and stops at what one insert can bind: 2,978 jobs
-  on PostgreSQL, 1,560 on SQLite. A larger value reads as that maximum.
+  on PostgreSQL, 1,560 on SQLite, and 2,730 and 1,424 when one of them has a `Limit`. A larger value reads as that
+  maximum.
 - **`DriverOpts.FollowUpLimit` caps the follow-ups of one result,** 10,000 by default, because they are inserted in the
   finalize's transaction. It doesn't cap a [group](guides/what-runs-next.md#groups), which may have any number of children.
 

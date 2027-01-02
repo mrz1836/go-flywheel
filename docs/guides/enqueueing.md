@@ -223,7 +223,7 @@ finalize transaction, which holds the job's row lock, so its size is capped. The
 chunks of `DriverOpts.FollowUpChunkSize` (500 by default), and at most `DriverOpts.FollowUpLimit` (10,000 by
 default) are allowed. A larger fan-out enqueues nothing and discards the job with `ErrFollowUpLimit`;
 `CompleteTx` returns that error to the worker instead. A `FollowUpChunkSize` over what one insert can bind (2,978
-jobs on PostgreSQL, 1,560 on SQLite) reads as that maximum.
+jobs on PostgreSQL, 1,560 on SQLite, and fewer when one of them has a `Limit`) reads as that maximum.
 
 **For more children than that,** have the worker return some and insert the rest itself, with `InsertMany` before it returns,
 each with `Parent: &job.ID` in its `Opts`. They are its children too, so what `OnChildrenEnd` names waits for them all.

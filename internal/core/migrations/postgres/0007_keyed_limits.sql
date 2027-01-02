@@ -1,16 +1,16 @@
 -- go-flywheel schema, version 7, for PostgreSQL: limits per key, and the jobs they hold.
 --
 -- limit_name and limit_key are the limit a job is under, and whose budget of it the job
--- counts against: an empty key is one budget for the whole name. Both are NULL for a job
--- under no limit, which is right for every job stored before the columns. Names and keys
--- have the collation C here and below, which is the order the runtime locks keys in,
--- whatever the database's own is.
+-- counts against: an empty key is one budget for the whole name. A job under no limit has
+-- NULL for a name, which is right for every job stored before the columns, and its key says
+-- nothing. Names and keys have the collation C here and below, which is the order the
+-- runtime locks keys in, whatever the database's own is.
 --
 -- A job in the state held is live and kept out of the claim. hold_reason says why, due or
 -- limit, hold_until when the runtime looks at it again by itself, NULL for when it doesn't,
 -- and held_at when the hold began. All three are NULL in every other state.
 ALTER TABLE jobs ADD COLUMN limit_name text COLLATE "C";
-ALTER TABLE jobs ADD COLUMN limit_key text COLLATE "C";
+ALTER TABLE jobs ADD COLUMN limit_key text COLLATE "C" NOT NULL DEFAULT '';
 ALTER TABLE jobs ADD COLUMN hold_reason text;
 ALTER TABLE jobs ADD COLUMN hold_until timestamptz;
 ALTER TABLE jobs ADD COLUMN held_at timestamptz;
@@ -51,4 +51,15 @@ CREATE TABLE job_keys (
     used_from  timestamptz,
     updated_at timestamptz NOT NULL,
     PRIMARY KEY (scope, name, key)
+);
+
+-- A row has the runtime look at a key. It is written by a transaction that has made room under
+-- the key and may not lock it: one of the application's, which stays open for as long as that
+-- likes. The next look takes the row with it. A key may have any number of them, and nothing
+-- but the id is unique, so nobody who writes one waits for anybody.
+CREATE TABLE job_key_nudges (
+    id   uuid DEFAULT uuidv7(),
+    name text COLLATE "C" NOT NULL,
+    key  text COLLATE "C" NOT NULL,
+    PRIMARY KEY (id)
 );

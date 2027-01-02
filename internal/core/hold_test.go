@@ -1,7 +1,6 @@
 package core
 
 import (
-	"context"
 	"encoding/json"
 	"fmt"
 	"strings"
@@ -65,7 +64,7 @@ func heldClaimSuite(t *testing.T, open dbOpener) {
 	_, ok, err := r.claimByID(ctx, id, []string{defaultQueue})
 	require.NoError(t, err)
 	assert.False(t, ok)
-	require.EqualError(t, WhyNotClaimed(ctx, r, id), "jobs: job "+id+" is held")
+	require.EqualError(t, WhyNotClaimed(ctx, r, id), "jobs: job "+id+" waits for its limit customer=42 to let it in")
 	assert.Equal(t, string(StateHeld), jobState(t, db, id))
 }
 
@@ -197,75 +196,6 @@ func heldSamplesSuite(t *testing.T, open dbOpener) {
 	history, err := QueueDepthHistory(t.Context(), db, QueueHistoryParams{Queue: "mail", From: at, To: at.Add(time.Minute)})
 	require.NoError(t, err)
 	assert.Equal(t, []QueueDepthPoint{{Start: at, Samples: 2, Held: 2}}, history)
-}
-
-func TestWhatMovesAHeldJobEndsItsHold(t *testing.T) {
-	t.Parallel()
-	endedHoldSuite(t, sqliteOpener)
-}
-
-// endedHoldSuite takes a held job out of the state in every way there is. Its hold goes with the
-// state, the limit it is under stays, and the history says that it was held.
-func endedHoldSuite(t *testing.T, open dbOpener) {
-	t.Helper()
-	bulk := func(spec BulkSpec) func(ctx context.Context, db Executor, id, parent string) error {
-		return func(ctx context.Context, db Executor, id, _ string) error {
-			spec.IDs = []string{id}
-			_, err := BulkJobs(ctx, db, spec)
-			return err
-		}
-	}
-	for name, tc := range map[string]struct {
-		to   JobState
-		move func(ctx context.Context, db Executor, id, parent string) error
-	}{
-		"PauseJob":  {StatePaused, func(ctx context.Context, db Executor, id, _ string) error { return PauseJob(ctx, db, id) }},
-		"CancelJob": {StateCancelled, func(ctx context.Context, db Executor, id, _ string) error { return CancelJob(ctx, db, id) }},
-		"RetryJob":  {StateAvailable, func(ctx context.Context, db Executor, id, _ string) error { return RetryJob(ctx, db, id) }},
-		"PauseByParent": {StatePaused, func(ctx context.Context, db Executor, _, parent string) error {
-			_, err := PauseByParent(ctx, db, parent, ScopeOpts{})
-			return err
-		}},
-		"CancelByParent": {StateCancelled, func(ctx context.Context, db Executor, _, parent string) error {
-			_, err := CancelByParent(ctx, db, parent, ScopeOpts{})
-			return err
-		}},
-		"ReplayByParent": {StateAvailable, func(ctx context.Context, db Executor, _, parent string) error {
-			_, err := ReplayByParent(ctx, db, parent, ReplayOpts{States: []JobState{StateHeld}})
-			return err
-		}},
-		"a bulk pause":  {StatePaused, bulk(BulkSpec{Action: BulkPause})},
-		"a bulk cancel": {StateCancelled, bulk(BulkSpec{Action: BulkCancel})},
-		"a bulk retry":  {StateAvailable, bulk(BulkSpec{Action: BulkRetry})},
-		"ExpireJobs": {StateExpired, func(ctx context.Context, db Executor, id, _ string) error {
-			mustExec(t, db, `UPDATE jobs SET expires_at = $1 WHERE id = $2`, time.Now().Add(-time.Minute), id)
-			_, err := ExpireJobs(ctx, db)
-			return err
-		}},
-	} {
-		t.Run(name, func(t *testing.T) {
-			t.Parallel()
-			db := open(t)
-			parent := batchParent(t, db)
-			id := limitedChild(t, db, parent, jobRow{HoldUntil: new(time.Now().Add(time.Hour))})
-			require.NoError(t, tc.move(t.Context(), db, id, parent))
-
-			got := loadJob(t, db, id)
-			assert.Equal(t, string(tc.to), got.State)
-			assert.Nil(t, got.HoldReason)
-			assert.Nil(t, got.HoldUntil)
-			assert.Nil(t, got.HeldAt)
-			assert.Equal(t, "customer", deref(got.LimitName))
-			assert.Equal(t, "42", deref(got.LimitKey))
-			entries := auditEntriesFor(t, db, AuditTargetJob, id)
-			if tc.to == StateExpired {
-				assert.Empty(t, entries)
-				return
-			}
-			require.Len(t, entries, 1)
-			assert.Contains(t, strings.ReplaceAll(string(entries[0].Details), " ", ""), `"from_state":"held"`)
-		})
-	}
 }
 
 func TestEveryJobViewShowsTheHoldAndTheLimit(t *testing.T) {

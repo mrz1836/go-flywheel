@@ -124,7 +124,7 @@ func holdsUpgradeSuite(t *testing.T, db *testDB, opts MigrateOpts) {
 	assertNoSchemaOrIndexDrift(t, db)
 
 	assert.Equal(t, before, storedJobs(t, db))
-	assert.Zero(t, countRows(t, db, `jobs WHERE limit_name IS NOT NULL OR limit_key IS NOT NULL OR hold_reason IS NOT NULL
+	assert.Zero(t, countRows(t, db, `jobs WHERE limit_name IS NOT NULL OR limit_key <> '' OR hold_reason IS NOT NULL
 		OR hold_until IS NOT NULL OR held_at IS NOT NULL`))
 	assert.EqualValues(t, 1, countRows(t, db, "job_kinds WHERE queue = 'reports' AND limit_name IS NULL"))
 	assert.EqualValues(t, 1, countRows(t, db, "job_queue_samples WHERE paused = 4 AND held = 0"))
@@ -242,7 +242,7 @@ func TestMigrateRebuildsTheLimitTablesAsTheFilesDo(t *testing.T) {
 func rebuiltLimitsSuite(t *testing.T, db Executor) {
 	t.Helper()
 	ctx := t.Context()
-	tables := []string{"jobs", "job_kinds", "job_limits", "job_keys"}
+	tables := []string{"jobs", "job_kinds", "job_limits", "job_keys", "job_key_nudges"}
 	catalog := func() schemaCatalog {
 		c, err := readSchemaCatalog(ctx, db, tables)
 		require.NoError(t, err)
@@ -262,6 +262,7 @@ func rebuiltLimitsSuite(t *testing.T, db Executor) {
 	}
 	mustExec(t, db, "DROP TABLE job_limits")
 	mustExec(t, db, "DROP TABLE job_keys")
+	mustExec(t, db, "DROP TABLE job_key_nudges")
 
 	require.NoError(t, Migrate(ctx, db))
 	assert.Equal(t, want, catalog())

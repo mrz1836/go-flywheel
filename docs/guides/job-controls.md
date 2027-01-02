@@ -41,8 +41,8 @@ case err != nil:
 ```
 
 **Moving and reprioritizing.** `RescheduleJob` sets the `scheduled_at` of a waiting job — `available`,
-`retryable`, `scheduled`, `paused`, or `held` — to the time you give, as `InsertOpts.ScheduleAt` does, and keeps
-its state: a time in the past makes an available job due at once, and a paused job stays paused. An
+`retryable`, `scheduled`, `paused`, or `held` — to the time you give, as `InsertOpts.ScheduleAt` does. A time in
+the past makes an available job due at once, and a paused job stays paused. An
 [expiry](expiring-jobs.md#bringing-a-job-back) that the new time reaches, or that has passed, is cleared.
 `SetJobPriority` gives a waiting job another priority, at least 1; runners claim the lowest first. Setting
 the priority a job already has changes nothing.
@@ -58,6 +58,11 @@ it.
 is the runtime's own: it keeps the job out of the claim, and lets it go by itself. `JobView.Hold` says why, what the job waits
 for, since when, and when the runtime looks at it again. Both are unfinished work, and both still expire. Each control here
 takes a held job as it takes one that is `available`. One that moves it to another state ends its hold.
+
+**No control goes round a limit.** A job under one (`InsertOpts.Limit`) that is resumed, retried, replayed, rescheduled or
+restored is `held` where another would be `available`, until its time has come and its limit has room. A control that takes
+a job from its place under the limit, as a cancel and a pause do, gives the place to the next job at once. In a transaction
+of yours that is within about a second of your commit. A new priority changes the order in which the held jobs are let in.
 
 **Cancelling and retrying.** `CancelJob` ends a job that hasn't finished, a running one too ([Cancelling a running
 job](leases-and-cancellation.md#cancelling-a-running-job)), and whatever [follows a failure of it](what-runs-next.md)

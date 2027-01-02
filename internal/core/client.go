@@ -10,6 +10,7 @@ import (
 	"maps"
 	"math"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 
@@ -239,8 +240,8 @@ func (c *Client) insertOn(
 // that was raised, as by a trigger of the host's. No key of the row says who is in the way
 // then, and PostgreSQL runs nothing more in a caller's transaction.
 func insertRow(ctx context.Context, ex Executor, row *jobRow, now dbClock) (landed, raised bool, err error) {
-	expiry := row.expires()
-	switch err = ex.QueryRow(ctx, insertJobSQLFor(now, expiry), insertArgsOn(row, now, expiry)...).Scan(&row.ID); {
+	with := insertWith{expiry: row.expires(), limit: row.LimitName != nil}
+	switch err = ex.QueryRow(ctx, insertJobSQLFor(now, with), insertArgsOn(row, now, with)...).Scan(&row.ID); {
 	case errors.Is(err, sql.ErrNoRows):
 		return false, false, nil
 	case isUniqueViolation(err):
@@ -332,7 +333,8 @@ func unlessOutsideTx(err error) error {
 
 // noteInserted wakes row's queue once its insert on ex commits, when the row
 // is due now (rowDueNow), for the context's hub, else the
-// Client's. Without either it does nothing, and reads no clock.
+// Client's. Without either it does nothing, and reads no clock. Of a job under a limit the
+// wake says that it is held, so a runner sees to what may come out of its hold first.
 func (c *Client) noteInserted(ctx context.Context, ex Executor, row *jobRow) {
 	hub := wakeupsFrom(ctx)
 	if hub == nil {
@@ -341,7 +343,7 @@ func (c *Client) noteInserted(ctx context.Context, ex Executor, row *jobRow) {
 	if hub == nil || !rowDueNow(ctx, row) {
 		return
 	}
-	noteWake(ctx, hub, ex, false, []string{row.Queue})
+	noteWake(ctx, hub, ex, wakeKind{held: row.LimitName != nil}, []string{row.Queue})
 }
 
 // rowDueNow reports whether row, built for an insert, is claimable now: a row
@@ -359,45 +361,69 @@ func rowDueAt(row *jobRow, now time.Time) bool {
 	return row.ScheduledAt.IsZero() || !row.ScheduledAt.After(now)
 }
 
-// insertJobColumns is the column list of a jobs insert, in insertArgs' order. expires_at
-// follows them in a statement of which a row has an expiry (insertJobsSQL).
+// insertJobColumns is the column list of a jobs insert, in insertArgs' order. Those that few
+// jobs need follow them in a statement of which a row does (insertWith).
 const insertJobColumns = `id, created_at, updated_at, metadata, kind, queue, args, priority, state, attempt, ` +
 	`max_attempts, timeout_ms, scheduled_at, unique_key, unique_active_key, parent_job_id, executor_class, tags, ` +
 	`on_end, source_job_id`
 
 // insertJobColumnCount is the number of columns in insertJobColumns: the values
-// one row binds without an expiry.
+// every row binds.
 const insertJobColumnCount = 20
 
-// insertJobBinds is the number of values one row binds on dialect d. With expiry the time
-// follows the columns, and on PostgreSQL the offset beside it (insertJobsSQL).
-func insertJobBinds(d Dialect, expiry bool) int {
-	switch {
-	case !expiry:
-		return insertJobColumnCount
-	case d == DialectPostgres:
-		return insertJobColumnCount + 2
+// insertWith says which columns an insert has beside insertJobColumns: those that a row of it
+// has a value for. The other rows leave them as a statement without them does.
+type insertWith struct {
+	// expiry is expires_at.
+	expiry bool
+	// limit is limit_name, limit_key and the columns of a hold.
+	limit bool
+}
+
+// add has an insert with these columns take row too.
+func (w *insertWith) add(row *jobRow) {
+	w.expiry, w.limit = w.expiry || row.expires(), w.limit || row.LimitName != nil
+}
+
+// insertJobBinds is the number of values one row binds on dialect d in an insert with these
+// columns. An expiry is a time, with the offset beside it on PostgreSQL, and a limit its name and
+// its key (insertJobsSQL).
+func insertJobBinds(d Dialect, with insertWith) int {
+	n := insertJobColumnCount
+	if with.expiry {
+		n++
+		if d == DialectPostgres {
+			n++
+		}
 	}
-	return insertJobColumnCount + 1
+	if with.limit {
+		n += 2
+	}
+	return n
 }
 
 // The statements a single insert runs: insertJobSQL on SQLite and insertJobPostgresSQL on
 // PostgreSQL, and of a job that has an expiry the other two.
 var (
-	insertJobSQL                 = insertJobsSQL(1, DialectSQLite, false)
-	insertJobPostgresSQL         = insertJobsSQL(1, DialectPostgres, false)
-	insertExpiringJobSQL         = insertJobsSQL(1, DialectSQLite, true)
-	insertExpiringJobPostgresSQL = insertJobsSQL(1, DialectPostgres, true)
+	insertJobSQL                 = insertJobsSQL(1, DialectSQLite, insertWith{})
+	insertJobPostgresSQL         = insertJobsSQL(1, DialectPostgres, insertWith{})
+	insertExpiringJobSQL         = insertJobsSQL(1, DialectSQLite, insertWith{expiry: true})
+	insertExpiringJobPostgresSQL = insertJobsSQL(1, DialectPostgres, insertWith{expiry: true})
 )
 
-// insertJobSQLFor is the one of them for a job stamped by now, with expiry or without.
-func insertJobSQLFor(now dbClock, expiry bool) string {
+// insertJobSQLFor is the one of them for a job stamped by now with these columns, and one built
+// for the call for a job under a limit.
+func insertJobSQLFor(now dbClock, with insertWith) string {
 	switch {
-	case now.postgres && expiry:
+	case with.limit && now.postgres:
+		return insertJobsSQL(1, DialectPostgres, with)
+	case with.limit:
+		return insertJobsSQL(1, DialectSQLite, with)
+	case now.postgres && with.expiry:
 		return insertExpiringJobPostgresSQL
 	case now.postgres:
 		return insertJobPostgresSQL
-	case expiry:
+	case with.expiry:
 		return insertExpiringJobSQL
 	}
 	return insertJobSQL
@@ -418,9 +444,10 @@ const (
 // database's now(), the transaction's start, so rows written in a caller's
 // transaction are stamped as the caller's own rows are.
 //
-// With expiry the rows have the column expires_at as well, for a statement of which one at
-// least has an expiry. The others leave it out, since a longer row costs a large insert a few
-// percent. On SQLite it is the time a row binds. On PostgreSQL it is that, or else the offset in
+// The rows have the columns of with as well. A statement without such a row leaves them out, since
+// a longer row costs a large insert a few percent.
+//
+// expires_at is the time a row binds on SQLite. On PostgreSQL it is that, or else the offset in
 // microseconds that the row binds after it, counted from the start of the statement:
 //
 //	COALESCE($21::timestamptz, statement_timestamp() + $22::bigint * interval '1 microsecond')
@@ -429,13 +456,18 @@ const (
 // now(), by which a job that is inserted late in a long transaction would have expired before
 // anybody could see it. The claims judge an expiry by a now() of their own.
 //
+// The name and the key of a limit are bound last, NULL and empty for a row under none. The hold of
+// a row under one is written from what the row binds already (holdColumnsSQL), since a statement
+// that bound it too could take fewer rows. SQLite binds its placeholders by position, so none can be
+// written twice there, and the holds are written over the rows: SELECT *, … FROM (VALUES …).
+//
 // The conflict clause is targetless because both unique indexes are partial, and
 // a bare-column conflict target cannot name a partial index's arbiter; a
 // targetless DO NOTHING skips a row that violates any unique index, including a
 // row that repeats the key of one earlier in the same statement. RETURNING id
 // then returns exactly the rows that landed: a skipped row returns nothing. Both
 // PostgreSQL and SQLite (3.35.5 or later) render it.
-func insertJobsSQL(n int, d Dialect, expiry bool) string {
+func insertJobsSQL(n int, d Dialect, with insertWith) string {
 	const head = `INSERT INTO jobs (` + insertJobColumns
 	const tail = ` ON CONFLICT DO NOTHING RETURNING id`
 	var stamped []int
@@ -445,34 +477,70 @@ func insertJobsSQL(n int, d Dialect, expiry bool) string {
 	var b strings.Builder
 	b.Grow(len(head) + len(tail) + n*insertJobColumnCount*7)
 	b.WriteString(head)
-	if !expiry {
-		b.WriteString(`) VALUES `)
-		writeValueRows(&b, n, insertJobColumnCount, stamped...)
-		b.WriteString(tail)
-		return b.String()
+	if with.expiry {
+		b.WriteString(`, expires_at`)
 	}
-	b.WriteString(`, expires_at) VALUES `)
+	if with.limit {
+		b.WriteString(`, limit_name, limit_key, hold_reason, hold_until, held_at`)
+	}
+	b.WriteString(`) `)
+	binds := insertJobBinds(d, with)
+	over := with.limit && d == DialectSQLite
+	if over {
+		column := func(n int) string { return "column" + strconv.Itoa(n) }
+		created := column(insertCreatedAtColumn + 1)
+		b.WriteString(`SELECT *` +
+			holdColumnsSQL(column(binds-1), "max("+column(insertScheduledAtColumn+1)+", "+created+")", created) + ` FROM (`)
+	}
+	b.WriteString(`VALUES `)
 	for r := range n {
 		if r > 0 {
 			b.WriteString(", ")
 		}
-		first := r * insertJobBinds(d, true)
+		first := r * binds
 		b.WriteByte('(')
 		writeValues(&b, first, insertJobColumnCount, stamped...)
-		if d == DialectPostgres {
+		switch {
+		case !with.expiry:
+		case d == DialectPostgres:
 			b.WriteString(", COALESCE(")
 			writePlaceholder(&b, first+insertJobColumnCount+1)
 			b.WriteString("::timestamptz, statement_timestamp() + ")
 			writePlaceholder(&b, first+insertJobColumnCount+2)
-			b.WriteString("::bigint * interval '1 microsecond'))")
-		} else {
+			b.WriteString("::bigint * interval '1 microsecond')")
+		default:
 			b.WriteString(", ")
 			writePlaceholder(&b, first+insertJobColumnCount+1)
-			b.WriteByte(')')
 		}
+		if with.limit {
+			placeholder := func(n int) string { return "$" + strconv.Itoa(n) }
+			name := placeholder(first + binds - 1)
+			b.WriteString(", " + name + ", " + placeholder(first+binds))
+			if !over {
+				scheduled, created := placeholder(first+insertScheduledAtColumn+1), placeholder(first+insertCreatedAtColumn+1)
+				b.WriteString(holdColumnsSQL(name+"::text",
+					"GREATEST(COALESCE("+scheduled+"::timestamptz, now()), COALESCE("+created+"::timestamptz, statement_timestamp()))",
+					"COALESCE("+created+"::timestamptz, now())"))
+			}
+		}
+		b.WriteByte(')')
+	}
+	if over {
+		b.WriteString(`) WHERE true`) // without a WHERE, SQLite reads the ON of the conflict clause as a join's
 	}
 	b.WriteString(tail)
 	return b.String()
+}
+
+// holdColumnsSQL is the values of hold_reason, hold_until and held_at for a row of an insert, each
+// after a comma: a hold for due until the time until, which began at since, and NULL for a row whose
+// limit's name is NULL.
+//
+// until is the later of the job's due time and the insert, since a job can be inserted long after it
+// was due, and the gate looks for the holds that have come up since it last did (holdSearch).
+func holdColumnsSQL(name, until, since string) string {
+	when := ", CASE WHEN " + name + " IS NOT NULL THEN "
+	return when + "'" + string(HoldDue) + "' END" + when + until + " END" + when + since + " END"
 }
 
 // insertArgs lists row's values in insertJobColumns' order. JSON travels as
@@ -490,9 +558,9 @@ func insertArgs(row *jobRow) []any {
 // insertArgsOn is insertArgs for an insert stamped by now: when the database
 // decides, a zero created_at, updated_at or scheduled_at binds NULL, which
 // insertJobsSQL writes as the database's now(); every value is otherwise as
-// insertArgs binds it. With expiry, that of the statement, the row's own follows, and on
-// PostgreSQL its offset, each NULL when it has none.
-func insertArgsOn(row *jobRow, now dbClock, expiry bool) []any {
+// insertArgs binds it. The values of the columns of with, the statement's, follow, each NULL
+// for a row that has none: its expiry, with the offset on PostgreSQL, and its limit.
+func insertArgsOn(row *jobRow, now dbClock, with insertWith) []any {
 	args := insertArgs(row)
 	if now.server {
 		for _, c := range []int{insertCreatedAtColumn, insertUpdatedAtColumn, insertScheduledAtColumn} {
@@ -501,17 +569,20 @@ func insertArgsOn(row *jobRow, now dbClock, expiry bool) []any {
 			}
 		}
 	}
-	switch {
-	case !expiry:
-		return args
-	case !now.postgres:
-		return append(args, row.ExpiresAt)
+	if with.expiry {
+		args = append(args, row.ExpiresAt)
+		if now.postgres {
+			var offset any
+			if row.ExpiresIn > 0 {
+				offset = row.ExpiresIn.Microseconds()
+			}
+			args = append(args, offset)
+		}
 	}
-	var offset any
-	if row.ExpiresIn > 0 {
-		offset = row.ExpiresIn.Microseconds()
+	if with.limit {
+		args = append(args, row.LimitName, deref(row.LimitKey))
 	}
-	return append(args, row.ExpiresAt, offset)
+	return args
 }
 
 // completeRow applies the defaults and validation buildRow leaves to the insert:
@@ -667,8 +738,8 @@ func (h keyHolders) holderOf(uniqueKey, activeKey string) (id, key string) {
 // (storeOnEnd), beside what kind itself declares, filling what an entry leaves empty from
 // its own kind's defaults: each from the Registry ctx carries, Registry.Enqueue's, and
 // then from c's. Every insert through a Client comes by here, so it is also where a
-// reserved kind is refused, and an expiry that no job can have (checkExpiry): opts are
-// those of the row, its kind's defaults filled in.
+// reserved kind is refused, and an expiry or a limit that no job can have (checkExpiry,
+// LimitKey.check): opts are those of the row, its kind's defaults filled in.
 func (c *Client) stampFor(ctx context.Context, kind string, opts InsertOpts, origin insertOrigin) (stamp, error) {
 	requestID := opts.RequestID
 	if requestID == "" {
@@ -678,6 +749,9 @@ func (c *Client) stampFor(ctx context.Context, kind string, opts InsertOpts, ori
 		return stamp{}, err
 	}
 	if err := checkExpiry(ctx, opts); err != nil {
+		return stamp{}, err
+	}
+	if err := opts.Limit.check(); err != nil {
 		return stamp{}, err
 	}
 	onEnd, err := storeOnEnd(kind, opts.OnEnd, kindRegistryFrom(ctx), c.registry)
@@ -696,8 +770,8 @@ func (c *Client) stampFor(ctx context.Context, kind string, opts InsertOpts, ori
 }
 
 // buildRow constructs the jobs row for one enqueue from kind, payload, and opts:
-// it stamps the row with now, applies the producer defaults, and sets the five
-// optional columns (schedule, expiry, unique key, unique-active key, timeout). Its tags,
+// it stamps the row with now, applies the producer defaults, and sets the optional
+// columns (schedule, expiry, limit, unique key, unique-active key, timeout). Its tags,
 // metadata and on_end are the stamp's (stampFor, then stamp.apply); a row inserted
 // without one takes the columns' defaults, [], {} and NULL.
 //
@@ -727,6 +801,7 @@ func buildRow(now dbClock, kind string, payload []byte, opts InsertOpts) jobRow 
 		row.ScheduledAt = *opts.ScheduleAt
 	}
 	row.setExpiry(now, opts.ExpiresAt, opts.ExpiresIn)
+	row.setLimit(opts.Limit)
 	if opts.UniqueKey != "" {
 		uk := opts.UniqueKey
 		row.UniqueKey = &uk

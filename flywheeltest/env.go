@@ -176,8 +176,8 @@ func (e *Env) Now() time.Time { return e.clock.Now(e.ctx) }
 // test: see Attempt.Require.
 //
 // The job must be one the runner could claim now. When it is not due yet, or
-// finished, paused, past its expiry, on a queue the runner doesn't serve, or not there, the
-// test fails with the reason.
+// finished, paused, past its expiry, on a queue the runner doesn't serve, or not there, or its
+// limit has no room for it, the test fails with the reason.
 func (e *Env) RunJob(id string) Attempt {
 	e.t.Helper()
 	e.followRealTime()

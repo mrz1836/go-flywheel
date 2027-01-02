@@ -90,15 +90,18 @@ func (s *Scheduler) configureStats(cfg SchedulerConfig) error {
 // runPathTables are the tables the run path writes: a claim and a finalize
 // write jobs, the stub insert and the finalize job_runs, and the finalize logs
 // to job_run_finishes in the same transaction. The lease sweep writes the same
-// three when it crashes a stub.
+// three when it crashes a stub. And a Runner and a Scheduler both let held jobs in
+// by the rules in job_limits, keep what they need to know of a key in job_keys,
+// and look at the keys that job_key_nudges names.
 func runPathTables() []string {
-	return []string{"jobs", "job_runs", "job_run_finishes"}
+	return []string{"jobs", "job_runs", "job_run_finishes", "job_limits", "job_keys", "job_key_nudges"}
 }
 
 // checkSchema is the Scheduler's startup schema probe. Its lease sweep writes
 // the run path's tables, so they must carry every column it names, or each
 // sweep would fail and a crashed worker's jobs would stay running for good; its
-// tick reads job_periodics, filtering on paused_at, so that table must carry
+// tick reads job_periodics, filtering on paused_at, and what lets held jobs in
+// reads the paused queues in job_queues, so those tables must carry
 // every column too; with the rollup enabled, so must the two rollup tables and
 // job_error_groups_hourly, which the rollup writes with each hour; with
 // RetentionMaxAge set, the retention pass deletes each job's run-log lines with
@@ -114,7 +117,7 @@ func (s *Scheduler) checkSchema(ctx context.Context) error {
 	if isSameHandle(s.db, s.trusted) {
 		return nil
 	}
-	tables := append(runPathTables(), "job_periodics")
+	tables := append(runPathTables(), "job_periodics", "job_queues")
 	if s.statsInterval > 0 {
 		tables = append(tables, "job_stats_hourly", "job_stats_progress", "job_error_groups_hourly")
 	}

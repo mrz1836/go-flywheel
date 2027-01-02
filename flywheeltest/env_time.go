@@ -30,8 +30,8 @@ const defaultMaxSteps = 1000
 // Observer see it, as in production. Without one, or on another database than the scheduler's,
 // the runner ends them, as RunUntilIdle does.
 //
-// A job the runner can't take stays where it is: one that is paused, or for another
-// runner. A call that makes 1,000 attempts and is not done fails the test, which
+// A job the runner can't take stays where it is: one that is paused, that waits for its
+// limit, or for another runner. A call that makes 1,000 attempts and is not done fails the test, which
 // catches a job that enqueues itself for ever.
 func (e *Env) RunDue() []Attempt {
 	e.t.Helper()
@@ -70,8 +70,9 @@ func (e *Env) Advance(d time.Duration) []Attempt {
 
 // Drain runs jobs until none is left that this runner can run, and returns each
 // attempt in order. It moves the clock from one due time to the next, so retries,
-// snoozes, follow-ups and jobs scheduled for later all run, and none is waited for.
-// The clock ends at the last of them.
+// snoozes, follow-ups, jobs scheduled for later and those that wait for a start that
+// their limit's rate allows all run, and none is waited for. The clock ends at the last
+// of them.
 //
 // It fires no schedule, since a schedule never ends. The next RunDue or Advance
 // fires the ones it moved past, at once, by their catch-up policy.
@@ -79,9 +80,10 @@ func (e *Env) Advance(d time.Duration) []Attempt {
 // A job of this runner's that expires before it can start is ended at its expiry, and what
 // follows it runs.
 //
-// An unfinished job that this runner can't run, such as a paused one, is left alone, and
-// logged with the reason. The clock doesn't move to its expiry. When another job takes the
-// clock past that, the job is ended all the same.
+// An unfinished job that this runner can't run, such as a paused one, or one whose limit has
+// no room because of jobs that it can't run either, is left alone, and logged with the reason.
+// The clock doesn't move to its expiry. When another job takes the clock past that, the job is
+// ended all the same.
 //
 // A job of a kind the runner has no worker for is put off again and again, and discarded
 // once RunnerConfig.UnknownKindGrace is over, as in production: that is logged too. A call
@@ -182,10 +184,14 @@ type leftover struct {
 }
 
 // leftDue returns the first job that is due and that nothing about it stops the
-// runner from claiming, or else the first schedule that is due, or a job that has expired.
+// runner from claiming, or its limit from deciding, or else the first schedule that is due,
+// or a job that has expired.
 func (e *Env) leftDue(p *progress) leftover {
 	e.t.Helper()
 	for _, job := range e.servedJobs() {
+		if hold := job.Hold; hold != nil && hold.Until != nil && !hold.Until.After(e.Now()) {
+			return leftover{fmt.Sprintf("job %s (%s)", job.ID, job.Kind), "hold_until", isSQLite(e.db)}
+		}
 		if !job.ScheduledAt.After(e.Now()) && core.WhyNotClaimed(e.ctx, e.runner, job.ID) == nil {
 			return leftover{fmt.Sprintf("job %s (%s)", job.ID, job.Kind), "scheduled_at", isSQLite(e.db)}
 		}
@@ -200,11 +206,11 @@ func (e *Env) leftDue(p *progress) leftover {
 }
 
 // servedJobs returns the unfinished jobs that the runner would claim once they are
-// due, unless their queue is paused, oldest first.
+// due, unless their queue is paused or their limit keeps them, oldest first.
 func (e *Env) servedJobs() []core.JobListItem {
 	e.t.Helper()
 	jobs := listJobs(e.t, e.db, core.JobQuery{
-		States: []core.JobState{core.StateAvailable, core.StateRetryable, core.StateScheduled}, Queues: e.cfg.Queues,
+		States: []core.JobState{core.StateAvailable, core.StateRetryable, core.StateScheduled, core.StateHeld}, Queues: e.cfg.Queues,
 	})
 	return slices.DeleteFunc(jobs, func(job core.JobListItem) bool {
 		return !e.cfg.ClaimAnyClass && job.ExecutorClass != "" && job.ExecutorClass != string(e.cfg.ExecutorClass)

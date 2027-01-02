@@ -494,9 +494,10 @@ const (
 		`AND deleted_at IS NULL ORDER BY id` + lockToUpdate + `) AS live`
 	// childAttemptMayRunSQL finds a child of $1 that ended without success, in one of the
 	// states %[1]s, and whose last attempt has not returned, as far as its run says. %[2]s
-	// leaves out a run that is about to be recorded.
+	// leaves out a run that is about to be recorded. The state is an expression as in
+	// lockLiveChildrenSQL.
 	childAttemptMayRunSQL = `SELECT 1 FROM jobs JOIN job_runs AS r ON r.job_id = jobs.id AND r.attempt = jobs.attempt ` +
-		`WHERE jobs.parent_job_id = $1 AND jobs.state IN %[1]s AND jobs.deleted_at IS NULL ` +
+		`WHERE jobs.parent_job_id = $1 AND jobs.state || '' IN %[1]s AND jobs.deleted_at IS NULL ` +
 		`AND r.outcome IN ('started', 'crashed')%[2]s LIMIT 1`
 	// groupKeyHoldersSQL reads which job's child holds each of some unique keys (%s). A
 	// holder that is soft-deleted counts as no child, as everywhere in a group.

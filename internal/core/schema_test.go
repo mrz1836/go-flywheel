@@ -85,12 +85,12 @@ var legacyIndexNames = append([]string{
 // schema is every schema file but the last, IndexSet minus the indexes named
 // here — derived, never hand-written — and retiredIndexes. This release adds, in its own
 // schema file, the limit a job is under and why it is held, a kind's limit, a sample's
-// held jobs, and the two tables of the limits. And it adds six indexes, of which the first
+// held jobs, and the three tables of the limits. And it adds six indexes, of which the first
 // two take the place of the retired ones.
 //
 //nolint:gochecknoglobals // shared fixture
 var (
-	previousReleaseTableNames = []string{"job_limits", "job_keys"}
+	previousReleaseTableNames = []string{"job_limits", "job_keys", "job_key_nudges"}
 	previousReleaseColumns    = []SchemaDrift{
 		{Table: "jobs", Column: "limit_name"},
 		{Table: "jobs", Column: "limit_key"},
@@ -399,7 +399,7 @@ var olderSchemaGaps = []string{
 	"job_leaders (table)", "job_periodics.overlap_policy", "job_periodics.catch_up_policy",
 	"job_periodics.max_catch_up", "jobs.on_end", "jobs.on_children_end", "jobs.source_job_id", "jobs.expires_at",
 	"jobs.limit_name", "jobs.limit_key", "jobs.hold_reason", "jobs.hold_until", "jobs.held_at",
-	"job_limits (table)", "job_keys (table)",
+	"job_limits (table)", "job_keys (table)", "job_key_nudges (table)",
 }
 
 // TestInspectSchemaReportsWhatAnOlderSchemaLacks proves the parity check names

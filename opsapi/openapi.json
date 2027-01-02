@@ -794,7 +794,7 @@
                 "type": "object"
             },
             "ContinuationView": {
-                "description": "One Continuation as a job's row stores it, with what its kind's Defaults filled in then. A field that is absent is decided when the job ends: by the kind's Defaults, then by the job it follows, or for the last four by the runtime's defaults.",
+                "description": "One Continuation as a job's row stores it, with what its kind's Defaults filled in then. A field that is absent is decided when the job ends: by the kind's Defaults, then by the job it follows, or for the last five by the runtime's defaults.",
                 "properties": {
                     "args": {
                         "description": "Args is the args as stored, which GetJobOpts.MaxArgsBytes does not bound. Absent means that the args of the job it follows are passed on."
@@ -812,6 +812,9 @@
                     },
                     "kind": {
                         "type": "string"
+                    },
+                    "limit": {
+                        "$ref": "#/components/schemas/LimitKey"
                     },
                     "max_attempts": {
                         "type": "integer"
@@ -1892,6 +1895,10 @@
                     "kind": {
                         "type": "string"
                     },
+                    "limit_name": {
+                        "description": "the limit its Defaults put its jobs under; empty when they name none",
+                        "type": "string"
+                    },
                     "max_attempts": {
                         "description": "its Defaults' max attempts, else 25",
                         "type": "integer"
@@ -2077,14 +2084,14 @@
                 "type": "object"
             },
             "LimitKey": {
-                "description": "A limit, and whose budget of it: the rule called Name, counted separately for each Key.",
+                "description": "A limit and a key of it. The limit's rule counts the jobs of each key separately, such as those of each customer. It is written name=key.",
                 "properties": {
                     "key": {
-                        "description": "Key is whose budget it is. Empty is one budget for the whole name.",
+                        "description": "Key is what the rule counts separately, such as a customer's id. Jobs of the Name without a Key are counted together.",
                         "type": "string"
                     },
                     "name": {
-                        "description": "Name is the rule's name.",
+                        "description": "Name is the name of the rule. It has no \"=\" in it.",
                         "type": "string"
                     }
                 },
@@ -2725,7 +2732,7 @@
                 "description": "The body of a single-job reschedule.",
                 "properties": {
                     "at": {
-                        "description": "At is when the job becomes due, an RFC 3339 time. A time in the past makes an available job claimable at once; a paused or held job stays so.",
+                        "description": "At is when the job becomes due, an RFC 3339 time. A time in the past makes an available job claimable at once. A paused job stays so, and one under a limit is held until that has room.",
                         "format": "date-time",
                         "type": "string"
                     },
@@ -6337,7 +6344,7 @@
         },
         "/v1/jobs/{id}/children/resume": {
             "post": {
-                "description": "Returns every paused child of a parent to available. It resumes only jobs paused by PauseByParent — its source state is paused alone — so a child deferred to a future time by its own backoff is not disturbed. A resumed child keeps its scheduled_at, so one paused while deferred stays deferred rather than becoming claimable early, and its expiry, as ResumeJob says.",
+                "description": "Returns every paused child of a parent to available. It resumes only jobs paused by PauseByParent — its source state is paused alone — so a child deferred to a future time by its own backoff is not disturbed. A resumed child keeps its scheduled_at, so one paused while deferred stays deferred rather than becoming claimable early, and its expiry, as ResumeJob says. One under a limit is held, as ResumeJob leaves it too.",
                 "operationId": "resumeByParent",
                 "parameters": [
                     {
@@ -6423,7 +6430,7 @@
         },
         "/v1/jobs/{id}/pause": {
             "post": {
-                "description": "Pauses one waiting job — available, retryable, scheduled, or held — so no runner claims it until ResumeJob: it sets state and updated_at, and keeps scheduled_at. A held job's hold ends with it (JobView.Hold). Pausing a job that is already paused changes nothing, updated_at included, and records nothing. It is the single-job twin of PauseByParent.",
+                "description": "Pauses one waiting job — available, retryable, scheduled, or held — so no runner claims it until ResumeJob: it sets state and updated_at, and keeps scheduled_at. A held job's hold ends with it (JobView.Hold), and a place that the job had under a limit goes to the next one. Pausing a job that is already paused changes nothing, updated_at included, and records nothing. It is the single-job twin of PauseByParent.",
                 "operationId": "pauseJob",
                 "parameters": [
                     {
@@ -6522,7 +6529,7 @@
         },
         "/v1/jobs/{id}/priority": {
             "put": {
-                "description": "Gives a waiting job — available, retryable, scheduled, paused, or held — another priority, keeping its state: it sets priority and updated_at. A runner claims the lowest priority first, as it does for InsertOpts.Priority. A priority below 1 is refused with a *ValidationError naming \"priority\". Setting the priority the job already has changes nothing, updated_at included, and records nothing. The job's expiry stays as it is.",
+                "description": "Gives a waiting job — available, retryable, scheduled, paused, or held — another priority, keeping its state: it sets priority and updated_at. A runner claims the lowest priority first, as it does for InsertOpts.Priority, and a held job waits for its limit in its new place. A priority below 1 is refused with a *ValidationError naming \"priority\". Setting the priority the job already has changes nothing, updated_at included, and records nothing. The job's expiry stays as it is.",
                 "operationId": "setJobPriority",
                 "parameters": [
                     {

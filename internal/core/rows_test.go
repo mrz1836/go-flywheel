@@ -83,7 +83,7 @@ func jobRowDest(r *jobRow) []any {
 // jobRowArgs lists r's fields in allJobColumns' order.
 func jobRowArgs(r *jobRow) []any {
 	return append(insertArgs(r), r.ExpiresAt, r.LeasedUntil, r.LeaseToken, r.FinalizedAt, r.OnChildrenEnd,
-		r.LimitName, r.LimitKey, r.HoldReason, r.HoldUntil, r.HeldAt)
+		r.LimitName, deref(r.LimitKey), r.HoldReason, r.HoldUntil, r.HeldAt)
 }
 
 // findJob reads job id unless it is soft-deleted. A missing job is

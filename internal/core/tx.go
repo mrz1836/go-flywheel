@@ -29,11 +29,12 @@ import (
 // The wakes fn's statements note (noteWake) are sent only once they are
 // committed: after the commit of a transaction inTx began, and, for a
 // savepoint, after the commit of the transaction it sits in (pendingWakes).
-// A rollback drops them.
+// A rollback drops them. So it is with the slots that they free under a limit
+// (freeSlots), but for those of a caller's transaction, which are seen to inside it.
 func inTx(ctx context.Context, ex Executor, fn func(Executor) error) error {
 	ex = withSQLiteTimes(ex)
 	if b, ok := ex.(Beginner); ok {
-		return inBegunTx(ctx, b, fn)
+		return inBegunTx(ctx, ex, b, "", fn)
 	}
 	return inSavepoint(ctx, ex, fn)
 }
@@ -47,16 +48,16 @@ func txEach(ex Executor) func(ctx context.Context, fn func(Executor) error) erro
 	}
 }
 
-// inBegunTx runs fn in a transaction b begins. When ctx carries a leader's
-// fence, a pass of the Scheduler that leads (withLeaderFence), the transaction's
-// first statement checks it, and a check that finds the lease another holder's
-// fails the transaction with errNotLeader before fn runs: the transaction is
-// rolled back, and then the leader's term ends.
+// inBegunTx runs fn in a transaction b, which is db, begins. set, unless it is empty, is the
+// statement that gives the transaction its isolation level, which can only be its first. When ctx
+// carries a leader's fence, a pass of the Scheduler that leads (withLeaderFence), the next
+// statement checks it, and a check that finds the lease another holder's fails the transaction with
+// errNotLeader before fn runs: the transaction is rolled back, and then the leader's term ends.
 //
 // The rollback comes first because ending the term cancels ctx, the pass's
 // context, which would end the open transaction by itself: database/sql discards
 // its connection with it.
-func inBegunTx(ctx context.Context, b Beginner, fn func(Executor) error) error {
+func inBegunTx(ctx context.Context, db Executor, b Beginner, set string, fn func(Executor) error) error {
 	tx, err := b.Begin(ctx)
 	if err != nil {
 		return err
@@ -67,6 +68,11 @@ func inBegunTx(ctx context.Context, b Beginner, fn func(Executor) error) error {
 			_ = tx.Rollback(context.WithoutCancel(ctx))
 		}
 	}()
+	if set != "" {
+		if _, err := tx.Exec(ctx, set); err != nil {
+			return fmt.Errorf("set the isolation level: %w", err)
+		}
+	}
 	if f := leaderFenceFrom(ctx); f != nil {
 		if err := f.check(ctx, tx); err != nil {
 			if errors.Is(err, errNotLeader) {
@@ -77,7 +83,7 @@ func inBegunTx(ctx context.Context, b Beginner, fn func(Executor) error) error {
 			return err
 		}
 	}
-	scope := &txScope{ex: tx}
+	scope := &txScope{ex: tx, own: true}
 	if err := fn(scope); err != nil {
 		return err
 	}
@@ -86,6 +92,7 @@ func inBegunTx(ctx context.Context, b Beginner, fn func(Executor) error) error {
 	}
 	ended = true
 	scope.wakes.flush(ctx)
+	releaseFreed(ctx, db, scope.freed)
 	return nil
 }
 
@@ -98,7 +105,8 @@ const savepointPrefix = "flywheel_sp_"
 // The wakes fn's statements note wait for the transaction's commit: a released
 // savepoint hands them to the scope it was opened in, or, when it is the
 // outermost in a caller's transaction, to the transaction's AfterCommitter
-// (pendingWakes.handOff). A savepoint rolled back drops them.
+// (pendingWakes.handOff). A savepoint rolled back drops them. The slots that they free
+// in a transaction that inTx began wait for its commit in the same way.
 func inSavepoint(ctx context.Context, ex Executor, fn func(Executor) error) error {
 	conn, depth := ex, 1
 	parent, nested := ex.(*txScope)
@@ -119,7 +127,7 @@ func inSavepoint(ctx context.Context, ex Executor, fn func(Executor) error) erro
 			_, _ = conn.Exec(end, "RELEASE SAVEPOINT "+name)
 		}
 	}()
-	scope := &txScope{ex: conn, depth: depth}
+	scope := &txScope{ex: conn, depth: depth, own: nested && parent.own}
 	if err := fn(scope); err != nil {
 		return err
 	}
@@ -128,6 +136,9 @@ func inSavepoint(ctx context.Context, ex Executor, fn func(Executor) error) erro
 	}
 	released = true
 	scope.wakes.handOff(ctx, parent, ex)
+	if nested {
+		parent.freed = append(parent.freed, scope.freed...)
+	}
 	return nil
 }
 
@@ -145,15 +156,22 @@ type txScope struct {
 	// wakes is nil until a statement notes one, so a transaction that wakes
 	// nothing allocates nothing for it.
 	wakes *pendingWakes
+	// own is whether the transaction is one that inTx began, at whatever depth, and so
+	// whether inTx sees it commit.
+	own bool
+	// freed are the limits of which the transaction has freed a slot, each as often as it
+	// has, for the release that follows its commit (freeSlots). It stays empty in a
+	// caller's.
+	freed []LimitKey
 }
 
 // noteWakes records that the scope's transaction wakes queues on hub once it
 // commits.
-func (s *txScope) noteWakes(hub *Wakeups, resume bool, queues []string) {
+func (s *txScope) noteWakes(hub *Wakeups, kind wakeKind, queues []string) {
 	if s.wakes == nil {
 		s.wakes = &pendingWakes{}
 	}
-	s.wakes.add(hub, resume, queues)
+	s.wakes.add(hub, kind, queues)
 }
 
 // Dialect implements DialectProvider: the dialect of the transaction's

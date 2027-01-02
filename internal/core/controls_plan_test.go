@@ -1,6 +1,7 @@
 package core
 
 import (
+	"fmt"
 	"strings"
 	"testing"
 	"time"
@@ -35,6 +36,8 @@ func controlsOnHeldJobs(t *testing.T, db *testDB, when, analyze string) map[stri
 	}
 	const held = 20_000 // with much less, PostgreSQL reads the right index even where it has the choice
 	seedPlainJobs(t, db, held, "held", heldParentID(db))
+	mustExec(t, db, `UPDATE jobs SET hold_reason = 'limit', held_at = created_at, limit_name = 'customer', limit_key = parent_job_id
+		WHERE state = 'held'`)
 	if when == statsLive {
 		mustExec(t, db, analyze)
 	}
@@ -101,6 +104,58 @@ func controlsOnHeldJobs(t *testing.T, db *testDB, when, analyze string) map[stri
 	return sent
 }
 
+// statementsByID runs what names jobs by their ids, or through their parent, beside the controls, among
+// many jobs in the states that it asks for: a claim of one job by its id, a hand-over of some to their
+// limit, and the look for the attempt of a child that may still run. The database gathers its statistics
+// with analyze before there are any such jobs.
+func statementsByID(t *testing.T, db *testDB, analyze string) map[string][]boundStatement {
+	t.Helper()
+	ctx := t.Context()
+	seedPlainJobs(t, db, 10_000, "succeeded", pastParentID(db))
+	mustExec(t, db, analyze)
+	for state, n := range map[JobState]int{StateAvailable: 1000, StateRunning: 10_000, StateDiscarded: 10_000} {
+		seedPlainJobs(t, db, n, string(state), heldParentID(db))
+	}
+	some := func(state JobState) []string {
+		return queryStringList(t, db, `SELECT id FROM jobs WHERE state = $1 ORDER BY id LIMIT 20`, string(state))
+	}
+	parent := queryStringList(t, db, `SELECT parent_job_id FROM jobs WHERE state = 'discarded' ORDER BY id LIMIT 1`)[0]
+	claimed, ids := make([]RawJob, 0, 20), some(StateRunning)
+	for _, id := range ids {
+		claimed = append(claimed, RawJob{ID: id, Kind: "plain"})
+	}
+	r := rwRunner(t, db, workerRegistry(limitedKind("plain", "customer", nil)))
+
+	sent := map[string][]boundStatement{}
+	for name, run := range map[string]func() error{
+		"a claim by id": func() error {
+			_, ok, err := r.claimByID(ctx, some(StateAvailable)[0], []string{"elsewhere"})
+			assert.True(t, ok)
+			return err
+		},
+		"a hand-over": func() error {
+			held, err := holdForKind(ctx, db, claimed, r.cfg.Registry)
+			assert.ElementsMatch(t, ids, held)
+			return err
+		},
+		"a child's attempt": func() error {
+			_, err := queryStrings(ctx, db, fmt.Sprintf(childAttemptMayRunSQL, statesSQL(stateStrings(unsuccessfulStates())), ""), parent)
+			return err
+		},
+	} {
+		log := logBinds(t, db)
+		require.NoError(t, run(), name)
+		for _, s := range log.take() {
+			if !strings.Contains(s.query, "LIMIT 20") {
+				sent[name] = append(sent[name], s)
+			}
+		}
+		require.Len(t, sent[name], 1, name)
+	}
+	assert.EqualValues(t, len(ids), countRows(t, db, "jobs WHERE state = 'held'"))
+	return sent
+}
+
 // scoped is a control by parent, as the number of jobs it changed.
 func scoped(run func() (ScopeResult, error)) func() (int64, error) {
 	return func() (int64, error) {
@@ -111,18 +166,33 @@ func scoped(run func() (ScopeResult, error)) func() (int64, error) {
 
 func TestControlsReadOnlyTheJobsTheyName(t *testing.T) {
 	t.Parallel()
+	check := func(t *testing.T, db Executor, sent map[string][]boundStatement) {
+		t.Helper()
+		for name, statements := range sent {
+			for _, s := range statements {
+				plan := sqlitePlan(t, db, s.query, s.args...)
+				for _, wide := range widePlans("SCAN jobs") {
+					assert.NotContains(t, plan, wide, "%s: %s", name, s.query)
+				}
+			}
+		}
+	}
 	for _, when := range []string{statsNever, statsQuiet, statsLive} {
 		t.Run(when, func(t *testing.T) {
 			t.Parallel()
 			db := newDB(t)
-			for name, statements := range controlsOnHeldJobs(t, db, when, `ANALYZE`) {
-				for _, s := range statements {
-					plan := sqlitePlan(t, db, s.query, s.args...)
-					for _, wide := range []string{"jobs_state", "jobs_finished", "SCAN jobs"} {
-						assert.NotContains(t, plan, wide, "%s: %s", name, s.query)
-					}
-				}
-			}
+			check(t, db, controlsOnHeldJobs(t, db, when, `ANALYZE`))
 		})
 	}
+	t.Run("and so do others", func(t *testing.T) {
+		t.Parallel()
+		db := newDB(t)
+		check(t, db, statementsByID(t, db, `ANALYZE`))
+	})
+}
+
+// widePlans are what the plan of a statement that names its jobs must not have: a scan of the whole
+// table, as the dialect writes it, or an index that has every job in a state.
+func widePlans(scan string) []string {
+	return []string{"jobs_state", "jobs_finished", "jobs_ready", "jobs_held", "jobs_limit_held", "jobs_limit_used", scan}
 }

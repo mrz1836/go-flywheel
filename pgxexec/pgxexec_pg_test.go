@@ -4,6 +4,7 @@ package pgxexec_test
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"testing"
 	"time"
@@ -213,4 +214,68 @@ func TestWrapBeginsOnAPoolOrConnOnlyPostgres(t *testing.T) {
 	assert.False(t, nested, "a transaction the pool began cannot begin another")
 	require.NoError(t, begun.Commit(ctx))
 	assert.Error(t, begun.Rollback(ctx), "a committed transaction cannot be rolled back")
+}
+
+// limitedArgs are the args of the jobs that run under a limit.
+type limitedArgs struct{ Fail int }
+
+func (limitedArgs) Kind() string { return "limited" }
+
+// TestLimitedJobsRunOnAPgxPoolPostgres runs jobs under a limit of one at a time on a pgx pool,
+// which encodes what the gate binds (JSON, NULL times, a list of queues) by the types that
+// PostgreSQL gives them. One job fails first, and one is enqueued in a pgx transaction that ends
+// the expired holder of the slot.
+func TestLimitedJobsRunOnAPgxPoolPostgres(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	pool, err := pgxpool.New(ctx, flywheeltest.NewPostgresIsolatedDSN(t))
+	require.NoError(t, err)
+	t.Cleanup(pool.Close)
+	db := pgxexec.Wrap(pool)
+	mustExec(t, db, `INSERT INTO job_limits (name, source, scope, limit_key, max_concurrent, rate, interval_ms, updated_at)
+		VALUES ('customer', 'declared', 'all', '', 1, 100, 1000, now())`)
+	client, reg := flywheel.NewClient(db), flywheel.NewRegistry()
+	var running, most int
+	flywheel.RegisterFunc(reg, func(_ context.Context, job *flywheel.Job[limitedArgs]) (flywheel.Result, error) {
+		running++
+		defer func() { running-- }()
+		most = max(most, running)
+		if job.Attempt <= job.Args.Fail {
+			return flywheel.Result{}, errors.New("not yet")
+		}
+		return flywheel.Result{}, nil
+	})
+	opts := flywheel.InsertOpts{Limit: flywheel.LimitKey{Name: "customer", Key: "42"}}
+	holder := opts
+	holder.UniqueActiveKey, holder.ExpiresIn = "once", time.Hour
+	first, err := flywheel.Insert(ctx, client, limitedArgs{}, holder)
+	require.NoError(t, err)
+	_, err = flywheel.Sweep(ctx, db)
+	require.NoError(t, err)
+	mustExec(t, db, `UPDATE jobs SET expires_at = now() WHERE id = $1 AND state = 'available'`, first)
+	for fail := range 3 {
+		_, err = flywheel.Insert(ctx, client, limitedArgs{Fail: fail % 2}, opts)
+		require.NoError(t, err)
+	}
+	tx, err := pool.Begin(ctx)
+	require.NoError(t, err)
+	replacement := opts
+	replacement.Exec, replacement.UniqueActiveKey = pgxexec.Wrap(tx), "once"
+	_, err = flywheel.Insert(ctx, client, limitedArgs{}, replacement)
+	require.NoError(t, err)
+	require.NoError(t, tx.Commit(ctx))
+
+	runner, err := flywheel.NewRunner(flywheel.RunnerConfig{
+		DB: db, Driver: flywheel.NewPostgresDriver(db), Registry: reg, Queues: []string{"default", "other"}, ClaimAnyClass: true,
+		PollInterval: 10 * time.Millisecond, RetryBackoffBase: 10 * time.Millisecond,
+	})
+	require.NoError(t, err)
+	bounded, cancel := context.WithTimeout(ctx, time.Minute)
+	defer cancel()
+	require.NoError(t, runner.RunUntilIdle(bounded))
+	assert.EqualValues(t, 4, count(t, db, "jobs", "state = 'succeeded'"))
+	assert.EqualValues(t, 1, count(t, db, "jobs", "state = 'expired'"))
+	assert.Equal(t, 1, most)
+	_, err = flywheel.Sweep(ctx, db)
+	require.NoError(t, err)
 }

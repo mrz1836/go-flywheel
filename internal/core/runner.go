@@ -67,9 +67,10 @@ type RunnerConfig struct {
 	Client *Client
 	// UnknownKindGrace is how long this Runner defers a claimed job whose kind
 	// its Registry does not register before it discards the job, measured from
-	// the job's enqueue (Job.EnqueuedAt). Zero selects fifteen minutes; a
-	// negative value disables the grace, so such a job is discarded on its first
-	// claim.
+	// the job's enqueue (Job.EnqueuedAt), or from the start of its first run for a
+	// job under a limit, which may have been held for longer than the grace before
+	// any Runner could claim it. Zero selects fifteen minutes; a negative value
+	// disables the grace, so such a job is discarded on its first claim.
 	//
 	// It exists for the rolling deploy. While two releases poll the same queues, a
 	// runner of the old one can claim a job of a kind only the new one registers.
@@ -81,7 +82,7 @@ type RunnerConfig struct {
 	// run. Size it above the span from the kind's first enqueue to the last old
 	// runner's drain.
 	//
-	// The window is measured from enqueue, not from the first claim, so it covers
+	// Without a limit, the window is measured from enqueue, not from the first claim, so it covers
 	// work enqueued during the deploy, which is all a new kind's work can be, and
 	// nothing older: a job older than the window that reaches a runner without
 	// its kind (a replay, a kind the new release removed) is discarded on its
@@ -107,7 +108,8 @@ type RunnerConfig struct {
 	// Zero selects five seconds. A negative value turns the check off: the
 	// Runner claims every queue, reads nothing, and does not need job_queues.
 	// Otherwise Run refuses to start, with ErrSchemaOutdated, on a database
-	// without job_queues.
+	// without job_queues. A pause still holds back jobs under a limit
+	// (InsertOpts.Limit), whatever this is set to.
 	QueueStateRefresh time.Duration
 	// ExecutorClass is the routing label this Runner serves: it claims jobs whose
 	// executor_class equals it (or is the empty wildcard) unless ClaimAnyClass is
@@ -410,6 +412,9 @@ type Runner struct {
 	// value is ready, which keeps a Runner built as a bare struct literal
 	// working.
 	queueState queueState
+	// gate sees to the held jobs on the Runner's queues, and to the limits of which its
+	// attempts have freed a slot.
+	gate runnerGate
 	// unknownKindsWarned maps each kind this Runner has warned it is deferring to
 	// when it last warned (a time.Time), so a deploy's worth of deferrals logs one
 	// line per kind rather than one per claim, and a later episode, a rollback
@@ -505,6 +510,7 @@ func NewRunner(cfg RunnerConfig) (*Runner, error) {
 		chain:      chain,
 		pool:       newPool(cfg.Concurrency),
 		stopCh:     make(chan struct{}),
+		gate:       runnerGate{owing: make(chan struct{}, 1)},
 	}, nil
 }
 
@@ -556,6 +562,16 @@ func (r *Runner) Drain(ctx context.Context) error {
 	r.Stop()
 	if err := r.pool.waitIdle(ctx); err != nil {
 		return &DrainTimeoutError{InFlight: r.pool.inFlight(), Err: err}
+	}
+	// The process may end as soon as this returns, and before the loop comes round to it.
+	released := make(chan struct{})
+	go func() {
+		defer close(released)
+		_ = r.release(ctx, true)
+	}()
+	select {
+	case <-released:
+	case <-ctx.Done():
 	}
 	return nil
 }
@@ -670,11 +686,12 @@ func (r *Runner) Run(ctx context.Context) error { return r.run(ctx, false) }
 // otherwise waits until somebody else has, as for any job that isn't its own to run.
 //
 // A job of a kind this Runner does not register is not terminal until
-// RunnerConfig.UnknownKindGrace has passed since its enqueue: it is deferred,
-// not discarded, for a runner that does register it. A queue holding one keeps
-// RunUntilIdle polling that long, fifteen minutes at the default. The window is
-// measured by the runtime's clock: the context's when it carries one, else the
-// database's on PostgreSQL and the process's on SQLite.
+// RunnerConfig.UnknownKindGrace has passed since its enqueue, or since its first
+// run for one under a limit: it is deferred, not discarded, for a runner that
+// does register it. A queue holding one keeps RunUntilIdle polling that long,
+// fifteen minutes at the default. The window is measured by the runtime's clock:
+// the context's when it carries one, else the database's on PostgreSQL and the
+// process's on SQLite.
 func (r *Runner) RunUntilIdle(ctx context.Context) error { return r.run(ctx, true) }
 
 // run is the dispatch loop both entry points share. The untilIdle flag selects
@@ -703,6 +720,8 @@ func (r *Runner) run(ctx context.Context, untilIdle bool) (result error) {
 	ctxs, release := r.splitContext(ctx)
 	defer release()
 
+	r.beginLoop(ctxs.claim)
+
 	// Every dispatch this invocation started is finished before it returns, so a
 	// Runner reused for a second invocation starts from an empty pool. The wait is
 	// unbounded and on a context of its own: Stop and a host cancel both mean
@@ -713,7 +732,9 @@ func (r *Runner) run(ctx context.Context, untilIdle bool) (result error) {
 	// say so any more. It is said here, and not left for the next invocation to find:
 	// logged, or returned by a RunUntilIdle that has no other error to return.
 	defer func() {
+		outlived := r.pool.inFlight() > 0
 		_ = r.pool.waitIdle(context.WithoutCancel(ctx))
+		r.endLoop(ctx, outlived)
 		if failed := r.drainDispatchErr(ctx, untilIdle && result == nil); failed != nil {
 			result = failed
 		}
@@ -760,9 +781,14 @@ func (r *Runner) run(ctx context.Context, untilIdle bool) (result error) {
 		// Runner holds paused, which a resume there may have sent, makes it read
 		// its paused set again now rather than at its refresh.
 		woken := wakes.channel()
-		resumed, remote := wakes.takeResumed(), wakes.takeRemote()
-		if resumed || r.pausedAmong(remote) {
+		said, remote := wakes.takeKind(), wakes.takeRemote()
+		if said.resume || r.pausedAmong(remote) {
 			r.expireQueueState()
+		}
+		if said.held {
+			r.gate.learn()
+		} else if len(remote) > 0 {
+			r.gate.suspect()
 		}
 
 		// The paused set comes first, before a slot or a permit is taken: a
@@ -771,6 +797,7 @@ func (r *Runner) run(ctx context.Context, untilIdle bool) (result error) {
 		// refresh — and for RunUntilIdle, ends it when nothing is pending.
 		queues := r.claimable(ctx)
 		if len(queues) == 0 {
+			r.releaseOwed(ctx) // the limits of its last jobs hold others back elsewhere
 			if done, err := r.idle(ctx, loopCtx, &backoff, untilIdle, r.untilQueueStateRefresh(), woken); done {
 				return err
 			}
@@ -792,6 +819,19 @@ func (r *Runner) run(ctx context.Context, untilIdle bool) (result error) {
 		if r.stopping() {
 			r.pool.release(reserved)
 			return r.stopResult(untilIdle)
+		}
+
+		// The slots that this Runner's jobs have freed under a limit go to the next ones, and the
+		// held jobs that there is room for are let in, so that the claim finds them.
+		if err := r.passGate(ctx, queues, untilIdle); err != nil {
+			r.pool.release(reserved)
+			if stop := r.drainDispatchErr(ctx, untilIdle); stop != nil {
+				return stop
+			}
+			if stop := r.onPollError(ctx, loopCtx, &backoff, untilIdle, err); stop != nil {
+				return stop
+			}
+			continue
 		}
 
 		// The pre-claim gate. admit consults the Limiter against the slots already
@@ -849,7 +889,7 @@ func (r *Runner) run(ctx context.Context, untilIdle bool) (result error) {
 			backoff.reset()
 			continue
 		}
-		if done, err := r.idle(ctx, loopCtx, &backoff, untilIdle, r.cfg.PollInterval, woken); done {
+		if done, err := r.idle(ctx, loopCtx, &backoff, untilIdle, r.gate.sleep(r.cfg.PollInterval), woken); done {
 			return err
 		}
 	}
@@ -858,8 +898,9 @@ func (r *Runner) run(ctx context.Context, untilIdle bool) (result error) {
 // idle ends an iteration that claimed nothing — an empty claim, or a Runner
 // whose every queue is paused — and reports whether the loop is done, with the
 // error run returns (nil when RunUntilIdle found nothing pending). Otherwise it
-// waits out wait before the next iteration, or until woken closes: a wake of
-// one of the Runner's queues since the iteration began.
+// waits out wait before the next iteration, or until woken closes, a wake of
+// one of the Runner's queues since the iteration began, or until an attempt frees a slot
+// under a limit.
 func (r *Runner) idle(
 	ctx, loopCtx context.Context, backoff *pollBackoff, untilIdle bool, wait time.Duration, woken <-chan struct{},
 ) (bool, error) {
@@ -880,8 +921,14 @@ func (r *Runner) idle(
 		// Finalize has not committed.
 		//
 		// It costs nothing in the common case: the pool is already empty.
-		if waitErr := r.pool.waitIdle(loopCtx); waitErr != nil {
+		//
+		// A job under a limit may be let in before that, to run beside the others. Then this
+		// iteration has found nothing out, and the next one claims.
+		if empty, waitErr := r.poolEmpty(loopCtx, wait, woken); waitErr != nil {
 			return true, r.ended(ctx, untilIdle)
+		} else if !empty {
+			backoff.reset()
+			return false, nil
 		}
 		if dispatchErr := r.pool.takeErr(); dispatchErr != nil {
 			return true, dispatchErr
@@ -926,21 +973,50 @@ func (r *Runner) idle(
 		// paused queue); wait and poll again.
 	}
 
-	if err := sleepUnlessWoken(loopCtx, wait, woken); err != nil {
+	if err := sleepUnlessWoken(loopCtx, wait, woken, r.gate.owing); err != nil {
 		return true, r.ended(ctx, untilIdle)
 	}
 	return false, nil
 }
 
-// checkSchema runs the startup schema probe over the tables the run path writes,
+// poolEmpty waits until no attempt of r's is at work, and reports that, or until there may be a job
+// under a limit for the next claim: when an attempt has freed a slot of its key, when one of the
+// Runner's queues is woken, and after wait while the gate is busy.
+func (r *Runner) poolEmpty(ctx context.Context, wait time.Duration, woken <-chan struct{}) (bool, error) {
+	var poll <-chan time.Time
+	if r.gate.busy() {
+		timer := time.NewTimer(wait)
+		defer timer.Stop()
+		poll = timer.C
+	}
+	empty := r.pool.empty()
+	select {
+	case <-empty:
+		return true, nil
+	default:
+	}
+	select {
+	case <-empty:
+		return true, nil
+	case <-ctx.Done():
+		return false, ctx.Err()
+	case <-r.gate.owing:
+	case <-woken:
+	case <-poll:
+	}
+	return false, nil
+}
+
+// checkSchema runs the startup schema probe over the tables the run path uses,
 // once per Runner: jobs and job_runs, which the claim, the stub insert, and the
-// finalize update write, and job_run_finishes, which every finalize logs to in
-// the same transaction; unless QueueStateRefresh is negative, job_queues, whose
-// paused set and concurrency caps every iteration reads before it claims; with
-// CaptureLogs set, job_run_logs, which every attempt's captured lines are
-// written to; and, when the Limiter is a DBLimiter, limiter_buckets with its
-// overrides, on the limiter's own handle, since every Acquire reads them. A
-// database missing any
+// finalize update write, job_run_finishes, which every finalize logs to in
+// the same transaction, and job_limits, job_keys and job_key_nudges, by which
+// held jobs are let in before a claim; unless QueueStateRefresh is negative,
+// job_queues, whose paused set and concurrency caps every iteration reads before
+// it claims; with CaptureLogs set, job_run_logs, which every attempt's captured
+// lines are written to; and, when the Limiter is a DBLimiter, limiter_buckets
+// with its overrides, on the limiter's own handle, since every Acquire reads
+// them. A database missing any
 // of them fails the run before anything is claimed: claiming first would lease
 // a job, fail its stub insert or its finalize, and leave the lease sweep to
 // reclaim the same jobs forever; and a limiter whose every Acquire fails would
@@ -1023,11 +1099,15 @@ func (r *Runner) stopped(untilIdle bool, err error) error {
 // pendingCount reports how many jobs keep RunUntilIdle polling: those in a non-terminal
 // state (countActive). paused and held are among them deliberately: a paused batch is
 // unfinished work, not a drained queue, so RunUntilIdle waits for it to be resumed or
-// cancelled, as it waits for a hold to end, rather than reporting the queue idle around it.
+// cancelled, as it waits for a hold to end, rather than reporting the queue idle around it. It
+// tells the gate when one of them is held.
 func (r *Runner) pendingCount(ctx context.Context) (int64, error) {
-	count, err := countActive(ctx, r.cfg.DB)
+	count, held, err := countActive(ctx, r.cfg.DB)
 	if err != nil {
 		return 0, fmt.Errorf("jobs: count pending: %w", err)
+	}
+	if held > 0 {
+		r.gate.learn()
 	}
 	return count, nil
 }
@@ -1094,6 +1174,11 @@ func (r *Runner) drainDispatchErr(ctx context.Context, fail bool) error {
 // dispatched job when it finishes. A job dispatched past grant.N (a Driver that
 // over-served the reservation, holding no permit) gets a no-op releaser.
 //
+// A job that is under no limit though its kind names one is not dispatched, but handed to
+// the gate (handOver). That may leave jobs alone, to be dispatched after all, so all of them keep
+// their slots and permits until it is done. It has a slot of its own: on the loop, it could wait
+// for a row that somebody has locked.
+//
 // The claim runs on ctxs.claim, so one the database has committed as the run ends is not
 // lost with its answer: its jobs are dispatched, which hands each back.
 func (r *Runner) claimAndDispatch(ctxs runContexts, queues []string, reserved int, grant Grant) (int, error) {
@@ -1114,14 +1199,19 @@ func (r *Runner) claimAndDispatch(ctxs runContexts, queues []string, reserved in
 		return 0, nil
 	}
 
+	start, hand := r.unlimited(batch)
+	slots := len(batch)
+	if len(hand) > 0 {
+		slots++ // one for the hand-over of all, which may be one more than were reserved
+	}
 	switch {
-	case len(batch) < reserved:
-		r.pool.release(reserved - len(batch))
-	case len(batch) > reserved:
+	case slots < reserved:
+		r.pool.release(reserved - slots)
+	case slots > reserved:
 		// A Driver that served past its limit still handed back leased jobs. They
 		// run, and the pool accounts for them, because a dispatch the pool has not
 		// counted is one Drain would report as finished.
-		r.pool.admit(len(batch) - reserved)
+		r.pool.admit(slots - reserved)
 	}
 	// Permits the claim did not use: grant.N acquired, at most len(batch) attached
 	// to jobs below. A conforming limiter's grant.N never exceeds the reservation,
@@ -1131,21 +1221,38 @@ func (r *Runner) claimAndDispatch(ctxs runContexts, queues []string, reserved in
 		r.releasePermits(ctx, grant, unused)
 	}
 
+	r.observeClaim(ctx, len(batch), claimDuration)
+	dispatch := func(jobs []RawJob, permits int) { // each in its slot, and the first ones with a permit
+		for i, raw := range jobs {
+			release := func() {}
+			if i < permits {
+				release = func() { r.releasePermits(ctx, grant, 1) }
+			}
+			r.pool.start(func() error { return r.dispatch(ctxs, raw, release, r.cfg.LeaseDuration) })
+		}
+	}
+	if len(hand) > 0 {
+		permits := min(max(grant.N-len(start), 0), len(hand))
+		r.pool.start(func() error {
+			left, err := r.handOver(ctxs, hand, r.cfg.LeaseDuration)
+			r.pool.release(len(hand) - len(left))
+			r.releasePermits(ctx, grant, permits-len(left))
+			dispatch(left, permits)
+			return err
+		})
+	}
+	dispatch(start, grant.N)
+	return len(batch), nil
+}
+
+// observeClaim tells the Observer of a claim of n jobs that took took.
+func (r *Runner) observeClaim(ctx context.Context, n int, took time.Duration) {
 	r.cfg.Observer.OnClaim(ctx, ClaimEvent{
 		ExecutorClass: r.cfg.ExecutorClass,
 		Queues:        r.cfg.Queues,
-		Claimed:       len(batch),
-		Duration:      claimDuration,
+		Claimed:       n,
+		Duration:      took,
 	})
-	for i := range batch {
-		raw := batch[i]
-		release := func() {}
-		if i < grant.N {
-			release = func() { r.releasePermits(ctx, grant, 1) }
-		}
-		r.pool.start(func() error { return r.dispatch(ctxs, raw, release, r.cfg.LeaseDuration) })
-	}
-	return len(batch), nil
 }
 
 // osHostname is os.Hostname, indirected so a test can force the failure fallback.

@@ -11,7 +11,7 @@ import (
 // jobRowColumns is the bind-parameter budget of one row in a bulk insert, and
 // therefore the divisor that turns a dialect's parameter ceiling into a
 // rows-per-statement ceiling. It is an upper bound on what a row binds
-// (insertJobBinds, with an expiry), so a chunk sized from it can never exceed the driver's
+// (insertJobBinds, with an expiry and a limit), so a chunk sized from it can never exceed the driver's
 // real parameter cap, and a column added to the insert fits without moving the
 // published maxima.
 const jobRowColumns = 24
@@ -538,8 +538,8 @@ func dropFirst(waiting map[string][]jobRow, key string) {
 // Every row is completed and checked first (completeRow), so a refused row fails
 // its chunk before any SQL runs. The chunk is then one statement, insertJobsSQL
 // with insertArgsOn's values, so a time a row leaves zero is the database's
-// now() when the database decides, and the column of the expiry is in it only when
-// a row has one:
+// now() when the database decides, and the columns of an expiry and of a limit are in it only
+// when a row has one:
 // a targetless ON CONFLICT DO NOTHING skips any row that collides on a unique
 // index — with an existing job, or with a row earlier in the same statement —
 // without raising an error, so a collision never aborts the transaction the chunk
@@ -558,20 +558,20 @@ func conflictInsertChunk(ctx context.Context, ex Executor, rows []jobRow) (map[s
 	if len(rows) == 0 {
 		return map[string]struct{}{}, nil
 	}
-	expiry := false
+	var with insertWith
 	for i := range rows {
 		if err := completeRow(&rows[i]); err != nil {
 			return nil, err
 		}
-		expiry = expiry || rows[i].expires()
+		with.add(&rows[i])
 	}
 	now, d := clockOf(ctx, ex), dialectOf(ex)
-	args := make([]any, 0, len(rows)*insertJobBinds(d, expiry))
+	args := make([]any, 0, len(rows)*insertJobBinds(d, with))
 	for i := range rows {
-		args = append(args, insertArgsOn(&rows[i], now, expiry)...)
+		args = append(args, insertArgsOn(&rows[i], now, with)...)
 	}
 	landed := make(map[string]struct{}, len(rows))
-	if err := queryEach(ctx, ex, insertJobsSQL(len(rows), d, expiry), args, func(returned Rows) error {
+	if err := queryEach(ctx, ex, insertJobsSQL(len(rows), d, with), args, func(returned Rows) error {
 		var id string
 		if err := returned.Scan(&id); err != nil {
 			return fmt.Errorf("jobs: batch: read the landed ids: %w", err)
@@ -586,21 +586,28 @@ func conflictInsertChunk(ctx context.Context, ex Executor, rows []jobRow) (map[s
 }
 
 // noteLandedRows wakes the queues of the rows of a chunk on ex that landed and
-// are due now, once the chunk commits, for the hub ctx carries (noteWake).
-// Without one it does nothing.
+// are due now, once the chunk commits, for the hub ctx carries (noteWake), and says
+// so when one of them is held. Without a hub it does nothing.
 func noteLandedRows(ctx context.Context, ex Executor, rows []jobRow, landed map[string]struct{}) {
 	hub := wakeupsFrom(ctx)
 	if hub == nil || len(landed) == 0 {
 		return
 	}
 	now := processNow(ctx)
-	var queues []string
+	var (
+		queues []string
+		kind   wakeKind
+	)
 	for i := range rows {
-		if _, ok := landed[rows[i].ID]; ok && rowDueAt(&rows[i], now) && !slices.Contains(queues, rows[i].Queue) {
+		if _, ok := landed[rows[i].ID]; !ok || !rowDueAt(&rows[i], now) {
+			continue
+		}
+		kind.held = kind.held || rows[i].LimitName != nil
+		if !slices.Contains(queues, rows[i].Queue) {
 			queues = append(queues, rows[i].Queue)
 		}
 	}
-	noteWake(ctx, hub, ex, false, queues)
+	noteWake(ctx, hub, ex, kind, queues)
 }
 
 // chunkSizeFor resolves the rows-per-statement for a bulk insert on the given

@@ -197,10 +197,7 @@ func (p *pool) start(fn func() error) {
 // waitIdle blocks until the pool holds nothing — no reservation and no running
 // job — or ctx ends, in which case it returns ctx's error.
 func (p *pool) waitIdle(ctx context.Context) error {
-	p.mu.Lock()
-	idle := p.idle
-	p.mu.Unlock()
-
+	idle := p.empty()
 	select {
 	case <-idle:
 		return nil
@@ -212,6 +209,14 @@ func (p *pool) waitIdle(ctx context.Context) error {
 	case <-ctx.Done():
 		return ctx.Err()
 	}
+}
+
+// empty returns a channel that is closed once the pool holds nothing, and already when it holds
+// nothing now.
+func (p *pool) empty() <-chan struct{} {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.idle
 }
 
 // inFlight reports how many dispatches are executing. It reports running rather

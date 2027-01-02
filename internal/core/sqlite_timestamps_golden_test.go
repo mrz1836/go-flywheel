@@ -614,7 +614,8 @@ func assertEveryTimeColumnCovered(t *testing.T, db core.Executor, covered map[st
 	tables := []string{
 		"jobs", "job_runs", "job_periodics", "job_run_finishes", "job_stats_hourly", "job_stats_progress",
 		"job_audit", "job_kinds", "job_error_groups_hourly", "job_queue_samples", "job_nodes", "job_queues",
-		"job_run_logs", "limiter_buckets", "limiter_holds", "job_leaders", "job_limits", "job_keys", "job_schema_migrations",
+		"job_run_logs", "limiter_buckets", "limiter_holds", "job_leaders", "job_limits", "job_keys", "job_key_nudges",
+		"job_schema_migrations",
 	}
 	total := 0
 	for _, table := range tables {

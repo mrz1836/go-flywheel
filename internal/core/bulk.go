@@ -189,8 +189,9 @@ const defaultBulkBatchSize = 500
 // would do and changes nothing. It is the filter-wide form of the single-job
 // controls: a cancel, retry, delete, reschedule, pause, or resume changes each
 // job as CancelJob, RetryJobWithOptions, DeleteJob, RescheduleJob, PauseJob, or
-// ResumeJob does, from the same states, and leaves every other job as it is,
-// counted by reason in BulkResult.Skipped. No action changes a running job.
+// ResumeJob does, one under a limit too, from the same states, and leaves every
+// other job as it is, counted by reason in BulkResult.Skipped. No action changes a
+// running job.
 //
 // # The selection
 //
@@ -739,8 +740,8 @@ func (r *bulkRun) applyBatch(ctx context.Context, ex Executor, ids []string) (bu
 		moved[j.ID] = j
 	}
 	out.changed = rowsIn(locked, moved)
-	if wakes {
-		r.noteRunnable(ctx, ex, out.changed, moved)
+	if err := r.putBack(ctx, ex, out.changed, moved, now, wakes); err != nil {
+		return bulkApplied{}, err
 	}
 	if moves := r.transitions(out.changed, moved); len(moves) > 0 {
 		if err := afterTransitions(ctx, ex, moves); err != nil {
@@ -750,7 +751,11 @@ func (r *bulkRun) applyBatch(ctx context.Context, ex Executor, ids []string) (bu
 	if err := recordAudit(ctx, ex, r.actor, now, r.auditChanges(out.changed, moved, ids)); err != nil {
 		return bulkApplied{}, err
 	}
-	return out, nil
+	from := make(map[string]JobState, len(out.changed))
+	for _, c := range out.changed {
+		from[c.ID] = JobState(c.State)
+	}
+	return out, freeSlotsOf(ctx, ex, written, from)
 }
 
 // markNeeded sets StillNeeded on the finished jobs among rows, for a delete, on ex. An
@@ -804,23 +809,38 @@ func (r *bulkRun) wakes(ctx context.Context) bool {
 	}
 }
 
-// noteRunnable wakes, once the batch on ex commits, the queues of the changed
-// jobs now claimable, as moved, by id, read them back. A resumed job keeps its
-// scheduled_at, so one due later wakes nothing; a rescheduled job that was
-// paused or held stays so.
-func (r *bulkRun) noteRunnable(ctx context.Context, ex Executor, changed []bulkCandidate, moved map[string]changedJob) {
-	now := processNow(ctx)
-	var due []changedJob
+// putBack sees to the changed jobs, as moved, by id, read them back, that the action has put
+// back to work or made due at another time: a retry and a resume each of them, and a
+// reschedule those that are not paused. The ones under a limit are held (holdLimited), and
+// with wakes the queues of those that are due are woken once the batch on ex commits. A
+// resumed job keeps its scheduled_at, so one due later wakes nothing.
+func (r *bulkRun) putBack(
+	ctx context.Context, ex Executor, changed []bulkCandidate, moved map[string]changedJob, now dbClock, wakes bool,
+) error {
+	var back, due []changedJob
+	at := processNow(ctx)
 	for _, c := range changed {
-		switch {
-		case r.spec.Action == BulkResume && c.ScheduledAt.After(now):
-			continue
-		case r.spec.Action == BulkReschedule && !slices.Contains(claimableStates, c.State):
-			continue
+		switch r.spec.Action {
+		case BulkRetry, BulkResume:
+		case BulkReschedule:
+			if c.State == string(StatePaused) {
+				continue
+			}
+		default:
+			return nil
 		}
-		due = append(due, moved[c.ID])
+		back = append(back, moved[c.ID])
+		if r.spec.Action != BulkResume || !c.ScheduledAt.After(at) {
+			due = append(due, moved[c.ID])
+		}
 	}
-	noteRunnable(ctx, ex, queuesOf(due)...)
+	if err := holdLimited(ctx, ex, now, back...); err != nil {
+		return err
+	}
+	if wakes {
+		noteBack(ctx, ex, due...)
+	}
+	return nil
 }
 
 // rowsIn returns the rows whose ids are in moved, in the rows' order.
@@ -838,21 +858,16 @@ func rowsIn(rows []bulkCandidate, moved map[string]changedJob) []bulkCandidate {
 // a cancel and a retry, the two actions that end a job or bring a finished one
 // back, and nil for any other. moved, by id, is what the update read back.
 func (r *bulkRun) transitions(changed []bulkCandidate, moved map[string]changedJob) []transition {
-	var to JobState
-	var reason EndReason
-	switch r.spec.Action {
-	case BulkCancel:
-		to, reason = StateCancelled, ReasonCancelled
-	case BulkRetry:
-		to = StateAvailable
-	default:
+	if r.spec.Action != BulkCancel && r.spec.Action != BulkRetry {
 		return nil
 	}
 	moves := make([]transition, len(changed))
 	for i, c := range changed {
 		moves[i] = transition{
-			JobID: c.ID, ParentJobID: c.ParentJobID, From: JobState(c.State), To: to, Reason: reason,
-			HasNext: moved[c.ID].HasNext,
+			JobID: c.ID, ParentJobID: c.ParentJobID, From: JobState(c.State), To: moved[c.ID].backAs(), HasNext: moved[c.ID].HasNext,
+		}
+		if r.spec.Action == BulkCancel {
+			moves[i].To, moves[i].Reason = StateCancelled, ReasonCancelled
 		}
 	}
 	return moves

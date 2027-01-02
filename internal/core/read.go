@@ -470,7 +470,7 @@ func CountRuns(ctx context.Context, db Executor) (int64, error) {
 // "pending work remaining" telemetry. A job past its expiry counts until a pass
 // ends it.
 func CountActiveJobs(ctx context.Context, db Executor) (int64, error) {
-	n, err := countActive(ctx, db)
+	n, _, err := countActive(ctx, db)
 	if err != nil {
 		return 0, fmt.Errorf("flywheel: count active jobs: %w", err)
 	}
@@ -478,17 +478,15 @@ func CountActiveJobs(ctx context.Context, db Executor) (int64, error) {
 }
 
 // countActive counts the live jobs in a non-terminal state, for CountActiveJobs and for
-// RunUntilIdle (Runner.pendingCount), in one statement:
+// RunUntilIdle (Runner.pendingCount), and those of them that are held, in one statement:
 //
-//	SELECT count(*) FROM jobs WHERE state IN ($1,…) AND deleted_at IS NULL
-func countActive(ctx context.Context, db Executor) (int64, error) {
-	var (
-		a sqlArgs
-		n int64
-	)
-	err := withSQLiteTimes(db).QueryRow(ctx, "SELECT count(*) FROM jobs WHERE state IN "+
-		a.bindList(nonTerminalStateStrings())+" AND deleted_at IS NULL", a.vals...).Scan(&n)
-	return n, err
+//	SELECT count(*), count(CASE WHEN state = 'held' THEN 1 END) FROM jobs
+//	WHERE state IN ($1,…) AND deleted_at IS NULL
+func countActive(ctx context.Context, db Executor) (active, held int64, err error) {
+	var a sqlArgs
+	err = withSQLiteTimes(db).QueryRow(ctx, "SELECT count(*), count(CASE WHEN state = 'held' THEN 1 END) FROM jobs WHERE state IN "+
+		a.bindList(nonTerminalStateStrings())+" AND deleted_at IS NULL", a.vals...).Scan(&active, &held)
+	return active, held, err
 }
 
 // jobRunColumns are every column of job_runs, in the order jobRunDest scans

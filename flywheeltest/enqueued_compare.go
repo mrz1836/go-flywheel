@@ -75,6 +75,9 @@ func storedNext(c core.Continuation) (core.ContinuationView, error) {
 	view := core.ContinuationView{
 		On: c.On, Kind: c.Kind, Queue: c.Queue, Priority: c.Priority, ExecutorClass: c.ExecutorClass, Tags: c.Tags,
 	}
+	if c.Limit != (core.LimitKey{}) {
+		view.Limit = &c.Limit
+	}
 	if c.Args == nil {
 		return view, nil
 	}
@@ -174,6 +177,9 @@ func wantedOptions(want core.InsertOpts, metadata map[string]any, next []core.Co
 			return (time.Duration(*job.TimeoutMs) * time.Millisecond).String()
 		})
 	}
+	if want.Limit != (core.LimitKey{}) {
+		options = append(options, wantedLimit(want.Limit))
+	}
 	if want.ScheduleAt != nil {
 		options = append(options, wantedTime("schedule_at", *want.ScheduleAt, func(job core.JobDetail) *time.Time { return &job.ScheduledAt }))
 	}
@@ -208,6 +214,27 @@ func storedTimeout(timeout time.Duration) string {
 		return ""
 	}
 	return timeout.Truncate(time.Millisecond).String()
+}
+
+// isLimit reports whether got, nil for none, is the limit want: the same key, and the same name where
+// want has one. A kind can give the name, and then an insert gives the key alone.
+func isLimit(got *core.LimitKey, want core.LimitKey) bool {
+	return got != nil && got.Key == want.Key && (want.Name == "" || got.Name == want.Name)
+}
+
+// wantedLimit wants a job under limit.
+func wantedLimit(limit core.LimitKey) wantedOption {
+	const name = "limit"
+	return wantedOption{name, limit.String(), func(job core.JobDetail) []string {
+		if isLimit(job.Limit, limit) {
+			return nil
+		}
+		got := "none"
+		if job.Limit != nil {
+			got = job.Limit.String()
+		}
+		return []string{fmt.Sprintf("%s: got %s, want %s", name, got, limit)}
+	}}
 }
 
 // wantedTime wants a job whose time stored, nil for none, is at. PostgreSQL keeps whole
@@ -318,6 +345,7 @@ func isNext(got, want core.ContinuationView) bool {
 	if got.On != want.On || got.Kind != want.Kind || (got.Args == nil) != (want.Args == nil) ||
 		want.Queue != "" && got.Queue != want.Queue ||
 		want.Priority != 0 && got.Priority != want.Priority ||
+		want.Limit != nil && !isLimit(got.Limit, *want.Limit) ||
 		want.ExecutorClass != "" && got.ExecutorClass != want.ExecutorClass {
 		return false
 	}
