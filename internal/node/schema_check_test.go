@@ -37,20 +37,15 @@ func timesRead(db core.Executor) int64 {
 	return 0
 }
 
-// crowdedNode is a node over db as a busy host builds one: three runners, two of
-// them with a DBLimiter, and a scheduler. register is whether it registers.
+// crowdedNode is a node over db as a busy host builds one: three runners and
+// a scheduler. register is whether it registers.
 func crowdedNode(t *testing.T, db core.Executor, register bool) *Node {
 	t.Helper()
 	driver := registryRunner(t, db).cfg.Driver
-	limiter, err := core.NewDBLimiter(db, core.DBLimiterConfig{MaxConcurrent: 4, HoldTTL: time.Minute})
-	require.NoError(t, err)
 	runners := make([]core.RunnerConfig, 0, 3)
 	for _, name := range []string{"a", "b", "c"} {
 		cfg := baseRunner(db, driver)
 		cfg.Name, cfg.Queues = name, []string{name}
-		if name != "a" {
-			cfg.Limiter, cfg.Resource = limiter, name
-		}
 		runners = append(runners, cfg)
 	}
 	cfg := NodeConfig{Runners: runners, Scheduler: &core.SchedulerConfig{DB: db, Client: core.NewClient(db), Driver: driver}}
@@ -103,13 +98,13 @@ func schemaCheckSuite(t *testing.T, open registryOpener) {
 
 		startsWhole(t, db, n)
 
-		assert.Equal(t, 1+3+2+1+timesRead(db), reads.Load(), "the node, its runners, their two limiters, and the scheduler")
+		assert.Equal(t, 1+3+1+timesRead(db), reads.Load(), "the node, its runners, and the scheduler")
 	})
 	t.Run("a gap a runner can't work with still stops the node", func(t *testing.T) {
 		t.Parallel()
 		db := open(t)
 		n := crowdedNode(t, db, false)
-		mustExec(t, db, "DROP TABLE limiter_buckets")
+		mustExec(t, db, "DROP TABLE job_keys")
 
 		_, run := startNode(t, n)
 

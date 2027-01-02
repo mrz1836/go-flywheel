@@ -204,7 +204,7 @@ func registrySQLSuite(t *testing.T, open registryOpener) {
 		ref := nodeRow{
 			ID: ids.NewID(), ExecutorID: g.executor, Host: g.host, Version: g.version, CommitHash: g.commit,
 			StartedAt: g.startedAt, HeartbeatAt: now, Scheduler: g.scheduler, Draining: g.draining,
-			Runners: runners, Kinds: kinds,
+			Runners: runners, Kinds: kinds, RuntimeVersion: runtimeVersion(),
 		}
 		insertNodeRows(t, db, ref)
 		got, want := nodeColumns(t, db, g.id), nodeColumns(t, db, ref.ID)

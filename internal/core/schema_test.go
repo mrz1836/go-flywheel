@@ -85,7 +85,7 @@ var legacyIndexNames = append([]string{
 // schema is every schema file but the last, IndexSet minus the indexes named
 // here — derived, never hand-written — and retiredIndexes. This release adds, in its own
 // schema file, the limit a job is under and why it is held, a kind's limit, a sample's
-// held jobs, and the three tables of the limits. And it adds six indexes, of which the first
+// held jobs, the release that a node runs, and the three tables of the limits. And it adds six indexes, of which the first
 // two take the place of the retired ones.
 //
 //nolint:gochecknoglobals // shared fixture
@@ -99,6 +99,7 @@ var (
 		{Table: "jobs", Column: "held_at"},
 		{Table: "job_kinds", Column: "limit_name"},
 		{Table: "job_queue_samples", Column: "held"},
+		{Table: "job_nodes", Column: "runtime_version"},
 	}
 	previousReleaseIndexNames = []string{
 		"jobs_active_key", "jobs_expiry", "jobs_held", "jobs_limit_held", "jobs_limit_used", "job_keys_wake",
@@ -152,8 +153,7 @@ func installFrozenTables(t *testing.T, db Executor, name string) {
 // installLegacySchema builds, on a bare database, the schema a release before
 // the stats tables installed: its tables (no job_run_finishes or
 // job_stats_hourly, job_runs without the analytics or progress columns,
-// job_periodics without paused_at, limiter_buckets without the overrides, no
-// job_run_logs), frozen in testdata, and its indexes.
+// job_periodics without paused_at, no job_run_logs), frozen in testdata, and its indexes.
 func installLegacySchema(t *testing.T, db Executor) {
 	t.Helper()
 	installFrozenTables(t, db, "legacy")
@@ -394,8 +394,7 @@ var olderSchemaGaps = []string{
 	"job_error_groups_hourly (table)", "job_queue_samples (table)", "job_nodes (table)", "job_queues (table)",
 	"job_periodics.source", "job_periodics.paused_by_type", "job_periodics.paused_by_id",
 	"job_periodics.paused_reason", "job_periodics.recent_jobs",
-	"job_runs.progress", "job_runs.progress_at", "limiter_buckets.max_concurrent_override",
-	"limiter_buckets.rate_override", "limiter_buckets.burst_override", "job_run_logs (table)",
+	"job_runs.progress", "job_runs.progress_at", "job_run_logs (table)",
 	"job_leaders (table)", "job_periodics.overlap_policy", "job_periodics.catch_up_policy",
 	"job_periodics.max_catch_up", "jobs.on_end", "jobs.on_children_end", "jobs.source_job_id", "jobs.expires_at",
 	"jobs.limit_name", "jobs.limit_key", "jobs.hold_reason", "jobs.hold_until", "jobs.held_at",
@@ -666,9 +665,6 @@ func TestOldRowsAreAcceptedByTheNewSchemaDefaults(t *testing.T) {
 			"paused_at", "source", "paused_by_type", "paused_by_id", "paused_reason", "recent_jobs",
 		}},
 		{table: "job_stats_hourly", row: &jobStatsHourlyRow{}, columns: []string{"enqueued", "interrupted"}},
-		{table: "limiter_buckets", row: &limiterBucketRow{}, columns: []string{
-			"max_concurrent_override", "rate_override", "burst_override",
-		}},
 		{table: "job_queues", row: &jobQueueRow{}, columns: []string{"max_concurrency"}},
 		{table: "job_kinds", row: &jobKindRow{}, columns: []string{"expires_in_ms", "limit_name"}},
 		{table: "job_queue_samples", row: &jobQueueSampleRow{}, columns: []string{"held"}},

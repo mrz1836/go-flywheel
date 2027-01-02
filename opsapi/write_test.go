@@ -368,19 +368,63 @@ func writeCases() []writeCase {
 			},
 		},
 		{
-			name: "limiter budget", method: http.MethodPut, status: 204, audits: 1, repeat: 204,
+			name: "limit set", method: http.MethodPut, status: 204, audits: 1, repeat: 204,
 			setup: func(w *world) (string, string, func(*testing.T, *httptest.ResponseRecorder)) {
-				resource := w.limiter()
-				return "/v1/limiters/" + resource + "/budget", `{"reason":"the provider asked","max_concurrent":2,"rate":null}`,
+				name := w.limit()
+				return "/v1/limits/" + name + "/override", `{"reason":"the provider asked","rate":10,"interval_ms":60000,"burst":3}`,
 					func(t *testing.T, rec *httptest.ResponseRecorder) {
 						noContent(t, rec)
-						list, err := flywheel.ListLimiters(context.Background(), w.db)
-						require.NoError(t, err)
-						require.Len(t, list, 1)
-						require.NotNil(t, list[0].Overrides.MaxConcurrent)
-						assert.Equal(t, 2, *list[0].Overrides.MaxConcurrent)
-						assert.Nil(t, list[0].Overrides.Rate)
+						got := w.limits(name)
+						require.Len(t, got, 1)
+						assert.Equal(t, flywheel.LimitRule{Rate: 10, Interval: time.Minute, Burst: 3}, got[0].Rule, "and no cap any more")
+						assert.Equal(t, flywheel.LimitSourceOverride, got[0].Source)
+						entry := w.lastAuditOf(flywheel.AuditTargetLimiter, name)
+						assert.Equal(t, flywheel.AuditLimitsSet, entry.Action)
+						assert.Equal(t, "the provider asked", entry.Actor.Reason)
 					}
+			},
+		},
+		{
+			name: "limit set for a key", method: http.MethodPut, status: 204, audits: 1, repeat: 204,
+			setup: func(w *world) (string, string, func(*testing.T, *httptest.ResponseRecorder)) {
+				name := w.limit()
+				return "/v1/limits/" + name + "/keys/42", `{"reason":"they pay for it","max_concurrent":0}`,
+					func(t *testing.T, rec *httptest.ResponseRecorder) {
+						noContent(t, rec)
+						got := w.limits(name)
+						require.Len(t, got, 2)
+						assert.Equal(t, flywheel.LimitSourceDeclared, got[0].Source, "the others keep theirs")
+						assert.Equal(t, "42", got[1].Key)
+						assert.True(t, got[1].Unlimited, "a zero that is written lifts the limit")
+						w.lastAuditOf(flywheel.AuditTargetLimiter, name+"=42")
+					}
+			},
+		},
+		{
+			name: "limit cleared", method: http.MethodDelete, status: 204, audits: 1, repeat: 204,
+			setup: func(w *world) (string, string, func(*testing.T, *httptest.ResponseRecorder)) {
+				name := w.limit()
+				require.NoError(w.t, flywheel.SetLimit(context.Background(), w.db, name, &flywheel.LimitRule{}))
+				require.NoError(w.t, flywheel.SetKeyLimit(context.Background(), w.db, name, "42", &flywheel.LimitRule{}))
+				return "/v1/limits/" + name + "/override", `{"reason":"the provider has recovered"}`,
+					func(t *testing.T, rec *httptest.ResponseRecorder) {
+						noContent(t, rec)
+						got := w.limits(name)
+						require.Len(t, got, 2, "a key's own rule stays")
+						assert.Equal(t, flywheel.LimitSourceDeclared, got[0].Source)
+						assert.Equal(t, flywheel.LimitRule{MaxConcurrent: 4}, got[0].Rule)
+					}
+			},
+		},
+		{
+			name: "limit cleared for a key", method: http.MethodDelete, status: 204, audits: 1, repeat: 204,
+			setup: func(w *world) (string, string, func(*testing.T, *httptest.ResponseRecorder)) {
+				name := w.limit()
+				require.NoError(w.t, flywheel.SetKeyLimit(context.Background(), w.db, name, "42", &flywheel.LimitRule{}))
+				return "/v1/limits/" + name + "/keys/42", `{"reason":"back to normal"}`, func(t *testing.T, rec *httptest.ResponseRecorder) {
+					noContent(t, rec)
+					assert.Len(t, w.limits(name), 1)
+				}
 			},
 		},
 		{
@@ -562,7 +606,7 @@ func runWriteRoutes(t *testing.T, newWorld func(t *testing.T) *world, parallel b
 	for _, rt := range writeRoutes() {
 		want = append(want, rt.method+" "+rt.path)
 	}
-	require.Len(t, want, 38, "the write routes")
+	require.Len(t, want, 41, "the write routes")
 	var got []string
 	for k := range covered {
 		got = append(got, k)
@@ -870,6 +914,20 @@ func TestWriteBodiesAreStrict(t *testing.T) {
 		{http.MethodPost, "/v1/bulk/retry", `{"reason":"r","retry":{"budget":"3"}}`, "retry.budget"},
 		{http.MethodPost, "/v1/replay", `{"reason":"r","kinds":"email.send"}`, "kinds"},
 		{http.MethodPut, "/v1/queues/emails/concurrency", `{"reason":"r","max_concurrency":"3"}`, "max_concurrency"},
+		{http.MethodPut, "/v1/limits/customer/override", `{"reason":"r","max_concurent":2}`, "max_concurent"},
+		{http.MethodPut, "/v1/limits/customer/override", `{"reason":"r","max_concurrent":null}`, "max_concurrent"},
+		{http.MethodPut, "/v1/limits/customer/override", `{"reason":"r","max_concurrent":2,"rate":null}`, "rate"},
+		{http.MethodPut, "/v1/limits/customer/override", `{"reason":"r","max_concurrent":2,"interval_ms":null}`, "interval_ms"},
+		{http.MethodPut, "/v1/limits/customer/override", `{"reason":"r","max_concurrent":2,"burst":null}`, "burst"},
+		{http.MethodPut, "/v1/limits/customer/override", `{"reason":"r","max_concurrent":"2"}`, "max_concurrent"},
+		{http.MethodPut, "/v1/limits/customer/override", `{"reason":"r","key":"42","max_concurrent":2}`, "key"}, // it is in the path
+		{http.MethodPut, "/v1/limits/customer/override", `{"reason":"r","rate":2,"interval":"1s"}`, "interval"}, // as it was once
+		{http.MethodPut, "/v1/limits/customer/override", `{"reason":"r","rate":2,"interval_ms":"1s"}`, "interval_ms"},
+		{http.MethodPut, "/v1/limits/customer/keys/42", `{"reason":"r","max_concurrent":null}`, "max_concurrent"},
+		{http.MethodPut, "/v1/limits/customer/override", `{"reason":"r","burst":0}`, "max_concurrent"},
+		{http.MethodDelete, "/v1/limits/customer/override", `{"reason":"r","key":"42"}`, "key"},
+		{http.MethodPut, "/v1/limits/customer/keys/a/b", `{"reason":"r","max_concurrent":2}`, "path"},
+		{http.MethodDelete, "/v1/limits/customer/keys/42/", `{"reason":"r"}`, "path"},
 		{http.MethodPost, jobs + "/cancel?force=true", `{"reason":"r"}`, "force"},
 	} {
 		rec := send(t, h, c.method, c.target, c.body)
@@ -944,7 +1002,18 @@ func TestWriteErrorsMapToStableCodes(t *testing.T) {
 		{"replay succeeded", http.MethodPost, "/v1/replay", `{"reason":"r","kinds":["x"],"states":["succeeded"]}`, 409, "job_terminal", "", ""},
 		{"priority", http.MethodPut, "/v1/jobs/" + waiting + "/priority", `{"reason":"r","priority":0}`, 400, "invalid_request", "priority", ""},
 		{"reschedule", http.MethodPost, "/v1/jobs/" + waiting + "/reschedule", `{"reason":"r"}`, 400, "invalid_request", "at", ""},
-		{"no limiter", http.MethodPut, "/v1/limiters/nothing/budget", `{"reason":"r","rate":3}`, 400, "invalid_request", "resource", ""},
+		{"a rule that says nothing", http.MethodPut, "/v1/limits/customer/override", `{"reason":"r"}`, 400, "invalid_request", "max_concurrent", ""},
+		{"a rate without an interval", http.MethodPut, "/v1/limits/customer/override", `{"reason":"r","rate":3}`, 400, "invalid_request", "interval_ms", "is required with a rate"},
+		{"a negative cap", http.MethodPut, "/v1/limits/customer/override", `{"reason":"r","max_concurrent":-1}`, 400, "invalid_request", "max_concurrent", ""},
+		{"a negative interval", http.MethodPut, "/v1/limits/customer/override", `{"reason":"r","rate":3,"interval_ms":-9223372036854775808}`, 400, "invalid_request", "interval_ms", "must not be negative"},
+		{"an interval past all time", http.MethodPut, "/v1/limits/customer/override", `{"reason":"r","rate":3,"interval_ms":9223372036854775807}`, 400, "invalid_request", "interval_ms", "at most a year"},
+		{"a key that is empty", http.MethodPut, "/v1/limits/customer/keys/", `{"reason":"r","max_concurrent":1}`, 400, "invalid_request", "key", "is required"},
+		{"a key that is empty to clear", http.MethodDelete, "/v1/limits/customer/keys/", `{"reason":"r"}`, 400, "invalid_request", "key", "is required"},
+		{"a key that is too long", http.MethodDelete, "/v1/limits/customer/keys/" + strings.Repeat("x", 300), `{"reason":"r"}`, 400, "invalid_request", "key", "256 bytes"},
+		{"a rule to clear", http.MethodDelete, "/v1/limits/customer/override", `{"reason":"r","max_concurrent":1}`, 400, "invalid_request", "max_concurrent", ""},
+		{"a name that no limit can have", http.MethodPut, "/v1/limits/a=b/override", `{"reason":"r","max_concurrent":1}`, 400, "invalid_request", "name", `has an "=" in it`},
+		{"a bulk filter by such a name", http.MethodPost, "/v1/bulk/cancel", `{"reason":"r","query":{"limit_names":["a=b"]}}`, 400, "invalid_request", "query.limit_names", "limit_keys"},
+		{"a bulk filter by no state", http.MethodPost, "/v1/bulk/cancel", `{"reason":"r","query":{"states":["lost"]}}`, 400, "invalid_request", "query.states", ""},
 	} {
 		rec := send(t, h, c.method, c.target, c.body)
 		require.Equal(t, c.status, rec.Code, "%s: %s", c.name, rec.Body.String())

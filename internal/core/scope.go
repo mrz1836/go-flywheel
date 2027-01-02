@@ -318,7 +318,7 @@ func scopeBatch(
 		if e := recordAudit(ctx, ex, actor, now, changes); e != nil {
 			return e
 		}
-		return freeSlotsOf(ctx, ex, moved, states)
+		return freePlacesOf(ctx, ex, moved, states)
 	})
 	return selected, changed, err
 }

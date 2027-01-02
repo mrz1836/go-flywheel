@@ -9,17 +9,13 @@ import (
 	"time"
 )
 
-// The gate's four parts on SQLite (hold_postgres.go). The transaction has the file from its
-// BEGIN, which locks every key and every job at once, so nobody moves one between the parts.
+// What the gate reads and writes on SQLite (hold_postgres.go). The transaction has the file
+// from its BEGIN, so nobody moves a key or a job between the two.
 //
-// SQLite has no lateral join and gathers no statistics. So each read names the columns that lead
-// into its index, and a key's best jobs are read one queue at a time, as many as could get in: to
-// read all that a busy key holds on every look would keep the file from everybody else for as
-// long.
-
-// mostConcurrent is the largest cap that a rule has, and so the most slots in use that are worth
-// counting.
-const mostConcurrent = 1000
+// SQLite has no lateral join and gathers no statistics. So each read names the columns that
+// lead into its index, and a key's best jobs are read one queue at a time, as many as could
+// get in: to read all that a busy key holds on every look would keep the file from everybody
+// else for as long.
 
 // takeDueSQLite is takeDuePostgres queue by queue. back has no part in it, since a job's entry
 // leaves jobs_held with its hold.
@@ -49,12 +45,11 @@ FROM jobs WHERE queue = %s AND %s AND %s ORDER BY hold_until LIMIT %d`,
 	return all, nil
 }
 
-// readKeysSQLite reads the facts of keys with the jobs that may get in, at most batch of a key:
-// first the row, the rule, the slots and the queues of every key in one statement, and then the
-// best held jobs on each queue of those that have room.
+// readKeysSQLite reads the facts of keys with the jobs that may get in, at most batch of a
+// key.
 //
-// The slots are counted from the first, since a job's entry leaves jobs_limit_used with the job.
-// So used_from has no part in this and is never written: each row reads as just written
+// The places are counted from the first, since a job's entry leaves jobs_limit_used with the
+// job. So used_from has no part in this and is never written: each row reads as just written
 // (keyDecision.mark).
 func readKeysSQLite(ctx context.Context, ex Executor, keys []askedKey, batch int) ([]lockedKey, error) {
 	var (
@@ -64,29 +59,28 @@ func readKeysSQLite(ctx context.Context, ex Executor, keys []askedKey, batch int
 		now        = processNow(ctx)
 		n          int
 		queue      string
-		intervalMs int64
+		rule       storedRule
 		next, wake *time.Time
 		k          lockedKey
 	)
-	const used = `SELECT 1 FROM jobs WHERE limit_name = k.name AND limit_key = k.key AND ` + slotStatesSQL + ` AND deleted_at IS NULL`
-	if err := scanEach(ctx, ex, []any{
-		&n, &k.stored, &next, &wake, &k.rule.maxConcurrent, &k.rule.rate, &intervalMs, &k.rule.burst, &k.used, &k.unclaimed, &queue,
-	}, func() {
-		if keys[n].capped && k.rule.maxConcurrent == 0 {
+	const used = `SELECT 1 FROM jobs WHERE limit_name = k.name AND limit_key = k.key AND ` + placeStatesSQL + ` AND deleted_at IS NULL`
+	dest := append([]any{&n, &k.stored, &next, &wake}, rule.dest()...)
+	if err := scanEach(ctx, ex, append(dest, &k.ruled, &k.used, &k.unclaimed, &queue), func() {
+		if keys[n].capped && rule.MaxConcurrent == 0 {
 			return
 		}
 		k.LimitKey, k.woken, k.jobs = keys[n].limitKey(), keys[n].woken, keys[n].due
 		k.now, k.written, k.keyMarks = now, now, keyMarks{next: deref(next), wake: deref(wake)}
-		k.rule.maxConcurrent = min(k.rule.maxConcurrent, mostConcurrent)
-		k.rule.interval = time.Duration(intervalMs) * time.Millisecond
+		k.rule = rule.rule()
+		k.rule.MaxConcurrent = min(k.rule.MaxConcurrent, mostConcurrent) // as far as the places are counted
 		out, queues = append(out, k), append(queues, queue)
 	}, fmt.Sprintf(`WITH `+keyRowsSQL(&a, keys)+`
 SELECT k.n, l.name IS NOT NULL, l.next_at, l.wake_at,
-    COALESCE(r.max_concurrent, 0), COALESCE(r.rate, 0), COALESCE(r.interval_ms, 0), COALESCE(r.burst, 0),
+    COALESCE(r.max_concurrent, 0), COALESCE(r.rate, 0), COALESCE(r.interval_ms, 0), COALESCE(r.burst, 0), r.name IS NOT NULL,
     (SELECT count(*) FROM (%[1]s LIMIT %[2]d)),
     CASE WHEN r.rate > 0 THEN (SELECT count(*) FROM (%[1]s AND state <> 'running')) ELSE 0 END,
     (SELECT json_group_array(queue) FROM (%[3]s))
-FROM k LEFT JOIN job_keys l ON l.scope = 'limit' AND l.name = k.name AND l.key = k.key
+FROM k LEFT JOIN job_keys l ON l.name = k.name AND l.key = k.key
     LEFT JOIN job_limits r ON r.rowid = (%[4]s)`, used, mostConcurrent, keyQueuesSQL, fmt.Sprintf(ruleSQL, "rowid")),
 		a.vals...); err != nil {
 		return nil, err
@@ -125,19 +119,18 @@ func keyRowsSQL(a *sqlArgs, keys []askedKey) string {
 	return "k(n, name, key) AS (VALUES " + strings.Join(rows, ", ") + ")"
 }
 
-// writeKeysSQLite writes the jobs that get in, one statement for each start, those that wait for
-// their limit from now on, and the rows of keys, each with what it is to hold.
-func writeKeysSQLite(ctx context.Context, ex Executor, now time.Time, admit []startingJob, park []heldJob, keys []lockedKey) error {
+// writeKeysSQLite is writeKeysPostgres, with a statement for each start.
+func writeKeysSQLite(ctx context.Context, ex Executor, now time.Time, in []startingJob, wait []heldJob, keys []lockedKey) error {
 	write := func(set string, ids []string, times ...any) error {
 		var a sqlArgs
 		a.vals = append(a.vals, times...)
 		_, err := ex.Exec(ctx, `UPDATE jobs SET hold_until = NULL, `+set+` WHERE id IN `+a.bindList(ids)+` AND deleted_at IS NULL`, a.vals...)
 		return err
 	}
-	for len(admit) > 0 {
-		start := admit[0].start
+	for len(in) > 0 {
+		start := in[0].start
 		var ids []string
-		admit = slices.DeleteFunc(admit, func(j startingJob) bool {
+		in = slices.DeleteFunc(in, func(j startingJob) bool {
 			same := j.start.Equal(start)
 			if same {
 				ids = append(ids, j.id)
@@ -148,9 +141,9 @@ func writeKeysSQLite(ctx context.Context, ex Executor, now time.Time, admit []st
 			return err
 		}
 	}
-	if len(park) > 0 {
-		ids := make([]string, len(park))
-		for i, j := range park {
+	if len(wait) > 0 {
+		ids := make([]string, len(wait))
+		for i, j := range wait {
 			ids[i] = j.id
 		}
 		if err := write(`hold_reason = 'limit', held_at = $1, updated_at = $2`, ids, now, now); err != nil {
@@ -163,18 +156,18 @@ func writeKeysSQLite(ctx context.Context, ex Executor, now time.Time, admit []st
 	var a sqlArgs
 	rows := make([]string, len(keys))
 	for i, k := range keys {
-		rows[i] = fmt.Sprintf("('limit', %s, %s, %s, %s, %s)",
+		rows[i] = fmt.Sprintf("(%s, %s, %s, %s, %s)",
 			a.bind(k.Name), a.bind(k.Key), a.bind(timeOrNil(k.next)), a.bind(timeOrNil(k.wake)), a.bind(now))
 	}
-	_, err := ex.Exec(ctx, `INSERT INTO job_keys (scope, name, key, next_at, wake_at, updated_at) VALUES `+strings.Join(rows, ", ")+
-		` ON CONFLICT (scope, name, key) DO UPDATE SET next_at = excluded.next_at, wake_at = excluded.wake_at, updated_at = excluded.updated_at`,
+	_, err := ex.Exec(ctx, `INSERT INTO job_keys (name, key, next_at, wake_at, updated_at) VALUES `+strings.Join(rows, ", ")+
+		` ON CONFLICT (name, key) DO UPDATE SET next_at = excluded.next_at, wake_at = excluded.wake_at, updated_at = excluded.updated_at`,
 		a.vals...)
 	return err
 }
 
-// takeBackSQLite is takeBackSQL. The join is a cross join, which SQLite makes in the order that
-// it is written.
-func takeBackSQLite(ctx context.Context, ex Executor, keys []askedKey) error {
+// holdPausedSQLite is holdPausedSQL. The join is a cross join, which SQLite makes in the order
+// that it is written.
+func holdPausedSQLite(ctx context.Context, ex Executor, keys []askedKey) error {
 	var a sqlArgs
 	now := processNow(ctx)
 	_, err := ex.Exec(ctx, fmt.Sprintf(`WITH `+keyRowsSQL(&a, keys)+`
@@ -192,7 +185,7 @@ WHERE deleted_at IS NULL AND EXISTS (`+pausedQueuesSQL+`) AND id IN (
 func pruneKeysSQLite(ctx context.Context, ex Executor, keys []askedKey) error {
 	var a sqlArgs
 	_, err := ex.Exec(ctx, `WITH `+keyRowsSQL(&a, keys)+`
-DELETE FROM job_keys WHERE (scope, name, key) IN (SELECT 'limit', name, key FROM k
+DELETE FROM job_keys WHERE (name, key) IN (SELECT name, key FROM k
     WHERE NOT EXISTS (SELECT 1 FROM jobs WHERE limit_name = k.name AND limit_key = k.key AND `+limitHeldSQL+`))`, a.vals...)
 	return err
 }

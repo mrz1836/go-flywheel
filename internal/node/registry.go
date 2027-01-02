@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"log/slog"
 	"os"
+	"runtime/debug"
 	"slices"
 	"strconv"
 	"sync"
@@ -50,6 +51,7 @@ type nodeRow struct {
 	DrainRequestedAt *time.Time
 	Runners          string
 	Kinds            string
+	RuntimeVersion   string
 }
 
 // The statements a registering Node runs, as plain SQL on its first runner's
@@ -59,8 +61,8 @@ const (
 	// insertNodeSQL writes the node's row, every column of nodeRow named. Its
 	// heartbeat ($7) is the %s: now, as core.NowSQL writes it.
 	insertNodeSQL = `INSERT INTO job_nodes (id, executor_id, host, version, commit_hash, started_at, ` +
-		`heartbeat_at, stopped_at, scheduler, draining, drain_requested_at, runners, kinds) ` +
-		`VALUES ($1, $2, $3, $4, $5, $6, %s, $8, $9, $10, $11, $12, $13)`
+		`heartbeat_at, stopped_at, scheduler, draining, drain_requested_at, runners, kinds, runtime_version) ` +
+		`VALUES ($1, $2, $3, $4, $5, $6, %s, $8, $9, $10, $11, $12, $13, $14)`
 	// heartbeatNodeSQL writes a heartbeat: the drain state, the time ($2, the
 	// %s, as core.NowSQL writes it), the runners' kinds, and the runners.
 	heartbeatNodeSQL = `UPDATE job_nodes SET draining = $1, heartbeat_at = %s, kinds = $3, runners = $4 WHERE id = $5`
@@ -148,6 +150,45 @@ func newRegistration(
 	}
 }
 
+// develVersion is the release of a node whose program was built with no release of go-flywheel.
+const develVersion = "devel"
+
+// runtimeVersion is the release of go-flywheel that this process runs, as its build recorded it. It is
+// never empty: a row without one was written by a release from before the column, which is how the
+// two are told apart.
+//
+//nolint:gochecknoglobals // it can't change while the process runs
+var runtimeVersion = sync.OnceValue(func() string {
+	info, _ := debug.ReadBuildInfo()
+	return runtimeVersionOf(info)
+})
+
+// runtimeVersionOf is runtimeVersion for a program that was built as info says, nil for nothing known.
+func runtimeVersionOf(info *debug.BuildInfo) string {
+	if info == nil {
+		return develVersion
+	}
+	module := info.Main
+	for _, dep := range info.Deps {
+		if dep.Path == modulePath {
+			module = *dep
+		}
+	}
+	if module.Path != modulePath {
+		return develVersion
+	}
+	if module.Replace != nil {
+		module = *module.Replace
+	}
+	if module.Version == "" || module.Version == "(devel)" {
+		return develVersion
+	}
+	return module.Version
+}
+
+// modulePath is the path of go-flywheel's module.
+const modulePath = "github.com/mrz1836/go-flywheel"
+
 // judgeSchema refuses a database whose job_nodes lacks a table or column the
 // runtime declares, and one that an older release has migrated since, before any
 // component starts and before the row says that one runs. drift and err are
@@ -192,12 +233,12 @@ func (g *registration) insert(ctx context.Context, now time.Time) {
 	row := nodeRow{
 		ID: g.id, ExecutorID: g.executor, Host: g.host, Version: g.version, CommitHash: g.commit,
 		StartedAt: g.startedAt, HeartbeatAt: now, Scheduler: g.scheduler, Draining: g.draining,
-		Runners: runners, Kinds: kinds,
+		Runners: runners, Kinds: kinds, RuntimeVersion: runtimeVersion(),
 	}
 	beat, beatArg := core.NowSQL(ctx, g.db, "$7", row.HeartbeatAt)
 	_, err := g.db.Exec(ctx, fmt.Sprintf(insertNodeSQL, beat),
 		row.ID, row.ExecutorID, row.Host, row.Version, row.CommitHash, row.StartedAt, beatArg,
-		row.StoppedAt, row.Scheduler, row.Draining, row.DrainRequestedAt, row.Runners, row.Kinds)
+		row.StoppedAt, row.Scheduler, row.Draining, row.DrainRequestedAt, row.Runners, row.Kinds, row.RuntimeVersion)
 	if err != nil {
 		g.logger.WarnContext(ctx, "flywheel: node registry heartbeat failed", "node_id", g.id, "error", err)
 		return

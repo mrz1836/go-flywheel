@@ -535,7 +535,7 @@ func sweepChildrenSuite(t *testing.T, open dbOpener) {
 // sweepChildrenStatementSuite pins the statements each call around a job's own
 // claim and finalize sends, by their leading word, transactions included: the
 // sweep, a finalize's follow-ups and the end of a group, the single-row child
-// insert, the database limiter, and the run-log flush.
+// insert, a limit, and the run-log flush.
 func sweepChildrenStatementSuite(t *testing.T, open dbOpener) {
 	t.Helper()
 	db := open(t)
@@ -685,23 +685,20 @@ func sweepChildrenStatementSuite(t *testing.T, open dbOpener) {
 	assert.Equal(t, tx(seq([]string{"SELECT", "UPDATE"}, groupEnd, runRow)...), log.take(),
 		"the last child of a group: it ends")
 
-	// The database limiter.
-	clockCtxAt := func(at time.Time) context.Context {
-		return clock.WithClock(context.Background(), clock.NewFixedClock(at))
-	}
-	lim, err := NewDBLimiter(db, DBLimiterConfig{MaxConcurrent: 4, HoldTTL: time.Minute})
+	// A limit: the gate lets in the one that fits of two, and the end of that one the other.
+	declare(t, db, customer.Name, LimitRule{MaxConcurrent: 1})
+	passGate(t, db) // which sees to the new rule
+	insertLimited(t, db, 2, InsertOpts{Queue: "count-limited"})
+	log.take()
+	_, err = gatePass(ctx, db, nil, 0)
 	require.NoError(t, err)
-	g, err := lim.Acquire(clockCtxAt(now), "count", 2)
-	require.NoError(t, err)
-	require.Equal(t, 2, g.N)
-	assert.Equal(t, tx("INSERT", "SELECT", "DELETE", "SELECT", "UPDATE", "INSERT"), log.take(),
-		"Acquire: the seed, the locked bucket, the expired holds, the held count, the bucket and the hold")
-	lim.Release(ctx, Grant{Resource: g.Resource, N: 1, Token: g.Token})
-	assert.Equal(t, tx("UPDATE", "DELETE"), log.take(), "Release: the decrement and the empty hold's delete")
-	reaped, err := lim.Sweep(clockCtxAt(now.Add(2 * time.Minute)))
-	require.NoError(t, err)
-	require.Equal(t, 1, reaped)
-	assert.Equal(t, tx("SELECT", "DELETE"), log.take(), "the hold sweep: the expired tokens, then their delete")
+	assert.Equal(t, tx(both([]string{"WITH", "DELETE", "SELECT", "WITH", "WITH", "WITH"},
+		[]string{"WITH", "SELECT", "DELETE", "SELECT", "WITH", "UPDATE", "UPDATE", "INSERT"})...), log.take(),
+		"a pass of the gate: the holds that are up, the nudges, the keys to look at, their locks, the jobs and the keys' rows")
+	finalize(claimOneFrom(t, d, ctx, "count-limited"), Result{})
+	assert.Equal(t, seq(tx(seq([]string{"SELECT", "UPDATE"}, runRow)...),
+		tx(both([]string{"WITH", "WITH", "WITH"}, []string{"WITH", "SELECT", "UPDATE"})...)), log.take(),
+		"the end of a job that held a place: after its commit, one short transaction lets in the next")
 
 	// The run-log flush.
 	buf := fillRunLog(2*runLogWriteBatch+1, now.UTC())

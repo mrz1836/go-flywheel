@@ -156,16 +156,42 @@ func (w *world) schedule() string {
 	return slug
 }
 
-// limiter gives resource limiter state, as a DBLimiter's first acquire does,
-// and returns it.
-func (w *world) limiter() string {
+// limit declares a rule for a limit of the test's own, of at most four jobs at once, and returns its
+// name.
+func (w *world) limit() string {
 	w.t.Helper()
-	resource := w.queue("smtp")
-	l, err := flywheel.NewDBLimiter(w.db, flywheel.DBLimiterConfig{MaxConcurrent: 4, HoldTTL: time.Minute})
+	name := w.queue("smtp")
+	require.NoError(w.t, flywheel.DeclareLimits(context.Background(), w.db, map[string]flywheel.LimitRule{name: {MaxConcurrent: 4}}))
+	return name
+}
+
+// limitRow is a limit, or with a Key the rule of that key alone.
+type limitRow struct {
+	flywheel.LimitKey
+	Rule      flywheel.LimitRule
+	Source    flywheel.LimitSource
+	Unlimited bool
+}
+
+// limits returns what flywheel.ListLimits has for the limit name, and behind it its keys that have a
+// rule of their own; all limits for an empty name.
+func (w *world) limits(name string) []limitRow {
+	w.t.Helper()
+	all, err := flywheel.ListLimits(context.Background(), w.db)
 	require.NoError(w.t, err)
-	_, err = l.Acquire(context.Background(), resource, 1)
-	require.NoError(w.t, err)
-	return resource
+	var rows []limitRow
+	for _, l := range all {
+		if name != "" && l.Name != name {
+			continue
+		}
+		rows = append(rows, limitRow{flywheel.LimitKey{Name: l.Name}, l.Rule, l.Source, l.Unlimited})
+		keys, err := flywheel.ListLimitKeys(context.Background(), w.db, flywheel.LimitKeysParams{Name: l.Name, Overridden: true, Limit: flywheel.MaxReadLimit})
+		require.NoError(w.t, err)
+		for _, k := range keys.Items {
+			rows = append(rows, limitRow{flywheel.LimitKey{Name: l.Name, Key: k.Key}, k.Rule, k.Source, k.Unlimited})
+		}
+	}
+	return rows
 }
 
 // node runs a registering node until the test ends, and returns its id once
@@ -317,6 +343,6 @@ func counted(t testing.TB, db flywheel.Executor) (flywheel.Executor, *statementC
 // writeTarget is a write route's path with its wildcards filled with x, for a
 // request that never reaches a control.
 func writeTarget(rt *route) string {
-	r := strings.NewReplacer("{id}", "x", "{queue}", "x", "{slug}", "x", "{resource}", "x", "{node}", "x")
+	r := strings.NewReplacer("{id}", "x", "{queue}", "x", "{slug}", "x", "{name}", "x", "{node}", "x")
 	return r.Replace(rt.path)
 }

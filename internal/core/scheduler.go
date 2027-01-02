@@ -815,11 +815,11 @@ func (s *Scheduler) sweepOnce(ctx context.Context) {
 	}
 }
 
-// holdsOnce lets in the held jobs for which there is room, on every queue, for at most as
-// long as its interval.
+// holdsOnce lets in the held jobs for which there is room, on every queue. It begins no pass once
+// half of its interval has gone by, so that one which has more to do than it can isn't late.
 func (s *Scheduler) holdsOnce(ctx context.Context) {
 	work := maintenanceContext(ctx, s.client, s.wakeups, s.logger)
-	if err := runGate(ctx, work, driverDB(s.driver, s.db), nil, &s.holdSearch, s.tickInterval); err != nil {
+	if err := runGate(ctx, work, driverDB(s.driver, s.db), nil, &s.holdSearch, s.tickInterval/2); err != nil {
 		s.logMaintenanceError(ctx, "jobs: gate pass failed", err)
 	}
 }
@@ -951,6 +951,7 @@ func (s *Scheduler) logHealth(ctx context.Context) {
 		"ready", qh.Ready,
 		"inflight", qh.InFlight,
 		"scheduled_ahead", qh.ScheduledAhead,
+		"held", qh.CountsByState[string(StateHeld)],
 		"oldest_ready", qh.OldestReadyAge.String(),
 		"oldest_ready_seconds", qh.OldestReadyAge.Seconds(),
 		"discarded", qh.CountsByState[string(StateDiscarded)],
@@ -1065,7 +1066,7 @@ func (s *Scheduler) Sweep(ctx context.Context) (int, error) {
 	n, err := sweepLeases(ctx, s.driver, s.client, s.wakeups, s.observer, s.logger)
 	work := maintenanceContext(ctx, s.client, s.wakeups, s.logger)
 	db := driverDB(s.driver, s.db)
-	return n, errors.Join(err, s.keyWalk.pass(work, db, keyPages), runGate(ctx, work, db, nil, &holdSearch{}, s.tickInterval))
+	return n, errors.Join(err, s.keyWalk.pages(work, db, keyPages), runGate(ctx, work, db, nil, &holdSearch{}, s.tickInterval))
 }
 
 // ExpireJobs ends the jobs that still wait past their expiry, once, and returns how many. A

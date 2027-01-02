@@ -20,5 +20,3 @@ jobs_running_leased	CREATE INDEX jobs_running_leased ON <schema>.jobs USING btre
 jobs_source	CREATE INDEX jobs_source ON <schema>.jobs USING btree (source_job_id, state) WHERE ((source_job_id IS NOT NULL) AND (deleted_at IS NULL))
 jobs_state	CREATE INDEX jobs_state ON <schema>.jobs USING btree (state) WHERE (deleted_at IS NULL)
 jobs_unique_key	CREATE UNIQUE INDEX jobs_unique_key ON <schema>.jobs USING btree (unique_key) WHERE (unique_key IS NOT NULL)
-limiter_holds_expiry	CREATE INDEX limiter_holds_expiry ON <schema>.limiter_holds USING btree (expires_at)
-limiter_holds_resource	CREATE INDEX limiter_holds_resource ON <schema>.limiter_holds USING btree (resource, expires_at)

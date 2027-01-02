@@ -338,7 +338,7 @@ that of a job, where `FromKind` marks its kind's entries.
 | `Queue`, `Priority`, `ExecutorClass` | the entry, then its kind's `Defaults`, then the job it follows. For a batch that is `BatchSpec.Queue` (or `default`), priority 100 and any executor class |
 | `Tags` | the entry, then its kind's `Defaults` |
 | Max attempts, timeout | its kind's `Defaults`, then the runtime's |
-| `Limit` | the entry, then its kind's `Defaults`, which name no key. Never that of the job it follows |
+| [`Limit`](limits-and-admission.md) | the entry, then its kind's `Defaults`, which name no key. Never that of the job it follows |
 | [Expiry](expiring-jobs.md) | its kind's `ExpiresIn`, counted from when the continuation is enqueued, and never that of the job it follows |
 | Request id, trace context | the job it follows |
 
@@ -399,8 +399,8 @@ follows them.
 - **A job added to a group that has ended opens it again,** and so does a child that is retried or replayed. The group
   then ends once more. A continuation that adds a child to the group it follows would therefore start itself again, for
   ever.
-- **A paused child is unfinished,** so its group waits for it, or for its expiry if it has one. A cancelled one has ended at
-  the cancel, also while its worker still runs.
+- **A paused child is unfinished, and so is a [held](limits-and-admission.md#jobs-that-wait) one,** so the group waits for it, or
+  for its expiry if it has one. A cancelled one has ended at the cancel, also while its worker still runs.
 - **A parent that is retried by hand** drops its list when no child is unfinished, since that group has been judged. The
   new run returns its own. With a child still running the list stays, and the group is judged when the parent has ended
   again, by the new run's list if it returns one.

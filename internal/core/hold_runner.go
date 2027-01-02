@@ -20,16 +20,17 @@ const (
 	releaseSoon = 10 * time.Millisecond
 )
 
-// pauseAfter is how long a Runner waits after a pass or a release that took so long and failed:
-// for as long again. A key that stays locked (keyWait) then leaves the claims half of the time. It
-// is a second at least, and gateRefresh at most, however long the process may have stood still.
+// pauseAfter is how long a Runner waits after a pass or a release that took so long and
+// failed: for as long again. A key that stays locked (keyWait) then leaves the claims half of
+// the time. It is a second at least, and gateRefresh at most, however long the process may
+// have stood still.
 func pauseAfter(took time.Duration) time.Duration {
 	return min(max(took, time.Second), gateRefresh)
 }
 
-// runnerGate is a Runner's part in letting held jobs in. Before a claim it runs the gate over the
-// Runner's queues, while those have held jobs, so a new job starts without waiting for a
-// Scheduler. And it releases the keys of which the Runner's own attempts have freed a slot.
+// runnerGate is a Runner's part in letting held jobs in. Before a claim it runs the gate over
+// the Runner's queues, while those have held jobs, so a new job starts without waiting for a
+// Scheduler. And it releases the keys of which the Runner's own attempts have freed a place.
 //
 // Its zero value is ready, for a Runner built as a bare struct literal.
 type runnerGate struct {
@@ -70,18 +71,18 @@ type runnerGate struct {
 	search holdSearch
 }
 
-// learn tells the gate that a job is held. The next pass asks whether one on its queues is, and
-// that is all it costs when none is.
+// learn tells the gate that a job is held. The next pass asks whether one on its queues is,
+// and that is all it costs when none is.
 func (g *runnerGate) learn() {
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	g.on, g.asked = true, time.Time{}
 }
 
-// suspect is learn for a wake from another process, which doesn't say whether a job is held. It does
-// nothing when the gate has asked in the last gateSleep: a fleet without a limit may wake each of its
-// idle runners at every insert. A held job that is missed so waits for the leader's next pass, or for
-// the Runner's own question.
+// suspect is learn for a wake from another process, which doesn't say whether a job is held.
+// It does nothing when the gate has asked in the last gateSleep: a fleet without a limit may
+// wake each of its idle runners at every insert. A held job that is missed so waits for the
+// leader's next pass, or for the Runner's own question.
 func (g *runnerGate) suspect() {
 	g.mu.Lock()
 	defer g.mu.Unlock()
@@ -90,16 +91,16 @@ func (g *runnerGate) suspect() {
 	}
 }
 
-// busy reports whether the gate may soon have a job for a claim: while jobs are held, and for a
-// while after the last one was let in, whose start can be ahead.
+// busy reports whether the gate may soon have a job for a claim: while jobs are held, and for
+// a while after the last one was let in, whose start can be ahead.
 func (g *runnerGate) busy() bool {
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	return g.on || time.Now().Before(g.ahead)
 }
 
-// sleep is how long an idle Runner sleeps that would sleep for d: no longer than gateSleep while
-// the gate is busy, nor than to the next start that it knows of.
+// sleep is how long an idle Runner sleeps that would sleep for d: no longer than gateSleep
+// while the gate is busy, nor than to the next start that it knows of.
 func (g *runnerGate) sleep(d time.Duration) time.Duration {
 	if g.busy() {
 		d = min(d, gateSleep)
@@ -116,8 +117,8 @@ func (g *runnerGate) sleep(d time.Duration) time.Duration {
 	return d
 }
 
-// expect keeps the starts that a pass or a release has given out, each so far ahead of now, for the
-// Runner's sleep.
+// expect keeps the starts that a pass or a release has given out, each so far ahead of now,
+// for the Runner's sleep.
 func (g *runnerGate) expect(starts []time.Duration) {
 	g.mu.Lock()
 	defer g.mu.Unlock()
@@ -132,14 +133,13 @@ func (g *runnerGate) forgetStarts() {
 	g.starts = slices.DeleteFunc(g.starts, func(at time.Time) bool { return time.Until(at) <= 0 })
 }
 
-// passGate does what there is for the gate before a claim from queues. It releases the keys that
-// the Runner owes, and runs a pass when one of the queues has held jobs and there is something
-// for it to do.
+// passGate does what there is for the gate before a claim from queues: a release of the keys
+// that the Runner owes, and a pass when one of the queues has held jobs.
 //
-// Run goes on with the claim when that fails, since other jobs may be ready. It is logged, once
-// for a streak, and the next pass comes a while later (pauseAfter). For RunUntilIdle the failure
-// is that of a poll, and returned (onPollError): a job that nobody lets in would keep it waiting
-// for ever.
+// Run goes on with the claim when that fails, since other jobs may be ready. It is logged,
+// once for a streak, and the next pass comes a while later (pauseAfter). For RunUntilIdle the
+// failure is that of a poll, and returned (onPollError): a job that nobody lets in would keep
+// it waiting for ever.
 func (r *Runner) passGate(ctx context.Context, queues []string, untilIdle bool) error {
 	g := &r.gate
 	if err := r.release(ctx, untilIdle); err != nil && untilIdle {
@@ -174,7 +174,7 @@ func (r *Runner) passGate(ctx context.Context, queues []string, untilIdle bool) 
 // tryGate is the pass of passGate. It reports whether that left something for another.
 //
 // A job that waits past its expiry is ended first, one batch of them on whatever queue, as
-// RunUntilIdle ends them: it may have the slot that a job here waits for, and there may be no
+// RunUntilIdle ends them: it may have the place that a job here waits for, and there may be no
 // Scheduler to end it.
 func (r *Runner) tryGate(ctx context.Context, queues []string) (more bool, err error) {
 	g, db := &r.gate, r.claimDB()
@@ -232,13 +232,13 @@ func (r *Runner) openGate(ctx context.Context, queues []string) error {
 	return runGate(ctx, r.stepContext(ctx), r.claimDB(), queues, &holdSearch{}, 0)
 }
 
-// owe notes that an attempt of the Runner's has freed a slot of each of keys, by a commit that
-// the Runner has seen. The loop releases them before its next claim, all that have come together
-// in one transaction, and is woken for that when it sleeps.
+// owe notes that an attempt of the Runner's has freed a place of each of keys, by a commit
+// that the Runner has seen. The loop releases them before its next claim, all that have come
+// together in one transaction, and is woken for that when it sleeps.
 //
-// It may not come round for long: while it waits for a slot under a lowered cap, for its Limiter
-// or for a database that failed, and after Stop, while other attempts go on. Then a timer does
-// it.
+// It may not come round for long: while it waits for a slot under a lowered cap, for its
+// Limiter or for a database that failed, and after Stop, while other attempts go on. Then a
+// timer does it.
 func (r *Runner) owe(keys ...LimitKey) {
 	if keys = inLockOrder(keys); len(keys) == 0 {
 		return
@@ -309,12 +309,12 @@ func (g *runnerGate) takeOwed(now bool) []LimitKey {
 }
 
 // releaseOwed lets in the next jobs of every key that the Runner owes a release, and waits for
-// one that is under way. A failure is logged, once for a streak, and the keys are owed again, for
-// a release a while later (pauseAfter).
+// one that is under way. A failure is logged, once for a streak, and the keys are owed again,
+// for a release a while later (pauseAfter).
 func (r *Runner) releaseOwed(ctx context.Context) { _ = r.release(ctx, false) }
 
-// release is releaseOwed for a caller that wants to know of the failure. With now it doesn't wait
-// after one that failed.
+// release is releaseOwed for a caller that wants to know of the failure. With now it doesn't
+// wait after one that failed.
 func (r *Runner) release(ctx context.Context, now bool) error {
 	g := &r.gate
 	g.releasing.Lock()
@@ -345,10 +345,10 @@ func (r *Runner) release(ctx context.Context, now bool) error {
 	return err
 }
 
-// releaseContext is the context of a release by a caller on ctx. Its end doesn't stop the release,
-// since the slots are free already. While a loop runs, the release goes by the loop's, and then has
-// until the claims do once the run has ended. One that comes later still, for an attempt that
-// outlived that, has claimGrace.
+// releaseContext is the context of a release by a caller on ctx. Its end doesn't stop the
+// release, since the places are free already. While a loop runs, the release goes by the
+// loop's, and then has until the claims do once the run has ended. One that comes later still,
+// for an attempt that outlived that, has claimGrace.
 func (r *Runner) releaseContext(ctx context.Context) (context.Context, context.CancelFunc) {
 	g := &r.gate
 	g.mu.Lock()
@@ -366,11 +366,11 @@ func (r *Runner) releaseContext(ctx context.Context) (context.Context, context.C
 	return context.WithTimeout(r.stepContext(ctx), limit)
 }
 
-// beginLoop and endLoop are called around the Runner's loop, whose claims run on claim. endLoop
-// comes once every attempt is over, and releases what they still owe, once. When that fails the
-// sweep makes up for it. So it does when the run's context has ended and the time is up that its
-// claims have after that, unless outlived is set: attempts were still at work when the loop ended,
-// and what they owe has a time of its own (releaseContext).
+// beginLoop and endLoop are called around the Runner's loop, whose claims run on claim.
+// endLoop comes once every attempt is over, and releases what they still owe, once. When that
+// fails the sweep makes up for it. So it does when the run's context has ended and the time is
+// up that its claims have after that, unless outlived is set: attempts were still at work when
+// the loop ended, and what they owe has a time of its own (releaseContext).
 func (r *Runner) beginLoop(claim context.Context) {
 	r.gate.mu.Lock()
 	defer r.gate.mu.Unlock()
@@ -380,12 +380,14 @@ func (r *Runner) beginLoop(claim context.Context) {
 
 func (r *Runner) endLoop(ctx context.Context, outlived bool) {
 	g := &r.gate
+	g.releasing.Lock() // one that is under way owes its keys again when it fails
 	g.mu.Lock()
 	g.loops--
 	if g.run.Err() != nil && !outlived {
 		clear(g.owed)
 	}
 	g.mu.Unlock()
+	g.releasing.Unlock()
 	_ = r.release(ctx, true)
 	g.mu.Lock()
 	defer g.mu.Unlock()

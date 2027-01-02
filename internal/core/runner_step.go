@@ -202,7 +202,7 @@ func NextDue(ctx context.Context, r *Runner, s *Scheduler) (at time.Time, ok boo
 				" AND deleted_at IS NULL ORDER BY hold_until LIMIT 1"
 		}},
 		// Without a rate that has stopped the key, a look at it then finds nothing that time has
-		// changed, and the next look comes a moment later, for ever (settleKey).
+		// changed, and the next look comes a moment later, for ever (decideKey).
 		{"start under a rate", func(a *sqlArgs) string {
 			return "SELECT k.wake_at FROM job_keys k WHERE k.wake_at IS NOT NULL AND k.next_at > k.wake_at AND EXISTS " +
 				"(SELECT 1 FROM jobs WHERE limit_name = k.name AND limit_key = k.key AND " + limitHeldSQL + " AND " +

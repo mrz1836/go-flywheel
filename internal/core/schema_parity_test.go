@@ -18,8 +18,7 @@ var parityFixtures = []struct {
 	want    []string
 }{
 	{name: "bare", install: func(*testing.T, Executor) {}, want: []string{
-		"jobs (table)", "job_runs (table)", "job_periodics (table)", "limiter_buckets (table)",
-		"limiter_holds (table)", "job_run_finishes (table)", "job_stats_hourly (table)", "job_stats_progress (table)",
+		"jobs (table)", "job_runs (table)", "job_periodics (table)", "job_run_finishes (table)", "job_stats_hourly (table)", "job_stats_progress (table)",
 		"job_audit (table)", "job_kinds (table)", "job_error_groups_hourly (table)", "job_queue_samples (table)",
 		"job_nodes (table)", "job_queues (table)", "job_run_logs (table)", "job_leaders (table)",
 		"job_limits (table)", "job_keys (table)", "job_key_nudges (table)",
@@ -31,15 +30,15 @@ var parityFixtures = []struct {
 		"job_runs.superseded", "job_runs.progress", "job_runs.progress_at", "job_periodics.source",
 		"job_periodics.paused_at", "job_periodics.paused_by_type", "job_periodics.paused_by_id",
 		"job_periodics.paused_reason", "job_periodics.recent_jobs", "job_periodics.overlap_policy",
-		"job_periodics.catch_up_policy", "job_periodics.max_catch_up", "limiter_buckets.max_concurrent_override",
-		"limiter_buckets.rate_override", "limiter_buckets.burst_override", "job_run_finishes (table)",
+		"job_periodics.catch_up_policy", "job_periodics.max_catch_up", "job_run_finishes (table)",
 		"job_stats_hourly (table)", "job_stats_progress (table)", "job_audit (table)", "job_kinds (table)",
 		"job_error_groups_hourly (table)", "job_queue_samples (table)", "job_nodes (table)", "job_queues (table)",
 		"job_run_logs (table)", "job_leaders (table)", "job_limits (table)", "job_keys (table)", "job_key_nudges (table)",
 	}},
 	{name: "previous release", install: installPreviousReleaseSchema, want: []string{
 		"jobs.limit_name", "jobs.limit_key", "jobs.hold_reason", "jobs.hold_until", "jobs.held_at",
-		"job_kinds.limit_name", "job_queue_samples.held", "job_limits (table)", "job_keys (table)", "job_key_nudges (table)",
+		"job_kinds.limit_name", "job_queue_samples.held", "job_nodes.runtime_version",
+		"job_limits (table)", "job_keys (table)", "job_key_nudges (table)",
 	}},
 	{name: "before run logs, without the schedule, progress and limit columns", install: func(t *testing.T, db Executor) {
 		installBeforeRunLogsSchema(t, db)
@@ -51,9 +50,8 @@ var parityFixtures = []struct {
 		"job_runs.progress", "job_runs.progress_at", "job_periodics.source", "job_periodics.paused_by_type",
 		"job_periodics.paused_by_id", "job_periodics.paused_reason", "job_periodics.recent_jobs",
 		"job_periodics.overlap_policy", "job_periodics.catch_up_policy", "job_periodics.max_catch_up",
-		"limiter_buckets.max_concurrent_override", "limiter_buckets.rate_override", "limiter_buckets.burst_override",
 		"job_stats_hourly.interrupted", "job_kinds.on_end", "job_kinds.expires_in_ms", "job_kinds.limit_name",
-		"job_queue_samples.held", "job_queues.max_concurrency",
+		"job_queue_samples.held", "job_nodes.runtime_version", "job_queues.max_concurrency",
 		"job_run_logs (table)", "job_leaders (table)", "job_limits (table)", "job_keys (table)", "job_key_nudges (table)",
 	}},
 	{name: "current with three gaps", install: func(t *testing.T, db Executor) {

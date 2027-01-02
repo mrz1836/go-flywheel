@@ -359,7 +359,7 @@ type RawJob struct {
 	// stopped.
 	ScheduledAt time.Time
 	// Limit is the limit the job is under (InsertOpts.Limit), zero for none. The finalize
-	// goes by it to give the job's slot back.
+	// goes by it to free the job's place under it.
 	Limit LimitKey
 	// Metadata is the raw jobs.metadata JSON blob. The Runner threads its request_id
 	// through to the worker's ctx and slog attrs, hands the whole object to the worker
@@ -555,7 +555,8 @@ type InsertOpts struct {
 	// A kind can name the limit of its jobs (Defaults). Then give the Key alone, or nothing.
 	//
 	// A *ValidationError means a Key without a Name, given here or by the kind, a Name with "="
-	// in it, or a Name or Key that is longer than 256 bytes or holds a NUL or invalid UTF-8.
+	// in it or a space at either end, or a Name or Key that is longer than 256 bytes or holds a NUL
+	// or invalid UTF-8.
 	Limit         LimitKey
 	Parent        *string
 	Priority      int

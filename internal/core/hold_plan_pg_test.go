@@ -110,11 +110,11 @@ func TestHoldPlansPostgres(t *testing.T) {
 				execSeriesInSlicesPG(t, db, seed, n, "limit-"+queue, queue, "held", "limit")
 				execSeriesInSlicesPG(t, db, seed, 200, "due-"+queue, queue, "held", "due")
 			}
-			mustExec(t, db, `INSERT INTO job_keys (scope, name, key, next_at, updated_at)
-				SELECT 'limit', 'customer', 'idle-' || g, now() + interval '1 hour', now() FROM generate_series(1, 5000) AS g`)
+			mustExec(t, db, `INSERT INTO job_keys (name, key, next_at, updated_at)
+				SELECT 'customer', 'idle-' || g, now() + interval '1 hour', now() FROM generate_series(1, 5000) AS g`)
 			roomy := make([]LimitKey, 0, 3)
 			for key, rule := range map[string]struct{ held, room int }{"even": {499, 499}, "ample": {400, 1000}, "short": {499, 498}} {
-				storeRuleOf(t, db, "wide", "override", "key", key, limitRule{maxConcurrent: rule.room})
+				storeRuleOf(t, db, "wide", "override", key, LimitRule{MaxConcurrent: rule.room})
 				execSeriesInSlicesPG(t, db, seed, rule.held, "wide-"+key, "q", "held", "limit")
 				mustExec(t, db, `UPDATE jobs SET limit_name = 'wide', limit_key = $1 WHERE id LIKE $2`, key, "wide-"+key+"%")
 				roomy = append(roomy, LimitKey{Name: "wide", Key: key})

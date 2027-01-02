@@ -19,7 +19,7 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// The tests of what a control makes of a job under a limit: where the job goes, who gets its slot,
+// The tests of what a control makes of a job under a limit: where the job goes, who gets its place,
 // whom it wakes and what the history says. The PostgreSQL mirror is hold_controls_pg_test.go.
 
 // stand is where a job under a limit is before a control acts on it.
@@ -197,7 +197,7 @@ func TestEveryControlOfALimitedJob(t *testing.T) {
 }
 
 // limitedControlSuite has each control act on a job under a limit in each state, on a pool and in
-// a transaction of the caller's. The key has one slot. Either the job has it, or another that runs
+// a transaction of the caller's. The key has one place. Either the job has it, or another that runs
 // does, and a third job is held for it on a queue of its own.
 func limitedControlSuite(t *testing.T, open dbOpener) {
 	t.Helper()
@@ -215,7 +215,7 @@ func limitedControlSuite(t *testing.T, open dbOpener) {
 						c.act(t, callers)
 						c.checkJob(t)
 						c.checkHistory(t)
-						c.checkSlot(t, callers)
+						c.checkPlace(t, callers)
 					})
 				}
 			}
@@ -229,9 +229,9 @@ type controlCase struct {
 	control limitedControl
 	before  jobRow
 	key     LimitKey
-	// waiter is the job that is held for the slot.
+	// waiter is the job that is held for the place.
 	waiter string
-	// had is whether the job had the slot.
+	// had is whether the job had the place.
 	had bool
 	// to and moved are what the control should do.
 	to    JobState
@@ -262,7 +262,7 @@ func newControlCase(t *testing.T, db *testDB, control limitedControl, s stand) *
 	}
 	c.before = loadJobIncludingDeleted(t, db, id)
 	deleted := countRows(t, db, `jobs WHERE id = $1 AND deleted_at IS NOT NULL`, id) == 1
-	c.had = usesSlot(JobState(c.before.State)) && !deleted
+	c.had = hasPlace(JobState(c.before.State)) && !deleted
 	if !c.had {
 		holder := limited(jobRow{State: string(StateRunning), LeaseToken: new(ids.NewID()), LeasedUntil: new(time.Now().Add(time.Hour))}, "h")
 		mustExec(t, db, `UPDATE jobs SET kind = 'holder' WHERE id = $1`, holder)
@@ -391,19 +391,19 @@ func (c *controlCase) checkHistory(t *testing.T) {
 	}
 }
 
-// checkSlot checks who has the key's slot. The next job gets it with the control's commit, or, when
+// checkPlace checks who has the key's place. The next job gets it with the control's commit, or, when
 // that was the caller's, waits for the gate, which is to look at the key. And one pass of that later the
-// slot is in use once all the same: nothing has gone round the gate.
-func (c *controlCase) checkSlot(t *testing.T, callers bool) {
+// place is in use once all the same: nothing has gone round the gate.
+func (c *controlCase) checkPlace(t *testing.T, callers bool) {
 	t.Helper()
 	inUse := func() int64 {
-		return countRows(t, c.db, `jobs WHERE limit_key = $1 AND deleted_at IS NULL AND `+slotStatesSQL, c.key.Key)
+		return countRows(t, c.db, `jobs WHERE limit_key = $1 AND deleted_at IS NULL AND `+placeStatesSQL, c.key.Key)
 	}
 	want := int64(1)
 	if !c.had && c.to == StateRunning && c.moved {
-		want = 2 // a job that is brought back running has a slot, whoever got it since
+		want = 2 // a job that is brought back running has a place, whoever got it since
 	}
-	freed := c.had && c.moved && !usesSlot(c.to)
+	freed := c.had && c.moved && !hasPlace(c.to)
 	waiter := loadJob(t, c.db, c.waiter)
 	_, woke := c.woken["w"]
 	assert.Equal(t, freed && !callers, woke)
@@ -547,13 +547,13 @@ func mixedBatchSuite(t *testing.T, open dbOpener) {
 	}
 }
 
-func TestPauseHeldThenResumeIsSettled(t *testing.T) {
+func TestHeldJobIsPausedAndResumed(t *testing.T) {
 	t.Parallel()
 	pausedHoldSuite(t, sqliteOpener)
 }
 
-// pausedHoldSuite pauses and resumes the jobs of a key with one slot, the one that waits for it and
-// the one that has it. Nothing gets in beside the one that has the slot, and nothing is lost: all of
+// pausedHoldSuite pauses and resumes the jobs of a key with one place, the one that waits for it and
+// the one that has it. Nothing gets in beside the one that has the place, and nothing is lost: all of
 // them run.
 func pausedHoldSuite(t *testing.T, open dbOpener) {
 	t.Helper()
@@ -569,7 +569,7 @@ func pausedHoldSuite(t *testing.T, open dbOpener) {
 	assert.Equal(t, map[string]int{"available": 1, "held:limit": 2}, statesOf(t, db, customer))
 
 	require.NoError(t, PauseJob(ctx, db, jobs[0]))
-	assert.Equal(t, jobs[1:2], jobsIn(t, db, StateAvailable), "the next one has its slot")
+	assert.Equal(t, jobs[1:2], jobsIn(t, db, StateAvailable), "the next one has its place")
 	require.NoError(t, ResumeJob(ctx, db, jobs[0]))
 	passGate(t, db)
 	assert.Equal(t, map[string]int{"available": 1, "held:limit": 2}, statesOf(t, db, customer))
@@ -586,7 +586,7 @@ func TestRestoredJobPassesTheGate(t *testing.T) {
 }
 
 // restoredHoldSuite brings back two jobs that a host has soft-deleted itself: the one that had the
-// key's slot, which another got since, and one that was held for its limit, whose key everybody has
+// key's place, which another got since, and one that was held for its limit, whose key everybody has
 // forgotten by then. Both pass the gate again, and run.
 func restoredHoldSuite(t *testing.T, open dbOpener) {
 	t.Helper()
@@ -595,15 +595,15 @@ func restoredHoldSuite(t *testing.T, open dbOpener) {
 	passGate(t, db)
 	softDeleteJob(t, db, jobs[0])
 	softDeleteJob(t, db, jobs[2])
-	require.NoError(t, new(keyWalk).pass(ctx, db, 0))
+	require.NoError(t, new(keyWalk).pages(ctx, db, 0))
 	require.Equal(t, jobs[1:2], jobsIn(t, db, StateAvailable))
 	require.NoError(t, RestoreJob(ctx, db, jobs[0]))
 	passGate(t, db)
-	assert.Equal(t, jobs[1:2], jobsIn(t, db, StateAvailable), "its slot has gone to another")
+	assert.Equal(t, jobs[1:2], jobsIn(t, db, StateAvailable), "its place has gone to another")
 
 	softDeleteJob(t, db, jobs[0])
-	endAdmitted(t, db)
-	require.NoError(t, new(keyWalk).pass(ctx, db, 0))
+	endLetIn(t, db)
+	require.NoError(t, new(keyWalk).pages(ctx, db, 0))
 	require.Zero(t, countRows(t, db, "job_keys"), "nobody looks at the key any more")
 	for _, id := range []string{jobs[0], jobs[2]} {
 		require.NoError(t, RestoreJob(ctx, db, id))
@@ -618,7 +618,7 @@ func TestResumedQueuesKeysAreLookedAt(t *testing.T) {
 }
 
 // resumedQueueSuite resumes a queue on which four keys have jobs, held for their limit since the
-// queue was paused. No slot of theirs is in use, so nothing else would have the gate look at them
+// queue was paused. No place of theirs is in use, so nothing else would have the gate look at them
 // before the sweep comes round. A key without a job on the queue is left alone.
 func resumedQueueSuite(t *testing.T, open dbOpener) {
 	t.Helper()
@@ -626,7 +626,7 @@ func resumedQueueSuite(t *testing.T, open dbOpener) {
 		t.Run(fmt.Sprintf("in the caller's transaction: %v", callers), func(t *testing.T) {
 			t.Parallel()
 			db, ctx := limitedDB(t, open, 1), t.Context()
-			storeRule(t, db, "another", limitRule{maxConcurrent: 1})
+			storeRule(t, db, "another", LimitRule{MaxConcurrent: 1})
 			for _, queue := range []string{"q", "r"} {
 				require.NoError(t, PauseQueue(ctx, db, queue))
 			}
@@ -649,7 +649,7 @@ func resumedQueueSuite(t *testing.T, open dbOpener) {
 				require.NoError(t, ResumeQueue(WithWakeups(ctx, hub), db, "q"))
 			}
 			assert.Equal(t, wakeKind{resume: true, held: true}, sub.takeKind())
-			assert.Equal(t, []string{"another=", "another=1", "customer=1", "customer=2"}, nudges(t, db))
+			assert.Equal(t, []string{"queue q"}, nudges(t, db))
 			assert.Equal(t, map[string]int{"held:limit": 1}, statesOf(t, db, elsewhere))
 			passGate(t, db)
 			assert.Len(t, jobsIn(t, db, StateAvailable), 4)
@@ -663,8 +663,9 @@ func TestHeldKeysAreFound(t *testing.T) {
 	heldKeysSuite(t, sqliteOpener)
 }
 
-// heldKeysSuite finds the keys of a limit that have jobs held for it: all, those with one on a
-// queue, and the first of them.
+// heldKeysSuite finds the keys that wide nudges stand for, a few at a time: those of a limit that have
+// jobs held for it, and those of every limit that have one on a queue. A key whose jobs wait on
+// another queue costs a look too.
 func heldKeysSuite(t *testing.T, open dbOpener) {
 	t.Helper()
 	db := open(t)
@@ -684,55 +685,34 @@ func heldKeysSuite(t *testing.T, open dbOpener) {
 	names, err := heldNames(t.Context(), db)
 	require.NoError(t, err)
 	assert.Equal(t, []string{"another", customer.Name}, names)
+	limit, queue := nudge{scope: nudgeLimit, name: customer.Name}, func(q string) nudge { return nudge{scope: nudgeQueue, queue: q} }
 	for _, tc := range []struct {
-		queue string
-		most  int
-		want  []string
-	}{{"", 10, []string{"", "a", "b", "d"}}, {"q", 10, []string{"", "a", "d"}}, {"r", 10, []string{"a", "b"}}, {"q", 2, []string{"", "a"}}} {
-		keys, _, err := heldKeys(t.Context(), db, customer.Name, tc.queue, tc.most)
-		require.NoError(t, err)
-		got := make([]string, len(keys))
-		for i, k := range keys {
-			assert.Equal(t, customer.Name, k.Name)
-			got[i] = k.Key
+		n    nudge
+		most int
+		want [][]string // each look's
+	}{
+		{limit, 10, [][]string{{"customer", "customer=a", "customer=b", "customer=d"}}},
+		{limit, 2, [][]string{{"customer", "customer=a"}, {"customer=b", "customer=d"}, {}}},
+		{nudge{scope: nudgeLimit, name: "unknown"}, 2, [][]string{{}}},
+		{queue("q"), 10, [][]string{{"another=a", "customer", "customer=a", "customer=d"}}},
+		{queue("q"), 2, [][]string{{"another=a", "customer"}, {"customer=a"}, {"customer=d"}}},
+		{queue("q"), 1, [][]string{{"another=a"}, {"customer"}, {"customer=a"}, {}, {"customer=d"}, {}}},
+		{queue("r"), 3, [][]string{{"customer=a"}, {"customer=b"}}},
+		{queue("idle"), 10, [][]string{{}}},
+	} {
+		n, got := tc.n, [][]string{}
+		for done := false; !done; {
+			var keys []LimitKey
+			keys, done, err = n.next(t.Context(), db, tc.most)
+			require.NoError(t, err)
+			look := make([]string, len(keys))
+			for i, k := range keys {
+				look[i] = k.String()
+			}
+			got = append(got, look)
 		}
-		assert.Equal(t, tc.want, got, "on the queue %q", tc.queue)
+		assert.Equal(t, tc.want, got, "%+v, %d at a time", tc.n, tc.most)
 	}
-}
-
-func TestCancelInCallerTxTakesNoKeyLock(t *testing.T) {
-	t.Parallel()
-	nudgedCancelSuite(t, sqliteOpener)
-}
-
-// nudgedCancelSuite cancels the jobs that have the slots of two keys in a transaction of the
-// caller's. No statement of it locks a key, or reads one, and with its commit the gate is to look at
-// the next jobs.
-func nudgedCancelSuite(t *testing.T, open dbOpener) {
-	t.Helper()
-	db := limitedDB(t, open, 1)
-	holders, next := make([]string, 2), make([]string, 2)
-	for i := range holders {
-		opts := InsertOpts{Queue: "q", Limit: LimitKey{Name: customer.Name, Key: fmt.Sprint(i)}}
-		holders[i] = insertLimited(t, db, 1, opts)[0]
-		passGate(t, db)
-		next[i] = insertLimited(t, db, 1, opts)[0]
-		passGate(t, db)
-	}
-	session := db.session()
-	log := logBinds(t, session)
-	tx := beginTx(t, session)
-	for _, id := range holders {
-		require.NoError(t, CancelJob(t.Context(), tx, id))
-	}
-	for _, s := range log.take() {
-		assert.NotContains(t, s.query, "job_keys")
-	}
-	require.NoError(t, tx.Commit(t.Context()))
-	assert.Empty(t, jobsIn(t, db, StateAvailable))
-	assert.Equal(t, []string{"customer=0", "customer=1"}, nudges(t, db))
-	passGate(t, db)
-	assert.ElementsMatch(t, next, jobsIn(t, db, StateAvailable))
 }
 
 func TestAuditHookMayMoveJobOfSameKey(t *testing.T) {
@@ -742,7 +722,7 @@ func TestAuditHookMayMoveJobOfSameKey(t *testing.T) {
 
 // hookedKeySuite has the host's AuditHook, in the transaction of a cancel, cancel another job of the
 // same key, while attempts of that key end and a pass of the gate goes on. Nobody waits for the
-// other for ever, and the slots go to the next jobs.
+// other for ever, and the places go to the next jobs.
 func hookedKeySuite(t *testing.T, open dbOpener) {
 	t.Helper()
 	db := limitedDB(t, open, 3)
@@ -753,10 +733,10 @@ func hookedKeySuite(t *testing.T, open dbOpener) {
 		passGate(t, db)
 		insertLimited(t, db, 4, InsertOpts{Queue: "r"})
 		passGate(t, db)
-		admitted := jobsIn(t, db, StateAvailable)
-		require.Len(t, admitted, 3)
+		placed := jobsIn(t, db, StateAvailable)
+		require.Len(t, placed, 3)
 		raw := claimOneFrom(t, d, t.Context(), "q")
-		left := slices.DeleteFunc(admitted, func(id string) bool { return id == raw.ID })
+		left := slices.DeleteFunc(placed, func(id string) bool { return id == raw.ID })
 		hook := WithAuditHook(t.Context(), func(_ context.Context, tx Executor, _ []AuditEntry) error {
 			return CancelJob(t.Context(), tx, left[1])
 		})
@@ -779,7 +759,7 @@ func TestBulkCancelAndFinalizeDoNotDeadlock(t *testing.T) {
 
 // bulkFinalizeSuite runs rounds of attempts that end beside bulk cancels, pauses, resumes and retries
 // of jobs of the same few keys and parents, and passes, releases and a sweep. No key goes over its two
-// slots, no transaction of the gate fails for the sake of another, and in the end every job that
+// places, no transaction of the gate fails for the sake of another, and in the end every job that
 // wasn't cancelled has run.
 func bulkFinalizeSuite(t *testing.T, open dbOpener, rounds int) {
 	t.Helper()
@@ -789,7 +769,7 @@ func bulkFinalizeSuite(t *testing.T, open dbOpener, rounds int) {
 	ctx := t.Context()
 	rollbacks := countRollbacks(t, db)
 	over := func() int64 {
-		return countRows(t, db, `(SELECT 1 FROM jobs WHERE limit_name IS NOT NULL AND `+slotStatesSQL+` GROUP BY limit_key HAVING count(*) > 2) s`)
+		return countRows(t, db, `(SELECT 1 FROM jobs WHERE limit_name IS NOT NULL AND `+placeStatesSQL+` GROUP BY limit_key HAVING count(*) > 2) s`)
 	}
 	groups := make([]string, parents)
 	for i := range groups {
@@ -828,7 +808,7 @@ func bulkFinalizeSuite(t *testing.T, open dbOpener, rounds int) {
 		together(t, end, end, passOver(t, db), passOver(t, db, "q"),
 			bulk(BulkCancel, groups[round%parents]), bulk(BulkPause, groups[(round+1)%parents]), bulk(BulkRetry, groups[(round+1)%parents]),
 			bulk(BulkResume, groups[(round+1)%parents]),
-			func() error { return new(keyWalk).pass(ctx, db, 0) })
+			func() error { return new(keyWalk).pages(ctx, db, 0) })
 		require.Zero(t, over())
 	}
 	_, err := BulkJobs(ctx, db, BulkSpec{Action: BulkResume, Query: JobQuery{Kinds: []string{"limited"}}})
@@ -836,7 +816,7 @@ func bulkFinalizeSuite(t *testing.T, open dbOpener, rounds int) {
 	mustExec(t, db, `UPDATE jobs SET state = 'held', hold_reason = 'due', hold_until = $1, held_at = $2, leased_until = NULL, lease_token = NULL
 		WHERE state = 'running' AND kind = 'limited'`, time.Now(), time.Now()) // whose finalize lost a deadlock
 	for countRows(t, db, "jobs WHERE kind = 'limited' AND finalized_at IS NULL") > 0 {
-		require.NoError(t, new(keyWalk).pass(ctx, db, 0))
+		require.NoError(t, new(keyWalk).pages(ctx, db, 0))
 		passGate(t, db)
 		require.Zero(t, over())
 		require.NoError(t, end())

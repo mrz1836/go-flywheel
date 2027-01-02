@@ -48,7 +48,8 @@ func retentionPolicy() (time.Duration, []flywheel.RetentionRule) {
 
 // seedReads writes something for every read to return: jobs on two queues, a
 // parent with children, cancelled jobs and their audit entries, runs with an
-// error and an output, a schedule with a fire, and a published kind.
+// error and an output, a schedule with a fire, a published kind, and two keys of a limit
+// in use.
 func seedReads(t *testing.T, db flywheel.Executor) seeded {
 	t.Helper()
 	at := seedTime()
@@ -98,6 +99,17 @@ func seedReads(t *testing.T, db flywheel.Executor) seeded {
 	reg := flywheel.NewRegistry()
 	flywheel.Register(reg, &flywheeltest.SuccessWorker{})
 	require.NoError(t, flywheel.PublishKinds(ctx, db, reg))
+
+	require.NoError(t, flywheel.DeclareLimits(ctx, db, map[string]flywheel.LimitRule{"customer": {MaxConcurrent: 1, Rate: 1, Interval: time.Hour}}))
+	require.NoError(t, flywheel.SetKeyLimit(ctx, db, "customer", "42", &flywheel.LimitRule{MaxConcurrent: 5}))
+	for _, customer := range []string{"42", "7", "7"} {
+		_, err = flywheel.Insert(ctx, client, emailArgs{To: "f@example.com"}, flywheel.InsertOpts{
+			Queue: "limited", Limit: flywheel.LimitKey{Name: "customer", Key: customer},
+		})
+		require.NoError(t, err)
+	}
+	_, err = flywheel.Sweep(ctx, db) // which lets in the two that fit
+	require.NoError(t, err)
 	return s
 }
 
@@ -144,6 +156,9 @@ func parityCases(t *testing.T, db flywheel.Executor, s seeded) []parity {
 	audit, err := flywheel.ListAudit(ctx, db, flywheel.ListAuditParams{Limit: 2})
 	require.NoError(t, err)
 	require.NotEmpty(t, audit.NextCursor)
+	keys, err := flywheel.ListLimitKeys(ctx, db, flywheel.LimitKeysParams{Name: "customer", Limit: 1})
+	require.NoError(t, err)
+	require.NotEmpty(t, keys.NextCursor)
 
 	return []parity{
 		{name: "jobs", target: "/v1/jobs?kinds=email.send&limit=2", direct: func(ctx context.Context) (any, error) {
@@ -307,8 +322,27 @@ func parityCases(t *testing.T, db flywheel.Executor, s seeded) []parity {
 		{name: "kinds", target: "/v1/kinds", direct: func(ctx context.Context) (any, error) {
 			return flywheel.ListKinds(ctx, db)
 		}},
-		{name: "limiters", target: "/v1/limiters", direct: func(ctx context.Context) (any, error) {
-			return flywheel.ListLimiters(ctx, db)
+		{name: "limits", target: "/v1/limits", direct: func(ctx context.Context) (any, error) {
+			limits, err := flywheel.ListLimits(ctx, db)
+			require.Len(t, limits, 1)
+			assert.EqualValues(t, 1, limits[0].KeyOverrides)
+			return limits, err
+		}},
+		{name: "limit keys", target: "/v1/limits/customer/keys?limit=1", direct: func(context.Context) (any, error) {
+			return keys, nil
+		}},
+		{name: "limit keys overridden", target: "/v1/limits/customer/keys?overridden=true", direct: func(ctx context.Context) (any, error) {
+			page, err := flywheel.ListLimitKeys(ctx, db, flywheel.LimitKeysParams{Name: "customer", Overridden: true})
+			assert.Len(t, page.Items, 1)
+			return page, err
+		}},
+		{name: "limit key", target: "/v1/limits/customer/keys/" + keys.Items[0].Key, direct: func(ctx context.Context) (any, error) {
+			return flywheel.GetLimitKey(ctx, db, flywheel.LimitKey{Name: "customer", Key: keys.Items[0].Key})
+		}},
+		{name: "limit keys page 2", target: "/v1/limits/customer/keys?limit=1&cursor=" + url.QueryEscape(keys.NextCursor), direct: func(ctx context.Context) (any, error) {
+			page, err := flywheel.ListLimitKeys(ctx, db, flywheel.LimitKeysParams{Name: "customer", Limit: 1, Cursor: keys.NextCursor})
+			assert.Len(t, page.Items, 1)
+			return page, err
 		}},
 		{name: "nodes", target: "/v1/nodes?stale_after=2m&limit=10&stopped_since=" + escapeTime(from), direct: func(ctx context.Context) (any, error) {
 			return flywheel.ListNodes(ctx, db, flywheel.ListNodesParams{StaleAfter: 2 * time.Minute, Limit: 10, StoppedSince: from})
@@ -390,7 +424,7 @@ func runParity(t *testing.T, db flywheel.Executor) {
 			want = append(want, rt.path)
 		}
 	}
-	require.Len(t, want, 33, "the read routes")
+	require.Len(t, want, 35, "the read routes")
 	var got []string
 	for p := range patterns {
 		got = append(got, p)

@@ -18,9 +18,9 @@
 //
 // Handed your transaction, a call joins it: a job inserted on it exists if and
 // only if your transaction commits, and a control that needs a transaction of
-// its own opens a savepoint in yours. A Runner, a Scheduler, a Node and a
-// DBLimiter begin transactions of their own on every claim, sweep or acquire,
-// so they take a pool, and refuse a transaction when they are built.
+// its own opens a savepoint in yours. A Runner, a Scheduler and a Node begin
+// transactions of their own on every claim and sweep, so they take a pool, and
+// refuse a transaction when they are built.
 //
 // # What runs next
 //
@@ -30,6 +30,15 @@
 // children can name what follows them all (Result.OnChildrenEnd), and InsertBatch does
 // the same from anywhere. Continuation has the rules, and docs/guides/what-runs-next.md
 // an example of each.
+//
+// # Limits
+//
+// A job can name a limit and a key, such as its customer's id (InsertOpts.Limit, or the
+// Defaults of its worker). The rule of that name says how many jobs of one key run at
+// once, and how fast they start, over every process and queue on the database. A program
+// declares its rules at every start (DeclareLimits), and an operator changes one while the
+// fleet runs (SetLimit, SetKeyLimit). docs/guides/limits-and-admission.md has a complete
+// program.
 //
 // # The facade
 //
@@ -146,8 +155,6 @@ type (
 	CancelError           = core.CancelError
 	ClientOpts            = core.ClientOpts
 	CountOpts             = core.CountOpts
-	DBLimiter             = core.DBLimiter
-	DBLimiterConfig       = core.DBLimiterConfig
 	Defaults              = core.Defaults
 	Describer             = core.Describer
 	DrainTimeoutError     = core.DrainTimeoutError
@@ -178,6 +185,7 @@ type (
 	Grant                 = core.Grant
 	HTTPDoer              = core.HTTPDoer
 	HealthConfig          = node.HealthConfig
+	HeldCount             = core.HeldCount
 	HoldReason            = core.HoldReason
 	Index                 = core.Index
 	IndexDrift            = core.IndexDrift
@@ -209,11 +217,15 @@ type (
 	KindRecord            = core.KindRecord
 	KindStats             = core.KindStats
 	LeaseRenewal          = core.LeaseRenewal
-	LimitKey              = core.LimitKey
 	LeaderView            = core.LeaderView
+	LimitInfo             = core.LimitInfo
+	LimitKey              = core.LimitKey
+	LimitKeyInfo          = core.LimitKeyInfo
+	LimitKeysPage         = core.LimitKeysPage
+	LimitKeysParams       = core.LimitKeysParams
+	LimitRule             = core.LimitRule
+	LimitSource           = core.LimitSource
 	Limiter               = core.Limiter
-	LimiterBudget         = core.LimiterBudget
-	LimiterInfo           = core.LimiterInfo
 	ListAuditParams       = core.ListAuditParams
 	ListChildrenParams    = core.ListChildrenParams
 	ListFinishedParams    = core.ListFinishedParams
@@ -386,6 +398,9 @@ const (
 	JobSortNewest            = core.JobSortNewest
 	JobSortOldest            = core.JobSortOldest
 	JobSortScheduled         = core.JobSortScheduled
+	LimitSourceDeclared      = core.LimitSourceDeclared
+	LimitSourceKeyOverride   = core.LimitSourceKeyOverride
+	LimitSourceOverride      = core.LimitSourceOverride
 	MaxActorSourceBytes      = core.MaxActorSourceBytes
 	MaxBatchItems            = core.MaxBatchItems
 	MaxBulkJobs              = core.MaxBulkJobs
@@ -549,6 +564,13 @@ func CountRuns(ctx context.Context, db Executor) (int64, error) {
 	return core.CountRuns(ctx, db)
 }
 
+// DeclareLimits stores the rules that a program ships with: how many jobs under each limit
+// (InsertOpts.Limit) may run at once, and how fast they may start, for each key. Call it at every
+// start. It writes what has changed, and leaves an operator's override (SetLimit) in force.
+func DeclareLimits(ctx context.Context, db Executor, rules map[string]LimitRule) error {
+	return core.DeclareLimits(ctx, db, rules)
+}
+
 func DefaultHTTPDoer() HTTPDoer {
 	return core.DefaultHTTPDoer()
 }
@@ -607,6 +629,12 @@ func FindJob(ctx context.Context, db Executor, id string) (JobView, error) {
 
 func GetJob(ctx context.Context, db Executor, id string) (JobDetail, error) {
 	return core.GetJob(ctx, db, id)
+}
+
+// GetLimitKey returns one key of a limit, in use or not: the rule that its jobs go by, where that comes
+// from, and how many of them run and wait.
+func GetLimitKey(ctx context.Context, db Executor, limit LimitKey) (LimitKeyInfo, error) {
+	return core.GetLimitKey(ctx, db, limit)
 }
 
 func GetJobWithOptions(ctx context.Context, db Executor, id string, opts GetJobOpts) (JobDetail, error) {
@@ -707,8 +735,17 @@ func ListKinds(ctx context.Context, db Executor) ([]KindRecord, error) {
 	return core.ListKinds(ctx, db)
 }
 
-func ListLimiters(ctx context.Context, db Executor) ([]LimiterInfo, error) {
-	return core.ListLimiters(ctx, db)
+// ListLimitKeys lists the keys of one limit that are in use, or those that have a rule of their own, a
+// page at a time: how many jobs of each run or are ready to, how many wait for the limit to have
+// room, and which rule holds.
+func ListLimitKeys(ctx context.Context, db Executor, p LimitKeysParams) (LimitKeysPage, error) {
+	return core.ListLimitKeys(ctx, db, p)
+}
+
+// ListLimits returns every limit: the rule in force, where it comes from and how many keys have one of
+// their own, and the limits that jobs or kinds name without any rule, whose jobs run without a limit.
+func ListLimits(ctx context.Context, db Executor) ([]LimitInfo, error) {
+	return core.ListLimits(ctx, db)
 }
 
 func ListNodeStarts(ctx context.Context, db Executor, p NodeStartsParams) (NodeStartsPage, error) {
@@ -764,10 +801,6 @@ func NewClient(db Executor) *Client {
 
 func NewClientWithOptions(db Executor, opts ClientOpts) *Client {
 	return core.NewClientWithOptions(db, opts)
-}
-
-func NewDBLimiter(db Executor, cfg DBLimiterConfig) (*DBLimiter, error) {
-	return core.NewDBLimiter(db, cfg)
 }
 
 func NewFakeHTTPDoer() *FakeHTTPDoer {
@@ -1026,8 +1059,17 @@ func SetJobPriority(ctx context.Context, db Executor, id string, priority int) e
 	return core.SetJobPriority(ctx, db, id, priority)
 }
 
-func SetLimiterBudget(ctx context.Context, db Executor, resource string, b LimiterBudget) error {
-	return core.SetLimiterBudget(ctx, db, resource, b)
+// SetKeyLimit overrides the rule of a limit for one of its keys, as SetLimit does for all of them; nil
+// removes the override.
+func SetKeyLimit(ctx context.Context, db Executor, name, key string, rule *LimitRule) error {
+	return core.SetKeyLimit(ctx, db, name, key, rule)
+}
+
+// SetLimit overrides the rule of a limit while the fleet runs, over whatever a program declared; nil
+// removes the override. The zero LimitRule lifts the limit: it doesn't stop the jobs, which PauseQueue
+// does.
+func SetLimit(ctx context.Context, db Executor, name string, rule *LimitRule) error {
+	return core.SetLimit(ctx, db, name, rule)
 }
 
 func SetPeriodicActive(ctx context.Context, db Executor, slug string, active bool) error {

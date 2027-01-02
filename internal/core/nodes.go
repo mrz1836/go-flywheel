@@ -60,6 +60,10 @@ type NodeInfo struct {
 	// Version and Commit are what the host set in NodeConfig, empty when unset.
 	Version string `json:"version,omitempty"`
 	Commit  string `json:"commit,omitempty"`
+	// RuntimeVersion is the release of go-flywheel that the node runs, as its program was built
+	// with it, or devel for a build of none. The node writes it itself, while Version is the
+	// program's own. Empty is an older release, from before nodes wrote it.
+	RuntimeVersion string `json:"runtime_version,omitempty"`
 	// StartedAt is when the node started; HeartbeatAt when it last checked in.
 	// Both are UTC.
 	StartedAt   time.Time `json:"started_at"`
@@ -184,7 +188,7 @@ func leaderHolderSQL(a *sqlArgs, now time.Time) string {
 // jobNodeColumns are every column of job_nodes, in the order jobNodeDest scans
 // them.
 const jobNodeColumns = "id, executor_id, host, version, commit_hash, started_at, heartbeat_at, stopped_at, " +
-	"scheduler, draining, drain_requested_at, runners, kinds"
+	"scheduler, draining, drain_requested_at, runners, kinds, runtime_version"
 
 // jobNodeDest returns where a row selected as jobNodeColumns scans to: r's
 // fields, in the list's order. The id scans into a string, so a uuid id reads as
@@ -192,7 +196,7 @@ const jobNodeColumns = "id, executor_id, host, version, commit_hash, started_at,
 func jobNodeDest(r *jobNodeRow) []any {
 	return []any{
 		&r.ID, &r.ExecutorID, &r.Host, &r.Version, &r.CommitHash, &r.StartedAt, &r.HeartbeatAt, &r.StoppedAt,
-		&r.Scheduler, &r.Draining, &r.DrainRequestedAt, (*[]byte)(&r.Runners), (*[]byte)(&r.Kinds),
+		&r.Scheduler, &r.Draining, &r.DrainRequestedAt, (*[]byte)(&r.Runners), (*[]byte)(&r.Kinds), &r.RuntimeVersion,
 	}
 }
 
@@ -201,7 +205,8 @@ func jobNodeDest(r *jobNodeRow) []any {
 func nodeInfoFromRow(row jobNodeRow) (NodeInfo, error) {
 	info := NodeInfo{
 		ID: row.ID, ExecutorID: row.ExecutorID, Host: row.Host, Version: row.Version, Commit: row.CommitHash,
-		StartedAt: row.StartedAt.UTC(), HeartbeatAt: row.HeartbeatAt.UTC(), StoppedAt: utcPtr(row.StoppedAt),
+		RuntimeVersion: row.RuntimeVersion,
+		StartedAt:      row.StartedAt.UTC(), HeartbeatAt: row.HeartbeatAt.UTC(), StoppedAt: utcPtr(row.StoppedAt),
 		Scheduler: row.Scheduler, Draining: row.Draining, DrainRequestedAt: utcPtr(row.DrainRequestedAt),
 		Runners: []NodeRunner{}, Kinds: []string{},
 	}

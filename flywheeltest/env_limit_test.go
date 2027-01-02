@@ -19,12 +19,11 @@ import (
 // one start an interval, each zero for no such limit.
 func declare(t *testing.T, db flywheel.Executor, most int, interval time.Duration) {
 	t.Helper()
-	rate := 0
+	rule := flywheel.LimitRule{MaxConcurrent: most, Interval: interval}
 	if interval > 0 {
-		rate = 1
+		rule.Rate = 1
 	}
-	exec(t, db, `INSERT INTO job_limits (name, source, scope, limit_key, max_concurrent, rate, interval_ms, updated_at)
-		VALUES ('customer', 'declared', 'all', '', $1, $2, $3, $4)`, most, rate, interval.Milliseconds(), testStart())
+	require.NoError(t, flywheel.DeclareLimits(t.Context(), db, map[string]flywheel.LimitRule{"customer": rule}))
 }
 
 // underLimit are opts for a job of the customer 42.
@@ -197,8 +196,6 @@ func drainLeavesHeldJobs(t *testing.T, db flywheel.Executor) {
 		most     int
 		interval time.Duration
 	}{{1, 0}, {0, time.Second}} {
-		_, err := db.Exec(t.Context(), `DELETE FROM job_limits`)
-		require.NoError(t, err)
 		declare(t, db, rule.most, rule.interval)
 		log.lines = nil
 		var others []string

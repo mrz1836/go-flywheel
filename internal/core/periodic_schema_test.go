@@ -65,7 +65,8 @@ func olderReleaseGapSuite(t *testing.T, db Executor) {
 		"jobs.on_end", "jobs.on_children_end", "jobs.source_job_id", "jobs.expires_at",
 		"jobs.limit_name", "jobs.limit_key", "jobs.hold_reason", "jobs.hold_until", "jobs.held_at",
 		"job_stats_hourly.interrupted", "job_kinds.on_end", "job_kinds.expires_in_ms", "job_kinds.limit_name",
-		"job_queue_samples.held", "job_limits (table)", "job_keys (table)", "job_key_nudges (table)",
+		"job_queue_samples.held", "job_nodes.runtime_version",
+		"job_limits (table)", "job_keys (table)", "job_key_nudges (table)",
 	}, schemaDriftNames(drift))
 	assertIndexGaps(t, db, []string{
 		"jobs_active_key", "jobs_source", "jobs_expiry", "jobs_held", "jobs_limit_held", "jobs_limit_used", "job_keys_wake",

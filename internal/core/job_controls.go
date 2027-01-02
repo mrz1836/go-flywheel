@@ -321,7 +321,7 @@ func RestoreJob(ctx context.Context, db Executor, id string) error {
 			if n != 1 {
 				return nil, false, fmt.Errorf("flywheel: job %q changed while it was locked", job.ID)
 			}
-			// Another job may have its slot by now, and nobody may look at its key any more.
+			// Another job may have its place by now, and nobody may look at its key any more.
 			state := job.State
 			if job.LimitName != nil && slices.Contains(pausableStates(), JobState(state)) {
 				state = string(StateHeld)
@@ -444,9 +444,9 @@ func controlLockedJob(
 		}}); err != nil {
 			return err
 		}
-		// Of a job that uses a slot under its limit, only its priority changes without an end to that.
+		// Of a job that has a place under its limit, only its priority changes without an end to that.
 		if action == AuditPaused || action == AuditRescheduled {
-			return freeSlotOf(ctx, ex, job)
+			return freePlaceOf(ctx, ex, job)
 		}
 		return nil
 	})
@@ -655,7 +655,7 @@ func RetryJobWithOptions(ctx context.Context, db Executor, id string, opts Retry
 		}}); err != nil {
 			return err
 		}
-		return freeSlotOf(ctx, ex, job)
+		return freePlaceOf(ctx, ex, job)
 	})
 	switch {
 	case err == nil:
@@ -875,7 +875,7 @@ func CancelJob(ctx context.Context, db Executor, id string) error {
 		}}); err != nil {
 			return err
 		}
-		return freeSlotOf(ctx, ex, job)
+		return freePlaceOf(ctx, ex, job)
 	})
 	switch {
 	case err == nil:

@@ -15,7 +15,7 @@ outcome. The [enqueue cookbook](../COOKBOOK.md) has the recipes for deduplicatio
 - [Insert options](#insert-options)
 - [Tags, metadata, and who enqueued a job](#tags-metadata-and-who-enqueued-a-job)
 - [Bulk enqueue and the follow-up ceiling](#bulk-enqueue-and-the-follow-up-ceiling)
-- [Fairness across parents](#fairness-across-parents)
+- [Fair shares of a queue](#fair-shares-of-a-queue)
 - [Waiting on a job](#waiting-on-a-job)
 
 <br>
@@ -34,6 +34,7 @@ take an `InsertOpts`:
 | `Timeout` | how long one attempt may run ([order of precedence](workers-and-concurrency.md#what-an-error-does-to-a-job)) | the worker's `Timeouter`, then the runner's `DefaultTimeout` |
 | `ScheduleAt` | when the job becomes claimable | at once |
 | `ExpiresAt` or `ExpiresIn` | how late the job may start. One that still waits then is dropped ([jobs that expire](expiring-jobs.md)) | its kind's `ExpiresIn`, else it never expires |
+| `Limit` | whose budget the job counts against, such as its customer's: how many run at once, and how fast they start ([limits](limits-and-admission.md)) | its kind's limit, with no key, else none |
 | `UniqueKey`, `UniqueActiveKey` | deduplication ([cookbook](../COOKBOOK.md)) | none |
 | `Parent` | the job this one is a child of ([progress and controls](what-runs-next.md#progress-and-controls)) | none |
 | `OnEnd` | the jobs to enqueue when this one succeeds, when it fails, or either way ([what runs next](what-runs-next.md)) | those its kind declares, which it also has beside yours |
@@ -43,7 +44,7 @@ take an `InsertOpts`:
 | `Tags`, `Metadata` | labels and context stored with the job, below | none |
 
 On a Client built with `ClientOpts.Registry`, a zero `Queue`, `Priority`, `MaxAttempts`, `Timeout`, `ExpiresIn`,
-`ExecutorClass` or `Tags` takes the kind's own defaults first: see
+`ExecutorClass` or `Tags`, and an empty `Name` in `Limit`, takes the kind's own defaults first: see
 [Worker defaults](deploys-and-kinds.md#worker-defaults).
 
 To check in a test that your code enqueues the job you expect, with these options, use
@@ -231,19 +232,17 @@ Give them unique keys, or a worker that is retried inserts them twice.
 
 <br>
 
-## Fairness across parents
+## Fair shares of a queue
 
-**The claim is `ORDER BY priority, scheduled_at`, so equal-priority work is strict FIFO.** A lower
-priority number is claimed first; ties break by schedule time. That order reads only the front of the queue,
-however deep the backlog is, but it means a large batch enqueued first is claimed in full before a small batch
-enqueued a minute later gets a single claim. When the two batches belong to different parents, tenants or
-customers, the first one starves the second.
+**Runners claim the lowest priority number first, and among equals the job that was due first.** So a large batch that was
+enqueued first is claimed in full before a small one, enqueued a minute later, gets a single claim. When the two belong to
+different customers, the first customer makes the second wait.
 
-**To interleave batches, band their priorities at enqueue time.** Give each parent's *n*-th child the same
-priority, and the claim's `(priority, scheduled_at)` order takes one child from each parent in turn. The
-runtime does not rank parents in the claim itself, because that would read the whole ready set on every poll:
-with 166,667 ready rows in a table of a million, such a claim takes 216 ms where the shipped one takes 0.06 ms
-([measured](../BENCHMARKS.md#parent-fairness-the-claim-cost-that-chose-the-mechanism)).
+**Between customers, use a [limit](limits-and-admission.md).** Each then has at most so many jobs at once, the others find free
+slots, and no producer has to know of the rest. That is right in nearly every case.
+
+**Between batches that must each use every free slot,** band their priorities instead. Give each batch's *n*-th job the same
+priority, and the claim takes one job from each in turn:
 
 <!-- snippet:banding -->
 ```go
@@ -254,6 +253,9 @@ for _, children := range [][]flywheel.BatchItem{parentA, parentB} {
     }
 }
 ```
+
+A band costs nothing at the claim, but only batches whose producers agree on it are mixed
+([measured](../BENCHMARKS.md#parent-fairness-the-claim-cost-that-chose-the-mechanism)).
 
 **Bands use up priority numbers.** A large batch reaches far past its base: child 5,000 at base 100 has priority
 5,100 and is claimed after every job at a lower number, unbanded ones included. Cap the offset with a window

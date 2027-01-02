@@ -55,14 +55,15 @@ it.
 `PauseByParent` and `ResumeByParent` do the same for all of a parent's children.
 
 <a name="paused-or-held"></a>**Paused or held.** `paused` is an operator's word, and only an operator resumes the job. `held`
-is the runtime's own: it keeps the job out of the claim, and lets it go by itself. `JobView.Hold` says why, what the job waits
+is the runtime's own, for a job under a [limit](limits-and-admission.md#jobs-that-wait): it keeps the job out of the claim until
+its time has come and there is room, and lets it go by itself. `JobView.Hold` says why, what the job waits
 for, since when, and when the runtime looks at it again. Both are unfinished work, and both still expire. Each control here
 takes a held job as it takes one that is `available`. One that moves it to another state ends its hold.
 
-**No control goes round a limit.** A job under one (`InsertOpts.Limit`) that is resumed, retried, replayed, rescheduled or
-restored is `held` where another would be `available`, until its time has come and its limit has room. A control that takes
-a job from its place under the limit, as a cancel and a pause do, gives the place to the next job at once. In a transaction
-of yours that is within about a second of your commit. A new priority changes the order in which the held jobs are let in.
+**No control goes round a limit.** A resume, a retry, a replay, a reschedule and a restore make a job under one `held`, where
+another would be `available`, until its time has come and its limit has room. A control that takes a job from its place, as a
+cancel and a pause do, gives the place to the next job at once, or within about a second of your commit in a transaction of
+yours. A new priority changes the order in which the held jobs are let in.
 
 **Cancelling and retrying.** `CancelJob` ends a job that hasn't finished, a running one too ([Cancelling a running
 job](leases-and-cancellation.md#cancelling-a-running-job)), and whatever [follows a failure of it](what-runs-next.md)
@@ -293,7 +294,7 @@ only, as it is for `QueryJobs`.
 
 **Every operator control records who ran it, and why.** Put the operator on the request's context once,
 with `WithActor`, and each control called with that context writes one entry to `job_audit` for every job,
-queue, schedule, node or limiter it changes:
+queue, schedule, node or limit it changes:
 
 | Target | Controls |
 |---|---|
@@ -302,7 +303,7 @@ queue, schedule, node or limiter it changes:
 | A schedule | `SetPeriodicActive`, `DeletePeriodic`, `PausePeriodic`, `ResumePeriodic`, `TriggerPeriodic`, `SkipMissedFires`, and `ReplacePeriodics` for each schedule it switches on or off |
 | A queue | `PauseQueue`, `ResumeQueue`, `SetQueueConcurrency` |
 | A node | `RequestDrain` |
-| A limiter | `SetLimiterBudget` |
+| A limit | `SetLimit`, `SetKeyLimit` |
 
 <!-- snippet:with-actor -->
 ```go
@@ -315,7 +316,7 @@ ctx = flywheel.WithActor(ctx, flywheel.Actor{
 err := flywheel.CancelJob(ctx, db, jobID) // one "cancelled" entry, from the state the job was in
 ```
 
-An entry names its target (a job's id, a schedule's slug, a queue's name, a node's id, or a limiter's resource),
+An entry names its target (a job's id, a schedule's slug, a queue's name, a node's id, or a limit's name),
 the action, the actor, and details: the state a job changed from, and what the call was told to do, such as a
 retry's options, whether a cancel fenced a running attempt, or the parent a batched call was scoped to. A
 control called with no actor is recorded as `system`, with the context's request id. The runtime requires no

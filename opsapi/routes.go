@@ -28,6 +28,7 @@ const (
 	kindLevel                               // a slog level
 	kindJSON                                // a JSON value
 	kindFinishedCursor                      // <RFC 3339 finalized_at>,<id>
+	kindLimitKeys                           // the parameter repeated, one <name> or <name>=<key> each
 )
 
 // param is one query parameter a route reads.
@@ -122,6 +123,9 @@ func jobFilters() []param {
 		{name: "kinds", kind: kindStrings},
 		{name: "queues", kind: kindStrings},
 		{name: "tags", kind: kindStrings},
+		{name: "limit_names", kind: kindStrings},
+		{name: "limit_keys", kind: kindLimitKeys},
+		{name: "hold_reasons", kind: kindStrings},
 		{name: "parent_job_id", kind: kindString},
 		{name: "source_job_id", kind: kindString},
 		{name: "priority_min", kind: kindIntPtr},
@@ -150,6 +154,9 @@ func jobFilter(c *call) flywheel.JobQuery {
 		Kinds:            c.texts("kinds"),
 		Queues:           c.texts("queues"),
 		Tags:             c.texts("tags"),
+		LimitNames:       c.texts("limit_names"),
+		LimitKeys:        c.limitKeys("limit_keys"),
+		HoldReasons:      textsAs[flywheel.HoldReason](c, "hold_reasons"),
 		ParentJobID:      c.text("parent_job_id"),
 		SourceJobID:      c.text("source_job_id"),
 		PriorityMin:      c.integerPtr("priority_min"),
@@ -562,11 +569,40 @@ func routes() []route {
 			},
 		},
 		{
-			path: "/v1/limiters", action: ActionLimitersRead, op: "listLimiters", fn: "ListLimiters",
-			summary: "List the shared limiters' state",
-			result:  []flywheel.LimiterInfo(nil),
+			path: "/v1/limits", action: ActionLimitsRead, op: "listLimits", fn: "ListLimits",
+			summary: "List the limits, each with the rule in force, and those in use without one",
+			result:  []flywheel.LimitInfo(nil),
 			serve: func(*call) readFunc {
-				return func(ctx context.Context, db flywheel.Executor) (any, error) { return flywheel.ListLimiters(ctx, db) }
+				return func(ctx context.Context, db flywheel.Executor) (any, error) { return flywheel.ListLimits(ctx, db) }
+			},
+		},
+		{
+			path: "/v1/limits/{name}/keys", action: ActionLimitsRead, op: "listLimitKeys", fn: "ListLimitKeys",
+			summary: "List the keys of one limit that are in use, or that have a rule of their own, a page at a time",
+			in:      []any{flywheel.LimitKeysParams{}},
+			params:  []param{{name: "overridden", kind: kindBool}, {name: "cursor", kind: kindString}, {name: "limit", kind: kindInt}},
+			result:  flywheel.LimitKeysPage{},
+			serve: func(c *call) readFunc {
+				p := flywheel.LimitKeysParams{
+					Name: c.path("name"), Overridden: c.boolean("overridden"), Cursor: c.text("cursor"), Limit: c.integer("limit"),
+				}
+				return func(ctx context.Context, db flywheel.Executor) (any, error) {
+					return flywheel.ListLimitKeys(ctx, db, p)
+				}
+			},
+		},
+		{
+			path: "/v1/limits/{name}/keys/{key}", action: ActionLimitsRead, op: "getLimitKey", fn: "GetLimitKey",
+			summary: "Read one key of a limit, in use or not",
+			result:  flywheel.LimitKeyInfo{},
+			serve: func(c *call) readFunc {
+				limit := flywheel.LimitKey{Name: c.path("name"), Key: c.path("key")}
+				if limit.Key == "" {
+					c.fail(invalid("key", "is required: GET /v1/limits has the rule of the jobs without a key"))
+				}
+				return func(ctx context.Context, db flywheel.Executor) (any, error) {
+					return flywheel.GetLimitKey(ctx, db, limit)
+				}
 			},
 		},
 		{
@@ -707,6 +743,12 @@ func retentionStatus(ctx context.Context, db flywheel.Executor, maxAge time.Dura
 	}
 	return rows, err
 }
+
+// overrideText describes the override of a limit's rule, for every key and for one.
+const overrideText = " The body is the whole rule, as an entry's rule is in GET /v1/limits, and holds in the place of the one " +
+	"in force: a field that is absent is zero, which is no cap. It stays through deploys, until a DELETE of the same path " +
+	"removes it. With a max_concurrent of 0 and no rate nothing is limited any more; to stop the jobs, pause their queue. A " +
+	"change holds at once: what a higher limit has room for is let in within about a second, and a lower one takes nothing back."
 
 // writeRoutes returns the API's write routes. Each runs one control of the
 // root package on Config.DB, with the JSON body of its own request type; a
@@ -948,11 +990,51 @@ func writeRoutes() []route {
 			}),
 		},
 		{
-			method: http.MethodPut, path: "/v1/limiters/{resource}/budget", action: ActionLimitersSetBudget,
-			op: "setLimiterBudget", fn: "SetLimiterBudget", summary: "Set or clear a shared limiter's overrides",
-			body: budgetRequest{}, status: http.StatusNoContent, changes: true,
-			write: writer(func(ctx context.Context, in *writeIn, b *budgetRequest) (any, error) {
-				return nil, flywheel.SetLimiterBudget(ctx, in.db, in.path("resource"), b.budget())
+			method: http.MethodPut, path: "/v1/limits/{name}/override", action: ActionLimitsSet, op: "setLimit", fn: "SetLimit",
+			summary: "Override the rule of a limit",
+			description: "Overrides the rule of the limit while the fleet runs, for every key that has no rule of its own and for " +
+				"the jobs without a key." + overrideText,
+			body: limitRequest{}, status: http.StatusNoContent, changes: true,
+			write: writer(func(ctx context.Context, in *writeIn, b *limitRequest) (any, error) {
+				rule, err := b.rule()
+				if err != nil {
+					return nil, err
+				}
+				return nil, limitField(flywheel.SetLimit(ctx, in.db, in.path("name"), rule))
+			}),
+		},
+		{
+			method: http.MethodDelete, path: "/v1/limits/{name}/override", action: ActionLimitsClear, op: "clearLimit", fn: "SetLimit",
+			summary: "Remove the override of a limit's rule",
+			description: "Removes what a PUT of the same path set. The rule that a program declared holds again, or none. The " +
+				"overrides of single keys stay. Without an override it changes nothing.",
+			body: reasonRequest{}, status: http.StatusNoContent, changes: true,
+			write: writer(func(ctx context.Context, in *writeIn, _ *reasonRequest) (any, error) {
+				return nil, flywheel.SetLimit(ctx, in.db, in.path("name"), nil)
+			}),
+		},
+		{
+			method: http.MethodPut, path: "/v1/limits/{name}/keys/{key}", action: ActionLimitsSet, op: "setKeyLimit", fn: "SetKeyLimit",
+			summary: "Override the rule of a limit for one key",
+			description: "Overrides the rule of the limit while the fleet runs, for one key. It holds over the rule of the limit, " +
+				"whether that is declared or an override." + overrideText,
+			body: limitRequest{}, status: http.StatusNoContent, changes: true,
+			write: writer(func(ctx context.Context, in *writeIn, b *limitRequest) (any, error) {
+				rule, err := b.rule()
+				if err != nil {
+					return nil, err
+				}
+				return nil, limitField(flywheel.SetKeyLimit(ctx, in.db, in.path("name"), in.path("key"), rule))
+			}),
+		},
+		{
+			method: http.MethodDelete, path: "/v1/limits/{name}/keys/{key}", action: ActionLimitsClear, op: "clearKeyLimit", fn: "SetKeyLimit",
+			summary: "Remove the override of a limit's rule for one key",
+			description: "Removes what a PUT of the same path set, and the rule of the limit holds for the key again. Without an " +
+				"override it changes nothing.",
+			body: reasonRequest{}, status: http.StatusNoContent, changes: true,
+			write: writer(func(ctx context.Context, in *writeIn, _ *reasonRequest) (any, error) {
+				return nil, flywheel.SetKeyLimit(ctx, in.db, in.path("name"), in.path("key"), nil)
 			}),
 		},
 		{
@@ -1020,7 +1102,8 @@ func bulkRoutes() []route {
 					}
 					spec.OperationID = key
 				}
-				return flywheel.BulkJobs(ctx, in.db, spec)
+				res, err := flywheel.BulkJobs(ctx, in.db, spec)
+				return res, queryField(err)
 			}),
 		}, route{
 			method: http.MethodPost, path: "/v1/bulk/" + b.name + "/preview", action: ActionBulkPreview,
@@ -1028,7 +1111,8 @@ func bulkRoutes() []route {
 			description: bulkPreviewDoc, body: bulkRequest{}, status: http.StatusOK, result: flywheel.BulkResult{},
 			badRequest: badRequest, peek: peekQuery,
 			write: writer(func(ctx context.Context, in *writeIn, req *bulkRequest) (any, error) {
-				return flywheel.BulkJobs(ctx, in.db, req.spec(action, true))
+				res, err := flywheel.BulkJobs(ctx, in.db, req.spec(action, true))
+				return res, queryField(err)
 			}),
 		})
 	}

@@ -3,6 +3,7 @@ package core
 import (
 	"context"
 	"fmt"
+	"math/bits"
 	"slices"
 	"strings"
 	"time"
@@ -540,7 +541,7 @@ func replayBatch(
 		if err := recordAudit(ctx, ex, actor, clockOf(ctx, ex), replayChanges(replayed, states, opts, audit)); err != nil {
 			return err
 		}
-		return freeSlotsOf(ctx, ex, replayed, states)
+		return freePlacesOf(ctx, ex, replayed, states)
 	})
 	return b, err
 }
@@ -664,10 +665,12 @@ func scheduledAtValue(ids []string, base time.Time, window time.Duration, total,
 
 // staggerOffset is how far into window job i of total lands: window*i/total,
 // which never decreases as i grows and is always short of window. The product is
-// mulDiv's, since three hours times a million jobs is past an int64 of
+// taken at 128 bits, since three hours times a million jobs is past an int64 of
 // nanoseconds. total is counted before the walk, so a cohort that grew since can
 // reach an i at or past it, and that job takes the last slot. window and total
-// are positive.
+// are positive, and i is not negative, so the quotient is short of window.
 func staggerOffset(window time.Duration, i, total int64) time.Duration {
-	return time.Duration(mulDiv(int64(window), min(i, total-1), total))
+	hi, lo := bits.Mul64(uint64(window), uint64(min(i, total-1))) //nolint:gosec // neither is negative
+	offset, _ := bits.Div64(hi, lo, uint64(total))                //nolint:gosec // it is positive
+	return time.Duration(offset)                                  //nolint:gosec // it is short of window
 }

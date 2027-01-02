@@ -359,9 +359,9 @@ func insertNode(t testing.TB, ex Executor, node jobNodeRow) jobNodeRow {
 	if len(node.Kinds) == 0 {
 		node.Kinds = jsonText("[]")
 	}
-	mustExec(t, withSQLiteTimes(ex), `INSERT INTO job_nodes (`+jobNodeColumns+`) VALUES (`+placeholderList(13)+`)`,
+	mustExec(t, withSQLiteTimes(ex), `INSERT INTO job_nodes (`+jobNodeColumns+`) VALUES (`+placeholderList(14)+`)`,
 		node.ID, node.ExecutorID, node.Host, node.Version, node.CommitHash, node.StartedAt, node.HeartbeatAt,
-		node.StoppedAt, node.Scheduler, node.Draining, node.DrainRequestedAt, node.Runners, node.Kinds)
+		node.StoppedAt, node.Scheduler, node.Draining, node.DrainRequestedAt, node.Runners, node.Kinds, node.RuntimeVersion)
 	return node
 }
 

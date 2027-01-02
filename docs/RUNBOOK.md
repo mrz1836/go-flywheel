@@ -15,7 +15,7 @@ mis-processing jobs, go to [Shipping a hotfix](#shipping-a-hotfix).
 Most reads this runbook names (what is running, a job and its runs, a queue's depth, stats, error groups,
 schedules, nodes, the control history) are also served as JSON over HTTP when your service mounts the
 operator API, behind its own sign-in: see [`INTEGRATING.md`](INTEGRATING.md#the-operator-http-api). With its
-writes turned on, so are the controls on jobs, queues, schedules, limiters and nodes, recorded in the history
+writes turned on, so are the controls on jobs, queues, schedules, limits and nodes, recorded in the history
 under the operator who ran them. Some calls have no route and need the CLI or Go, among them `GetRun`,
 `RecentRunFinishes`, `Sweep`, `ExpireJobs`, `SetPeriodicActive`, `DeletePeriodic`, and the maintenance commands (`prune`,
 `migrate`, `stats rebuild`). The `curl` lines below assume `$OPS` is the API's base URL and your sign-in is a
@@ -39,6 +39,7 @@ sweep timing and the count of expired jobs land in the same recorder (without a 
 | `flywheel_queue_inflight` | `flywheel.queue.inflight` | gauge | How many jobs are running? |
 | `flywheel_queue_oldest_ready_seconds` | `flywheel.queue.oldest_ready` | gauge | How long has the oldest ready job waited? (lag) |
 | `flywheel_queue_jobs{state}` | `flywheel.queue.jobs{state}` | gauge | How many jobs sit in each state? Every state but `succeeded`, which is history rather than queue (`Overview` counts it). |
+| `flywheel_jobs_held{queue,reason}` | `flywheel.jobs.held{queue,reason}` | gauge | How many jobs does the runtime keep back? `limit` waits for its limit to have room, and `due` is under a limit and not due yet. More runners start neither sooner. |
 | `flywheel_jobs_claimed_total` | `flywheel.jobs.claimed` | counter | Total jobs claimed. |
 | `flywheel_jobs_started_total` | `flywheel.jobs.started` | counter | Attempts started, by kind and queue. |
 | `flywheel_jobs_finished_total{outcome}` | `flywheel.jobs.finished{outcome}` | counter | State-advancing finalizations by outcome. `interrupted` counts the attempts that a shutdown stopped: some at each deploy are normal. |
@@ -104,8 +105,8 @@ database is loaded. Adding workers here makes it *worse*. The lever is to reduce
   ([BENCHMARKS](BENCHMARKS.md#claims-across-many-queues-and-behind-a-future-dated-backlog)). `flywheel serve`
   runs one runner per queue on PostgreSQL; check that `runtime.runner_per_queue` is not `false`
   (`flywheel doctor` prints the layout). A cap that has to hold across
-  the split runners is a shared `DBLimiter` under one `Resource`, not `SetQueueConcurrency`, which caps each
-  runner.
+  the split runners is a [limit](guides/limits-and-admission.md) that the jobs are under, not
+  `SetQueueConcurrency`, which caps each runner.
 - On SQLite, a claim that gets slower waits for its turn to write. Look for the transaction that stays open
   ([`database is locked`](#symptom-database-is-locked)).
 - Check `flywheel_sweep_duration_seconds` and any other database load in the same window — a rising
@@ -114,6 +115,9 @@ database is loaded. Adding workers here makes it *worse*. The lever is to reduce
 **A queue that is deep but `flywheel_queue_ready` is low, with `flywheel_queue_jobs{state="scheduled"}`
 high → the work is not due yet.** Scheduled-ahead jobs are not lag. Nothing is wrong; the jobs become
 claimable at their `scheduled_at`.
+
+**With `flywheel_jobs_held` high → the work waits for a limit,** or for its time under one. More runners start none of it sooner.
+See [jobs are held and nothing runs](#symptom-jobs-are-held-and-nothing-runs).
 
 **Lag that only climbs while the runners are idle → expired jobs that nothing ends.** See [jobs end without
 running](#symptom-jobs-end-without-running), its last part.
@@ -278,9 +282,9 @@ grace off: a lease is reclaimed as soon as a sweep finds it expired.
 | `jobs: lease renewal failed` | One renewal could not reach the database. It is retried within seconds. |
 | `jobs: lease claim lost; this attempt's result will be discarded` | A renewal reached the database and the job had already been reclaimed or claimed elsewhere. The worker runs on unless `RunnerConfig.CancelOnLostClaim` is set. An attempt whose worker has returned never logs it: a claim lost that late is reported by the finalize, as superseded, or not at all when that finalize is given up, whose error alone is logged. Nor does a job the worker completed in its own transaction (`CompleteTx`). |
 | `jobs: claim lost before the job started; not running it` | The job was purged, cancelled, or reclaimed by the sweep between its claim and its start. No worker ran, and no run is recorded. After a purge or a cancel there is nothing to do. For a job that was reclaimed, something held the runner up for longer than the lease and the grace: on SQLite, look for a file that stays busy. |
-| `jobs: database is busy; trying the write again` | SQLite only. An attempt's `write` (`run stub`, `finalize` or `completion check`) found the file locked for longer than its connection waits. It is tried again, for up to one lease when the work is done, and the worker doesn't run again. Once in a while, a backup or a long write of another program explains it. Often, look for a transaction that stays open: in the program that shares the file, or in a worker that writes through one and is slow to commit. See [`database is locked`](#symptom-database-is-locked). |
+| `jobs: database is busy; trying the write again` | SQLite only. An attempt's `write` (`run stub`, `finalize`, `completion check`, or `hand-over to a limit` for a job that gets [its kind's limit](guides/limits-and-admission.md#every-job-of-a-kind)) found the file locked for longer than its connection waits. It is tried again, for up to one lease when the work is done, and the worker doesn't run again. Once in a while, a backup or a long write of another program explains it. Often, look for a transaction that stays open: in the program that shares the file, or in a worker that writes through one and is slow to commit. See [`database is locked`](#symptom-database-is-locked). |
 | `jobs: write lost to another transaction; trying it again` | PostgreSQL only. An attempt's `write` (`run stub`, `finalize` or `completion check`) was failed with a deadlock (40P01) or a serialization failure (40001), which its `error` names. It is tried again, for up to one lease, and the worker doesn't run again. Once in a while there is nothing to do. Often, look for a program of your own that locks rows of `jobs` in another order, or for a role whose `default_transaction_isolation` is stricter than `read committed`. |
-| `jobs: lease sweep failed`, `jobs: expiry pass failed`, `jobs: poll failed` | The scheduler or a runner could not reach the database. All of them retry on their own. |
+| `jobs: lease sweep failed`, `jobs: expiry pass failed`, `jobs: gate pass failed`, `jobs: poll failed` | The scheduler or a runner could not reach the database. All of them retry on their own. |
 
 **What to check after recovery.**
 
@@ -444,6 +448,105 @@ GROUP BY kind, queue, state ORDER BY since;
 
 A few that expired within the last seconds are normal. Start a scheduler, or call `flywheel.ExpireJobs(ctx, db)` once.
 `jobs: expiry pass failed` (error) means that a scheduler tried: its `error` says why, and it tries again.
+
+<br>
+
+## Symptom: a customer's jobs take for ever
+
+Its jobs are under a [limit](guides/limits-and-admission.md), `customer` here, and the customer is 42.
+
+**1. See what it has and by which rule:**
+
+```bash
+flywheel jobs count --limit-key customer=42 --state held       # how many wait
+flywheel jobs ls --limit-key customer=42 --state running       # which ones run
+flywheel limits keys customer --key 42                         # IN-USE, HELD, RULE and NEXT-START
+```
+
+The last one says at once how many jobs have a place, how many wait for room, the rule and where that comes from, and when the
+rate lets the next one start. In Go it is `GetLimitKey`, and over HTTP:
+
+```bash
+curl -s "$OPS/v1/limits/customer/keys/42" -H "Authorization: Bearer $TOKEN"
+```
+
+**2. See how long they wait,** beside the other customers. PostgreSQL:
+
+```sql
+SELECT limit_key, count(*) AS waiting, now() - min(held_at) AS longest FROM jobs
+WHERE limit_name = 'customer' AND hold_reason = 'limit' AND deleted_at IS NULL
+GROUP BY limit_key ORDER BY waiting DESC LIMIT 20;
+```
+
+**3. Then it is one of these:**
+
+- **Its jobs run, as many as the rule allows, and many wait.** The limit does what it is for. The last of them has about `HELD`
+  times the length of a job, divided by the places, to wait: 300 jobs of ten seconds on two places take 25 minutes. To give this
+  customer more, [raise its own rule](#changing-a-limit-during-an-incident): `flywheel limits set customer --key 42
+  --max-concurrent 10 --reason "…"`.
+- **`next_start` is ahead.** It has used up its rate. Raise that in the same way.
+- **Its jobs are `available`, and hardly any are held.** The limit has let them in, and they wait for a slot. That is
+  [the queue](#symptom-the-queue-is-deep), and no limit.
+- **None of its jobs run.** Read on.
+
+<br>
+
+## Symptom: jobs are held and nothing runs
+
+`flywheel_jobs_held` is high, the runners have slots free, and the jobs under a [limit](guides/limits-and-admission.md) don't start.
+
+**1. Is anybody there to let them in?** A new job is held, with the reason `due`, until a scheduler or a runner of its queue has
+looked at it. That takes a second or so. With neither up it stays so for ever, and `flywheel limits keys` doesn't list it:
+
+```bash
+flywheel status                        # leader: none means that no scheduler runs
+flywheel jobs count --hold due
+flywheel jobs inspect <job-id>         # held: until a runner or a scheduler looks at it; it was due …
+```
+
+Start a process with a [scheduler](#the-scheduler-elects-a-leader). When one is up, the passes that let jobs in may be failing:
+look for [their lines in the log](#the-log-lines-about-limits). A job whose time is still to come isn't late, and `inspect`
+says when that is.
+
+**2. Is their queue paused?** `flywheel queues` shows it. A pause holds such jobs back too.
+
+**3. What has the places?** With the reason `limit`, jobs wait for others of the same key:
+
+```bash
+flywheel limits keys <limit>                      # for each key: IN-USE, HELD, its RULE, and the NEXT-START
+flywheel jobs ls --limit-key <limit>=<key> \
+  --state running --state available --state retryable --state scheduled   # the jobs that have a place
+```
+
+- **Jobs that are `available`.** They have been let in, and no runner takes them. Either every slot is busy, or nobody serves
+  their queue or their executor class. Start a runner that does. To let the others of the key go first, pause or cancel the ones
+  that are stuck: their places are free at once.
+- **Jobs that read `running`, and whose process is gone.** They keep their places until the lease sweep has found them, about two
+  minutes at the defaults. A scheduler has to run for that.
+- **Jobs that run, and never end.** Cancel them, which frees their places at once, and give their kind a timeout.
+- **None, and `NEXT-START` is ahead.** The key has used up its rate. A higher one brings the next start forward.
+- **None, and no `NEXT-START`.** For a second that is normal. Longer, it is one of the first two causes above.
+
+<a name="the-log-lines-about-limits"></a>**4. Look for these lines.** Each has an `error`:
+
+| Line | Level | Meaning |
+|---|---|---|
+| `jobs: gate pass failed; the held jobs wait` | warn | a runner could not let in the jobs of its queues. It goes on with its other jobs, and tries again a second later, or up to five. Logged once for a streak |
+| `jobs: could not let in the next jobs under a limit yet` | warn | a job of this runner has ended, and the next of its key could not be let in. Tried again in the same way, and logged once for a streak |
+| `jobs: could not let in the next jobs under a limit; the sweep will` | warn | a cancel or another control, the lease sweep or the expiry pass has freed a place, and failed twice to give it away. The next lease sweep does it. A control logs it to `slog.Default()` |
+| `jobs: gate pass failed` | error | the scheduler's pass over the held jobs of every queue. It comes again a second later |
+| `jobs: lease sweep failed`, with `jobs: key sweep` in its `error` | error | the sweep's look at the keys for jobs that were left behind. It goes on with the next sweep |
+
+One now and then needs nothing: nothing is lost, and the next try makes up for it. A streak is the database, down or failing
+over. `canceling statement due to lock timeout` in the `error` means that another process held a key for three seconds. That is one
+which stands still in the middle of its transaction: suspended, or cut off from the database. PostgreSQL ends such a
+transaction by itself.
+
+**5. Jobs of a busy key start ever more slowly,** though nothing is wrong above. Look for a [transaction that has been open for
+long](guides/limits-and-admission.md#old-transactions-slow-a-limit-down), and end it.
+
+**To let everything go at once,** lift the limit: `flywheel limits set <limit> --max-concurrent 0 --reason "…"`, and later
+`--clear`.
 
 <br>
 
@@ -639,14 +742,14 @@ job that enqueued it, and a continuation that of the job it follows.
 
 <br>
 
-## Holding, moving, or deleting one job
+## Pausing, moving, or deleting one job
 
 Seven controls change one job in place, by its id, and keep its id and its history:
 
 ```bash
 flywheel jobs reschedule <job-id> --at 2026-01-02T09:00:00Z --reason "after the vendor window"
 flywheel jobs priority <job-id> 10 --reason "customer waiting"   # at least 1; lower runs first
-flywheel jobs pause <job-id> --reason "hold for review"          # no runner claims it
+flywheel jobs pause <job-id> --reason "needs a review"           # no runner claims it
 flywheel jobs resume <job-id> --reason "reviewed"                # available again, at its scheduled time
 flywheel jobs delete <job-id> --reason "a test job"              # a finished job; restore undoes it
 flywheel jobs restore <job-id> --reason "the wrong job"          # brings a deleted job back
@@ -1014,8 +1117,10 @@ paused, and stays paused for the jobs that arrive.
   (five seconds by default) and leaves a paused queue out of its claims, so a pause holds on every runner
   within one refresh, and a resume takes as long. A runner whose every queue is paused claims nothing and
   holds no slot and no limiter permit.
+- **Jobs under a limit** are not let in. One that was, and waits for a runner, [gives its place
+  up](guides/limits-and-admission.md#when-a-place-comes-free) at the next lease sweep.
 - **What keeps running.** An attempt already running on the queue finishes: a pause holds the queue, it
-  does not drain it. The queue's jobs keep their states, and its depth grows as producers enqueue. To hold
+  does not drain it. The queue's jobs keep their states, and its depth grows as producers enqueue. To pause
   one job, use `flywheel jobs pause`; to stop a running one, `flywheel jobs cancel`.
 - **What expires meanwhile is ended.** A pause doesn't stop the clock of a job with an [expiry](guides/expiring-jobs.md).
   To run such jobs after all, [bring them back](#symptom-jobs-end-without-running) once the queue is resumed.
@@ -1033,42 +1138,49 @@ paused, and stays paused for the jobs that arrive.
 
 <br>
 
-## Lowering a limit during an incident
+## Changing a limit during an incident
 
-When a vendor throttles you or a downstream is drowning, lower the limit rather than stopping the work. A
-shared `DBLimiter`'s budget and a queue's concurrency both change at runtime, with no deploy:
+When a vendor throttles you or a downstream is drowning, lower the limit rather than stopping the work. The
+rule of a [limit](guides/limits-and-admission.md) and a queue's concurrency both change at runtime, with no deploy:
 
 ```bash
-flywheel limits                                                    # each limiter's tokens, holds, and overrides
-flywheel limits set provider:x --max-concurrent 2 --reason "vendor throttling"
+flywheel limits                                                    # each limit, its rule, and where it comes from
+flywheel limits set provider-x --max-concurrent 2 --reason "vendor throttling"
+flywheel limits set customer --key 42 --max-concurrent 1 --reason "its jobs do harm"   # one customer alone
 flywheel queues concurrency exports 3 --reason "downstream drowning"
 ```
 
-In code they are `SetLimiterBudget` and `SetQueueConcurrency`; each change records one `limits_set` entry in
-the history (`ListAudit` with `AuditTargetLimiter` and the resource, or `AuditTargetQueue` and the queue),
-with the limit before and after.
+Over HTTP the rule is the body of a `PUT`, and a `DELETE` of the same path clears it. This is customer 42's alone;
+the rule of the limit itself is at `/v1/limits/customer/override`:
 
-- **Which lever.** The limiter is the fleet-wide gate: an override applies to every process sharing the
-  database, on its next `Acquire`. A queue's cap applies to each runner serving the queue on its own, so ten
-  runners at a cap of 2 still run twenty jobs; reach for it when one runner's slots are the problem.
-- **How fast each lands.** An override binds the next `Acquire` against the resource. A queue cap binds
+```bash
+curl -sX PUT "$OPS/v1/limits/customer/keys/42" -H "Authorization: Bearer $TOKEN" \
+  -H 'Content-Type: application/json' -d '{"max_concurrent": 1, "reason": "its jobs do harm"}'   # 204
+curl -sX DELETE "$OPS/v1/limits/customer/keys/42" -H "Authorization: Bearer $TOKEN" \
+  -H 'Content-Type: application/json' -d '{"reason": "it is fixed"}'   # 204
+```
+
+In code they are `SetLimit`, `SetKeyLimit` and `SetQueueConcurrency`; each change records one `limits_set` entry in
+the history (`ListAudit` with `AuditTargetLimiter` and the limit's name, or `AuditTargetQueue` and the queue),
+with the override or the cap before and after, `null` for none.
+
+- **Which lever.** A limit counts the jobs that name it, or whose kind does, over every process. A queue's cap needs nothing of
+  the jobs. It applies to each runner serving the queue on its own, so ten runners at a cap of 2 still run twenty jobs.
+- **How fast each lands.** A rule holds at once. A queue cap binds
   each runner within one `RunnerConfig.QueueStateRefresh` (five seconds by default), even while every slot
   is busy. A runner with `QueueStateRefresh` negative never reads a cap.
-- **Why nothing running stops.** A lower limit holds back new work only. A `--max-concurrent` below what
-  is held grants nothing until enough holds are released or expire; a queue cap below what a runner runs
-  claims nothing until its running jobs finish. To stop a job, cancel it; to stop a queue, pause it. An
-  override is 1 or more: zero is refused, since in a limiter's config zero means "no cap".
-- **What can be overridden.** `--rate` applies only to a limiter configured with an `Interval`, and
-  `--max-concurrent` only to one configured with a `HoldTTL`; `--burst` always applies. The resource must
-  appear in `flywheel limits`: a limiter creates its row on its first `Acquire`.
-- **When the limiter itself fails.** A runner whose `Acquire` returns an error logs
-  `jobs: limiter failed; admitting anyway` and claims without the gate. With
+- **Why nothing running stops.** A lower limit, or a lower cap, holds back new work only. To stop a job, cancel it; to stop a
+  queue, pause it. Jobs that a limit has let in, and that haven't started, can be [held back again](#hold-back-what-was-let-in).
+- **What an override replaces.** [The whole rule](guides/limits-and-admission.md#changing-a-rule-while-the-fleet-runs): give `--rate`
+  with its `--interval` again if it is to go on beside a new `--max-concurrent`. A key with a rule of its own keeps that, and
+  `flywheel limits set` says how many there are.
+- **When a `Limiter` fails.** That is the gate of [one runner](guides/limits-and-admission.md#a-limiter-for-one-process). When its
+  `Acquire` returns an error, the runner logs `jobs: limiter failed; admitting anyway` and claims without the gate. With
   `RunnerConfig.LimiterFailClosed` it claims nothing and backs off as after a failed poll
   (`jobs: poll failed`): set it where going over the budget costs more than waiting.
 - **Clear it when the incident ends.** An override outlives the incident until someone clears it:
-  `flywheel limits set provider:x --max-concurrent none` (each flag left out keeps its override), and
-  `flywheel queues concurrency exports none`. `flywheel limits` and `flywheel queues --json`
-  (`max_concurrency`) show what is still set, and the history shows who set it.
+  `flywheel limits set provider-x --clear`, and `flywheel queues concurrency exports none`. `flywheel limits` and
+  `flywheel queues --json` (`max_concurrency`) show what is still set, and the history shows who set it.
 
 <br>
 
@@ -1152,7 +1264,7 @@ once the fix is in.
 them.
 
 ```bash
-flywheel nodes                        # the VERSION column, when NodeConfig.Version is set
+flywheel nodes                        # the VERSION column, when NodeConfig.Version is set; RUNTIME is go-flywheel's
 flywheel nodes drain <node-id> --reason "hotfix: charge_card double-rounds"
 flywheel nodes                        # STATE draining, then drained
 ```
@@ -1320,8 +1432,8 @@ flywheel schedule ls --json | jq -r --arg r "$STOP" '.[] | select(.paused_by.rea
 ```
 
 - **Restart in steps when the backlog is large.** Resume one queue, check that its jobs succeed, then the next.
-  A cap (`flywheel queues concurrency <queue> <n>`) or a limiter's budget holds the first rush back; see
-  [Lowering a limit during an incident](#lowering-a-limit-during-an-incident).
+  A cap (`flywheel queues concurrency <queue> <n>`) or a limit's rule holds the first rush back; see
+  [Changing a limit during an incident](#changing-a-limit-during-an-incident).
 - **Jobs that expired during the stop stay finished.** Decide by kind which are still worth running, and
   [replay those](guides/expiring-jobs.md#bringing-a-job-back).
 - **A resumed schedule drops the fires it missed** and goes on from the next one. Run one you need
@@ -1468,7 +1580,7 @@ ORDER BY deferrals DESC;
 ```
 
 A deferral is otherwise an ordinary snooze: it counts in `flywheel_jobs_finished_total{outcome="snooze"}`,
-and the deferred job in `flywheel_queue_jobs{state="scheduled"}`, not as ready work. `CountActiveByKind`
+and the deferred job in `flywheel_queue_jobs{state="scheduled"}`, or `held` under a limit, not as ready work. `CountActiveByKind`
 shows how many jobs of the kind are still waiting. A discarded job shows in `flywheel status` and
 `RecentFailures` with the error `jobs: unknown job kind`.
 
@@ -1486,6 +1598,43 @@ res, err := flywheel.Replay(ctx, db, flywheel.ReplayOpts{
 
 Replay only once a runner that registers the kind polls its queue. A replayed job keeps its enqueue time,
 so it is already past its window, and a runner without the kind discards it again at once.
+
+<br>
+
+## Symptom: jobs run without their limit
+
+A job whose limit (`InsertOpts.Limit`) has no rule runs without any. One of these is why:
+
+- **The name is misspelt,** in the insert or in the worker's `Defaults`.
+- **No program has declared it,** or the one that does hasn't started yet.
+- **A program has [taken the limit out](guides/limits-and-admission.md#changing-a-rule-while-the-fleet-runs),** and jobs that were
+  inserted before still give its name. That is meant, and ends with the last of them.
+
+**Log line.**
+
+| Line | Level | Meaning |
+|---|---|---|
+| `jobs: a limit has no rule, so its jobs run without any; correct its name in InsertOpts.Limit, or give it a rule with DeclareLimits` | warn | a runner or a scheduler let in a job under such a limit, logged once per limit and process, and again every hour if that goes on — field `limit` |
+
+**Find the limits.** `flywheel doctor` lists those that are in use without a rule. So does `ListLimits`, as entries whose
+`Source` is empty and whose `KeyOverrides` is zero. A limit that an operator lifted has a rule, the zero one, and is not among
+them. Nor is a name that only jobs give which are due later, or paused: it comes up once one of them may run.
+
+**Recovery.** Correct the name, or add the limit to the program's `DeclareLimits`. `SetLimit`, or `flywheel limits set`, gives it a
+rule at once, without a deploy. From then on no more jobs are let in than it allows.
+
+<a name="hold-back-what-was-let-in"></a>**The jobs that were let in before go on,** and without a rule that can be thousands: `IN-USE`
+is far above the new rule. The same goes for a rule that you lower. To hold back those that haven't started yet, pause their
+queue until the next lease sweep has taken their places back:
+
+```bash
+flywheel queues pause reports --reason "hold back what was let in"
+flywheel limits keys customer                 # again, until IN-USE is down to the jobs that run, and the others are HELD
+flywheel queues resume reports --reason "the rule is in force"
+```
+
+That takes half a minute at most, the sweep's own time aside (`SchedulerConfig.SweepInterval`, 30 seconds by default), and a
+scheduler has to run. Nothing starts on the queue meanwhile, the jobs of other limits included.
 
 <br>
 
@@ -1582,9 +1731,9 @@ run keeps `error_payload.stack` (`JobRunView.ErrorStack`), the stack at the pani
 
 Run as many schedulers as your deployment wants: a scheduler on every replica, two `flywheel serve`
 processes, a rolling deploy's overlap. Schedulers on one database elect a leader through a lease, a row of
-`job_leaders` timed by the database's clock, and only the leader runs the periodic tick, the lease sweep, the expiry pass,
-retention, the queue-health pulse, the stats rollup, the queue samples, the reconcile of declared
-periodics, and the prune of old node rows. The others stand by and do none of it. Every scheduler still
+`job_leaders` timed by the database's clock, and only the leader runs the periodic tick, the pass that lets
+[held jobs](guides/job-controls.md#paused-or-held) in, the lease sweep, the expiry pass, retention, the queue-health pulse, the
+stats rollup, the queue samples, the reconcile of declared periodics, and the prune of old node rows. The others stand by and do none of it. Every scheduler still
 applies its declared periodics when it starts. [`CONTRACT.md`](CONTRACT.md) states the guarantees.
 
 **Who leads.**
@@ -1661,6 +1810,9 @@ run of them for the same `activity` means:
 
 - **`sweep`:** crashed jobs wait longer to come back. Check the database's load, then `flywheel_sweep_reclaimed_total`:
   a deep backlog of expired leases takes several batches to clear.
+- **`holds`:** one look at the jobs under [limits](guides/limits-and-admission.md) took a second. A backlog alone doesn't do that,
+  since the activity stops halfway and goes on at its next turn. Look for a [transaction that has been open for
+  long](guides/limits-and-admission.md#old-transactions-slow-a-limit-down), and check the database's load.
 - **`expiry`:** many jobs [expired](guides/expiring-jobs.md) at once, and what follows each is enqueued with its end. It passes
   once they are ended.
 - **`retention`:** the backlog is deeper than one interval clears. Cap each pass with `RetentionMaxBatches`, or
@@ -1702,6 +1854,7 @@ time when the file stays busy for longer. A file that is held shows in the log a
 - `jobs: lease renewal failed`: a heartbeat;
 - `jobs: lease sweep failed`: the sweep;
 - `jobs: expiry pass failed`: the end of expired jobs;
+- `jobs: gate pass failed`, or `jobs: could not let in the next jobs under a limit`: the jobs that wait for their limit;
 - `jobs: scheduler leader stood down at its deadline`: the scheduler could not renew its own lease, and goes on once it can.
 
 **With `github.com/mattn/go-sqlite3`** a finished job is less safe. The runtime can't recognize that driver's own error, so
@@ -2046,7 +2199,7 @@ indexes and constraints of your own on the runtime's tables are never reported.
 
 Two things an operator may look for don't exist. Each has a workaround.
 
-**Pausing a kind.** A pause holds a queue, a schedule, a parent's children, or one job, never a kind.
+**Pausing a kind.** A pause is for a queue, a schedule, a parent's children, or one job, never for a kind.
 
 - **Give a kind you may need to stop a queue of its own.** Pausing that queue is then pausing the kind.
 - **During an incident, pause the kind's waiting jobs in bulk,** with the call below.

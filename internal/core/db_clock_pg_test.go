@@ -227,35 +227,29 @@ func TestRetentionUsesTheDatabasesClockPostgres(t *testing.T) {
 	require.NoError(t, err, "the job is kept")
 }
 
-// TestLimiterUsesTheDatabasesClockPostgres acquires from a process an hour
-// fast: the bucket refills, and a hold expires, by the database's clock.
-func TestLimiterUsesTheDatabasesClockPostgres(t *testing.T) {
+// TestLimitsUseTheDatabasesClockPostgres has a process an hour fast look at the keys of a limit: no start
+// that the rate gives in a minute is let in, nor a job that is due in half an hour, and a page of the
+// keys says that the next start is still to come.
+func TestLimitsUseTheDatabasesClockPostgres(t *testing.T) {
 	t.Parallel()
-	ctx := context.Background()
-	fast := withProcessSkew(ctx, time.Hour)
+	db := NewPostgresIsolatedDB(t)
+	declare(t, db, customer.Name, LimitRule{Rate: 1, Interval: time.Minute})
+	insertLimited(t, db, 2, InsertOpts{Queue: "q"})
+	passGate(t, db)
+	soon := databaseNow(t, db).Add(30 * time.Minute)
+	insertLimited(t, db, 1, InsertOpts{Queue: "q", ScheduleAt: &soon})
+	want := map[string]int{"available": 1, "held:limit": 1, "held:due": 1}
+	require.Equal(t, want, statesOf(t, db, customer))
 
-	t.Run("refill", func(t *testing.T) {
-		t.Parallel()
-		l, err := NewDBLimiter(NewPostgresIsolatedDB(t), DBLimiterConfig{Rate: 1, Interval: time.Minute, Burst: 1})
-		require.NoError(t, err)
-		g, err := l.Acquire(ctx, "clock.res", 1)
-		require.NoError(t, err)
-		require.Equal(t, 1, g.N)
-		g, err = l.Acquire(fast, "clock.res", 1)
-		require.NoError(t, err)
-		assert.Zero(t, g.N, "no token has refilled by the database's clock")
-	})
-	t.Run("holds", func(t *testing.T) {
-		t.Parallel()
-		l, err := NewDBLimiter(NewPostgresIsolatedDB(t), DBLimiterConfig{MaxConcurrent: 1, HoldTTL: time.Minute})
-		require.NoError(t, err)
-		g, err := l.Acquire(ctx, "clock.res", 1)
-		require.NoError(t, err)
-		require.Equal(t, 1, g.N)
-		g, err = l.Acquire(fast, "clock.res", 1)
-		require.NoError(t, err)
-		assert.Zero(t, g.N, "the live hold has not expired by the database's clock")
-	})
+	fast := withProcessSkew(context.Background(), time.Hour)
+	_, err := gatePass(fast, db, nil, 0)
+	require.NoError(t, err)
+	require.NoError(t, releaseKeys(fast, db, []LimitKey{customer}))
+	require.NoError(t, new(keyWalk).pages(fast, db, 0))
+	assert.Equal(t, want, statesOf(t, db, customer))
+	page, err := ListLimitKeys(fast, db, LimitKeysParams{Name: customer.Name})
+	require.NoError(t, err)
+	assert.NotNil(t, page.Items[0].NextStart)
 }
 
 // TestReadFlagsUseTheDatabasesClockPostgres reads from a process an hour fast:

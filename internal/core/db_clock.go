@@ -307,7 +307,7 @@ type runtimeCall struct {
 	queueWaitMs *int
 	// releases is set by a Runner, which has the next job of a limit let in itself once an
 	// attempt's end has committed (Runner.owe). freed are then the limits of which the driver
-	// has freed a slot, for the Runner to do so.
+	// has freed a place, for the Runner to do so.
 	releases bool
 	freed    []LimitKey
 	// starts is how far ahead of now each job is due that a pass of the gate or a release has let

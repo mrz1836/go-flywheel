@@ -52,6 +52,7 @@ func RegisterQueueGauges(sample func(ctx context.Context) (flywheel.QueueHealth,
 //	flywheel.queue.ready         {job}  jobs claimable now
 //	flywheel.queue.inflight      {job}  jobs running now
 //	flywheel.queue.oldest_ready  s      how long the oldest claimable job has waited
+//	flywheel.jobs.held           {job}  jobs the runtime holds back, attributes queue and reason
 //
 // A job past its expiry counts as claimable until a pass ends it (flywheel.QueueHealth).
 //
@@ -63,8 +64,9 @@ func RegisterQueueGauges(sample func(ctx context.Context) (flywheel.QueueHealth,
 // interval is measured on the clock the collection's context carries
 // (clock.ClockFrom), the clock SampleQueueHealth reads.
 //
-// The gauges carry no kind, queue or job id: one series per state, and one each
-// for the rest. The Scheduler's "jobs: queue health" log line is unchanged, so a
+// The gauges carry no kind or job id: one series per state, one for each queue
+// with held jobs and each reason (flywheel.QueueHealth.Held), and one each for the
+// rest. The Scheduler's "jobs: queue health" log line is unchanged, so a
 // dashboard built on it keeps working. Unregister the returned Registration to
 // stop the gauges. A nil sample is refused.
 func RegisterQueueGaugesWithOptions(
@@ -100,6 +102,11 @@ func RegisterQueueGaugesWithOptions(
 		return nil, fmt.Errorf("flywheel: register %s: %w", spec.name, err)
 	}
 
+	held, err := intGauge(meter, observers.MetricJobsHeld)
+	if err != nil {
+		return nil, err
+	}
+
 	s := &healthSampler{sample: sample, interval: interval}
 	registration, err := meter.RegisterCallback(func(ctx context.Context, o metric.Observer) error {
 		qh, fresh, err := s.get(ctx)
@@ -115,8 +122,13 @@ func RegisterQueueGaugesWithOptions(
 		o.ObserveInt64(ready, qh.Ready)
 		o.ObserveInt64(inflight, qh.InFlight)
 		o.ObserveFloat64(oldest, qh.OldestReadyAge.Seconds())
+		for _, h := range qh.Held {
+			o.ObserveInt64(held, h.Count, metric.WithAttributes(
+				attribute.String(observers.TagQueue, h.Queue), attribute.String("reason", string(h.Reason)),
+			))
+		}
 		return nil
-	}, jobs, ready, inflight, oldest)
+	}, jobs, ready, inflight, oldest, held)
 	if err != nil {
 		return nil, fmt.Errorf("flywheel: register queue gauges: %w", err)
 	}

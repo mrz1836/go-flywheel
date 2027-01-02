@@ -57,19 +57,22 @@ func assertExpectedCatalogsMatchTheSchemaFiles(t *testing.T, db Executor, d Dial
 		require.NoError(t, txEach(db)(ctx, func(tx Executor) error {
 			return applySchemaFile(ctx, tx, f, i == 0, 0)
 		}))
-		full, err := readSchemaCatalog(ctx, db, runtimeTables())
+		// An earlier version holds the tables its files create, which are a prefix
+		// of the list of them. The last holds every one that the runtime uses.
+		tables := createdTables()
+		if i == len(files)-1 {
+			tables = runtimeTables()
+		}
+		full, err := readSchemaCatalog(ctx, db, tables)
 		require.NoError(t, err)
 		got := reduceCatalog(t, full, d)
-		// An earlier version holds the tables its files create, which are a prefix
-		// of the runtime's list; the last holds every one.
-		tables := runtimeTables()
 		require.Equal(t, tables[:min(len(got.Tables), len(tables))], got.tableNames(),
-			"the catalog covers a prefix of the runtime's tables, in order")
+			"the catalog covers the first of the tables, in order")
 		if i == len(files)-1 {
-			require.Equal(t, tables, got.tableNames(), "the latest catalog covers every one of the runtime's tables")
+			require.Len(t, got.Tables, len(tables), "the latest catalog covers every one of the runtime's tables")
 		}
 
-		read, err := readTableColumns(ctx, db, runtimeTables())
+		read, err := readTableColumns(ctx, db, tables)
 		require.NoError(t, err)
 		for _, table := range got.Tables {
 			assert.Equal(t, table, read[table.Name], "readTableColumns reads %s as the full catalog does", table.Name)

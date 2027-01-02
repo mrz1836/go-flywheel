@@ -21,7 +21,8 @@ func newNodesCmd(configPath *string) *cobra.Command {
 		Use:   "nodes",
 		Short: "List the registered nodes; drain one",
 		Long: "List the nodes a host's processes registered (NodeConfig.RegistryInterval): each node's host,\n" +
-			"version, start and last heartbeat, state (live, stale, draining, drained, or stopped, followed\n" +
+			"the version of its program, the release of go-flywheel in it (RUNTIME, - for an older one that\n" +
+			"doesn't say), start and last heartbeat, state (live, stale, draining, drained, or stopped, followed\n" +
 			"by ,leader for the node whose scheduler leads), and runners, each as its queues and its jobs in\n" +
 			"flight of its slots. Nodes that have not stopped come first, newest first; --stopped-since also\n" +
 			"lists those that stopped within that long. The CLI reads the registry; it registers no node of\n" +
@@ -49,9 +50,9 @@ func newNodesCmd(configPath *string) *cobra.Command {
 			if asJSON {
 				return writeJSON(cmd.OutOrStdout(), nodes)
 			}
-			t := newTable(cmd.OutOrStdout(), "ID", "HOST", "VERSION", "STARTED", "HEARTBEAT", "STATE", "RUNNERS")
+			t := newTable(cmd.OutOrStdout(), "ID", "HOST", "VERSION", "RUNTIME", "STARTED", "HEARTBEAT", "STATE", "RUNNERS")
 			for _, n := range nodes {
-				t.row(n.ID, n.Host, orDash(n.Version), localTime(n.StartedAt), localTime(n.HeartbeatAt),
+				t.row(n.ID, n.Host, orDash(n.Version), orDash(n.RuntimeVersion), localTime(n.StartedAt), localTime(n.HeartbeatAt),
 					nodeState(n), nodeRunners(n.Runners))
 			}
 			return t.flush()

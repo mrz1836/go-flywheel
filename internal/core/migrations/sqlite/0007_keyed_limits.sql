@@ -54,44 +54,75 @@ CREATE TABLE IF NOT EXISTS job_queue_samples (
 );
 ALTER TABLE job_queue_samples ADD COLUMN held integer NOT NULL DEFAULT 0;
 
+-- runtime_version is the release of go-flywheel that a node runs, which the node writes. It is
+-- empty for a node of a release from before the column. This table may be missing too, and is
+-- created as the first file does.
+CREATE TABLE IF NOT EXISTS job_nodes (
+    id                 text,
+    executor_id        text NOT NULL,
+    host               text NOT NULL DEFAULT '',
+    version            text NOT NULL DEFAULT '',
+    commit_hash        text NOT NULL DEFAULT '',
+    started_at         datetime NOT NULL,
+    heartbeat_at       datetime NOT NULL,
+    stopped_at         datetime,
+    scheduler          numeric NOT NULL DEFAULT false,
+    draining           numeric NOT NULL DEFAULT false,
+    drain_requested_at datetime,
+    runners            JSON NOT NULL DEFAULT '[]',
+    kinds              JSON NOT NULL DEFAULT '[]',
+    PRIMARY KEY (id)
+);
+ALTER TABLE job_nodes ADD COLUMN runtime_version text NOT NULL DEFAULT '';
+
 -- The rules: how many jobs of one key may run at once, and how many may start in each
--- interval. source is declared, by a deploy, or override, by an operator. scope is all,
--- with an empty limit_key, or key, for a rule of that key alone. Zero is no cap and no rate.
+-- interval. source is declared, by a deploy, or override, by an operator. limit_key is the
+-- key whose rule it is alone, and empty for the one of every other key. Zero is no cap and no
+-- rate.
 CREATE TABLE job_limits (
     name           text,
     source         text,
-    scope          text,
     limit_key      text,
     max_concurrent integer NOT NULL DEFAULT 0,
     rate           integer NOT NULL DEFAULT 0,
     interval_ms    integer NOT NULL DEFAULT 0,
     burst          integer NOT NULL DEFAULT 0,
     updated_at     datetime NOT NULL,
-    PRIMARY KEY (name, source, scope, limit_key)
+    PRIMARY KEY (name, source, limit_key)
 );
 
--- One row for each key in use, which is the key's lock. scope is limit. next_at is when the
--- key's next start may happen, and wake_at when the runtime should look at the key again. No
--- job that uses a slot of the key is due before used_from, so a count of the slots begins
--- there.
+-- One row for each key in use. next_at is when the key's next start may happen, and wake_at
+-- when the runtime should look at the key again. used_from is always NULL here. Only
+-- PostgreSQL uses it, where the count of a key's places would meet the entries of jobs that
+-- have ended, and begins there instead. It is in this table so that both databases have the
+-- same columns.
 CREATE TABLE job_keys (
-    scope      text,
     name       text,
     key        text,
     next_at    datetime,
     wake_at    datetime,
     used_from  datetime,
     updated_at datetime NOT NULL,
-    PRIMARY KEY (scope, name, key)
+    PRIMARY KEY (name, key)
 );
 
--- A row has the runtime look at a key. It is written by a transaction that has made room under
--- the key and may not lock it: one of the application's, which stays open for as long as that
--- likes. The next look takes the row with it. A key may have any number of them, and nothing
--- but the id is unique, so nobody who writes one waits for anybody.
+-- A row has the runtime look at the keys under which a transaction has made room, and commits
+-- with it. scope is key, for the one key called name and key, limit, for every key of the limit
+-- name that has jobs held for it, or queue, for every key that has such jobs on queue. Of those
+-- two, name and key are how far the runtime has come, and it is to begin where key is NULL. Once
+-- it has looked at them it deletes the row. wake_at is for PostgreSQL, where it looks twice.
+-- Nothing but the id is unique, so nobody who writes a row waits for anybody.
 CREATE TABLE job_key_nudges (
-    id   integer,
-    name text NOT NULL,
-    key  text NOT NULL,
+    id      integer,
+    scope   text NOT NULL,
+    name    text NOT NULL DEFAULT '',
+    key     text,
+    queue   text NOT NULL DEFAULT '',
+    wake_at datetime,
     PRIMARY KEY (id)
 );
+
+-- The limits do the work of the limiter that two tables of the first file are for, limiter_buckets
+-- and limiter_holds. Nothing of this release reads them, and both stay: a process of an older
+-- release that still runs counts in them, and without them it would hold nothing back. A later
+-- release drops them.

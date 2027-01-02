@@ -124,17 +124,6 @@ func limitedInsertSuite(t *testing.T, open dbOpener) {
 	}
 }
 
-func TestLimitWithoutAKeyIsOneBudget(t *testing.T) {
-	t.Parallel()
-	db := newDB(t)
-	id, err := Insert(t.Context(), NewClient(db), limitedArgs{}, InsertOpts{Limit: LimitKey{Name: "mail-api"}})
-	require.NoError(t, err)
-	row := loadJob(t, db, id)
-	assert.Equal(t, "mail-api", deref(row.LimitName))
-	require.NotNil(t, row.LimitKey, "an empty key is a key")
-	assert.Empty(t, *row.LimitKey)
-}
-
 func TestLimitKeyWithoutNameIsRefused(t *testing.T) {
 	t.Parallel()
 	refusedLimitSuite(t, sqliteOpener)
@@ -149,11 +138,14 @@ func refusedLimitSuite(t *testing.T, open dbOpener) {
 		t.Run(path, func(t *testing.T) {
 			t.Parallel()
 			for what, limit := range map[string]LimitKey{
-				"a key and no name":                   {Key: "42"},
-				"name or a key longer than 256 bytes": {Name: longest + "x"},
-				"longer than 256 bytes":               {Name: "customer", Key: longest + "x"},
-				"a NUL":                               {Name: "customer", Key: "4\x002"},
-				"invalid UTF-8":                       {Name: "cust\xffomer"},
+				"a key and no name":                    {Key: "42"},
+				"whose Registry knows the kind":        {Key: "42"},
+				"begins or ends with a space":          {Name: "customer "},
+				`a name that has an "=" in it`:         {Name: "customer=42"},
+				"a name that is longer than 256 bytes": {Name: longest + "x"},
+				"a key that is longer than 256 bytes":  {Name: "customer", Key: longest + "x"},
+				"a NUL":                                {Name: "customer", Key: "4\x002"},
+				"invalid UTF-8":                        {Name: "cust\xffomer"},
 			} {
 				db := open(t)
 				_, err := insert(t, db, InsertOpts{Limit: limit})
@@ -164,9 +156,10 @@ func refusedLimitSuite(t *testing.T, open dbOpener) {
 				assert.Zero(t, countRows(t, db, "jobs WHERE kind = 'limited'"))
 			}
 			db := open(t)
-			id, err := insert(t, db, InsertOpts{Limit: LimitKey{Name: longest, Key: longest}})
+			most := LimitKey{Name: longest, Key: "a=b" + longest[3:]} // a key may have one
+			id, err := insert(t, db, InsertOpts{Limit: most})
 			require.NoError(t, err)
-			assert.Equal(t, longest, deref(loadJob(t, db, id).LimitKey))
+			assert.Equal(t, most, *limitOf(loadJob(t, db, id)))
 		})
 	}
 }

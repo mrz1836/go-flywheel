@@ -642,8 +642,8 @@ func advanceAttempt(
 // whichever way the job ended. A superseded finalize moved nothing: a cancel or a sweep
 // discard that took the claim reported the move itself, in the transaction that made it.
 //
-// The slot that the job had under a limit is free with every move but an interruption's, and comes
-// last (freeSlots).
+// The place that the job had under a limit is free with every move but an interruption's, and comes
+// last (freePlaces).
 //
 // Follow-ups whose unique keys other jobs hold are in the job's group only when their
 // holders are. A finalize that asks for something to follow the group therefore stores
@@ -700,7 +700,7 @@ func recordAttempt(
 		return 0, err
 	}
 	if adv.held && plan.jobState != StateAvailable {
-		if err := freeSlots(ctx, ex, raw.Limit); err != nil {
+		if err := freePlaces(ctx, ex, raw.Limit); err != nil {
 			return 0, err
 		}
 	}
@@ -708,8 +708,8 @@ func recordAttempt(
 }
 
 // heldBy reports whether a finalize by plan holds the job until its next attempt: a job under a
-// limit gives its slot back while it waits for that, so no claim may take it at its time. One that a
-// shutdown handed back keeps its slot.
+// limit has no place while it waits for that, so no claim may take it at its time. One that a
+// shutdown handed back keeps its place.
 func (raw *RawJob) heldBy(plan finalizePlan) bool {
 	return raw.Limit.limited() && plan.scheduledAt != nil
 }

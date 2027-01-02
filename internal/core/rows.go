@@ -427,7 +427,8 @@ type jobQueueSampleRow struct {
 // start, the executor identity its runners write into job_runs.executor_id, the
 // host, version, and commit it reports, when it started, last heartbeat, and
 // stopped, whether it runs a Scheduler, its drain state, and, as JSON, its
-// runners and the kinds their registries register.
+// runners and the kinds their registries register, and the release of the runtime
+// that it runs, empty for one from before the column.
 //
 // The Node inserts it, heartbeats it, and stamps stopped_at when Run returns;
 // RequestDrain stamps drain_requested_at; and a registering Node that runs a
@@ -449,6 +450,7 @@ type jobNodeRow struct {
 	DrainRequestedAt *time.Time
 	Runners          jsonText
 	Kinds            jsonText
+	RuntimeVersion   string
 }
 
 // jobQueueRow is the state of one queue an operator has paused or capped: when
@@ -483,33 +485,4 @@ type jobRunLogRow struct {
 	Level    int64
 	Message  string
 	Attrs    jsonText
-}
-
-// limiterBucketRow is the DBLimiter's per-resource rate reservoir. The resource
-// string is the primary key — one bucket per protected dependency — and the row
-// doubles as the per-resource mutex a shared Acquire locks. The limiter sets
-// every column and inserts by the meaningful resource key.
-type limiterBucketRow struct {
-	Resource   string
-	Tokens     int
-	RefilledAt time.Time
-	UpdatedAt  time.Time
-	// The overrides SetLimiterBudget writes: each one set replaces its
-	// configured value on every Acquire against the resource; NULL keeps the
-	// configured value. Acquire reads them on the row it already locks.
-	MaxConcurrentOverride *int
-	RateOverride          *int
-	BurstOverride         *int
-}
-
-// limiterHoldRow is one DBLimiter concurrency grant: a minted token, the resource
-// it holds, the count it holds (n), and when its reservation lapses without a
-// Release. One row per grant carries the whole batch, so its expiry is a shared
-// TTL — the deliberately-coarse over-admission-on-lapse the crashed-holder case
-// accepts.
-type limiterHoldRow struct {
-	Token     string
-	Resource  string
-	N         int
-	ExpiresAt time.Time
 }

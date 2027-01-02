@@ -435,38 +435,6 @@
                 ],
                 "type": "object"
             },
-            "BudgetRequest": {
-                "additionalProperties": false,
-                "description": "The body of a shared limiter's overrides. It replaces all three, as flywheel.SetLimiterBudget does: a field null, or absent, clears its override, so {} clears them all.",
-                "properties": {
-                    "burst": {
-                        "description": "Burst overrides the limiter's Burst, the most tokens it holds, from 1 up.",
-                        "type": [
-                            "integer",
-                            "null"
-                        ]
-                    },
-                    "max_concurrent": {
-                        "description": "MaxConcurrent overrides the limiter's MaxConcurrent, the most holds at once across every process, from 1 up. It applies only to a limiter configured with a positive HoldTTL.",
-                        "type": [
-                            "integer",
-                            "null"
-                        ]
-                    },
-                    "rate": {
-                        "description": "Rate overrides the limiter's Rate, the tokens added per Interval, from 1 up. It applies only to a limiter configured with a positive Interval.",
-                        "type": [
-                            "integer",
-                            "null"
-                        ]
-                    },
-                    "reason": {
-                        "description": "Reason is why the write runs, recorded in the control history with the actor, at most 1,024 bytes. A write that changes state needs one unless the server makes it optional; when the body has none, the reason the server's Authorize returned is recorded.",
-                        "type": "string"
-                    }
-                },
-                "type": "object"
-            },
             "BulkFailure": {
                 "allOf": [
                     {
@@ -485,7 +453,7 @@
             },
             "BulkFilter": {
                 "additionalProperties": false,
-                "description": "A bulk action's filter: the filter fields of flywheel.JobQuery, named as the query parameters of GET /v1/jobs are.",
+                "description": "A bulk action's filter: the filter fields of flywheel.JobQuery, named as the query parameters of GET /v1/jobs are. An entry of limit_keys is an object here, with its name and its key.",
                 "properties": {
                     "args_contains": {
                         "description": "ArgsContains matches a job whose args contain this JSON object (PostgreSQL's @>). It needs CreatedFrom, and a created window of at most MaxContainmentWindow, CreatedTo zero reading as the context clock's now; on SQLite it returns ErrUnsupportedDialect."
@@ -545,6 +513,17 @@
                         "description": "Fingerprint matches a job whose latest attempt stored this error fingerprint (see ErrorFingerprint): 16 lowercase hex characters. A run written before the runtime stored fingerprints never matches.",
                         "type": "string"
                     },
+                    "hold_reasons": {
+                        "description": "HoldReasons matches a held job by why the runtime holds it (JobView.Hold), such as HoldLimit for those that wait for their limit to have room. A job in any state but StateHeld has no reason, and never matches.",
+                        "items": {
+                            "enum": [
+                                "due",
+                                "limit"
+                            ],
+                            "type": "string"
+                        },
+                        "type": "array"
+                    },
                     "ids": {
                         "description": "IDs matches these exact job ids, at most MaxReadLimit of them.",
                         "items": {
@@ -554,6 +533,20 @@
                     },
                     "kinds": {
                         "description": "Kinds matches a job of any of these kinds.",
+                        "items": {
+                            "type": "string"
+                        },
+                        "type": "array"
+                    },
+                    "limit_keys": {
+                        "description": "LimitKeys matches a job under any of exactly these limits, name and key. An empty Key is what it is on a job: it matches the jobs that give none, and never those of every key, which LimitNames does. So a key that a program forgot to fill in selects no customer's jobs, and not all of them. At most MaxReadLimit.",
+                        "items": {
+                            "$ref": "#/components/schemas/LimitKey"
+                        },
+                        "type": "array"
+                    },
+                    "limit_names": {
+                        "description": "LimitNames matches a job under any of the limits with these names (InsertOpts.Limit), whatever its key; at most MaxReadLimit names. This is no limit on how many jobs are listed, which Limit is.",
                         "items": {
                             "type": "string"
                         },
@@ -1180,7 +1173,7 @@
                 "type": "object"
             },
             "JobCount": {
-                "description": "A capped count of the jobs a JobQuery matches.",
+                "description": "A capped count of jobs: of those a JobQuery matches, or of those a limit's key has in use and held (LimitKeyInfo).",
                 "properties": {
                     "capped": {
                         "description": "Capped reports that more jobs than the cap match.",
@@ -1360,10 +1353,6 @@
             "JobHold": {
                 "description": "Says why a job is held, and since when.",
                 "properties": {
-                    "name": {
-                        "description": "Name is what the job waits for, as LimitKey.String writes it for HoldLimit. It is empty for HoldDue, which waits for the time in Until.",
-                        "type": "string"
-                    },
                     "reason": {
                         "enum": [
                             "due",
@@ -2083,6 +2072,53 @@
                 ],
                 "type": "object"
             },
+            "LimitInfo": {
+                "description": "A limit and the rule in force for it: for its jobs without a key, and for every key that has no rule of its own.",
+                "properties": {
+                    "declared": {
+                        "$ref": "#/components/schemas/LimitRule",
+                        "description": "Declared is the rule that DeclareLimits stored for the name, also while an override holds over it: it is what holds again once that is removed. It is nil for none."
+                    },
+                    "key_overrides": {
+                        "description": "KeyOverrides is how many keys have a rule of their own (SetKeyLimit), which holds over Rule. LimitKeysParams.Overridden lists them.",
+                        "format": "int64",
+                        "type": "integer"
+                    },
+                    "name": {
+                        "description": "Name is the name that jobs give as InsertOpts.Limit.",
+                        "type": "string"
+                    },
+                    "rule": {
+                        "$ref": "#/components/schemas/LimitRule",
+                        "description": "Rule is the rule in force, and Source where it comes from. Without a rule, Source is empty."
+                    },
+                    "source": {
+                        "description": "Rule is the rule in force, and Source where it comes from. Without a rule, Source is empty.",
+                        "enum": [
+                            "key_override",
+                            "override",
+                            "declared"
+                        ],
+                        "type": "string"
+                    },
+                    "unlimited": {
+                        "description": "Unlimited says that the jobs run without any limit. Either there is no rule, as for a misspelt name, or the one in force is the zero rule, with which an operator lifts a limit. It never means that nothing may run.",
+                        "type": "boolean"
+                    },
+                    "updated_at": {
+                        "description": "UpdatedAt is when Rule was last changed, in UTC, nil without one. The history says by whom (ListAudit, AuditTargetLimiter).",
+                        "format": "date-time",
+                        "type": "string"
+                    }
+                },
+                "required": [
+                    "name",
+                    "rule",
+                    "unlimited",
+                    "key_overrides"
+                ],
+                "type": "object"
+            },
             "LimitKey": {
                 "description": "A limit and a key of it. The limit's rule counts the jobs of each key separately, such as those of each customer. It is written name=key.",
                 "properties": {
@@ -2091,7 +2127,7 @@
                         "type": "string"
                     },
                     "name": {
-                        "description": "Name is the name of the rule. It has no \"=\" in it.",
+                        "description": "Name is the name of the rule. It has no \"=\" in it, and no space at either end.",
                         "type": "string"
                     }
                 },
@@ -2100,56 +2136,135 @@
                 ],
                 "type": "object"
             },
-            "LimiterBudget": {
-                "description": "A shared limiter resource's overrides: each field set replaces the DBLimiter's configured value of the same name on every Acquire against the resource, in every process sharing the database; a nil field keeps the configured value. A Rate override applies only to a limiter configured with a positive Interval, and a MaxConcurrent override only to one configured with a positive HoldTTL.",
-                "properties": {
-                    "burst": {
-                        "type": "integer"
-                    },
-                    "max_concurrent": {
-                        "type": "integer"
-                    },
-                    "rate": {
-                        "type": "integer"
-                    }
-                },
-                "type": "object"
-            },
-            "LimiterInfo": {
-                "description": "One shared limiter resource's state, read from the tables a DBLimiter writes: its rate bucket's tokens as last stored, the permits its live concurrency holds take, when the soonest of those holds lapses, and the overrides SetLimiterBudget set on it. A resource's configured budget is the host's DBLimiterConfig, so it carries none.",
+            "LimitKeyInfo": {
+                "description": "One key of a limit: the rule that it goes by, and how many jobs it has.",
                 "properties": {
                     "held": {
-                        "description": "permits held by live concurrency holds",
-                        "format": "int64",
-                        "type": "integer"
+                        "$ref": "#/components/schemas/JobCount",
+                        "description": "Held is how many jobs of the key wait for the limit to have room (HoldLimit). A job whose time has not come yet is not among them, nor one that an operator paused. Both counts are exact up to DefaultCountCap."
                     },
-                    "next_hold_expiry": {
-                        "description": "the soonest live hold's expiry; nil when nothing is held",
+                    "in_use": {
+                        "$ref": "#/components/schemas/JobCount",
+                        "description": "InUse is how many jobs of the key count against Rule.MaxConcurrent: those that run, and those that are ready to. It is more than that for a while after the limit was lowered."
+                    },
+                    "key": {
+                        "description": "Key is the key, empty for the jobs that give none and share one budget.",
+                        "type": "string"
+                    },
+                    "next_start": {
+                        "description": "NextStart is when the rate lets the key's next job start, in UTC. It is nil when that may be at once, and without a rate. Every place under the limit may be taken even then.",
                         "format": "date-time",
                         "type": "string"
                     },
-                    "overrides": {
-                        "$ref": "#/components/schemas/LimiterBudget",
-                        "description": "Overrides are the overrides set on the resource's bucket row, whether or not a given process's limiter can apply them (a Rate override needs a positive Interval, a MaxConcurrent override a positive HoldTTL)."
+                    "rule": {
+                        "$ref": "#/components/schemas/LimitRule",
+                        "description": "Rule is the rule that the key goes by, and Source where it comes from, empty without a rule."
                     },
-                    "resource": {
+                    "source": {
+                        "description": "Rule is the rule that the key goes by, and Source where it comes from, empty without a rule.",
+                        "enum": [
+                            "key_override",
+                            "override",
+                            "declared"
+                        ],
                         "type": "string"
                     },
-                    "tokens": {
-                        "description": "a rate limiter's tokens as last stored; Acquire refills before it grants",
-                        "type": "integer"
+                    "unlimited": {
+                        "description": "Unlimited says that the key's jobs run without any limit, as in LimitInfo.",
+                        "type": "boolean"
                     },
                     "updated_at": {
+                        "description": "UpdatedAt is when Rule was last changed, in UTC, nil without one.",
                         "format": "date-time",
                         "type": "string"
                     }
                 },
                 "required": [
-                    "resource",
-                    "tokens",
-                    "held",
-                    "updated_at",
-                    "overrides"
+                    "key",
+                    "rule",
+                    "unlimited",
+                    "in_use",
+                    "held"
+                ],
+                "type": "object"
+            },
+            "LimitKeysPage": {
+                "description": "One page of a ListLimitKeys read.",
+                "properties": {
+                    "items": {
+                        "description": "Items is the page, sorted by key; empty, never nil, when there is no such key.",
+                        "items": {
+                            "$ref": "#/components/schemas/LimitKeyInfo"
+                        },
+                        "type": [
+                            "array",
+                            "null"
+                        ]
+                    },
+                    "next_cursor": {
+                        "description": "NextCursor reads the next page when passed as LimitKeysParams.Cursor; empty on the last page.",
+                        "type": "string"
+                    }
+                },
+                "required": [
+                    "items"
+                ],
+                "type": "object"
+            },
+            "LimitRequest": {
+                "additionalProperties": false,
+                "description": "The body of an override of a limit's rule, for every key or for one: a rule as the reads return it. It is the whole rule, and replaces the one in force whole: a field that is absent is zero, and not what it was. A rule with a max_concurrent of 0 and no rate lifts the limit, and one with neither is refused.",
+                "properties": {
+                    "burst": {
+                        "description": "Burst is how many jobs may start at once when the key has started none for a while, before Rate spreads them. Zero means 1. It is for a rate alone.",
+                        "type": "integer"
+                    },
+                    "interval_ms": {
+                        "description": "IntervalMs is the time that the rate counts in, in milliseconds, and at most a year. A rate needs one.",
+                        "format": "int64",
+                        "type": "integer"
+                    },
+                    "max_concurrent": {
+                        "description": "MaxConcurrent is the most jobs of one key that run at once, over every process and queue. A job that is ready to be claimed counts too. One that is cancelled gives its place to the next at once, while a worker that ignores its context goes on beside that. Zero is no cap, and 1,000 the highest.",
+                        "type": "integer"
+                    },
+                    "rate": {
+                        "description": "Rate is how many jobs of one key may start in each Interval, spread evenly: 10 in a second is one each 100 milliseconds. That is when each becomes due. When the runners have fallen behind, those that have come due meanwhile start together, as many as Burst and two seconds of the Rate. Zero is no rate, and the fastest is one each microsecond.",
+                        "type": "integer"
+                    },
+                    "reason": {
+                        "description": "Reason is why the write runs, recorded in the control history with the actor, at most 1,024 bytes. A write that changes state needs one unless the server makes it optional; when the body has none, the reason the server's Authorize returned is recorded.",
+                        "type": "string"
+                    }
+                },
+                "type": "object"
+            },
+            "LimitRule": {
+                "description": "How many jobs of one key may run at once, and how fast they may start.",
+                "properties": {
+                    "burst": {
+                        "description": "Burst is how many jobs may start at once when the key has started none for a while, before Rate spreads them. Zero means 1. It is for a rate alone.",
+                        "type": "integer"
+                    },
+                    "interval_ms": {
+                        "description": "Interval is the time that Rate counts in, in whole milliseconds and at most a year. A rate needs one.",
+                        "format": "int64",
+                        "type": "integer"
+                    },
+                    "max_concurrent": {
+                        "description": "MaxConcurrent is the most jobs of one key that run at once, over every process and queue. A job that is ready to be claimed counts too. One that is cancelled gives its place to the next at once, while a worker that ignores its context goes on beside that. Zero is no cap, and 1,000 the highest.",
+                        "type": "integer"
+                    },
+                    "rate": {
+                        "description": "Rate is how many jobs of one key may start in each Interval, spread evenly: 10 in a second is one each 100 milliseconds. That is when each becomes due. When the runners have fallen behind, those that have come due meanwhile start together, as many as Burst and two seconds of the Rate. Zero is no rate, and the fastest is one each microsecond.",
+                        "type": "integer"
+                    }
+                },
+                "required": [
+                    "max_concurrent",
+                    "rate",
+                    "interval_ms",
+                    "burst"
                 ],
                 "type": "object"
             },
@@ -2213,6 +2328,10 @@
                             "array",
                             "null"
                         ]
+                    },
+                    "runtime_version": {
+                        "description": "RuntimeVersion is the release of go-flywheel that the node runs, as its program was built with it, or devel for a build of none. The node writes it itself, while Version is the program's own. Empty is an older release, from before nodes wrote it.",
+                        "type": "string"
                     },
                     "scheduler": {
                         "description": "Scheduler reports that the node runs a Scheduler.",
@@ -3307,7 +3426,7 @@
         }
     },
     "info": {
-        "description": "go-flywheel's reads and controls, served as JSON to operators by the handler a host mounts (package opsapi). There is no web UI: this document is how one is built or generated.\n\nThe host authenticates every request. Each operation names, in x-flywheel-action, the action the host's Authorize callback is asked to allow; every read's action ends in \".read\", and no write's does.\n\nTimes are RFC 3339, and durations in a response are integer nanoseconds. A list parameter is repeated, one value each. A parameter an operation does not list, and one given twice that takes one value, are refused. A missing parameter means what the read function's zero value means.\n\nA list holds at most 200 rows: a larger limit is clamped, not refused. A paged read returns an opaque cursor; pass it back unchanged.\n\nThe writes are off until the server turns them on; until then each answers 403 not_enabled. A write takes a JSON body, with Content-Type: application/json, and no query parameters; an empty body reads as {}. A body field the operation does not list, and a value of the wrong type, are refused. Durations in a body are strings, such as \"90s\" or \"1h30m\". A write that changes state records the actor and a reason in the control history (GET /v1/audit), and needs the reason, in the body or from the server's Authorize, unless the server makes it optional; a preview changes nothing and needs none. A write runs to its end even when its client disconnects.\n\nEvery error is {\"error\":{\"code\":\"…\",\"message\":\"…\",\"field\":\"…\"}}. The code is stable, and is what a client branches on; field names the input a 400 refused, when there is one. A write that fails after making progress adds \"result\" beside \"error\": a bulk run's result says where to resume.",
+        "description": "go-flywheel's reads and controls, served as JSON to operators by the handler a host mounts (package opsapi). There is no web UI: this document is how one is built or generated.\n\nThe host authenticates every request. Each operation names, in x-flywheel-action, the action the host's Authorize callback is asked to allow; every read's action ends in \".read\", and no write's does.\n\nTimes are RFC 3339, and durations in a response are integer nanoseconds, or milliseconds in a field whose name ends in _ms. A list parameter is repeated, one value each. A parameter an operation does not list, and one given twice that takes one value, are refused. A missing parameter means what the read function's zero value means.\n\nA list holds at most 200 rows: a larger limit is clamped, not refused. A paged read returns an opaque cursor; pass it back unchanged.\n\nThe writes are off until the server turns them on; until then each answers 403 not_enabled. A write takes a JSON body, with Content-Type: application/json, and no query parameters; an empty body reads as {}. A body field the operation does not list, and a value of the wrong type, are refused. Durations in a body are strings, such as \"90s\" or \"1h30m\". A write that changes state records the actor and a reason in the control history (GET /v1/audit), and needs the reason, in the body or from the server's Authorize, unless the server makes it optional; a preview changes nothing and needs none. A write runs to its end even when its client disconnects.\n\nEvery error is {\"error\":{\"code\":\"…\",\"message\":\"…\",\"field\":\"…\"}}. The code is stable, and is what a client branches on; field names the input a 400 refused, when there is one. A write that fails after making progress adds \"result\" beside \"error\": a bulk run's result says where to resume.",
         "license": {
             "identifier": "MIT",
             "name": "MIT"
@@ -4468,6 +4587,49 @@
                         "style": "form"
                     },
                     {
+                        "description": "LimitNames matches a job under any of the limits with these names (InsertOpts.Limit), whatever its key; at most MaxReadLimit names. This is no limit on how many jobs are listed, which Limit is. Repeat the parameter, one value each.",
+                        "explode": true,
+                        "in": "query",
+                        "name": "limit_names",
+                        "schema": {
+                            "items": {
+                                "type": "string"
+                            },
+                            "type": "array"
+                        },
+                        "style": "form"
+                    },
+                    {
+                        "description": "LimitKeys matches a job under any of exactly these limits, name and key. An empty Key is what it is on a job: it matches the jobs that give none, and never those of every key, which LimitNames does. So a key that a program forgot to fill in selects no customer's jobs, and not all of them. At most MaxReadLimit. Repeat the parameter, one limit each, written <name>=<key>, or <name> alone for the jobs without a key.",
+                        "explode": true,
+                        "in": "query",
+                        "name": "limit_keys",
+                        "schema": {
+                            "items": {
+                                "type": "string"
+                            },
+                            "type": "array"
+                        },
+                        "style": "form"
+                    },
+                    {
+                        "description": "HoldReasons matches a held job by why the runtime holds it (JobView.Hold), such as HoldLimit for those that wait for their limit to have room. A job in any state but StateHeld has no reason, and never matches. Repeat the parameter, one value each.",
+                        "explode": true,
+                        "in": "query",
+                        "name": "hold_reasons",
+                        "schema": {
+                            "items": {
+                                "enum": [
+                                    "due",
+                                    "limit"
+                                ],
+                                "type": "string"
+                            },
+                            "type": "array"
+                        },
+                        "style": "form"
+                    },
+                    {
                         "description": "ParentJobID matches the children of this job.",
                         "in": "query",
                         "name": "parent_job_id",
@@ -4775,6 +4937,49 @@
                         "style": "form"
                     },
                     {
+                        "description": "LimitNames matches a job under any of the limits with these names (InsertOpts.Limit), whatever its key; at most MaxReadLimit names. This is no limit on how many jobs are listed, which Limit is. Repeat the parameter, one value each.",
+                        "explode": true,
+                        "in": "query",
+                        "name": "limit_names",
+                        "schema": {
+                            "items": {
+                                "type": "string"
+                            },
+                            "type": "array"
+                        },
+                        "style": "form"
+                    },
+                    {
+                        "description": "LimitKeys matches a job under any of exactly these limits, name and key. An empty Key is what it is on a job: it matches the jobs that give none, and never those of every key, which LimitNames does. So a key that a program forgot to fill in selects no customer's jobs, and not all of them. At most MaxReadLimit. Repeat the parameter, one limit each, written <name>=<key>, or <name> alone for the jobs without a key.",
+                        "explode": true,
+                        "in": "query",
+                        "name": "limit_keys",
+                        "schema": {
+                            "items": {
+                                "type": "string"
+                            },
+                            "type": "array"
+                        },
+                        "style": "form"
+                    },
+                    {
+                        "description": "HoldReasons matches a held job by why the runtime holds it (JobView.Hold), such as HoldLimit for those that wait for their limit to have room. A job in any state but StateHeld has no reason, and never matches. Repeat the parameter, one value each.",
+                        "explode": true,
+                        "in": "query",
+                        "name": "hold_reasons",
+                        "schema": {
+                            "items": {
+                                "enum": [
+                                    "due",
+                                    "limit"
+                                ],
+                                "type": "string"
+                            },
+                            "type": "array"
+                        },
+                        "style": "form"
+                    },
+                    {
                         "description": "ParentJobID matches the children of this job.",
                         "in": "query",
                         "name": "parent_job_id",
@@ -5054,6 +5259,49 @@
                         "name": "tags",
                         "schema": {
                             "items": {
+                                "type": "string"
+                            },
+                            "type": "array"
+                        },
+                        "style": "form"
+                    },
+                    {
+                        "description": "LimitNames matches a job under any of the limits with these names (InsertOpts.Limit), whatever its key; at most MaxReadLimit names. This is no limit on how many jobs are listed, which Limit is. Repeat the parameter, one value each.",
+                        "explode": true,
+                        "in": "query",
+                        "name": "limit_names",
+                        "schema": {
+                            "items": {
+                                "type": "string"
+                            },
+                            "type": "array"
+                        },
+                        "style": "form"
+                    },
+                    {
+                        "description": "LimitKeys matches a job under any of exactly these limits, name and key. An empty Key is what it is on a job: it matches the jobs that give none, and never those of every key, which LimitNames does. So a key that a program forgot to fill in selects no customer's jobs, and not all of them. At most MaxReadLimit. Repeat the parameter, one limit each, written <name>=<key>, or <name> alone for the jobs without a key.",
+                        "explode": true,
+                        "in": "query",
+                        "name": "limit_keys",
+                        "schema": {
+                            "items": {
+                                "type": "string"
+                            },
+                            "type": "array"
+                        },
+                        "style": "form"
+                    },
+                    {
+                        "description": "HoldReasons matches a held job by why the runtime holds it (JobView.Hold), such as HoldLimit for those that wait for their limit to have room. A job in any state but StateHeld has no reason, and never matches. Repeat the parameter, one value each.",
+                        "explode": true,
+                        "in": "query",
+                        "name": "hold_reasons",
+                        "schema": {
+                            "items": {
+                                "enum": [
+                                    "due",
+                                    "limit"
+                                ],
                                 "type": "string"
                             },
                             "type": "array"
@@ -5409,6 +5657,49 @@
                         "name": "tags",
                         "schema": {
                             "items": {
+                                "type": "string"
+                            },
+                            "type": "array"
+                        },
+                        "style": "form"
+                    },
+                    {
+                        "description": "LimitNames matches a job under any of the limits with these names (InsertOpts.Limit), whatever its key; at most MaxReadLimit names. This is no limit on how many jobs are listed, which Limit is. Repeat the parameter, one value each.",
+                        "explode": true,
+                        "in": "query",
+                        "name": "limit_names",
+                        "schema": {
+                            "items": {
+                                "type": "string"
+                            },
+                            "type": "array"
+                        },
+                        "style": "form"
+                    },
+                    {
+                        "description": "LimitKeys matches a job under any of exactly these limits, name and key. An empty Key is what it is on a job: it matches the jobs that give none, and never those of every key, which LimitNames does. So a key that a program forgot to fill in selects no customer's jobs, and not all of them. At most MaxReadLimit. Repeat the parameter, one limit each, written <name>=<key>, or <name> alone for the jobs without a key.",
+                        "explode": true,
+                        "in": "query",
+                        "name": "limit_keys",
+                        "schema": {
+                            "items": {
+                                "type": "string"
+                            },
+                            "type": "array"
+                        },
+                        "style": "form"
+                    },
+                    {
+                        "description": "HoldReasons matches a held job by why the runtime holds it (JobView.Hold), such as HoldLimit for those that wait for their limit to have room. A job in any state but StateHeld has no reason, and never matches. Repeat the parameter, one value each.",
+                        "explode": true,
+                        "in": "query",
+                        "name": "hold_reasons",
+                        "schema": {
+                            "items": {
+                                "enum": [
+                                    "due",
+                                    "limit"
+                                ],
                                 "type": "string"
                             },
                             "type": "array"
@@ -7480,23 +7771,23 @@
                 "x-flywheel-action": "kinds.read"
             }
         },
-        "/v1/limiters": {
+        "/v1/limits": {
             "get": {
-                "description": "Returns the state of each resource a DBLimiter has admitted against: one entry per limiter_buckets row, sorted by resource, at most MaxReadLimit of them. Held sums n over the resource's limiter_holds rows whose expires_at has not passed by the clock Acquire judges them by (the database's now() on PostgreSQL, read once, unless the context carries a clock), and NextHoldExpiry is the earliest of those. Tokens and UpdatedAt are as stored, so a rate bucket's tokens are those of its last grant, before any refill since. Overrides are as SetLimiterBudget last set them. The resources listed are exactly those SetLimiterBudget can override.",
-                "operationId": "listLimiters",
+                "description": "Returns every limit that has a rule, and every one that is in use without, sorted by name.",
+                "operationId": "listLimits",
                 "responses": {
                     "200": {
                         "content": {
                             "application/json": {
                                 "schema": {
                                     "items": {
-                                        "$ref": "#/components/schemas/LimiterInfo"
+                                        "$ref": "#/components/schemas/LimitInfo"
                                     },
                                     "type": "array"
                                 }
                             }
                         },
-                        "description": "List the shared limiters' state."
+                        "description": "List the limits, each with the rule in force, and those in use without one."
                     },
                     "400": {
                         "content": {
@@ -7521,22 +7812,111 @@
                         "$ref": "#/components/responses/Timeout"
                     }
                 },
-                "summary": "List the shared limiters' state",
+                "summary": "List the limits, each with the rule in force, and those in use without one",
                 "tags": [
-                    "limiters"
+                    "limits"
                 ],
-                "x-flywheel-action": "limiters.read"
+                "x-flywheel-action": "limits.read"
             }
         },
-        "/v1/limiters/{resource}/budget": {
-            "put": {
-                "description": "Sets resource's overrides to b, replacing all three: a field set overrides its configured value from the next Acquire on, in every process sharing db, with no deploy, and a nil field clears its override, so the zero LimiterBudget clears them all. It changes caps, never holds: a MaxConcurrent lowered below what is held grants nothing new until enough holds are released or expire, and revokes none. Overrides are values from 1 up; to stop a resource, pause the queues that use it.",
-                "operationId": "setLimiterBudget",
+        "/v1/limits/{name}/keys": {
+            "get": {
+                "description": "Lists the keys of one limit, a page at a time and sorted by the bytes of the key: whose jobs run, whose wait, how many, and by which rule. They are the keys that are in use: a job of them runs or is ready to, or waits for the limit to have room. One whose jobs are all due later, are paused or have finished is not listed. With Overridden they are the keys that have a rule of their own instead (SetKeyLimit), whatever jobs they have.",
+                "operationId": "listLimitKeys",
                 "parameters": [
                     {
-                        "description": "The limiter's resource.",
+                        "description": "The limit's name, percent-encoded. A name has no = in it, begins and ends with no space, and is at most 256 bytes of UTF-8 without a NUL. Don't call a limit /, . or ..: the first can't be reached, and the dots have to come as %2E or %2E%2E, which a browser can't send. Left as they are, they are cut from the path.",
                         "in": "path",
-                        "name": "resource",
+                        "name": "name",
+                        "required": true,
+                        "schema": {
+                            "type": "string"
+                        }
+                    },
+                    {
+                        "description": "Overridden lists the keys that have a rule of their own (SetKeyLimit), in use or not, in the place of the keys that are in use.",
+                        "in": "query",
+                        "name": "overridden",
+                        "schema": {
+                            "type": "boolean"
+                        }
+                    },
+                    {
+                        "description": "Cursor is the NextCursor of the previous page, of the same Name; empty reads the first page.",
+                        "in": "query",
+                        "name": "cursor",
+                        "schema": {
+                            "type": "string"
+                        }
+                    },
+                    {
+                        "description": "Limit caps the page: zero or negative selects 50, and a larger value than MaxReadLimit reads MaxReadLimit.",
+                        "in": "query",
+                        "name": "limit",
+                        "schema": {
+                            "type": "integer"
+                        }
+                    }
+                ],
+                "responses": {
+                    "200": {
+                        "content": {
+                            "application/json": {
+                                "schema": {
+                                    "$ref": "#/components/schemas/LimitKeysPage"
+                                }
+                            }
+                        },
+                        "description": "List the keys of one limit that are in use, or that have a rule of their own, a page at a time."
+                    },
+                    "400": {
+                        "content": {
+                            "application/json": {
+                                "schema": {
+                                    "$ref": "#/components/schemas/Error"
+                                }
+                            }
+                        },
+                        "description": "invalid_request: a parameter or a body field is unknown, repeated, or does not parse, or the call refused a value; field names it when one input is at fault."
+                    },
+                    "401": {
+                        "$ref": "#/components/responses/Unauthenticated"
+                    },
+                    "403": {
+                        "$ref": "#/components/responses/Forbidden"
+                    },
+                    "500": {
+                        "$ref": "#/components/responses/Internal"
+                    },
+                    "504": {
+                        "$ref": "#/components/responses/Timeout"
+                    }
+                },
+                "summary": "List the keys of one limit that are in use, or that have a rule of their own, a page at a time",
+                "tags": [
+                    "limits"
+                ],
+                "x-flywheel-action": "limits.read"
+            }
+        },
+        "/v1/limits/{name}/keys/{key}": {
+            "delete": {
+                "description": "Removes what a PUT of the same path set, and the rule of the limit holds for the key again. Without an override it changes nothing.",
+                "operationId": "clearKeyLimit",
+                "parameters": [
+                    {
+                        "description": "The limit's name, percent-encoded. A name has no = in it, begins and ends with no space, and is at most 256 bytes of UTF-8 without a NUL. Don't call a limit /, . or ..: the first can't be reached, and the dots have to come as %2E or %2E%2E, which a browser can't send. Left as they are, they are cut from the path.",
+                        "in": "path",
+                        "name": "name",
+                        "required": true,
+                        "schema": {
+                            "type": "string"
+                        }
+                    },
+                    {
+                        "description": "The key whose rule it is, percent-encoded, its slashes too: at most 256 bytes of UTF-8 without a NUL, and not empty. A key that is . or .. has to come as %2E or %2E%2E, which a browser can't send. Left as it is, it is an error, and no rule changes.",
+                        "in": "path",
+                        "name": "key",
                         "required": true,
                         "schema": {
                             "type": "string"
@@ -7547,7 +7927,7 @@
                     "content": {
                         "application/json": {
                             "schema": {
-                                "$ref": "#/components/schemas/BudgetRequest"
+                                "$ref": "#/components/schemas/ReasonRequest"
                             }
                         }
                     },
@@ -7555,7 +7935,7 @@
                 },
                 "responses": {
                     "204": {
-                        "description": "Set or clear a shared limiter's overrides."
+                        "description": "Remove the override of a limit's rule for one key."
                     },
                     "400": {
                         "content": {
@@ -7600,11 +7980,316 @@
                         "description": "timeout: the call did not finish within the server's timeout."
                     }
                 },
-                "summary": "Set or clear a shared limiter's overrides",
+                "summary": "Remove the override of a limit's rule for one key",
                 "tags": [
-                    "limiters"
+                    "limits"
                 ],
-                "x-flywheel-action": "limiters.set_budget"
+                "x-flywheel-action": "limits.clear"
+            },
+            "get": {
+                "description": "Returns one key of a limit, in use or not: the rule that its jobs go by, where that comes from, and how many of them run and wait. With an empty Key it is that of the jobs which give none, whose rule is the one of the limit itself. A limit or a key that nobody knows is no error, and its Source is empty.",
+                "operationId": "getLimitKey",
+                "parameters": [
+                    {
+                        "description": "The limit's name, percent-encoded. A name has no = in it, begins and ends with no space, and is at most 256 bytes of UTF-8 without a NUL. Don't call a limit /, . or ..: the first can't be reached, and the dots have to come as %2E or %2E%2E, which a browser can't send. Left as they are, they are cut from the path.",
+                        "in": "path",
+                        "name": "name",
+                        "required": true,
+                        "schema": {
+                            "type": "string"
+                        }
+                    },
+                    {
+                        "description": "The key whose rule it is, percent-encoded, its slashes too: at most 256 bytes of UTF-8 without a NUL, and not empty. A key that is . or .. has to come as %2E or %2E%2E, which a browser can't send. Left as it is, it is an error, and no rule changes.",
+                        "in": "path",
+                        "name": "key",
+                        "required": true,
+                        "schema": {
+                            "type": "string"
+                        }
+                    }
+                ],
+                "responses": {
+                    "200": {
+                        "content": {
+                            "application/json": {
+                                "schema": {
+                                    "$ref": "#/components/schemas/LimitKeyInfo"
+                                }
+                            }
+                        },
+                        "description": "Read one key of a limit, in use or not."
+                    },
+                    "400": {
+                        "content": {
+                            "application/json": {
+                                "schema": {
+                                    "$ref": "#/components/schemas/Error"
+                                }
+                            }
+                        },
+                        "description": "invalid_request: a parameter or a body field is unknown, repeated, or does not parse, or the call refused a value; field names it when one input is at fault."
+                    },
+                    "401": {
+                        "$ref": "#/components/responses/Unauthenticated"
+                    },
+                    "403": {
+                        "$ref": "#/components/responses/Forbidden"
+                    },
+                    "500": {
+                        "$ref": "#/components/responses/Internal"
+                    },
+                    "504": {
+                        "$ref": "#/components/responses/Timeout"
+                    }
+                },
+                "summary": "Read one key of a limit, in use or not",
+                "tags": [
+                    "limits"
+                ],
+                "x-flywheel-action": "limits.read"
+            },
+            "put": {
+                "description": "Overrides the rule of the limit while the fleet runs, for one key. It holds over the rule of the limit, whether that is declared or an override. The body is the whole rule, as an entry's rule is in GET /v1/limits, and holds in the place of the one in force: a field that is absent is zero, which is no cap. It stays through deploys, until a DELETE of the same path removes it. With a max_concurrent of 0 and no rate nothing is limited any more; to stop the jobs, pause their queue. A change holds at once: what a higher limit has room for is let in within about a second, and a lower one takes nothing back.",
+                "operationId": "setKeyLimit",
+                "parameters": [
+                    {
+                        "description": "The limit's name, percent-encoded. A name has no = in it, begins and ends with no space, and is at most 256 bytes of UTF-8 without a NUL. Don't call a limit /, . or ..: the first can't be reached, and the dots have to come as %2E or %2E%2E, which a browser can't send. Left as they are, they are cut from the path.",
+                        "in": "path",
+                        "name": "name",
+                        "required": true,
+                        "schema": {
+                            "type": "string"
+                        }
+                    },
+                    {
+                        "description": "The key whose rule it is, percent-encoded, its slashes too: at most 256 bytes of UTF-8 without a NUL, and not empty. A key that is . or .. has to come as %2E or %2E%2E, which a browser can't send. Left as it is, it is an error, and no rule changes.",
+                        "in": "path",
+                        "name": "key",
+                        "required": true,
+                        "schema": {
+                            "type": "string"
+                        }
+                    }
+                ],
+                "requestBody": {
+                    "content": {
+                        "application/json": {
+                            "schema": {
+                                "$ref": "#/components/schemas/LimitRequest"
+                            }
+                        }
+                    },
+                    "description": "A JSON object; an empty body reads as {}."
+                },
+                "responses": {
+                    "204": {
+                        "description": "Override the rule of a limit for one key."
+                    },
+                    "400": {
+                        "content": {
+                            "application/json": {
+                                "schema": {
+                                    "$ref": "#/components/schemas/Error"
+                                }
+                            }
+                        },
+                        "description": "invalid_request: a parameter or a body field is unknown, repeated, or does not parse, or the call refused a value; field names it when one input is at fault."
+                    },
+                    "401": {
+                        "$ref": "#/components/responses/Unauthenticated"
+                    },
+                    "403": {
+                        "$ref": "#/components/responses/WriteForbidden"
+                    },
+                    "413": {
+                        "$ref": "#/components/responses/BodyTooLarge"
+                    },
+                    "415": {
+                        "$ref": "#/components/responses/UnsupportedMediaType"
+                    },
+                    "500": {
+                        "content": {
+                            "application/json": {
+                                "schema": {
+                                    "$ref": "#/components/schemas/Error"
+                                }
+                            }
+                        },
+                        "description": "internal: the read failed on the server; the host's error report has why. audit_hook_failed: the server's audit hook failed, so the write rolled back; the host's error report has why."
+                    },
+                    "504": {
+                        "content": {
+                            "application/json": {
+                                "schema": {
+                                    "$ref": "#/components/schemas/Error"
+                                }
+                            }
+                        },
+                        "description": "timeout: the call did not finish within the server's timeout."
+                    }
+                },
+                "summary": "Override the rule of a limit for one key",
+                "tags": [
+                    "limits"
+                ],
+                "x-flywheel-action": "limits.set"
+            }
+        },
+        "/v1/limits/{name}/override": {
+            "delete": {
+                "description": "Removes what a PUT of the same path set. The rule that a program declared holds again, or none. The overrides of single keys stay. Without an override it changes nothing.",
+                "operationId": "clearLimit",
+                "parameters": [
+                    {
+                        "description": "The limit's name, percent-encoded. A name has no = in it, begins and ends with no space, and is at most 256 bytes of UTF-8 without a NUL. Don't call a limit /, . or ..: the first can't be reached, and the dots have to come as %2E or %2E%2E, which a browser can't send. Left as they are, they are cut from the path.",
+                        "in": "path",
+                        "name": "name",
+                        "required": true,
+                        "schema": {
+                            "type": "string"
+                        }
+                    }
+                ],
+                "requestBody": {
+                    "content": {
+                        "application/json": {
+                            "schema": {
+                                "$ref": "#/components/schemas/ReasonRequest"
+                            }
+                        }
+                    },
+                    "description": "A JSON object; an empty body reads as {}."
+                },
+                "responses": {
+                    "204": {
+                        "description": "Remove the override of a limit's rule."
+                    },
+                    "400": {
+                        "content": {
+                            "application/json": {
+                                "schema": {
+                                    "$ref": "#/components/schemas/Error"
+                                }
+                            }
+                        },
+                        "description": "invalid_request: a parameter or a body field is unknown, repeated, or does not parse, or the call refused a value; field names it when one input is at fault."
+                    },
+                    "401": {
+                        "$ref": "#/components/responses/Unauthenticated"
+                    },
+                    "403": {
+                        "$ref": "#/components/responses/WriteForbidden"
+                    },
+                    "413": {
+                        "$ref": "#/components/responses/BodyTooLarge"
+                    },
+                    "415": {
+                        "$ref": "#/components/responses/UnsupportedMediaType"
+                    },
+                    "500": {
+                        "content": {
+                            "application/json": {
+                                "schema": {
+                                    "$ref": "#/components/schemas/Error"
+                                }
+                            }
+                        },
+                        "description": "internal: the read failed on the server; the host's error report has why. audit_hook_failed: the server's audit hook failed, so the write rolled back; the host's error report has why."
+                    },
+                    "504": {
+                        "content": {
+                            "application/json": {
+                                "schema": {
+                                    "$ref": "#/components/schemas/Error"
+                                }
+                            }
+                        },
+                        "description": "timeout: the call did not finish within the server's timeout."
+                    }
+                },
+                "summary": "Remove the override of a limit's rule",
+                "tags": [
+                    "limits"
+                ],
+                "x-flywheel-action": "limits.clear"
+            },
+            "put": {
+                "description": "Overrides the rule of the limit while the fleet runs, for every key that has no rule of its own and for the jobs without a key. The body is the whole rule, as an entry's rule is in GET /v1/limits, and holds in the place of the one in force: a field that is absent is zero, which is no cap. It stays through deploys, until a DELETE of the same path removes it. With a max_concurrent of 0 and no rate nothing is limited any more; to stop the jobs, pause their queue. A change holds at once: what a higher limit has room for is let in within about a second, and a lower one takes nothing back.",
+                "operationId": "setLimit",
+                "parameters": [
+                    {
+                        "description": "The limit's name, percent-encoded. A name has no = in it, begins and ends with no space, and is at most 256 bytes of UTF-8 without a NUL. Don't call a limit /, . or ..: the first can't be reached, and the dots have to come as %2E or %2E%2E, which a browser can't send. Left as they are, they are cut from the path.",
+                        "in": "path",
+                        "name": "name",
+                        "required": true,
+                        "schema": {
+                            "type": "string"
+                        }
+                    }
+                ],
+                "requestBody": {
+                    "content": {
+                        "application/json": {
+                            "schema": {
+                                "$ref": "#/components/schemas/LimitRequest"
+                            }
+                        }
+                    },
+                    "description": "A JSON object; an empty body reads as {}."
+                },
+                "responses": {
+                    "204": {
+                        "description": "Override the rule of a limit."
+                    },
+                    "400": {
+                        "content": {
+                            "application/json": {
+                                "schema": {
+                                    "$ref": "#/components/schemas/Error"
+                                }
+                            }
+                        },
+                        "description": "invalid_request: a parameter or a body field is unknown, repeated, or does not parse, or the call refused a value; field names it when one input is at fault."
+                    },
+                    "401": {
+                        "$ref": "#/components/responses/Unauthenticated"
+                    },
+                    "403": {
+                        "$ref": "#/components/responses/WriteForbidden"
+                    },
+                    "413": {
+                        "$ref": "#/components/responses/BodyTooLarge"
+                    },
+                    "415": {
+                        "$ref": "#/components/responses/UnsupportedMediaType"
+                    },
+                    "500": {
+                        "content": {
+                            "application/json": {
+                                "schema": {
+                                    "$ref": "#/components/schemas/Error"
+                                }
+                            }
+                        },
+                        "description": "internal: the read failed on the server; the host's error report has why. audit_hook_failed: the server's audit hook failed, so the write rolled back; the host's error report has why."
+                    },
+                    "504": {
+                        "content": {
+                            "application/json": {
+                                "schema": {
+                                    "$ref": "#/components/schemas/Error"
+                                }
+                            }
+                        },
+                        "description": "timeout: the call did not finish within the server's timeout."
+                    }
+                },
+                "summary": "Override the rule of a limit",
+                "tags": [
+                    "limits"
+                ],
+                "x-flywheel-action": "limits.set"
             }
         },
         "/v1/nodes": {
@@ -10119,8 +10804,8 @@
             "name": "kinds"
         },
         {
-            "description": "The shared limiters' state, and their overrides.",
-            "name": "limiters"
+            "description": "The limits: their rules, the keys in use, and the overrides of a rule.",
+            "name": "limits"
         },
         {
             "description": "The nodes, their starts, the scheduler's leader, and draining a node.",

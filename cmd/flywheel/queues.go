@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"fmt"
+	"strconv"
 
 	flywheel "github.com/mrz1836/go-flywheel"
 	"github.com/spf13/cobra"
@@ -139,4 +140,28 @@ func mutateQueue(
 	}
 	_, _ = fmt.Fprintf(cmd.OutOrStdout(), "%s %s\n", verb, queue)
 	return nil
+}
+
+// limitNone is the value that clears a queue's cap.
+const limitNone = "none"
+
+// parseLimit reads a queue's cap as the command takes it: a positive integer,
+// or none, which clears it (nil).
+func parseLimit(name, raw string) (*int, error) {
+	if raw == limitNone {
+		return nil, nil //nolint:nilnil // nil is the cleared limit, not a missing one
+	}
+	n, err := strconv.Atoi(raw)
+	if err != nil || n < 1 {
+		return nil, fmt.Errorf("%s: want a positive integer or %s, got %q", name, limitNone, raw)
+	}
+	return &n, nil
+}
+
+// limitCell renders a queue's cap, or unset when it has none.
+func limitCell(n *int, unset string) string {
+	if n == nil {
+		return unset
+	}
+	return strconv.Itoa(*n)
 }

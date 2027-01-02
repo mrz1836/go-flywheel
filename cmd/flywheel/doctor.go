@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"io/fs"
@@ -17,8 +18,9 @@ import (
 // and ping the database, bring the schema up to date (reporting what that changed,
 // the schema version, and any difference from the runtime's tables), and print
 // the effective settings, the index parity, how the declared schedules compare
-// with the database, what is off with the secrets, and the stats rollup's lag — a
-// one-shot health check before installing the daemon or after an upgrade.
+// with the database, what is off with the secrets, with the limits and with the nodes
+// beside it, and the stats rollup's lag — a one-shot health check before installing
+// the daemon or after an upgrade.
 func newDoctorCmd(configPath *string) *cobra.Command {
 	return &cobra.Command{
 		Use:   "doctor",
@@ -26,7 +28,9 @@ func newDoctorCmd(configPath *string) *cobra.Command {
 		Long: "Validate the config, bring the database's schema up to date, and print the effective settings.\n\n" +
 			"On SQLite, a schema that is already up to date is only read. One that is not is migrated, which also\n" +
 			"rewrites in UTC any time an earlier release stored in another zone: stop that release's processes\n" +
-			"first, since they would misread the rewritten times.",
+			"first, since they would misread the rewritten times.\n\n" +
+			"It notes the limits that jobs name and no rule has, and the nodes that run an older release beside this\n" +
+			"one. It sees only the nodes that register (NodeConfig.RegistryInterval), which serve's does not.",
 		Args: cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			cfg, db, err := loadAndOpen(cmd.Context(), *configPath)
@@ -63,7 +67,9 @@ func newDoctorCmd(configPath *string) *cobra.Command {
 // drift does not fail the check: serve repairs every kind of it on its next start
 // or reload, and an inactive declared schedule may be an operator's deliberate
 // `schedule disable`. A fresh install, where doctor runs before serve, shows every
-// schedule missing. The secrets' notes fail nothing either (describeSecrets).
+// schedule missing. The notes on the secrets (describeSecrets), the limits (describeLimits)
+// and the nodes (describeNodes) fail nothing either. But a node of an older release fails it, once
+// all is said, while jobs are under limits, since such a node does harm to them.
 func runDoctor(
 	ctx context.Context, out io.Writer, configPath string, cfg *Config, db flywheel.Executor, driver flywheel.Driver,
 ) error {
@@ -120,6 +126,26 @@ func runDoctor(
 		return fmt.Errorf("secrets check failed: %w", err)
 	}
 
+	limits, err := flywheel.ListLimits(ctx, db)
+	if err != nil {
+		return fmt.Errorf("limits check failed: %w", err)
+	}
+	limitSummary, unruled := describeLimits(limits)
+	oldLimiter, err := oldLimiterLeft(ctx, db)
+	if err != nil {
+		return fmt.Errorf("limits check failed: %w", err)
+	}
+	nodes, older, err := describeNodes(ctx, db)
+	if err != nil {
+		return fmt.Errorf("nodes check failed: %w", err)
+	}
+	harmed := false // by an older node
+	if len(older) > 0 {
+		if harmed, err = jobsUnderLimits(ctx, db, limits); err != nil {
+			return fmt.Errorf("nodes check failed: %w", err)
+		}
+	}
+
 	_, _ = fmt.Fprintln(out, "flywheel doctor:")
 	_, _ = fmt.Fprintf(out, "  config:       %s\n", configPath)
 	_, _ = fmt.Fprintf(out, "  database:     %s (reachable, schema OK)\n", dbLabel(cfg))
@@ -162,9 +188,14 @@ func runDoctor(
 			n, strings.Join(undeclared, ", "), pronoun)
 	}
 	_, _ = fmt.Fprintf(out, "  secrets:      %d declared\n", len(cfg.Secrets))
-	for _, note := range secretNotes {
-		_, _ = fmt.Fprintf(out, "    - %s\n", note)
+	printNotes(out, secretNotes)
+	_, _ = fmt.Fprintf(out, "  limits:       %s\n", limitSummary)
+	printNotes(out, unruled)
+	if oldLimiter {
+		_, _ = fmt.Fprintln(out, "  old limiter:  this release doesn't use limiter_buckets and limiter_holds: drop both once no process of v0.53.1 or older runs")
 	}
+	_, _ = fmt.Fprintf(out, "  nodes:        %s\n", nodes)
+	printNotes(out, older)
 
 	health, err := flywheel.SampleQueueHealth(ctx, db)
 	if err != nil {
@@ -178,8 +209,105 @@ func runDoctor(
 		return fmt.Errorf("stats rollup check failed: %w", err)
 	}
 	_, _ = fmt.Fprintf(out, "  stats:        %s\n", rollup)
+	if harmed {
+		_, _ = fmt.Fprintln(out, "  status:       FAILED")
+		return errors.New("a node of an older release runs while jobs are under limits: stop it")
+	}
 	_, _ = fmt.Fprintln(out, "  status:       OK")
 	return nil
+}
+
+// printNotes writes notes below the line that they are about.
+func printNotes(out io.Writer, notes []string) {
+	for _, note := range notes {
+		_, _ = fmt.Fprintf(out, "    - %s\n", note)
+	}
+}
+
+// describeLimits says how many of limits, which is what ListLimits returns, have a rule, and returns the
+// names of those that are in use and have none: a misspelling, or a rule that nobody declared. One of
+// which only some keys have a rule isn't among them, since somebody meant that.
+func describeLimits(limits []flywheel.LimitInfo) (summary string, unruled []string) {
+	for _, l := range limits {
+		if l.Source == "" && l.KeyOverrides == 0 {
+			unruled = append(unruled, l.Name)
+		}
+	}
+	const leftOut = "(jobs due later, or paused, left out)" // whose names ListLimits doesn't know
+	if len(limits) == 0 {
+		return "none in use " + leftOut, nil
+	}
+	summary = fmt.Sprintf("%d with a rule; ", len(limits)-len(unruled))
+	switch len(unruled) {
+	case 0:
+		return summary + "none in use without one " + leftOut, nil
+	case 1:
+		return summary + "1 in use without one " + leftOut + ", so its jobs run unlimited:", unruled
+	}
+	return summary + fmt.Sprintf("%d in use without one ", len(unruled)) + leftOut + ", so their jobs run unlimited:", unruled
+}
+
+// jobsUnderLimits reports whether a job is held, or runs or is ready to under one of limits.
+func jobsUnderLimits(ctx context.Context, db flywheel.Executor, limits []flywheel.LimitInfo) (bool, error) {
+	held, err := flywheel.CountJobsWithOptions(ctx, db, flywheel.JobQuery{
+		HoldReasons: []flywheel.HoldReason{flywheel.HoldDue, flywheel.HoldLimit},
+	}, flywheel.CountOpts{Cap: 1})
+	if err != nil || held.N > 0 {
+		return err == nil, err
+	}
+	for _, l := range limits {
+		keys, err := flywheel.ListLimitKeys(ctx, db, flywheel.LimitKeysParams{Name: l.Name, Limit: 1})
+		if err != nil || len(keys.Items) > 0 {
+			return err == nil, err
+		}
+	}
+	return false, nil
+}
+
+// oldLimiterLeft reports whether the tables in which v0.53.1 and older releases keep a limiter have
+// something in them. A new database has them too, and empty, and a host may have dropped them.
+func oldLimiterLeft(ctx context.Context, db flywheel.Executor) (left bool, err error) {
+	query := `SELECT count(*) FROM sqlite_master WHERE type = 'table' AND name = 'limiter_buckets'`
+	if dialectOfExecutor(db) == flywheel.DialectPostgres {
+		query = `SELECT count(*) FROM pg_class WHERE oid = to_regclass('limiter_buckets')`
+	}
+	var n int64
+	if err := db.QueryRow(ctx, query).Scan(&n); err != nil || n == 0 {
+		return false, err
+	}
+	err = db.QueryRow(ctx, `SELECT count(*) FROM limiter_buckets`).Scan(&n)
+	return n > 0, err
+}
+
+// describeNodes says how many registered nodes are live, and returns a note for each that runs an older
+// release of go-flywheel than this one. Such a release must not run beside this one: it doesn't know
+// that a held job is unfinished. It is told by what it doesn't write: every node of this release or a
+// later one says which it runs (flywheel.NodeInfo.RuntimeVersion).
+//
+// It can't see a process that registers no node, as `flywheel serve` doesn't, nor a Runner or a
+// Scheduler outside a Node, and it looks at the newest nodes alone, flywheel.MaxReadLimit of them. So
+// that it finds nothing is no proof that there is none.
+func describeNodes(ctx context.Context, db flywheel.Executor) (summary string, older []string, err error) {
+	nodes, err := flywheel.ListNodes(ctx, db, flywheel.ListNodesParams{Limit: flywheel.MaxReadLimit})
+	if err != nil {
+		return "", nil, err
+	}
+	live := 0
+	for _, n := range nodes {
+		if n.Stale {
+			continue
+		}
+		live++
+		if n.RuntimeVersion == "" {
+			older = append(older, fmt.Sprintf("%s on %s runs a release of go-flywheel before this one. "+
+				"It takes a held job for a finished one, so what follows a group can start too early, and a job can pass its limit. "+
+				"Stop it, and run this release alone", n.ID, n.Host))
+		}
+	}
+	if live == 0 {
+		return "none registered", nil, nil
+	}
+	return fmt.Sprintf("%d live", live), older, nil
 }
 
 // describeSecrets returns what an operator should know about the config's secrets:

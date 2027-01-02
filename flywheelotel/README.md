@@ -114,7 +114,7 @@ and continues to the Runner, which records it on the run.
 `Recorder` implements `observers.MetricsRecorder`, so `observers.MetricsObserver` decides which event becomes
 which metric, exactly as it does for the Prometheus endpoint, and the two cannot drift. Each metric is
 recorded under an OpenTelemetry name that a Prometheus exporter translates back to the `observers` name, and
-with the same attribute keys (`kind`, `queue`, `outcome`, `error_class`, `executor_class`), so queries carry
+with the same attribute keys (`kind`, `queue`, `outcome`, `error_class`, `executor_class`, `reason`), so queries carry
 over. The [runbook](../docs/RUNBOOK.md#reading-the-metrics) says what each one tells an operator.
 
 | OpenTelemetry | Unit | Instrument | Prometheus name |
@@ -136,6 +136,7 @@ over. The [runbook](../docs/RUNBOOK.md#reading-the-metrics) says what each one t
 | `flywheel.queue.ready` | `{job}` | gauge | `flywheel_queue_ready` |
 | `flywheel.queue.inflight` | `{job}` | gauge | `flywheel_queue_inflight` |
 | `flywheel.queue.oldest_ready` | `s` | gauge | `flywheel_queue_oldest_ready_seconds` |
+| `flywheel.jobs.held` | `{job}` | gauge, attributes `queue` and `reason` | `flywheel_jobs_held` |
 
 The duration histograms use `observers.DefaultLatencyBuckets` as their bucket boundaries. A metric name the
 `observers` package does not define, recorded through the same `Recorder`, is used as given.
@@ -149,8 +150,8 @@ collection's context carries, the clock `SampleQueueHealth` reads. The Scheduler
 line is unchanged, so a dashboard built on it keeps working.
 
 **Cardinality.** Every attribute value multiplies the series your backend keeps. `kind` and `queue` are
-bounded by your own code: the kinds you register and the queues you name. A job id, a run id or an error
-message never goes on a metric. The job id is on the span instead, as `messaging.message.id`.
+bounded by your own code: the kinds you register and the queues you name. A job id, a run id, an error
+message or the key of a [limit](../docs/guides/limits-and-admission.md) never goes on a metric. The job id is on the span instead, as `messaging.message.id`.
 
 <br>
 

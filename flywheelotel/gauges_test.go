@@ -13,6 +13,7 @@ import (
 	"github.com/mrz1836/go-foundation/clock"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/sdk/metric/metricdata"
 )
 
@@ -96,6 +97,10 @@ func TestQueueGaugesReportTheSample(t *testing.T) {
 	for _, opts := range []flywheel.InsertOpts{{}, {}, {ScheduleAt: &later}} {
 		enqueue(t, atClock(t0), client, "report", opts)
 	}
+	limit := flywheel.LimitKey{Name: "customer", Key: "42"}
+	for range 2 {
+		enqueue(t, atClock(t0), client, "report", flywheel.InsertOpts{Queue: "mail", Limit: limit})
+	}
 	mp, reader := newMetrics(t)
 	registration, err := RegisterQueueGaugesWithOptions(func(ctx context.Context) (flywheel.QueueHealth, error) {
 		return flywheel.SampleQueueHealth(ctx, db)
@@ -112,7 +117,13 @@ func TestQueueGaugesReportTheSample(t *testing.T) {
 		require.True(t, ok)
 		byState[state.AsString()] = dp.Value
 	}
-	assert.Equal(t, map[string]int64{"available": 3}, byState)
+	assert.Equal(t, map[string]int64{"available": 3, "held": 2}, byState)
+	held := got["flywheel.jobs.held"]
+	assert.Equal(t, "{job}", held.Unit)
+	require.Len(t, held.Data.(metricdata.Gauge[int64]).DataPoints, 1)
+	dp := held.Data.(metricdata.Gauge[int64]).DataPoints[0]
+	assert.Equal(t, int64(2), dp.Value)
+	assert.Equal(t, attribute.NewSet(attribute.String("queue", "mail"), attribute.String("reason", "due")), dp.Attributes)
 	assert.Equal(t, int64(2), got["flywheel.queue.ready"].Data.(metricdata.Gauge[int64]).DataPoints[0].Value,
 		"the job due in an hour is available, not ready")
 	assert.Equal(t, int64(0), got["flywheel.queue.inflight"].Data.(metricdata.Gauge[int64]).DataPoints[0].Value)

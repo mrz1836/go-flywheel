@@ -255,7 +255,7 @@ func expiredRowDest(r *expiredRow) []any {
 }
 
 // expireDue ends one batch of the jobs in scope that still wait past their expiry, with what
-// their end sets off (afterTransitions, freeSlots), and returns them, the one that expired
+// their end sets off (afterTransitions, freePlaces), and returns them, the one that expired
 // first ahead.
 // It is one transaction on ex, or a savepoint when ex is a transaction already. When now is
 // past an expiry is decided inside it, by the database's clock on PostgreSQL and on SQLite by
@@ -293,14 +293,14 @@ func expireDue(ctx context.Context, ex Executor, scope expiryScope) ([]ExpiredJo
 				JobID: r.JobID, ParentJobID: r.ParentJobID, From: r.From, To: StateExpired, Reason: ReasonExpired,
 				HasNext: r.HasNext || reg.follows(r.Kind),
 			}
-			if usesSlot(r.From) {
+			if hasPlace(r.From) {
 				freed = append(freed, limitKeyOf(r.LimitName, r.LimitKey))
 			}
 		}
 		if err := afterTransitions(ctx, ex, moves); err != nil {
 			return err
 		}
-		return freeSlots(ctx, ex, freed...)
+		return freePlaces(ctx, ex, freed...)
 	}); err != nil {
 		return nil, fmt.Errorf("jobs: expire: %w", err)
 	}

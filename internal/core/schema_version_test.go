@@ -70,7 +70,7 @@ func TestMigrateWhileRunnerDrainsSQLite(t *testing.T) {
 	ctx := t.Context()
 	require.NoError(t, Migrate(ctx, runnerDB))
 	mustExec(t, runnerDB, `DROP INDEX job_queue_samples_time`)
-	mustExec(t, runnerDB, `ALTER TABLE limiter_buckets DROP COLUMN burst_override`)
+	mustExec(t, runnerDB, `ALTER TABLE job_nodes DROP COLUMN runtime_version`)
 	files, err := schemaFiles(DialectSQLite)
 	require.NoError(t, err)
 
@@ -182,7 +182,7 @@ func assertMigrateRefusesUnversioned(t *testing.T, open func(t *testing.T) (Exec
 		},
 		{
 			name: "a host's tool's tables, from every schema file", install: installHostToolSchema,
-			want: "found " + strings.Join(runtimeTables(), ", ") + " and no job_schema_migrations; " +
+			want: "found " + strings.Join(createdTables(), ", ") + " and no job_schema_migrations; " +
 				"if Migrate owns the schema, " + openOnce,
 		},
 		{
@@ -198,7 +198,7 @@ func assertMigrateRefusesUnversioned(t *testing.T, open func(t *testing.T) (Exec
 				installHostToolSchema(t, db)
 				recordSchemaVersions(t, db, 0)
 			},
-			want: "found " + strings.Join(runtimeTables(), ", ") + " and an empty job_schema_migrations; " +
+			want: "found " + strings.Join(createdTables(), ", ") + " and an empty job_schema_migrations; " +
 				"if Migrate owns the schema, drop the empty table and " + openOnce,
 		},
 	} {

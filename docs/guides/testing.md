@@ -288,6 +288,9 @@ queue](deploys-and-kinds.md#worker-defaults) needs no option here.
 | returned `flywheel.Cancel` | `StateCancelled` |
 | isn't registered, so nothing ran | `StateScheduled` |
 
+A job under a [limit](limits-and-admission.md) that is to run again is `StateHeld` in each of these cases, and
+`got.Run.JobState` has the state of the table.
+
 A timeout only ends the worker's context. A worker that ignores it and returns no error succeeds, however long it took.
 
 For what it does when its process stops, see [When the process stops](#when-the-process-stops).
@@ -374,8 +377,6 @@ the runner doesn't serve.
   `Work` refuses `InsertOpts.Exec`.
 - **A job that is to be retried is not due yet,** so a second `RunJob` fails. [`Drain` or `Advance`](#move-time) moves the
   clock and runs it.
-- **A job under a limit that is to run again is `flywheel.StateHeld`,** and not `StateRetryable` or `StateScheduled`, which
-  `got.Run.JobState` says all the same.
 
 ### What follows a job, such as an undo
 

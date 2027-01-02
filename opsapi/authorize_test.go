@@ -54,7 +54,9 @@ func TestAuthorizeIsCalledWithActionAndTarget(t *testing.T) {
 		{"/v1/periodics/nightly-report/history", ActionPeriodicsRead, Target{Slug: "nightly-report"}},
 		{"/v1/periodics/nightly-report/next", ActionPeriodicsRead, Target{Slug: "nightly-report"}},
 		{"/v1/kinds", ActionKindsRead, Target{}},
-		{"/v1/limiters", ActionLimitersRead, Target{}},
+		{"/v1/limits", ActionLimitsRead, Target{}},
+		{"/v1/limits/mail%2Fapi/keys", ActionLimitsRead, Target{Limit: flywheel.LimitKey{Name: "mail/api"}}},
+		{"/v1/limits/customer/keys/a%2Fb", ActionLimitsRead, Target{Limit: flywheel.LimitKey{Name: "customer", Key: "a/b"}}},
 		{"/v1/nodes", ActionNodesRead, Target{}},
 		{"/v1/nodes/starts", ActionNodesRead, Target{}},
 		{"/v1/scheduler/leader", ActionNodesRead, Target{}},
@@ -241,7 +243,10 @@ func TestAuthorizeSeesEachWritesActionAndTarget(t *testing.T) {
 		{http.MethodPost, "/v1/periodics/nightly-report/resume", `{}`, ActionPeriodicsResume, Target{Slug: "nightly-report"}},
 		{http.MethodPost, "/v1/periodics/nightly-report/trigger", `{}`, ActionPeriodicsTrigger, Target{Slug: "nightly-report"}},
 		{http.MethodPost, "/v1/periodics/nightly-report/skip-missed", `{}`, ActionPeriodicsSkipMissed, Target{Slug: "nightly-report"}},
-		{http.MethodPut, "/v1/limiters/smtp/budget", `{}`, ActionLimitersSetBudget, Target{Resource: "smtp"}},
+		{http.MethodPut, "/v1/limits/customer/keys/42", `{"max_concurrent":"many"}`, ActionLimitsSet, Target{Limit: flywheel.LimitKey{Name: "customer", Key: "42"}}},
+		{http.MethodPut, "/v1/limits/mail-api/override", `{"key":"42"}`, ActionLimitsSet, Target{Limit: flywheel.LimitKey{Name: "mail-api"}}},
+		{http.MethodDelete, "/v1/limits/mail-api/override", `{}`, ActionLimitsClear, Target{Limit: flywheel.LimitKey{Name: "mail-api"}}},
+		{http.MethodDelete, "/v1/limits/customer/keys/a%2Fb", `{}`, ActionLimitsClear, Target{Limit: flywheel.LimitKey{Name: "customer", Key: "a/b"}}},
 		{http.MethodPost, "/v1/nodes/n1/drain", `{}`, ActionNodesDrain, Target{NodeID: "n1"}},
 	}
 	require.Len(t, cases, len(writeRoutes()), "a case per write route")

@@ -23,8 +23,8 @@ a coin flip — it names *what kind of operation is speaking*.
   `ErrMissingKind`, the runner/scheduler config-validation errors, the worker-panic error).
 - **`flywheel:`** is everything out of band of that path — the library and schema operations a host runs around the
   queue rather than through it, and a `Node`'s own lifecycle and registry: `Migrate` / `InstallIndexes` /
-  `InstallStorageParameters`, the audit and health reads, `SeedRun`, `Replay*`, retention, the limiter's own
-  construction and database sweep, driver and pragma construction, and the library-level sentinels (`ErrValidation`,
+  `InstallStorageParameters`, the audit and health reads, `SeedRun`, `Replay*`, retention, a
+  `TokenBucket`'s construction, the rules of limits, driver and pragma construction, and the library-level sentinels (`ErrValidation`,
   `ErrUnsupportedDialect`, `ErrIndexDrift`, `ErrSQLitePragma`, `ErrFollowUpLimit`).
 
 The dividing line is the operation, not the file: a file that does both (`internal/core/errors.go`,
@@ -278,7 +278,7 @@ that brings it in. Code that needs something from a SQLite connection asks the e
 
 `TestCoreImportsNoPostgresDriver` does the same for PostgreSQL: a program that uses only SQLite links no pgx.
 The packages that open or adapt PostgreSQL themselves import it: `pgxexec`, `flywheeltest`, the CLI, the
-`dashboard-api` example, and `internal/testkit`, which only tests and `flywheeltest` use.
+`dashboard-api` and `fair-customers` examples, and `internal/testkit`, which only tests and `flywheeltest` use.
 
 <br>
 

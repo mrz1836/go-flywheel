@@ -30,6 +30,23 @@ func TestAnOlderReleaseMayMigrateInBetweenPostgres(t *testing.T) {
 	onBothIDTypes(t, olderMigrateSuite)
 }
 
+func TestUnusedTablesMayBeThereOrNotPostgres(t *testing.T) {
+	t.Parallel()
+	onBothIDTypes(t, unusedTablesSuite)
+}
+
+func TestTheOlderLimiterHoldsThroughTheUpgradePostgres(t *testing.T) {
+	t.Parallel()
+	for name, opts := range map[string]MigrateOpts{
+		"plain": {}, "live": {Concurrently: true, LockTimeout: 5 * time.Second},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			olderLimiterSuite(t, newBarePostgres(t), opts)
+		})
+	}
+}
+
 // TestARetiredIndexStaysWhileItsReplacementIsNotReadyPostgres leaves the new index invalid, and
 // of another definition. One that is invalid alone is built again (index_rebuild_pg_test.go).
 func TestARetiredIndexStaysWhileItsReplacementIsNotReadyPostgres(t *testing.T) {

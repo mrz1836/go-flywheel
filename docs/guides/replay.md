@@ -104,8 +104,8 @@ res, err := flywheel.Replay(ctx, db, flywheel.ReplayOpts{
 *n* becomes claimable at `now + Stagger*i/n`, so 30,000 replayed jobs do not all hit a just-recovered
 dependency at once. The placement is deterministic, so you can predict when the last job lands, and a
 job left terminal for its key keeps its slot empty rather than moving the rest. `Stagger` does not cap how fast
-the jobs are claimed once they are due: for that, give the runner a limiter (see
-[Limits and admission](limits-and-admission.md)).
+the jobs are claimed once they are due. For that, put them under a [limit](limits-and-admission.md) with a rate when you
+enqueue them: a replayed job waits for its limit as it did the first time.
 
 <br>
 
@@ -153,4 +153,4 @@ To retry the others in bulk, name them in `BulkSpec.IDs`.
 
 ---
 
-**Next: [Limits and admission](limits-and-admission.md)** · [All documentation](../README.md) · Related: [Job controls](job-controls.md), [What runs next](what-runs-next.md), [Deploys and job kinds](deploys-and-kinds.md)
+**Next: [Nodes and queues](nodes-and-queues.md)** · [All documentation](../README.md) · Related: [Job controls](job-controls.md), [What runs next](what-runs-next.md), [Deploys and job kinds](deploys-and-kinds.md)

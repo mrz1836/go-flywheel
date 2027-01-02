@@ -52,9 +52,6 @@ type Harness struct {
 	// sched is the scheduler's pool, schema-scoped, sized to its activity count
 	// so a maintenance pass never queues behind the runners it is measuring.
 	sched pgdb
-	// limiterDB is the shared DBLimiter's own pool, opened only for -limiter db so
-	// its Acquire never queues behind the work pool. The zero pgdb otherwise.
-	limiterDB pgdb
 
 	// limiter is the pre-claim gate every runner shares, nil on an ungated run. One
 	// instance keys per resource, so sharing it is what makes the whole run's claim
@@ -406,8 +403,10 @@ func newHarness(ctx context.Context, cfg Config) (*Harness, error) {
 		progress: cfg.Progress, logLines: cfg.logLines(),
 	})
 
-	if err = h.buildLimiter(scoped); err != nil {
-		return h, err
+	if cfg.Limiter == LimiterTokenBucket {
+		h.limiter = flywheel.NewTokenBucket(flywheel.TokenBucketConfig{
+			Rate: cfg.Rate, Interval: time.Second, Burst: cfg.Burst, MaxConcurrent: cfg.MaxConcurrent,
+		})
 	}
 
 	// The optional /metrics endpoint. It records into its own MemRecorder through a
@@ -435,37 +434,6 @@ func limiterResourceFor(l flywheel.Limiter) string {
 		return ""
 	}
 	return limiterResource
-}
-
-// buildLimiter constructs the shared pre-claim gate for a gated run, opening the
-// DBLimiter its own pool so its Acquire never queues behind the work pool. An
-// ungated run leaves h.limiter nil, which the runners read as unlimited.
-func (h *Harness) buildLimiter(scopedDSN string) error {
-	switch h.cfg.Limiter {
-	case LimiterTokenBucket:
-		h.limiter = flywheel.NewTokenBucket(flywheel.TokenBucketConfig{
-			Rate: h.cfg.Rate, Interval: time.Second, Burst: h.cfg.Burst, MaxConcurrent: h.cfg.MaxConcurrent,
-		})
-	case LimiterDB:
-		db, err := openPool(scopedDSN, h.cfg.limiterConnections())
-		if err != nil {
-			return fmt.Errorf("loadtest: open limiter pool: %w", err)
-		}
-		h.limiterDB = db
-		holdTTL := time.Duration(0)
-		if h.cfg.MaxConcurrent > 0 {
-			holdTTL = leaseFor(h.cfg) * 4 // comfortably longer than any job, per HoldTTL's rule
-		}
-		lim, err := flywheel.NewDBLimiter(db.ex, flywheel.DBLimiterConfig{
-			Rate: h.cfg.Rate, Interval: time.Second, Burst: h.cfg.Burst,
-			MaxConcurrent: h.cfg.MaxConcurrent, HoldTTL: holdTTL,
-		})
-		if err != nil {
-			return fmt.Errorf("loadtest: build limiter: %w", err)
-		}
-		h.limiter = lim
-	}
-	return nil
 }
 
 // replayRetryBackoff is the fixed retry delay a fail-fraction run gives its worker,
@@ -658,7 +626,7 @@ func (h *Harness) Close(ctx context.Context) error {
 
 	h.stopRunners()
 
-	for _, db := range []pgdb{h.work, h.probe, h.sched, h.limiterDB} {
+	for _, db := range []pgdb{h.work, h.probe, h.sched} {
 		closePool(db)
 	}
 

@@ -43,7 +43,7 @@ What is guaranteed, and what is yours to handle.
 | [The exactly-once contract](CONTRACT.md) | What the runtime guarantees and what a worker must make idempotent. Read it before you write a worker with side effects. |
 | [The local daemon](guides/local-daemon.md) | Running scripts, build tasks and HTTP calls from a config file, keeping their secrets out of the database, and reloading the file. Read it if you are replacing cron. |
 | [The `flywheel` CLI](../cmd/flywheel/README.md) | Installing the CLI, every command, and every config setting. Read it when you run or script the daemon. |
-| [Example programs](#examples) | Six complete programs, from the smallest to an API server. Read one to start from. |
+| [Example programs](#examples) | Seven complete programs, from the smallest to an API server. Read one to start from. |
 
 ### Examples
 
@@ -58,6 +58,8 @@ Clone the repository and run one with `go run ./examples/<name>`:
   what follows it. It ends by itself, and prints what happened.
 - **[`split-executors`](../examples/split-executors)**: one registry across a long-running pool and a bounded one,
   routed by `ExecutorClass`.
+- **[`fair-customers`](../examples/fair-customers)**: a service on PostgreSQL with all its parts, a node, a scheduler, a hub and
+  an HTTP handler that enqueues, and a limit of two jobs at once for each customer, over all of its copies.
 - **[`dashboard-api`](../examples/dashboard-api)**: the operator API's read routes over an existing database, behind a
   bearer token.
 
@@ -69,11 +71,12 @@ To test the jobs of your own program, see [Testing your jobs](guides/testing.md)
 
 | Page | What it covers, and when to read it |
 |---|---|
-| [Enqueueing](guides/enqueueing.md) | Insert options, tags and metadata, bulk enqueue, fairness between batches, and waiting on a job. Read it when you write a producer. |
+| [Enqueueing](guides/enqueueing.md) | Insert options, tags and metadata, bulk enqueue, fair shares of a queue, and waiting on a job. Read it when you write a producer. |
 | [Jobs that expire](guides/expiring-jobs.md) | Dropping work that comes too late: an expiry for a job or a kind, what follows an expired job, schedules after an outage, and bringing a job back. Read it when a job is worthless late. |
-| [Enqueue cookbook](COOKBOOK.md) | Recipes for deduplication, joining a job in flight, side effects that must happen once, an undo, and a batch. Read it when you choose a unique key. |
+| [Enqueue cookbook](COOKBOOK.md) | Recipes for deduplication, joining a job in flight, side effects that must happen once, an undo, a batch, and a limit per customer. Read it when you choose a unique key. |
 | [Database layers](DATABASE.md) | The executor every call takes, enqueueing inside your transaction, how writers share a SQLite file, using an ORM, and the schema files. Read it when you wire the database. |
 | [Workers and concurrency](guides/workers-and-concurrency.md) | Registering a worker, the ready-made ones, slots, claims, backoff, errors that are not retried, and stopping a process without losing work. Read it when you write a worker or configure a runner. |
+| [Limits](guides/limits-and-admission.md) | How many jobs of one customer or one API key run at once, and how fast they start, across every process. Changing that while the fleet runs, and seeing who waits. Read it when one customer can fill a queue, or a provider rate-limits you. |
 | [Deploys and job kinds](guides/deploys-and-kinds.md) | What a deploy does to running jobs, shipping a new kind, describing kinds, and worker defaults. Read it before your first deploy, and before one that adds a worker. |
 | [Leases and cancellation](guides/leases-and-cancellation.md) | Crash recovery, the heartbeat, the fence, cancelling a running job, and what a worker does when it is told to stop. Read it when jobs run for longer than a few seconds. |
 | [Run output, progress, and logs](guides/run-output-and-logs.md) | What each attempt records, its limits, and how secrets are masked. Read it before you build a run table of your own. |
@@ -106,7 +109,6 @@ To test the jobs of your own program, see [Testing your jobs](guides/testing.md)
 | Page | What it covers, and when to read it |
 |---|---|
 | [Tuning guide](TUNING.md) | Each setting's measured effect and how to size it. Read it when a default does not fit. |
-| [Limits and admission](guides/limits-and-admission.md) | Gating claims on a downstream's budget, and changing limits at runtime. Read it when a provider rate-limits you. |
 | [The scheduler and retention](guides/scheduler-and-retention.md) | Leader election, bounded maintenance, retention windows, and the queue-health line. Read it before the tables grow large. |
 | [Benchmarks](BENCHMARKS.md) | The measured baseline, its environment, and the commands behind every number. Read it when you size a deployment. |
 | [One-hour soak report](benchmarks/soak-1h-local.md) | The generated report of one local soak run. Read it to see what the soak harness checks. |

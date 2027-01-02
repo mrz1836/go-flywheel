@@ -185,8 +185,9 @@ type InspectIndexOpts struct {
 
 // ExplorerIndexSet returns the opt-in indexes that serve QueryJobs' and
 // CountJobs' common shapes on the jobs table, for the given dialect name, in
-// order: jobs_explore_kind, jobs_explore_queue, jobs_explore_state, and, on
-// PostgreSQL alone, jobs_explore_tags. Each is IndexPerformance.
+// order: jobs_explore_kind, jobs_explore_queue, jobs_explore_state, on
+// PostgreSQL alone jobs_explore_tags, and jobs_explore_limit. Each is
+// IndexPerformance.
 //
 //   - jobs_explore_kind (kind, id) serves a kind filter newest or oldest first,
 //     and its count.
@@ -195,6 +196,11 @@ type InspectIndexOpts struct {
 //     where jobs_state alone would sort every job in that state.
 //   - jobs_explore_tags, a GIN index on tags (jsonb_path_ops) over the jobs that
 //     carry any, serves a tag filter.
+//   - jobs_explore_limit (limit_name, limit_key, id) over the jobs under a limit
+//     serves a filter by one key of a limit (JobQuery.LimitKeys), newest or oldest
+//     first. Without it the jobs that wait for the limit to have room, and those in
+//     the states available, retryable, scheduled and running, are found by the
+//     runtime's own indexes, and only the others as a kind's are.
 //
 // They are never part of IndexSet, Indexes, Migrate, or a plain InstallIndexes,
 // and InspectIndexes never reports them, because each costs every write on
@@ -216,7 +222,8 @@ func ExplorerIndexSet(dialect string) ([]Index, error) {
 
 // explorerIndexes is ExplorerIndexSet's entries for dialect, which IndexSet has
 // already gated. The B-tree entries are portable; the tags index is PostgreSQL's
-// GIN, which SQLite cannot express.
+// GIN, which SQLite cannot express. A new entry goes last: hosts take the others by
+// their place.
 func explorerIndexes(dialect string) []Index {
 	set := []Index{
 		{
@@ -238,7 +245,10 @@ func explorerIndexes(dialect string) []Index {
 			DDL: `CREATE INDEX IF NOT EXISTS jobs_explore_tags ON jobs USING gin (tags jsonb_path_ops) WHERE tags <> '[]'::jsonb AND deleted_at IS NULL`,
 		})
 	}
-	return set
+	return append(set, Index{
+		Name: "jobs_explore_limit", Kind: IndexPerformance, Table: "jobs",
+		DDL: `CREATE INDEX IF NOT EXISTS jobs_explore_limit ON jobs (limit_name, limit_key, id) WHERE limit_name IS NOT NULL AND deleted_at IS NULL`,
+	})
 }
 
 // checkExtraIndexes refuses an extra index whose name set declares, which would
@@ -767,7 +777,7 @@ func readInstalledIndexDefs(ctx context.Context, ex Executor, extraNames []strin
 	switch d := dialectOf(ex); d {
 	case DialectPostgres:
 		var a sqlArgs
-		tables := `i.tablename IN ('jobs', 'job_runs', 'job_periodics', 'limiter_buckets', 'limiter_holds',
+		tables := `i.tablename IN ('jobs', 'job_runs', 'job_periodics',
 			                      'job_run_finishes', 'job_stats_hourly', 'job_audit', 'job_error_groups_hourly',
 			                      'job_queue_samples', 'job_nodes', 'job_run_logs', 'job_keys')`
 		if len(extraNames) > 0 {
@@ -1004,9 +1014,9 @@ func runtimeIndexes() []Index {
 			DDL: `CREATE INDEX IF NOT EXISTS jobs_limit_held ON jobs (limit_name, limit_key, queue, priority, scheduled_at) WHERE hold_reason = 'limit' AND deleted_at IS NULL`,
 		},
 		{
-			// Performance: how many slots of a key are in use. The lock on the key's row makes
-			// the count right, and this makes it fast. A job is due when it is let in, so the
-			// slots in use are at the end of the key's range, and job_keys.used_from says where
+			// Performance: how many jobs of a key have a place. The lock on the key's row makes
+			// the count right, and this makes it fast. A job is due when it is let in, so those
+			// that count are at the end of the key's range, and job_keys.used_from says where
 			// they begin: what lies before are the entries of jobs that have finished, which
 			// PostgreSQL can't remove while some old transaction could still see them.
 			Name: "jobs_limit_used", Kind: IndexPerformance, Table: "jobs",
@@ -1074,21 +1084,6 @@ func runtimeIndexes() []Index {
 			// UpsertPeriodic an upsert rather than an append.
 			Name: "idx_job_periodics_slug", Kind: IndexCorrectness, Table: "job_periodics",
 			DDL: `CREATE UNIQUE INDEX IF NOT EXISTS idx_job_periodics_slug ON job_periodics (slug)`,
-		},
-		{
-			// Performance: the DBLimiter's inline expiry reclaim. Acquire runs
-			// DELETE ... WHERE resource = ? AND expires_at < ? before every held
-			// count, and the composite key serves that predicate directly. It is a
-			// performance index, not a correctness one: admission stays correct
-			// without it (the reclaim still runs), only slower at depth.
-			Name: "limiter_holds_resource", Kind: IndexPerformance, Table: "limiter_holds",
-			DDL: `CREATE INDEX IF NOT EXISTS limiter_holds_resource ON limiter_holds (resource, expires_at)`,
-		},
-		{
-			// Performance: the sweeper's global expiry scan, which is not scoped to a
-			// resource and so wants expires_at leading.
-			Name: "limiter_holds_expiry", Kind: IndexPerformance, Table: "limiter_holds",
-			DDL: `CREATE INDEX IF NOT EXISTS limiter_holds_expiry ON limiter_holds (expires_at)`,
 		},
 		{
 			// Performance: one target's history, newest or oldest first — what

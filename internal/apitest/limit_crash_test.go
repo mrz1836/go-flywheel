@@ -22,9 +22,7 @@ var crashLimit = flywheel.LimitKey{Name: "customer", Key: "42"}
 // storeCrashLimit stores the rule of crashLimit.
 func storeCrashLimit(t *testing.T, db flywheel.Executor) {
 	t.Helper()
-	_, err := db.Exec(t.Context(), `INSERT INTO job_limits (name, source, scope, limit_key, max_concurrent, updated_at)
-		VALUES ('customer', 'declared', 'all', '', 1, $1)`, time.Now().UTC())
-	require.NoError(t, err)
+	require.NoError(t, flywheel.DeclareLimits(t.Context(), db, map[string]flywheel.LimitRule{crashLimit.Name: {MaxConcurrent: 1}}))
 }
 
 // haltingDB is a database that stops its process for good between an attempt's commit and

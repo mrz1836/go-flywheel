@@ -15,7 +15,7 @@ import (
 //nolint:gochecknoglobals // shared expectation fixtures for the migrate tests
 var (
 	migrateTables = []string{
-		"jobs", "job_runs", "job_periodics", "limiter_buckets", "limiter_holds", "job_run_finishes", "job_stats_hourly",
+		"jobs", "job_runs", "job_periodics", "job_run_finishes", "job_stats_hourly",
 		"job_audit", "job_kinds", "job_error_groups_hourly", "job_queue_samples", "job_nodes", "job_queues",
 		"job_run_logs", "job_limits", "job_keys", "job_key_nudges",
 	}
@@ -41,8 +41,6 @@ var (
 		"jobs_finished",
 		"job_runs_job_attempt",
 		"idx_job_periodics_slug",
-		"limiter_holds_resource",
-		"limiter_holds_expiry",
 		"job_audit_target",
 		"job_audit_created",
 		"job_error_groups_fingerprint",

@@ -28,14 +28,14 @@ func BenchmarkRunStatsReadCalls(b *testing.B) {
 }
 
 // The benchmark fixture's size: two days of runs, rolled up but for the last
-// two hours, and beside them the control history, nodes, limiters, queue
+// two hours, and beside them the control history, nodes, limits, queue
 // samples and log lines a busy deployment holds.
 const (
 	benchStatsRuns    = 20_000
 	benchStatsSpan    = 48 * time.Hour
 	benchAuditEntries = 1000
 	benchNodes        = 50
-	benchLimiters     = 20
+	benchLimits       = 20
 	benchLogLines     = 200
 )
 
@@ -94,21 +94,15 @@ func seedRunStatsBench(b *testing.B, db Executor, now time.Time) string {
 	}
 	benchCreate(b, db, nodes)
 
-	var (
-		buckets []limiterBucketRow
-		holds   []limiterHoldRow
-	)
-	for i := range benchLimiters {
-		resource := fmt.Sprintf("bench:res-%02d", i)
-		buckets = append(buckets, limiterBucketRow{Resource: resource, Tokens: i, RefilledAt: now, UpdatedAt: now})
-		for h := range 3 {
-			holds = append(holds, limiterHoldRow{
-				Token: ids.NewID(), Resource: resource, N: 1, ExpiresAt: now.Add(time.Duration(h-1) * time.Minute),
-			})
-		}
+	rules := make(map[string]LimitRule, benchLimits)
+	for i := range benchLimits {
+		name := fmt.Sprintf("bench-%02d", i)
+		rules[name] = LimitRule{MaxConcurrent: 1 + i}
+		insertUnderLimit(b, db, 3, LimitKey{Name: name, Key: "k"}, StateHeld, HoldLimit)
 	}
-	benchCreate(b, db, buckets)
-	benchCreate(b, db, holds)
+	if err := DeclareLimits(context.Background(), db, rules); err != nil {
+		b.Fatalf("seed limits: %v", err)
+	}
 
 	samples := make([]jobQueueSampleRow, 0, 1440)
 	for m := range 1440 {
@@ -150,10 +144,6 @@ func benchCreate[T any](b *testing.B, db Executor, rows []T) {
 		for _, r := range rows {
 			insertNode(b, db, r)
 		}
-	case []limiterBucketRow:
-		insertLimiterBucketRows(b, db, rows...)
-	case []limiterHoldRow:
-		insertLimiterHoldRows(b, db, rows...)
 	case []jobQueueSampleRow:
 		insertQueueSampleRows(b, db, rows...)
 	case []jobRunLogRow:
@@ -215,7 +205,7 @@ func benchRunStatsReadCalls(b *testing.B, db Executor) {
 			return err
 		}},
 		{"ListNodes", func(ctx context.Context) error { _, err := ListNodes(ctx, db, ListNodesParams{}); return err }},
-		{"ListLimiters", func(ctx context.Context) error { _, err := ListLimiters(ctx, db); return err }},
+		{"ListLimits", func(ctx context.Context) error { _, err := ListLimits(ctx, db); return err }},
 		{"ListRunLogs200", func(ctx context.Context) error {
 			_, err := ListRunLogs(ctx, db, runID, ListRunLogsParams{})
 			return err

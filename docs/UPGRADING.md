@@ -12,12 +12,195 @@ you run, or a later one.
 
 ## Contents
 
+- [From v0.53.1](#from-v0531)
 - [From v0.52.0](#from-v0520)
 - [From v0.51.1](#from-v0511)
 - [From v0.51.0](#from-v0510)
 - [From v0.50.0](#from-v0500)
 - [From v0.49.0](#from-v0490)
 - [From v0.47.0 or earlier](#from-v0470-or-earlier)
+
+<br>
+
+## From v0.53.1
+
+A job can now be under a [limit](guides/limits-and-admission.md): two at once for each customer, say, or ten starts a second for
+each API key, over every process and queue. Limits replace the limiter that processes shared through the database, `DBLimiter`,
+which is gone. How you upgrade depends on which of them you use:
+
+| You | Do this |
+|---|---|
+| have a `DBLimiter` | Migrate the database, and [replace the processes that have one last](#replace-a-dblimiter). Then read [`DBLimiter` is gone](#dblimiter-is-gone) |
+| have none, and give no job a limit yet | [Migrate the database](INTEGRATING.md#upgrading-an-existing-database), then deploy, as always. Nobody has to stop: both releases can run on the migrated database |
+| want to use limits | The same, and give the first job its limit [in a later deploy](#no-limit-before-every-process-is-replaced). To have them at once, migrate, stop every process of the old release, and start the new one |
+
+The compiler finds the Go names that are gone. It finds none of these:
+
+| You | Read |
+|---|---|
+| list the live states, in SQL or in code, or have a `switch` over a job's state | [A sixth live state](#a-sixth-live-state) |
+| name the indexes `jobs_unique_active_key` or `jobs_expiring` in a check or a migration of your own | [New indexes, and two that replaced others](#new-indexes-and-two-that-replaced-others) |
+| call `/v1/limiters` of the operator API, or `flywheel limits` in a script | [`DBLimiter` is gone](#dblimiter-is-gone) |
+| have a `Driver` that writes `Dequeue` or `Finalize` itself | [A `Driver` of your own knows limits](#a-driver-of-your-own-knows-limits) |
+
+### No limit before every process is replaced
+
+v0.53.1 runs on the migrated database as before, as long as no job is under a limit. It knows neither limits nor the state
+`held`, in which their jobs wait:
+
+- **It takes a held job for a finished one.** When it ends a job of a batch whose others are held, it enqueues what follows the
+  batch, though most of it hasn't run.
+- **It goes past limits.** A job that it retries, resumes or replays is available at once, whatever room there is.
+- **It lets nobody in.** When it ends a job that had a place, the next one of its key waits for the lease sweep.
+
+Operator tools do the same as runners: an old `flywheel jobs retry` passes a limit, and an old `flywheel jobs cancel` can end
+a batch too early. So replace the command wherever it is installed, before the first job gets a limit. `flywheel doctor` of the
+new release names each registered node that still runs an older one, and fails for it once a job is under a limit. It can't see a
+process that registers no node.
+
+A kind's `Defaults` put its jobs under a limit too, so leave `Limit` out of the workers of this deploy as well.
+
+### Replace a `DBLimiter`
+
+**Nobody has to stop for the migration.** The two tables that a `DBLimiter` counts in stay, so the old processes go on holding to it
+while you migrate, and while the new release starts beside them. But the new release doesn't know it: a runner of it on the same
+queue claims past it. And a limit, which takes its place, needs every old process gone. So replace those processes last:
+
+1. **Migrate,** with `flywheel migrate`, `flywheel.Migrate`, or your own tool and `0007_keyed_limits.sql`, and then the indexes.
+   Until then a `Runner`, a `Scheduler` and a `Node` of the new release refuse to start, with `ErrSchemaOutdated`.
+2. **Replace every process that has no `DBLimiter`,** and the `flywheel` command, and give no job a limit yet. Leave the queues
+   that a `DBLimiter` guards to the old processes.
+3. **Stop those as well.** From here on the jobs on their queues wait, and nothing of the old release runs.
+4. **Start the new release on these queues too,** with the rules declared and the jobs under their limits.
+
+When all of your processes are one program, steps 2 to 4 are one: stop them all, and start the new release.
+
+**The overrides that `SetLimiterBudget` stored stay in the old table,** where this release doesn't look. Read them before or after
+the upgrade, and set those you want to keep with `SetLimit` or `flywheel limits set`:
+
+```sql
+SELECT resource, max_concurrent_override, rate_override, burst_override FROM limiter_buckets
+WHERE max_concurrent_override IS NOT NULL OR rate_override IS NOT NULL OR burst_override IS NOT NULL;
+```
+
+**Drop `limiter_buckets` and `limiter_holds` once the old release is gone for good,** or leave them to a later release, which
+will. `flywheel doctor` reminds you while there is something in them. If you drop them and the old release comes back after all, a
+runner that has a `DBLimiter` refuses to start until its `Migrate` has made them again.
+
+**When the old release migrates the database again,** two old indexes come back. The next `Migrate` of the new one drops them.
+[Rolling back](INTEGRATING.md#rolling-back) says what to do with jobs that are held.
+
+### `DBLimiter` is gone
+
+It guarded a runner, so each thing it protected took a runner and a queue. A limit is on the job. It needs neither, no
+`HoldTTL` to guess, and no sweeper, and a job that waits for it takes no slot. `Limiter`, `NewTokenBucket` and the limiter
+settings of a `Runner` stay as they are.
+
+Before:
+
+```go
+limiter, err := flywheel.NewDBLimiter(db, flywheel.DBLimiterConfig{
+    Rate: 10, Interval: time.Second, MaxConcurrent: 5, HoldTTL: 10 * time.Minute,
+})
+if err != nil {
+    return err
+}
+go limiter.RunSweeper(ctx)
+runner := flywheel.RunnerConfig{
+    DB: db, Registry: registry, Queues: []string{"mail"},
+    Limiter: limiter, Resource: "mail-api",
+}
+```
+
+After. Declare the rule at every start, before the first insert:
+
+<!-- snippet:declare-the-rule -->
+```go
+err := flywheel.DeclareLimits(ctx, db, map[string]flywheel.LimitRule{
+    "mail-api": {MaxConcurrent: 5, Rate: 10, Interval: time.Second, Burst: 10},
+})
+```
+
+And name it in the `Defaults` of each worker that the runner served:
+
+<!-- snippet:name-the-limit -->
+```go
+func (MailWorker) Defaults() flywheel.InsertOpts {
+    return flywheel.InsertOpts{Limit: flywheel.LimitKey{Name: "mail-api"}}
+}
+```
+
+That covers the jobs which are in the queue already. Look at two of the numbers:
+
+- **`Burst` is 1 unless you say more.** It was `Rate`. Set it, as above, to keep what you had.
+- **`MaxConcurrent` is at most 1,000.**
+
+What each name became:
+
+| Before | After |
+|---|---|
+| `NewDBLimiter`, `DBLimiterConfig`, and the limiter with its `RunSweeper` | `DeclareLimits`, `LimitRule`, and a `Limit` on the jobs or their kind |
+| `SetLimiterBudget(ctx, db, resource, LimiterBudget{MaxConcurrent: &two})`, which replaced single numbers | `SetLimit(ctx, db, name, &LimitRule{MaxConcurrent: 2})`. The rule is whole: what it leaves zero is no cap |
+| `SetLimiterBudget` with the zero `LimiterBudget` | `SetLimit` with a nil rule. The zero `LimitRule` lifts the limit |
+| `ListLimiters`, `LimiterInfo` | `ListLimits`, `ListLimitKeys` for who waits, and `GetLimitKey` for one of them |
+| `flywheel limits set <resource> --max-concurrent none` | `flywheel limits set <name> --clear`. The columns of `flywheel limits`, and the fields of its `--json`, are others |
+| `GET /v1/limiters`, `PUT /v1/limiters/{resource}/budget` | `GET /v1/limits` and `/v1/limits/{name}/keys`, `PUT` and `DELETE /v1/limits/{name}/override`, and `/v1/limits/{name}/keys/{key}` for one key |
+| the actions `limiters.read` and `limiters.set_budget`, and `Target.Resource` | `limits.read`, `limits.set` and `limits.clear`, and `Target.Limit` |
+
+The entries of old overrides stay in the control history, under `AuditTargetLimiter`. New ones have the limit's name there, and
+in `from` and `to` the override before and after, a whole rule each, or `null` for none.
+
+### A sixth live state
+
+`held` joins `available`, `running`, `retryable`, `scheduled` and `paused`. No job has it before you give one a limit.
+
+- **In SQL of your own,** add it wherever you list the live states. `finalized_at IS NULL` asks the same without a list.
+
+  ```sql
+  -- Before: state IN ('available', 'running', 'retryable', 'scheduled', 'paused')
+  SELECT queue, count(*) FROM jobs WHERE finalized_at IS NULL AND deleted_at IS NULL GROUP BY queue;
+  ```
+
+- **In Go,** `flywheel.NonTerminalStates()` has it. Give `flywheel.StateHeld` a case in a `switch`.
+- **Beside the other counts there is a `Held`,** in `QueueDepth`, `QueueInfo`, `QueueDepthPoint` and `QueueHealth`, and a column
+  `held` in `job_queue_samples`. A held job is in none of the others, so a sum of them needs it. One that is due later is held
+  too, and not in `ScheduledAhead`.
+- **The line `jobs: queue health` has a field `held`.**
+- **The operator API** has `held` among the states, and `limit` and `hold` on a job. A client generated from its document, with a
+  closed list of states, has to be generated again.
+
+### New indexes, and two that replaced others
+
+`Migrate` builds six indexes, and so does `InstallIndexes` where your own tool migrates. Five are on `jobs`, so on a large
+PostgreSQL table build them without blocking your writers: `flywheel migrate --concurrently --lock-timeout 5s`, or
+`Concurrently` and `LockTimeout` in `MigrateOpts` or `IndexOpts`. `flywheel serve` does so by itself. Three hold only jobs
+under a limit.
+
+`jobs_active_key` replaces `jobs_unique_active_key`, and `jobs_expiry` replaces `jobs_expiring`, since the old two don't cover
+`held`. Each old one is dropped once the new ones are in place, so a `UniqueActiveKey` is never free in between. If a check or a
+migration of yours names an old index, change the name.
+
+### A `Driver` of your own knows limits
+
+One that wraps a built-in driver, and calls its `Dequeue` and its `Finalize`, has nothing to do. One that writes them itself, and
+whose jobs get limits, does two things more:
+
+- **`Dequeue` sets `RawJob.Limit`** from the columns `limit_name` and `limit_key`. Without it the next job of a key waits for
+  the lease sweep.
+- **`Finalize` stores a retry or a snooze of such a job as `held`,** and returns `FinalizeOutcome.Held`. Set `hold_reason` to `due`,
+  `hold_until` to the time it is due, and `held_at` to now. Without it the job keeps its place while it waits.
+
+### What else is different
+
+- **A scheduler looks for held jobs each second, and a runner every five,** with one read of a few index entries. So a
+  `Scheduler` refuses to start without `job_queues` as well.
+- **An index that a concurrent build left invalid is [built again](DATABASE.md#an-invalid-index)** by the next `Migrate` or
+  `InstallIndexes`. A unique one was reported as drift, and needed `Reconcile`.
+- **`InstallStorageParameters` also sets those of `job_keys`.**
+- **`ExplorerIndexSet` has one more,** `jobs_explore_limit`, at the end of the list.
+- **A registering node stores the release of go-flywheel that it runs,** in `job_nodes.runtime_version`. `flywheel nodes` shows it as
+  `RUNTIME`.
+- **[The Grafana dashboard](dashboards/README.md) shows the held jobs** by queue and reason. Import it again.
 
 <br>
 

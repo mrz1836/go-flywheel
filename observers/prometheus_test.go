@@ -29,6 +29,11 @@ func TestWritePrometheusRendersKnownExposition(t *testing.T) {
 		InFlight:       1,
 		ScheduledAhead: 0,
 		OldestReadyAge: 600 * time.Second,
+		Held: []flywheel.HeldCount{
+			{Queue: "default", Reason: flywheel.HoldDue, Count: 4},
+			{Queue: "default", Reason: flywheel.HoldLimit, Count: 120},
+			{Queue: `re"ports`, Reason: flywheel.HoldLimit, Count: 1},
+		},
 	}
 
 	var buf bytes.Buffer
@@ -63,7 +68,12 @@ func TestWritePrometheusRendersKnownExposition(t *testing.T) {
 		"flywheel_queue_inflight 1\n" +
 		"# HELP flywheel_queue_oldest_ready_seconds Age in seconds of the oldest claimable job (queue lag).\n" +
 		"# TYPE flywheel_queue_oldest_ready_seconds gauge\n" +
-		"flywheel_queue_oldest_ready_seconds 600\n"
+		"flywheel_queue_oldest_ready_seconds 600\n" +
+		"# HELP flywheel_jobs_held Jobs kept out of the claim until their time comes or their limit has room, by queue and reason.\n" +
+		"# TYPE flywheel_jobs_held gauge\n" +
+		"flywheel_jobs_held{queue=\"default\",reason=\"due\"} 4\n" +
+		"flywheel_jobs_held{queue=\"default\",reason=\"limit\"} 120\n" +
+		"flywheel_jobs_held{queue=\"re\\\"ports\",reason=\"limit\"} 1\n"
 	assert.Equal(t, want, buf.String(), "the full exposition is deterministic and well-formed")
 }
 

@@ -10,7 +10,7 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// TestInstalledExplorerIndexesInspectCleanPostgres proves the four explorer
+// TestInstalledExplorerIndexesInspectCleanPostgres proves the five explorer
 // indexes, the GIN tags index included, install concurrently and inspect clean
 // on PostgreSQL; that an absent one is drift only to a host that claims it; that
 // a drifted one is reported and rebuilt, and an invalid one repaired, by
@@ -20,7 +20,7 @@ func TestInstalledExplorerIndexesInspectCleanPostgres(t *testing.T) {
 	ctx := context.Background()
 	db := NewPostgresIsolatedDB(t)
 	set := explorerSet(t, "postgres")
-	require.Len(t, set, 4)
+	require.Len(t, set, 5)
 
 	require.NoError(t, InstallIndexesWithOptions(ctx, db, IndexOpts{ExtraIndexes: set, Concurrently: true}))
 	for _, idx := range set {

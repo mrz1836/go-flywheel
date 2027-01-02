@@ -303,7 +303,7 @@ type attemptTimes struct {
 // built-in driver stamps the database's now(), or on SQLite the clock's once it has
 // the file, in place of at.finished, and measures duration_ms from at.started to
 // at.finished. It fills in at's finishedOn and finalizeDuration, which includes the
-// time it spent on tries that failed. The slot that it freed under a limit is the Runner's
+// time it spent on tries that failed. The place that it freed under a limit is the Runner's
 // to release (owe).
 func (r *Runner) finalize(
 	ctx context.Context, raw RawJob, runID string, result Result, finalErr error, at *attemptTimes, retry writeRetry,
@@ -332,7 +332,7 @@ func (r *Runner) finalize(
 		r.gate.learn()
 	}
 	freed := call.freed
-	if !out.Superseded && (out.Held || !usesSlot(out.State)) {
+	if !out.Superseded && (out.Held || !hasPlace(out.State)) {
 		freed = append(freed, raw.Limit) // a Driver of the host's own says so by its outcome alone
 	}
 	r.owe(freed...)

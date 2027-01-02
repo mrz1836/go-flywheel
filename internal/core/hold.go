@@ -13,17 +13,32 @@ import (
 // every other state, and the partial indexes on them rest on that. So whatever takes a job out
 // of the state clears them with it (clearHold).
 //
-// A job under a limit is inserted held, for due, and comes out of its hold in one place, the
-// gate (gatePass), which lets in as many of a key's jobs as its rule allows. A job uses a slot
-// of its key exactly while it is in one of the states of slotStatesSQL. Nothing is written to
-// take a slot or to give it back: whatever ends the job, holds it or pauses it frees the slot
-// with the state. So no crash leaks one. What frees a slot calls freeSlots last, which has the
-// key's next job let in.
+// A job under a limit is inserted held, for its due time. The words for what follows are:
+//
+//   - A job has a place under its limit while it is available, running, retryable or scheduled
+//     (placeStatesSQL). Nothing else is written for it, so whatever ends, holds or pauses the
+//     job frees the place with the state, and no crash leaks one. A slot is a Runner's.
+//   - The gate lets a job in: it gives a held job a place, and nothing else does. That happens
+//     in a look at the job's key, which locks the key, reads what it has, decides, and writes
+//     that.
+//   - A pass of the gate looks at the keys of jobs that have come due, at those that were
+//     nudged and at those whose time for another look has come. A release looks at keys of
+//     which places have just been freed, and the sweep's walk at all there are, for what was
+//     missed.
+//   - A nudge is a row that commits with a change, and has the next pass look at keys.
+//
+// This file has the types and the columns. hold_decide.go decides who gets in, without a
+// database. hold_lock.go locks keys, and hold_gate.go has the look and the pass,
+// hold_release.go the release, hold_sweep.go the walk and hold_nudge.go the nudges. The
+// statements are in hold_postgres.go and hold_sqlite.go, and what both share in hold_sql.go.
+// hold_runner.go is a Runner's part, hold_controls.go that of the controls, and hold_kinds.go
+// has the limit that a kind names. limit_rules.go and limit_list.go set the rules and list
+// them.
 
-// LimitKey is a limit and a key of it. The limit's rule counts the jobs of each key separately,
-// such as those of each customer. It is written name=key.
+// LimitKey is a limit and a key of it. The limit's rule counts the jobs of each key
+// separately, such as those of each customer. It is written name=key.
 type LimitKey struct {
-	// Name is the name of the rule. It has no "=" in it.
+	// Name is the name of the rule. It has no "=" in it, and no space at either end.
 	Name string `json:"name"`
 	// Key is what the rule counts separately, such as a customer's id. Jobs of the Name without a
 	// Key are counted together.
@@ -45,15 +60,39 @@ const maxLimitBytes = 256
 func (k LimitKey) check() error {
 	switch {
 	case k.Name == "" && k.Key != "":
-		return newValidationError("limit", "has a key and no name")
-	case len(k.Name) > maxLimitBytes || len(k.Key) > maxLimitBytes:
-		return newValidationError("limit", "has a name or a key longer than "+strconv.Itoa(maxLimitBytes)+" bytes")
-	case strings.Contains(k.Name, "="):
-		return newValidationError("limit", `has an "=" in its name, where its key begins`)
-	case storableText(k.Name) != k.Name || storableText(k.Key) != k.Key:
-		return newValidationError("limit", "holds a NUL or invalid UTF-8")
+		return newValidationError("limit", "has a key and no name: give the Name too, or insert through a Client whose Registry knows the kind "+
+			"(ClientOpts.Registry), when its worker names the limit")
+	}
+	if fault := limitNameFault(k.Name); fault != "" {
+		return newValidationError("limit", "has a name that "+fault)
+	}
+	if fault := limitKeyFault(k.Key); fault != "" {
+		return newValidationError("limit", "has a key that "+fault)
 	}
 	return nil
+}
+
+// limitNameFault says what is wrong with name as a limit's, and nothing when it may be one. It
+// names no function or field, since it is read in the command line and the operator API too.
+func limitNameFault(name string) string {
+	switch {
+	case strings.Contains(name, "="):
+		return `has an "=" in it, where a key begins: give the key apart`
+	case strings.TrimSpace(name) != name:
+		return "begins or ends with a space, and so is another than the one without"
+	}
+	return limitKeyFault(name)
+}
+
+// limitKeyFault is limitNameFault for a key, which may have more in it.
+func limitKeyFault(key string) string {
+	switch {
+	case len(key) > maxLimitBytes:
+		return "is longer than " + strconv.Itoa(maxLimitBytes) + " bytes"
+	case storableText(key) != key:
+		return "holds a NUL or invalid UTF-8"
+	}
+	return ""
 }
 
 // limited reports whether k is a limit, and not the zero value, which is none.
@@ -72,14 +111,14 @@ func inLockOrder(keys []LimitKey) []LimitKey {
 	return slices.Compact(keys)
 }
 
-// HoldReason is why a job is held. Its string values are the stable wire form persisted on
-// jobs rows.
+// HoldReason is why a job is held. JobView.Limit says under which limit. Its string values are
+// the stable wire form persisted on jobs rows.
 type HoldReason string
 
 // Recognized HoldReason values.
 const (
 	// HoldDue is a job under a limit whose time has not come yet, or has only just: when it
-	// does, the limit decides whether the job may run.
+	// does, the limit decides whether the job may run. JobHold.Until has the time.
 	HoldDue HoldReason = "due"
 	// HoldLimit is a job whose time has come, and for which its limit has had no room yet.
 	HoldLimit HoldReason = "limit"
@@ -98,9 +137,6 @@ func (r HoldReason) Valid() bool {
 // JobHold says why a job is held, and since when.
 type JobHold struct {
 	Reason HoldReason `json:"reason"`
-	// Name is what the job waits for, as LimitKey.String writes it for HoldLimit. It is empty
-	// for HoldDue, which waits for the time in Until.
-	Name string `json:"name,omitempty"`
 	// Since is when this hold began. A job that is held for one reason after another has a
 	// new one each time.
 	Since time.Time `json:"since"`
@@ -117,8 +153,8 @@ func limitOf(r jobRow) *LimitKey {
 	return new(limitKeyOf(r.LimitName, r.LimitKey))
 }
 
-// limitKeyOf returns the limit that the columns limit_name and limit_key hold, zero for none. The
-// name alone says whether there is one.
+// limitKeyOf returns the limit that the columns limit_name and limit_key hold, zero for none.
+// The name alone says whether there is one.
 func limitKeyOf(name, key *string) LimitKey {
 	if name == nil {
 		return LimitKey{}
@@ -126,20 +162,16 @@ func limitKeyOf(name, key *string) LimitKey {
 	return LimitKey{Name: *name, Key: deref(key)}
 }
 
-// setLimit puts a row that is being inserted under limit, unless that is zero: the job is held,
-// and its hold is written by the insert (insertJobsSQL).
+// setLimit puts a row that is being inserted under limit, unless that is zero: the job is
+// held, and its hold is written by the insert (insertJobsSQL).
 func (r *jobRow) setLimit(limit LimitKey) {
 	if limit.limited() {
 		r.State, r.LimitName, r.LimitKey = string(StateHeld), &limit.Name, &limit.Key
 	}
 }
 
-// slotStatesSQL is the condition that a job uses a slot of its key, as jobs_limit_used spells it.
-// See that index for why the state is an expression.
-const slotStatesSQL = `state || '' IN ('available', 'running', 'retryable', 'scheduled')`
-
-// usesSlot reports whether a job in state uses a slot of its key (slotStatesSQL).
-func usesSlot(state JobState) bool {
+// hasPlace reports whether a job in state has a place under its limit (placeStatesSQL).
+func hasPlace(state JobState) bool {
 	return state == StateRunning || slices.Contains(claimableStates, string(state))
 }
 
@@ -148,11 +180,7 @@ func holdOf(r jobRow) *JobHold {
 	if r.HeldAt == nil {
 		return nil
 	}
-	hold := &JobHold{Reason: HoldReason(deref(r.HoldReason)), Since: *r.HeldAt, Until: r.HoldUntil}
-	if limit := limitOf(r); limit != nil && hold.Reason == HoldLimit {
-		hold.Name = limit.String()
-	}
-	return hold
+	return &JobHold{Reason: HoldReason(deref(r.HoldReason)), Since: *r.HeldAt, Until: r.HoldUntil}
 }
 
 // clearHold has upd, the columns that a control writes to move a job to another state, end its

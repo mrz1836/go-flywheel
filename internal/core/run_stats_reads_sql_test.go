@@ -62,7 +62,7 @@ func runStatsReadsSQLSuite(t *testing.T, open dbOpener) {
 		{"the_control_history", checkAuditReads},
 		{"node_starts", checkNodeStartReads},
 		{"nodes", checkNodeReads},
-		{"limiters", checkLimiterReads},
+		{"limits", checkLimitReads},
 		{"queue_depth_history", checkQueueHistoryReads},
 		{"run_log_lines", checkRunLogReads},
 		{"reads_inside_a_callers_transaction", checkReadsInATransaction},
@@ -463,7 +463,7 @@ func checkQueueHealthReads(t *testing.T, db Executor) {
 			string(StateAvailable): 1, string(StateRetryable): 1, string(StateScheduled): 1,
 			string(StateRunning): 1, string(StateDiscarded): 1, string(StatePaused): 1,
 		},
-		Ready: 2, InFlight: 1, ScheduledAhead: 1, OldestReadyAge: 10 * time.Minute, SampledAt: runStatsNow,
+		Ready: 2, InFlight: 1, ScheduledAhead: 1, OldestReadyAge: 10 * time.Minute, Held: []HeldCount{}, SampledAt: runStatsNow,
 	}, got)
 }
 
@@ -819,75 +819,63 @@ func checkNodeReads(t *testing.T, db Executor) {
 	assert.True(t, runStatsNow.Add(-2*time.Minute).Equal(*draining.DrainRequestedAt))
 }
 
-// seedLimiterFixture writes three buckets, one with live holds, an expired
-// one and one that lapses at now itself, one whose only hold has expired, and
-// one with a hold due now, with overrides on two of them.
-func seedLimiterFixture(t testing.TB, db Executor, now time.Time) {
+// seedLimitFixture writes two rules, and the jobs of two keys of the one.
+func seedLimitFixture(t testing.TB, db Executor, now time.Time) {
 	t.Helper()
-	one, two, ten, twenty := 1, 2, 10, 20
-	insertLimiterBucketRows(t, db,
-		limiterBucketRow{Resource: "res:a", Tokens: 5, RefilledAt: now.Add(-time.Hour), UpdatedAt: now.Add(-time.Minute), MaxConcurrentOverride: &two},
-		limiterBucketRow{Resource: "res:b", Tokens: 0, RefilledAt: now.Add(-time.Hour), UpdatedAt: now.Add(-2 * time.Minute), RateOverride: &ten, BurstOverride: &twenty},
-		limiterBucketRow{Resource: "res:c", Tokens: 3, RefilledAt: now.Add(-time.Hour), UpdatedAt: now.Add(-3 * time.Minute), MaxConcurrentOverride: &one},
-	)
-	insertLimiterHoldRows(t, db,
-		limiterHoldRow{Token: ids.NewID(), Resource: "res:a", N: 2, ExpiresAt: now.Add(time.Minute)},
-		limiterHoldRow{Token: ids.NewID(), Resource: "res:a", N: 1, ExpiresAt: now.Add(30 * time.Second)},
-		limiterHoldRow{Token: ids.NewID(), Resource: "res:a", N: 5, ExpiresAt: now.Add(-time.Second)},
-		limiterHoldRow{Token: ids.NewID(), Resource: "res:b", N: 4, ExpiresAt: now.Add(-time.Minute)},
-		limiterHoldRow{Token: ids.NewID(), Resource: "res:c", N: 4, ExpiresAt: now},
-	)
+	ctx := fixedClockCtx(now)
+	require.NoError(t, DeclareLimits(ctx, db, map[string]LimitRule{"customer": {Rate: 1, Interval: time.Hour}, "mail-api": {MaxConcurrent: 4}}))
+	require.NoError(t, SetKeyLimit(ctx, db, "customer", "b", &LimitRule{MaxConcurrent: 2}))
+	insertUnderLimit(t, db, 3, LimitKey{Name: "customer", Key: "a"}, StateHeld, HoldLimit)
+	insertUnderLimit(t, db, 1, LimitKey{Name: "customer", Key: "b"}, StateRunning, "")
+	mustExec(t, withSQLiteTimes(db), `INSERT INTO job_keys (name, key, next_at, updated_at) VALUES ('customer', 'a', $1, $2)`,
+		now.Add(time.Minute), now)
 }
 
-// insertLimiterBucketRows inserts rows into limiter_buckets, every column
-// written. A zero updated_at is now.
-func insertLimiterBucketRows(t testing.TB, ex Executor, rows ...limiterBucketRow) {
+// checkLimitReads pins ListLimits and ListLimitKeys on a fixed clock, which says whether the next start of
+// a key is still to come.
+func checkLimitReads(t *testing.T, db Executor) {
 	t.Helper()
-	for _, r := range rows {
-		if r.UpdatedAt.IsZero() {
-			r.UpdatedAt = time.Now()
-		}
-		mustExec(t, ex, `INSERT INTO limiter_buckets (resource, tokens, refilled_at, updated_at, `+
-			`max_concurrent_override, rate_override, burst_override) VALUES ($1, $2, $3, $4, $5, $6, $7)`,
-			r.Resource, r.Tokens, r.RefilledAt, r.UpdatedAt, r.MaxConcurrentOverride, r.RateOverride, r.BurstOverride)
-	}
-}
-
-// insertLimiterHoldRows inserts rows into limiter_holds, every column written.
-func insertLimiterHoldRows(t testing.TB, ex Executor, rows ...limiterHoldRow) {
-	t.Helper()
-	for _, r := range rows {
-		mustExec(t, ex, insertHoldSQL, r.Token, r.Resource, r.N, r.ExpiresAt)
-	}
-}
-
-// checkLimiterReads pins ListLimiters: each bucket's stored tokens, update time
-// and overrides, its live holds summed (a hold due now is live) and their
-// soonest expiry, and an expired hold counting nothing.
-func checkLimiterReads(t *testing.T, db Executor) {
-	t.Helper()
-	seedLimiterFixture(t, db, runStatsNow)
-	infos, err := ListLimiters(fixedClockCtx(runStatsNow), db)
+	seedLimitFixture(t, db, runStatsNow)
+	ctx, at := fixedClockCtx(runStatsNow), runStatsNow.UTC()
+	hourly, four, two := LimitRule{Rate: 1, Interval: time.Hour}, LimitRule{MaxConcurrent: 4}, LimitRule{MaxConcurrent: 2}
+	limits, err := ListLimits(ctx, db)
 	require.NoError(t, err)
-	for i := range infos {
-		infos[i].UpdatedAt = infos[i].UpdatedAt.UTC()
-		if infos[i].NextHoldExpiry != nil {
-			infos[i].NextHoldExpiry = timePtrUTC(infos[i].NextHoldExpiry)
-		}
+	assert.Equal(t, []LimitInfo{
+		{Name: "customer", Rule: hourly, Source: LimitSourceDeclared, Declared: &hourly, KeyOverrides: 1, UpdatedAt: &at},
+		{Name: "mail-api", Rule: four, Source: LimitSourceDeclared, Declared: &four, UpdatedAt: &at},
+	}, limits)
+	keys, err := ListLimitKeys(ctx, db, LimitKeysParams{Name: "customer"})
+	require.NoError(t, err)
+	next := at.Add(time.Minute)
+	assert.Equal(t, LimitKeysPage{Items: []LimitKeyInfo{
+		{Key: "a", Rule: hourly, Source: LimitSourceDeclared, Held: JobCount{N: 3}, NextStart: &next, UpdatedAt: &at},
+		{Key: "b", Rule: two, Source: LimitSourceKeyOverride, InUse: JobCount{N: 1}, UpdatedAt: &at},
+	}}, keys)
+	own, err := ListLimitKeys(ctx, db, LimitKeysParams{Name: "customer", Overridden: true})
+	require.NoError(t, err)
+	assert.Equal(t, LimitKeysPage{Items: keys.Items[1:]}, own)
+	for _, want := range append(keys.Items, LimitKeyInfo{Key: "", Rule: hourly, Source: LimitSourceDeclared, UpdatedAt: &at}) {
+		got, err := GetLimitKey(ctx, db, LimitKey{Name: "customer", Key: want.Key})
+		require.NoError(t, err)
+		assert.Equal(t, want, got)
 	}
-	one, two, ten, twenty := 1, 2, 10, 20
-	at := func(d time.Duration) *time.Time { v := runStatsNow.Add(d); return &v }
-	assert.Equal(t, []LimiterInfo{
-		{
-			Resource: "res:a", Tokens: 5, Held: 3, NextHoldExpiry: at(30 * time.Second), UpdatedAt: runStatsNow.Add(-time.Minute),
-			Overrides: LimiterBudget{MaxConcurrent: &two},
-		},
-		{Resource: "res:b", UpdatedAt: runStatsNow.Add(-2 * time.Minute), Overrides: LimiterBudget{Rate: &ten, Burst: &twenty}},
-		{
-			Resource: "res:c", Tokens: 3, Held: 4, NextHoldExpiry: at(0), UpdatedAt: runStatsNow.Add(-3 * time.Minute),
-			Overrides: LimiterBudget{MaxConcurrent: &one},
-		},
-	}, infos)
+	keys, err = ListLimitKeys(fixedClockCtx(next), db, LimitKeysParams{Name: "customer"})
+	require.NoError(t, err)
+	assert.Nil(t, keys.Items[0].NextStart, "its time has come")
+
+	// A next start that a slower rule left is not waited for.
+	for rule, want := range map[LimitRule]time.Duration{
+		{Rate: 1, Interval: 30 * time.Second}: 32 * time.Second,
+		{Rate: 10, Interval: time.Second}:     2100 * time.Millisecond,
+		{Rate: 1, Interval: time.Minute}:      time.Minute, // which it is no later than
+	} {
+		require.NoError(t, SetLimit(ctx, db, "customer", &rule))
+		keys, err = ListLimitKeys(ctx, db, LimitKeysParams{Name: "customer"})
+		require.NoError(t, err)
+		require.NotNil(t, keys.Items[0].NextStart)
+		assert.Equal(t, want, keys.Items[0].NextStart.Sub(at), "%v", rule)
+	}
+	require.NoError(t, SetLimit(ctx, db, "customer", nil))
 }
 
 // seedQueueSamples writes queue samples around [from, from+20m): two in the
@@ -1012,7 +1000,7 @@ func checkReadsInATransaction(t *testing.T, db Executor) {
 	seedFailure(t, tx, runStatsNow.Add(-time.Minute), 1, "in the transaction", false)
 	f := seedAuditFixture(t, tx)
 	seedNodeStartsFixture(t, tx)
-	seedLimiterFixture(t, tx, runStatsNow)
+	seedLimitFixture(t, tx, runStatsNow)
 	seedQueueSamples(t, tx, runStatsNow.Add(-time.Hour))
 	logs := seedRunLogFixture(t, tx, runStatsNow)
 
@@ -1034,9 +1022,12 @@ func checkReadsInATransaction(t *testing.T, db Executor) {
 	nodes, err := ListNodes(ctx, tx, ListNodesParams{})
 	require.NoError(t, err)
 	assert.Len(t, nodes, 7, "ListNodes: the starts that have not stopped")
-	limiters, err := ListLimiters(ctx, tx)
+	limits, err := ListLimits(ctx, tx)
 	require.NoError(t, err)
-	assert.Len(t, limiters, 3, "ListLimiters")
+	assert.Len(t, limits, 2, "ListLimits")
+	keys, err := ListLimitKeys(ctx, tx, LimitKeysParams{Name: "customer"})
+	require.NoError(t, err)
+	assert.Len(t, keys.Items, 2, "ListLimitKeys")
 	history, err := QueueDepthHistory(ctx, tx, QueueHistoryParams{Queue: "hist-q", From: runStatsNow.Add(-time.Hour)})
 	require.NoError(t, err)
 	samples := 0
@@ -1068,7 +1059,7 @@ func runStatsReadStatementSuite(t *testing.T, open dbOpener) {
 	seedFailure(t, db, runStatsNow.Add(-time.Minute), 2, "ended", false)
 	audit := seedAuditFixture(t, db)
 	starts := seedNodeStartsFixture(t, db)
-	seedLimiterFixture(t, db, runStatsNow)
+	seedLimitFixture(t, db, runStatsNow)
 	seedQueueSamples(t, db, runStatsNow.Add(-time.Hour))
 	logs := seedRunLogFixture(t, db, runStatsNow)
 	ctx := fixedClockCtx(runStatsNow)
@@ -1130,7 +1121,7 @@ func runStatsReadStatementSuite(t *testing.T, open dbOpener) {
 			_, err := Anomalies(statsCtx, db, AnomalyParams{Hour: rollupBase.Add(5 * time.Hour)})
 			return err
 		}, selects(1)},
-		{"SampleQueueHealth", func() error { _, err := SampleQueueHealth(ctx, db); return err }, selects(4)},
+		{"SampleQueueHealth", func() error { _, err := SampleQueueHealth(ctx, db); return err }, append([]string{"WITH"}, selects(3)...)},
 		{"RecentFailures", func() error { _, err := RecentFailures(ctx, db, RecentFailuresParams{}); return err }, selects(2)},
 		{"ListAudit", func() error {
 			_, err := ListAudit(ctx, db, ListAuditParams{TargetType: AuditTargetJob, TargetID: audit.target})
@@ -1141,9 +1132,17 @@ func runStatsReadStatementSuite(t *testing.T, open dbOpener) {
 			return err
 		}, selects(1)},
 		{"ListNodes", func() error { _, err := ListNodes(ctx, db, ListNodesParams{}); return err }, selects(1)},
-		// The buckets, the holds' sum, and the soonest expiry of each of the two
-		// buckets with live holds.
-		{"ListLimiters", func() error { _, err := ListLimiters(ctx, db); return err }, selects(4)},
+		// The rules, the names that wait, those that run and those with a key in use, and the kinds'.
+		{"ListLimits", func() error { _, err := ListLimits(ctx, db); return err }, []string{"WITH", "WITH", "WITH", "WITH", "SELECT"}},
+		{"ListLimitKeys", func() error {
+			_, err := ListLimitKeys(ctx, db, LimitKeysParams{Name: "customer"})
+			return err
+		}, []string{"WITH"}},
+		{"ListLimitKeys, overridden", func() error {
+			_, err := ListLimitKeys(ctx, db, LimitKeysParams{Name: "customer", Overridden: true})
+			return err
+		}, []string{"WITH"}},
+		{"GetLimitKey", func() error { _, err := GetLimitKey(ctx, db, LimitKey{Name: "customer"}); return err }, []string{"WITH"}},
 		{"ListRunLogs", func() error { _, err := ListRunLogs(ctx, db, logs.runID, ListRunLogsParams{}); return err }, selects(1)},
 	} {
 		log.take()

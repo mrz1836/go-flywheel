@@ -147,7 +147,9 @@ first-rollout caveat included.
 
 **A `Driver` that you wrote yourself decides what a runner claims.** Nothing after the claim looks at a job's
 [expiry](expiring-jobs.md), so its `Dequeue` has to leave out the jobs whose `expires_at` has come, by the clock it compares
-`scheduled_at` with. One that wraps a built-in driver has that already.
+`scheduled_at` with. For jobs under a [limit](limits-and-admission.md), `Dequeue` fills in `RawJob.Limit`, and `Finalize` stores a
+retry and a snooze as `held`; the doc comment of [`Driver`](https://pkg.go.dev/github.com/mrz1836/go-flywheel#Driver) has the
+columns. One that wraps a built-in driver has all of that already.
 
 A complete, runnable version, on SQLite so that it needs no setup, is
 [`examples/split-executors`](../../examples/split-executors).

@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"log/slog"
+	"sync"
 	"time"
 )
 
@@ -148,7 +149,7 @@ func (r *Runner) logUnknownKind(
 	ctx context.Context, raw RawJob, deferred bool, grace time.Duration, from, now time.Time,
 ) {
 	if deferred {
-		if !r.claimUnknownKindWarning(raw.Kind, now, grace) {
+		if !claimWarning(&r.unknownKindsWarned, raw.Kind, now, grace) {
 			return
 		}
 		r.cfg.Logger.WarnContext(ctx, "jobs: deferring jobs of a kind this runner does not register",
@@ -173,23 +174,21 @@ func (r *Runner) logUnknownKind(
 	r.cfg.Logger.ErrorContext(ctx, "jobs: discarded a job of a kind this runner does not register", attrs...)
 }
 
-// claimUnknownKindWarning reports whether this deferral of kind is the one to
-// warn about: the first this Runner has made, or the first since grace has
-// passed from the last warning, so an episode warns once and a later episode
-// warns again. The swap is compare-and-swap, so of concurrent deferrals of one
-// kind exactly one wins, and a clock that steps backwards never warns twice in a
-// window.
-func (r *Runner) claimUnknownKindWarning(kind string, now time.Time, grace time.Duration) bool {
+// claimWarning reports whether a warning about key is due: the first, or the first since every has
+// passed from the last, which warned keeps, so an episode warns once and a later one warns again. The
+// swap is compare-and-swap, so of concurrent calls for one key exactly one wins, and a clock that steps
+// backwards never warns twice in a window.
+func claimWarning(warned *sync.Map, key string, now time.Time, every time.Duration) bool {
 	for {
-		prev, loaded := r.unknownKindsWarned.LoadOrStore(kind, now)
+		prev, loaded := warned.LoadOrStore(key, now)
 		if !loaded {
 			return true
 		}
 		last, ok := prev.(time.Time)
-		if ok && now.Sub(last) < grace {
+		if ok && now.Sub(last) < every {
 			return false
 		}
-		if r.unknownKindsWarned.CompareAndSwap(kind, prev, now) {
+		if warned.CompareAndSwap(key, prev, now) {
 			return true
 		}
 	}

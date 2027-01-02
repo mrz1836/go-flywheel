@@ -452,80 +452,6 @@
         {
             "columns": [
                 {
-                    "name": "resource",
-                    "not_null": true,
-                    "type": "text"
-                },
-                {
-                    "name": "tokens",
-                    "not_null": true,
-                    "type": "int8"
-                },
-                {
-                    "name": "refilled_at",
-                    "not_null": true,
-                    "precision": 6,
-                    "type": "timestamptz"
-                },
-                {
-                    "name": "updated_at",
-                    "not_null": true,
-                    "precision": 6,
-                    "type": "timestamptz"
-                },
-                {
-                    "name": "max_concurrent_override",
-                    "not_null": false,
-                    "type": "int8"
-                },
-                {
-                    "name": "rate_override",
-                    "not_null": false,
-                    "type": "int8"
-                },
-                {
-                    "name": "burst_override",
-                    "not_null": false,
-                    "type": "int8"
-                }
-            ],
-            "name": "limiter_buckets",
-            "primary_key": [
-                "resource"
-            ]
-        },
-        {
-            "columns": [
-                {
-                    "name": "token",
-                    "not_null": true,
-                    "type": "text"
-                },
-                {
-                    "name": "resource",
-                    "not_null": true,
-                    "type": "text"
-                },
-                {
-                    "name": "n",
-                    "not_null": true,
-                    "type": "int8"
-                },
-                {
-                    "name": "expires_at",
-                    "not_null": true,
-                    "precision": 6,
-                    "type": "timestamptz"
-                }
-            ],
-            "name": "limiter_holds",
-            "primary_key": [
-                "token"
-            ]
-        },
-        {
-            "columns": [
-                {
                     "name": "finished_at",
                     "not_null": true,
                     "precision": 6,
@@ -1113,6 +1039,12 @@
                     "name": "kinds",
                     "not_null": true,
                     "type": "jsonb"
+                },
+                {
+                    "default": "''::text",
+                    "name": "runtime_version",
+                    "not_null": true,
+                    "type": "text"
                 }
             ],
             "name": "job_nodes",
@@ -1276,12 +1208,6 @@
                 },
                 {
                     "collation": "C",
-                    "name": "scope",
-                    "not_null": true,
-                    "type": "text"
-                },
-                {
-                    "collation": "C",
                     "name": "limit_key",
                     "not_null": true,
                     "type": "text"
@@ -1321,18 +1247,11 @@
             "primary_key": [
                 "name",
                 "source",
-                "scope",
                 "limit_key"
             ]
         },
         {
             "columns": [
-                {
-                    "collation": "C",
-                    "name": "scope",
-                    "not_null": true,
-                    "type": "text"
-                },
                 {
                     "collation": "C",
                     "name": "name",
@@ -1372,7 +1291,6 @@
             ],
             "name": "job_keys",
             "primary_key": [
-                "scope",
                 "name",
                 "key"
             ]
@@ -1387,6 +1305,13 @@
                 },
                 {
                     "collation": "C",
+                    "name": "scope",
+                    "not_null": true,
+                    "type": "text"
+                },
+                {
+                    "collation": "C",
+                    "default": "''::text",
                     "name": "name",
                     "not_null": true,
                     "type": "text"
@@ -1394,8 +1319,20 @@
                 {
                     "collation": "C",
                     "name": "key",
+                    "not_null": false,
+                    "type": "text"
+                },
+                {
+                    "default": "''::text",
+                    "name": "queue",
                     "not_null": true,
                     "type": "text"
+                },
+                {
+                    "name": "wake_at",
+                    "not_null": false,
+                    "precision": 6,
+                    "type": "timestamptz"
                 }
             ],
             "name": "job_key_nudges",

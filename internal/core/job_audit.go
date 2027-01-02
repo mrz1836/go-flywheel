@@ -94,7 +94,8 @@ func ActorFrom(ctx context.Context) (Actor, bool) {
 type AuditTarget string
 
 // The targets an entry names. Its TargetID is the target's stable name: a job's
-// id, the queue name, a periodic's slug, the node id, or the limiter resource.
+// id, the queue name, a periodic's slug, the node id, or the limit as
+// LimitKey.String writes it.
 const (
 	// AuditTargetJob is a job, named by its id.
 	AuditTargetJob AuditTarget = "job"
@@ -105,7 +106,8 @@ const (
 	AuditTargetPeriodic AuditTarget = "periodic"
 	// AuditTargetNode is a node, named by its id.
 	AuditTargetNode AuditTarget = "node"
-	// AuditTargetLimiter is a limiter, named by its resource.
+	// AuditTargetLimiter is a limit, named by its name, or by name=key for the rule of
+	// one key. An entry from a release before the limits names what a limiter guarded.
 	AuditTargetLimiter AuditTarget = "limiter"
 )
 
@@ -159,11 +161,13 @@ const (
 	// SkipMissedFires skipped. Its details carry the next fire before and after,
 	// as from and to, in UTC.
 	AuditFiresSkipped AuditAction = "fires_skipped"
-	// AuditLimitsSet is a limit changed at runtime: a limiter's overrides set by
-	// SetLimiterBudget, or a queue's concurrency cap set by SetQueueConcurrency.
-	// Its details carry the limit before and after, as from and to: for a
-	// limiter, a LimiterBudget object ({} with no override); for a queue, the
-	// cap, or null with none.
+	// AuditLimitsSet is a limit changed at runtime: an override set or removed by
+	// SetLimit or SetKeyLimit, or a queue's concurrency cap set by
+	// SetQueueConcurrency. Its details carry what was set before and after, as from
+	// and to: for a limit, the LimitRule of the override, or null with none, whatever
+	// rule was declared; for a queue, the cap, or null with none. In an entry from a
+	// release before the limits, from and to hold max_concurrent, rate and burst as far
+	// as each was overridden, {} with none.
 	AuditLimitsSet AuditAction = "limits_set"
 )
 

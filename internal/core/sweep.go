@@ -84,7 +84,7 @@ func SweepWithOptions(ctx context.Context, db Executor, opts SweepOpts) (int, er
 	n, err := sweepLeases(ctx, driver, opts.Client, nil, opts.Observer, slog.Default())
 	work := maintenanceContext(ctx, opts.Client, nil, slog.Default())
 	db = driverDB(driver, db)
-	return n, errors.Join(err, new(keyWalk).pass(work, db, 0), runGate(ctx, work, db, nil, &holdSearch{}, 0))
+	return n, errors.Join(err, new(keyWalk).pages(work, db, 0), runGate(ctx, work, db, nil, &holdSearch{}, 0))
 }
 
 // sweepLeases runs one reclaim pass through driver, reports it to observer, when
@@ -276,7 +276,7 @@ func (d *baseDriver) sweep(ctx context.Context, now time.Time, reclaim reclaimFu
 // batch's jobs in reclaim order, each with its crashed run and the state the
 // reclaim applied.
 //
-// A job that it discards frees its slot under a limit. One that goes back to work
+// A job that it discards frees its place under a limit. One that goes back to work
 // keeps it, as it did since its process died: only the lease tells that its worker is
 // gone.
 //
@@ -336,7 +336,7 @@ func (d *baseDriver) sweepBatch(
 				State:       JobState(j.State),
 			}
 		}
-		return freeSlots(ctx, ex, freed...)
+		return freePlaces(ctx, ex, freed...)
 	})
 	if err != nil {
 		return nil, fmt.Errorf("jobs: sweep: %w", err)

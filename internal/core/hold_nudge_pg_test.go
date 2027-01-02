@@ -41,15 +41,15 @@ func TestNudgesAreTakenWithoutHeldJobsPostgres(t *testing.T) {
 	lonelyNudgeSuite(t, postgresOpener)
 }
 
-func TestSlotOfALongCallerTxIsPassedOnSoonPostgres(t *testing.T) {
+func TestPlaceOfALongCallerTxIsPassedOnSoonPostgres(t *testing.T) {
 	t.Parallel()
 	longCallerSuite(t, postgresOpener)
 }
 
-// TestFreedSlotInCallerTxLocksNoJobPostgres cancels the job with the slot in a transaction of the
+// TestFreedPlaceInCallerTxLocksNoJobPostgres cancels the job with the place in a transaction of the
 // caller's that stays open, at each level. A control of the next job waits for nobody. Nor does the
 // cancel fail for the sake of that job, which has changed since the transaction began.
-func TestFreedSlotInCallerTxLocksNoJobPostgres(t *testing.T) {
+func TestFreedPlaceInCallerTxLocksNoJobPostgres(t *testing.T) {
 	t.Parallel()
 	for _, level := range []string{"read committed", "repeatable read", "serializable"} {
 		t.Run(level, func(t *testing.T) {
@@ -71,10 +71,10 @@ func TestFreedSlotInCallerTxLocksNoJobPostgres(t *testing.T) {
 	}
 }
 
-// TestFreedSlotInCallerTxMakesNoCyclePostgres cancels the job with the slot in a transaction of the
+// TestFreedPlaceInCallerTxMakesNoCyclePostgres cancels the job with the place in a transaction of the
 // caller's, and then a job that a bulk cancel has locked before the next job of the key. That one is
 // nobody's, so the bulk cancel gets it, and then the caller its own.
-func TestFreedSlotInCallerTxMakesNoCyclePostgres(t *testing.T) {
+func TestFreedPlaceInCallerTxMakesNoCyclePostgres(t *testing.T) {
 	t.Parallel()
 	db, ctx := limitedDB(t, postgresOpener, 1), t.Context()
 	first := insertLimited(t, db, 1, InsertOpts{Queue: "q", Limit: LimitKey{Name: "another"}})[0]
@@ -115,4 +115,9 @@ func TestPassesShareNudgesPostgres(t *testing.T) {
 	require.NoError(t, runGate(t.Context(), t.Context(), db, nil, &holdSearch{}, 0))
 	assert.Empty(t, nudges(t, db))
 	assert.Zero(t, rollbacks.Load())
+}
+
+func TestFreedPlaceInCallerTxNudgesKeyPostgres(t *testing.T) {
+	t.Parallel()
+	onBothIDTypes(t, nudgeSuite)
 }

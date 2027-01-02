@@ -657,3 +657,118 @@ func cookbookDiscount(ctx context.Context, client *flywheel.Client, discount Dis
 	// end snippet
 	return err
 }
+
+type (
+	// BuildStatement and ExportData are two jobs of one customer.
+	BuildStatement struct {
+		CustomerID string `json:"customer_id"`
+	}
+	ExportData struct {
+		CustomerID string `json:"customer_id"`
+	}
+	// SendNewsletter is a job that calls an API with the key of an account.
+	SendNewsletter struct {
+		AccountID string `json:"account_id"`
+	}
+)
+
+// Kind names the kind that builds a statement.
+func (BuildStatement) Kind() string { return "build_statement" }
+
+// Kind names the kind that exports a customer's data.
+func (ExportData) Kind() string { return "export_data" }
+
+// Kind names the kind that sends a newsletter.
+func (SendNewsletter) Kind() string { return "send_newsletter" }
+
+// TestCookbookLimitSnippetsRun declares the rules of both recipes, inserts their jobs, and finds each job
+// under its rule: the two of one customer together, over their queues. The monthly rule is held to what
+// the recipe says of it, with a hundredth of the numbers.
+func TestCookbookLimitSnippetsRun(t *testing.T) {
+	t.Parallel()
+	ctx, db := t.Context(), flywheeltest.NewDB(t)
+	client := flywheel.NewClient(db)
+	require.NoError(t, cookbookCustomerRule(ctx, db))
+	require.NoError(t, cookbookAPIRules(ctx, db))
+	require.NoError(t, cookbookCustomerLimit(ctx, client, "42"))
+	require.NoError(t, cookbookAPILimit(ctx, client, "7"))
+	_, err := flywheel.Sweep(ctx, db) // lets in what there is room for
+	require.NoError(t, err)
+	for _, want := range []struct {
+		limit flywheel.LimitKey
+		jobs  int64
+	}{{flywheel.LimitKey{Name: "customer", Key: "42"}, 2}, {flywheel.LimitKey{Name: "mail-api", Key: "7"}, 1}} {
+		page, err := flywheel.ListLimitKeys(ctx, db, flywheel.LimitKeysParams{Name: want.limit.Name})
+		require.NoError(t, err)
+		require.Len(t, page.Items, 1)
+		require.Equal(t, want.limit.Key, page.Items[0].Key)
+		require.Equal(t, want.jobs, page.Items[0].InUse.N, want.limit)
+		require.False(t, page.Items[0].Unlimited)
+	}
+
+	limits, err := flywheel.ListLimits(ctx, db)
+	require.NoError(t, err)
+	require.Equal(t, "geocoder", limits[1].Name)
+	month := limits[1].Rule
+	month.Rate, month.Burst = month.Rate/100, month.Burst/100
+	require.NoError(t, flywheel.DeclareLimits(ctx, db, map[string]flywheel.LimitRule{"small": month}))
+	registry := flywheel.NewRegistry()
+	flywheel.RegisterFunc(registry, func(context.Context, *flywheel.Job[BuildStatement]) (flywheel.Result, error) {
+		return flywheel.Result{}, nil
+	})
+	start := time.Date(2026, 3, 1, 0, 0, 0, 0, time.UTC)
+	env := flywheeltest.New(t, flywheeltest.Config{
+		Runner: flywheel.RunnerConfig{DB: db, Registry: registry, Queues: []string{"months"}}, Start: start,
+	})
+	for range 20 {
+		_, err = flywheel.Insert(env.Context(), client, BuildStatement{}, flywheel.InsertOpts{
+			Queue: "months", Limit: flywheel.LimitKey{Name: "small"},
+		})
+		require.NoError(t, err)
+	}
+	require.Len(t, env.RunDue(), 5, "a burst at once")
+	require.Len(t, env.Advance(month.Interval), 5, "and the rate over the month")
+}
+
+func cookbookCustomerRule(ctx context.Context, db flywheel.Executor) error {
+	// snippet:customer-rule
+	err := flywheel.DeclareLimits(ctx, db, map[string]flywheel.LimitRule{
+		"customer": {MaxConcurrent: 2}, // for each customer, over every queue and process
+	})
+	// end snippet
+	return err
+}
+
+func cookbookCustomerLimit(ctx context.Context, client *flywheel.Client, customerID string) error {
+	// snippet:customer-limit
+	limit := flywheel.LimitKey{Name: "customer", Key: customerID}
+	if _, err := flywheel.Insert(ctx, client, BuildStatement{CustomerID: customerID}, flywheel.InsertOpts{
+		Queue: "reports", Limit: limit,
+	}); err != nil {
+		return err
+	}
+	_, err := flywheel.Insert(ctx, client, ExportData{CustomerID: customerID}, flywheel.InsertOpts{
+		Queue: "exports", Limit: limit,
+	})
+	// end snippet
+	return err
+}
+
+func cookbookAPIRules(ctx context.Context, db flywheel.Executor) error {
+	// snippet:api-rules
+	err := flywheel.DeclareLimits(ctx, db, map[string]flywheel.LimitRule{
+		"mail-api": {Rate: 9, Interval: time.Second, MaxConcurrent: 4},
+		"geocoder": {Rate: 500, Interval: 31 * 24 * time.Hour, Burst: 500}, // at most 1,000 in any 31 days
+	})
+	// end snippet
+	return err
+}
+
+func cookbookAPILimit(ctx context.Context, client *flywheel.Client, accountID string) error {
+	// snippet:api-limit
+	_, err := flywheel.Insert(ctx, client, SendNewsletter{AccountID: accountID}, flywheel.InsertOpts{
+		Limit: flywheel.LimitKey{Name: "mail-api", Key: accountID},
+	})
+	// end snippet
+	return err
+}

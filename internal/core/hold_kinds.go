@@ -8,13 +8,14 @@ import (
 	"time"
 )
 
-// A kind can put all of its jobs under a limit (Defaults). An insert that knows the worker does that
-// itself. A client without a Registry doesn't, nor plain SQL, nor the release before the worker named
-// one, and such a job is claimed like any other. The limit holds all the same: the Runner that claims
-// it knows the worker, and hands it to the gate in place of starting it.
+// A kind can put all of its jobs under a limit (Defaults). An insert that knows the worker
+// does that itself. A client without a Registry doesn't, nor plain SQL, nor the release before
+// the worker named one, and such a job is claimed like any other. The limit holds all the
+// same: the Runner that claims it knows the worker, and hands it to the gate in place of
+// starting it.
 
-// unlimited parts the jobs of a claim: start are those to start, and hand those that no limit holds
-// though their kind names one. A job that names one itself, whichever it is, is started.
+// unlimited parts the jobs of a claim: start are those to start, and hand those that no limit
+// holds though their kind names one. A job that names one itself, whichever it is, is started.
 func (r *Runner) unlimited(batch []RawJob) (start, hand []RawJob) {
 	if !slices.ContainsFunc(batch, r.lacksLimit) {
 		return batch, nil
@@ -34,17 +35,18 @@ func (r *Runner) lacksLimit(raw RawJob) bool {
 	return !raw.Limit.limited() && r.cfg.Registry.limitOf(raw.Kind) != ""
 }
 
-// handOver puts jobs, which the Runner has just claimed, under the limits of their kinds, each with no
-// key, and holds them for the gate, which may let them in at once. No worker has run: there is no run
-// to record, and the claim costs the job no attempt, which its budget makes up for as for a snooze's.
+// handOver puts jobs, which the Runner has just claimed, under the limits of their kinds, each
+// with no key, and holds them for the gate, which may let them in at once. No worker has run:
+// there is no run to record, and the claim costs the job no attempt, which its budget makes up
+// for as for a snooze's.
 //
-// It is one statement for the whole claim, tried again for as long as a run stub is (writeRetry.stub),
-// and under the claim's fence, as the stub is. When it fails nothing is started, and the lease sweep
-// recovers the jobs, for a claim that hands them over again.
+// It is one statement for the whole claim, tried again for as long as a run stub is
+// (writeRetry.stub), and under the claim's fence, as the stub is. When it fails nothing is
+// started, and the lease sweep recovers the jobs, for a claim that hands them over again.
 //
-// It returns the jobs that it left alone, to be started as any other. One has a limit already, which
-// the claim of a host's own Driver didn't tell. Or it is the claim's no longer, which the run stub
-// finds.
+// It returns the jobs that it left alone, to be started as any other. One has a limit already,
+// which the claim of a host's own Driver didn't tell. Or it is the claim's no longer, which
+// the run stub finds.
 func (r *Runner) handOver(ctxs runContexts, jobs []RawJob, patience time.Duration) (start []RawJob, err error) {
 	retry := writeRetry{logger: r.cfg.Logger, raw: jobs[0], patience: patience}
 	var held []string

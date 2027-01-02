@@ -17,10 +17,10 @@ import (
 // A resource is an arbitrary string naming what is being protected: a downstream
 // host, an API tenant, an external account. It is chosen by the host, not derived
 // from the runtime's routing labels, because the thing that needs protecting is a
-// dependency, not a pool. A Runner is therefore the unit of resource scoping — a
-// host protecting several downstreams runs one Runner per downstream, each with
-// its own queue and its own resource, rather than one Runner sorting jobs by
-// destination after claiming them.
+// dependency, not a pool. A Runner is therefore the unit of resource scoping: the
+// Limiter is asked before the claim, and can't tell one job from another. What depends
+// on the job, such as whose it is, and what every process must share, is a limit
+// that the job names instead (InsertOpts.Limit, DeclareLimits).
 //
 // Implementations must be safe for concurrent use and must not block
 // indefinitely; a Runner calls Acquire on its poll loop.
@@ -88,7 +88,8 @@ type TokenBucketConfig struct {
 // TokenBucket is an in-process Limiter enforcing a rate and, optionally, a
 // concurrency ceiling per resource. It is correct for a single process: a
 // deployment running N processes against one downstream gets N times the
-// configured budget and should use a shared Limiter (NewDBLimiter) instead.
+// configured budget. What all of them must share is a limit that the jobs name
+// (InsertOpts.Limit, DeclareLimits), which the database counts.
 //
 // It holds one lazily-refilled bucket per resource under a single mutex and runs
 // no background goroutine, so a TokenBucket tracking a thousand idle resources
@@ -102,8 +103,8 @@ type TokenBucketConfig struct {
 // held/live concurrency permits — so evicting one would either over-admit (drop a
 // cell that still holds permits) or starve (discard a partly-drained reservoir).
 // The design mandates one resource per Runner, which keeps the resource set small
-// and fixed; a host that needs a bounded or shared gate across many resources uses
-// NewDBLimiter instead.
+// and fixed. To gate many resources, name each as the key of a limit in place of a
+// Runner for each (LimitKey).
 type TokenBucket struct {
 	rate          int
 	interval      time.Duration

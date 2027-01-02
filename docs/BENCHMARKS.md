@@ -698,9 +698,8 @@ are 1.03× and 0.99× the empty queue's. On 17 it would, at 56× and about 125×
   and half a second at a million. `flywheel serve` runs one runner per queue on PostgreSQL. On SQLite, where
   every runner's polls take a turn at the file, it and the examples serve `default` and `periodic` from one runner,
   and [more slots](#jobs-side-by-side-on-sqlite) do what more runners do on PostgreSQL.
-- **For a cap across the fleet, share a `DBLimiter`.** `Concurrency` and `SetQueueConcurrency` cap each runner;
-  a `DBLimiter` given to every runner that serves a queue, under one `Resource`, caps them together, in every
-  process on the database.
+- **For a cap across the fleet, put the jobs under a limit.** `Concurrency` and `SetQueueConcurrency` cap each runner;
+  [a limit](guides/limits-and-admission.md) caps its jobs in every process on the database.
 
 ### Environment and reproducing
 
@@ -1251,8 +1250,8 @@ where the HOT ratios above come from.
 
 ## The job query and its opt-in indexes
 
-`QueryJobs` and `CountJobs` read `jobs` by any filter, and `ExplorerIndexSet` holds four indexes a host may
-add for their common shapes. The reads were measured on **Apple M1 Max, 10 cores, 32 GB, macOS 15.8.3,
+`QueryJobs` and `CountJobs` read `jobs` by any filter, and `ExplorerIndexSet` holds indexes a host may
+add for their common shapes. Four of them are measured here, and the one by limit is not. The reads were measured on **Apple M1 Max, 10 cores, 32 GB, macOS 15.8.3,
 PostgreSQL 17.12** (Homebrew) on the same machine, Go 1.27.5, with the reads as plain SQL ([The job reads as
 plain SQL](#the-job-reads-as-plain-sql) compares them with the reads before the SQL rewrite); the plans and
 each call's spread are in [`benchmarks/explorer-plans-1m.txt`](benchmarks/explorer-plans-1m.txt). The write
@@ -1712,8 +1711,8 @@ depth.
 **So fairness is expressed at enqueue time, through priority banding, and the claim path is untouched.**
 The ranking F1 pays on every claim is instead paid once per job by the producer, which writes each
 parent's *n*-th child into the same priority band; the shipped `(priority, scheduled_at)` claim then
-interleaves the parents for free at `0.06 ms`. [Fairness across
-parents](guides/enqueueing.md#fairness-across-parents) is the how-to; these plans are why it is
+interleaves the parents for free at `0.06 ms`. [Fair shares of a
+queue](guides/enqueueing.md#fair-shares-of-a-queue) is the how-to; these plans are why it is
 the mechanism. Nothing in the claim path changed for it, on either database.
 
 ### Banding interleaves where FIFO starves
@@ -2139,8 +2138,10 @@ because a snooze counts as a decided attempt, which is the poll rate the gate ex
 
 ## Limiter overrides
 
-`SetLimiterBudget` stores a `DBLimiter`'s overrides on the bucket row `Acquire` already locks, so applying
-them costs no statement: the question is only whether reading and applying them slows `Acquire`. A
+Measured for the `DBLimiter` of v0.53.1 and older releases, which [is gone](UPGRADING.md#dblimiter-is-gone).
+
+`SetLimiterBudget` stored a `DBLimiter`'s overrides on the bucket row `Acquire` already locked, so applying
+them cost no statement: the question is only whether reading and applying them slows `Acquire`. A
 same-binary benchmark, one `Acquire` and its `Release` per iteration on a limiter capped at 16 concurrent
 holds, on a resource with no override and on one whose cap an override lowers to 8, `-count 6`
 (`docs/benchmarks/limiter-overrides.txt`):
@@ -2308,9 +2309,9 @@ with the load of each run, [`claim-finalize-sql-rounds.txt`](benchmarks/claim-fi
 
 The statements around each job's own claim and finalize moved the same way: the lease sweep's reclaim, the
 stubs it crashes and its crash budget; the follow-ups a finalize writes and its look at the job's group; `DBLimiter`'s
-acquire, release and hold sweep; and the flush of captured log lines
+acquire, release and hold sweep, while [there was one](UPGRADING.md#dblimiter-is-gone); and the flush of captured log lines
 ([What a runner runs](DATABASE.md#what-a-runner-runs),
-[What the sweep and the limiter run](DATABASE.md#what-the-sweep-and-the-limiter-run)). The statements are the
+[What the sweep and the limits run](DATABASE.md#what-the-sweep-and-the-limits-run)). The statements are the
 same, so the measurable difference is again what building them cost: **allocations fell by a fifth to two
 thirds on every call whose statements moved, a `DBLimiter` acquire and release allocates 61 % less on
 PostgreSQL, a 100,000-job drain with log capture allocates 28 % less with the same throughput, and no call got

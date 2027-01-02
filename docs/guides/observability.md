@@ -45,7 +45,7 @@ from `flywheel: node stopping` to its last line, and [the runbook](../RUNBOOK.md
 line tells. A runner logs an attempt that couldn't be recorded at error, as `jobs: dispatch failed`: the job waits for the
 lease sweep.
 
-The runner logs what no event covers to `RunnerConfig.Logger`. Six lines to know, each at warn:
+The runner logs what no event covers to `RunnerConfig.Logger`. Nine lines to know, each at warn:
 
 | Line | What it says |
 |---|---|
@@ -55,12 +55,17 @@ The runner logs what no event covers to `RunnerConfig.Logger`. Six lines to know
 | `jobs: a continuation was left out, since its kind is already in the chain that led to it` | The lists of some kinds [name each other in a circle](what-runs-next.md#a-kinds-own-list). Fields `kind`, `job_id` and `chain` |
 | `jobs: a follow-up was enqueued without part of what was asked for` | An `InsertHook` panicked on a follow-up, which lacks only what the hook adds. Fields `kind`, the follow-up's; `job_id`, the job that returned it; and `reason`, with the panic. Logged once for each try of a finalize, however many follow-ups it concerns |
 | `jobs: a worker's method panicked` | The worker's `Timeout`, `Classify` or `NextRetry` [panicked](workers-and-concurrency.md#what-an-error-does-to-a-job), which cost the attempt or less. Fields `method`, `job_id`, `kind`, `attempt` and `panic` |
+| `jobs: gate pass failed; the held jobs wait` | The runner could not let in the jobs that wait for their [limit](limits-and-admission.md) or their time. It goes on claiming others, and tries again a second later, or up to five. Field `error`, and one line for each streak of failures |
+| `jobs: could not let in the next jobs under a limit yet` | A job has ended, and the one after it could not be let in. The runner tries again in the same way. Field `error`, and one line for each streak |
+| `jobs: a limit has no rule, so its jobs run without any; …` | A job gives a limit that no rule has: a misspelling, most often. Field `limit`, and one line an hour for each name |
 
 The first two have the fields `write`, `job_id`, `run_id`, `kind`, `attempt` and `error`, and are logged once for each write
 that waits. A finished job runs again only when its result is given up, after about a lease, or when its claim expires and
 the lease sweep takes it. With `github.com/mattn/go-sqlite3`, a busy write is tried once. The two about a continuation also
 come from the scheduler, when its sweep ends the job, and from `slog.Default()`, when a job control does.
-[The runbook](../RUNBOOK.md#symptom-database-is-locked) has the other lines a held file causes, and what to look for.
+[The runbook](../RUNBOOK.md#symptom-database-is-locked) has the other lines a held file causes, and what to look for, and
+what to do when [jobs are held](../RUNBOOK.md#symptom-jobs-are-held-and-nothing-runs) or
+[run without their limit](../RUNBOOK.md#symptom-jobs-run-without-their-limit).
 
 Set `NodeConfig.Observer` once and a `Node` gives it to every runner, `AddRunner`'s included, and to its
 scheduler. A component that sets its own `Observer` keeps that one and reports to it alone.
@@ -70,6 +75,9 @@ for every state but `succeeded` (most of a retained table, which each sample wou
 ready / in-flight counts, and the **oldest-ready age (lag)**, the canonical "are the runners falling
 behind?" signal — and `RecentFailures` lists what was discarded recently and why. A job past its expiry counts as ready
 until the scheduler has ended it, so its queue's lag can stand a few seconds higher than the work that is left.
+**Jobs under a [limit](limits-and-admission.md) that wait are counted apart,** in `Held`, by queue and by reason: `limit` for
+those that wait for room, and `due` for those whose time has not come. They are no backlog of the runners. On `/metrics` it is
+the gauge `flywheel_jobs_held`.
 `SampleQueueHealthWithOptions` reads the same snapshot for chosen queues only
 (`flywheel.QueueHealthOpts{Queues: []string{"email"}}`), every figure and the lag included, so a host that
 runs interactive queues beside bulk queues it paces on purpose reads the interactive ones' lag without the

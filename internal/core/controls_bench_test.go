@@ -12,7 +12,7 @@ import (
 // BenchmarkControlCalls measures, one call at a time, the operator controls:
 // the single-job controls, retry and cancel, the parent-scoped controls over
 // twenty children, replay, a bulk dry run and apply, the queue controls and
-// the queue listing, a limiter budget and a drain request. It runs on a SQLite
+// the queue listing, an override of a limit and a drain request. It runs on a SQLite
 // file in WAL mode; its PostgreSQL mirror is BenchmarkControlCallsPostgres.
 //
 // Each call changes rows and writes its audit entries. A call that can't run
@@ -128,7 +128,6 @@ func benchControlCalls(b *testing.B, db Executor) {
 	seedControlJobs(b, db, benchControlChildren, "bench.replay", replayParent, StateDiscarded)
 	seedControlJobs(b, db, benchControlBulk, "bench.bulk.dry", "", StateAvailable)
 	bulkIDs := seedControlJobs(b, db, benchControlChildren, "bench.bulk", "", StateAvailable)
-	seedCtlBucket(b, db, "bench-api")
 	node := seedCtlNode(b, db, false)
 
 	b.Run("PauseJob+ResumeJob", func(b *testing.B) {
@@ -282,11 +281,10 @@ func benchControlCalls(b *testing.B, db Executor) {
 			}
 		}
 	})
-	b.Run("SetLimiterBudget", func(b *testing.B) {
+	b.Run("SetLimit", func(b *testing.B) {
 		b.ReportAllocs()
 		for i := range b.N {
-			n := 2 + i%2
-			check(b, SetLimiterBudget(ctx, db, "bench-api", LimiterBudget{MaxConcurrent: &n}))
+			check(b, SetLimit(ctx, db, "bench-api", &LimitRule{MaxConcurrent: 2 + i%2}))
 		}
 	})
 	b.Run("RequestDrain", func(b *testing.B) {

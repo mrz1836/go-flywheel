@@ -21,6 +21,11 @@ const (
 	MetricQueueReady       = "flywheel_queue_ready"
 	MetricQueueInFlight    = "flywheel_queue_inflight"
 	MetricQueueOldestReady = "flywheel_queue_oldest_ready_seconds"
+	// MetricJobsHeld gauges the jobs that the runtime keeps out of the claim, by queue and by
+	// why (flywheel.QueueHealth.Held): reason limit is a job that waits for its limit to have
+	// room, and due one under a limit whose time has not come. They are no backlog of the
+	// runners, and more of those don't start them sooner.
+	MetricJobsHeld = "flywheel_jobs_held"
 	// MetricDroppedSeries counts on-demand series the recorder refused because its
 	// MaxSeries ceiling was reached — cardinality overflow made visible on the
 	// scrape rather than only as memory growth.
@@ -32,6 +37,7 @@ const (
 	prometheusTypeHistogram = "histogram"
 	histogramLeLabel        = "le"
 	queueStateLabelStateKey = "state"
+	heldReasonLabelKey      = "reason"
 )
 
 // metricHelp maps a metric name to its HELP text. A name absent from the map
@@ -58,6 +64,7 @@ var metricHelp = map[string]string{
 	MetricQueueReady:       "Jobs claimable right now.",
 	MetricQueueInFlight:    "Jobs currently running.",
 	MetricQueueOldestReady: "Age in seconds of the oldest claimable job (queue lag).",
+	MetricJobsHeld:         "Jobs kept out of the claim until their time comes or their limit has room, by queue and reason.",
 }
 
 // WritePrometheus renders rec's accumulated counters and distributions plus the
@@ -178,7 +185,7 @@ func writeDroppedSeries(ew *errWriter, dropped int64) {
 	ew.printf("%s %s\n", MetricDroppedSeries, strconv.FormatInt(dropped, 10))
 }
 
-// writeQueueHealth renders the four queue-health gauge families from qh.
+// writeQueueHealth renders the five queue-health gauge families from qh.
 func writeQueueHealth(ew *errWriter, qh flywheel.QueueHealth) {
 	writeFamilyHeader(ew, MetricQueueJobs, prometheusTypeGauge)
 	states := slices.Sorted(maps.Keys(qh.CountsByState))
@@ -195,6 +202,12 @@ func writeQueueHealth(ew *errWriter, qh flywheel.QueueHealth) {
 
 	writeFamilyHeader(ew, MetricQueueOldestReady, prometheusTypeGauge)
 	ew.printf("%s %s\n", MetricQueueOldestReady, formatFloat(qh.OldestReadyAge.Seconds()))
+
+	writeFamilyHeader(ew, MetricJobsHeld, prometheusTypeGauge)
+	for _, h := range qh.Held {
+		labels := formatLabels(map[string]string{TagQueue: h.Queue, heldReasonLabelKey: string(h.Reason)})
+		ew.printf("%s%s %s\n", MetricJobsHeld, labels, strconv.FormatInt(h.Count, 10))
+	}
 }
 
 // writeFamilyHeader writes the # HELP and # TYPE lines that introduce a metric

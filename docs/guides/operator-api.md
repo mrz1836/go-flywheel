@@ -41,14 +41,16 @@ mux.Handle("/ops/", api)
 ```
 
 `Authorize` runs before any parameter is checked or any statement runs, with the route's action (`jobs.read`,
-`stats.read`, …; every read's ends in `.read`) and what the request names: a job, a run, a schedule, and
-the kinds and queues it filters by. `New` refuses a config without it, so the API is never served open.
+`stats.read`, …; every read's ends in `.read`) and what the request names: a job, a run, a schedule, a
+limit, and the kinds and queues it filters by. `New` refuses a config without it, so the API is never served open.
 Parameters are the read functions' fields in snake_case
 (`/v1/jobs?kinds=email.send&states=discarded&created_from=…`), limits clamp at 200, and cursors pass
 through. A job's `expires_at` is there when it has [an expiry](expiring-jobs.md), and `states=expired` lists the jobs that
-ended so. Errors carry a stable `code` (`job_not_found`, `invalid_request`, `job_still_needed` for a delete of a
-[job that something still needs](job-controls.md#a-job-that-is-still-needed), …), and a 5xx never carries its
-cause, which `OnError` receives. Set `ReadDB` to serve every read from a replica. A read is cut off after `ReadTimeout`
+ended so. `limit_names=customer` lists the jobs under a [limit](limits-and-admission.md), `limit_keys=customer=42` those of one
+key, and `hold_reasons=limit` those that wait for room. `/v1/limits` has the rules, `/v1/limits/customer/keys` who waits, and
+`/v1/limits/customer/keys/42` one customer. Errors carry a stable `code` (`job_not_found`, `invalid_request`,
+`job_still_needed` for a delete of a [job that something still needs](job-controls.md#a-job-that-is-still-needed), …), and a
+5xx never carries its cause, which `OnError` receives. Set `ReadDB` to serve every read from a replica. A read is cut off after `ReadTimeout`
 (10 seconds by default) and a write after `WriteTimeout` (30 seconds), each with a 504.
 
 <br>
@@ -57,7 +59,7 @@ cause, which `OnError` receives. Set `ReadDB` to serve every read from a replica
 
 **Writes are off until `Config.Writes` turns them on;** until then each write route answers 403. On, every
 control has a route and an action of its own (`jobs.retry`, `jobs.cancel`, `bulk.retry`, `bulk.preview`,
-`queues.pause`, `nodes.drain`, …), so `Authorize` decides each write as it decides a read. Two routes need a
+`queues.pause`, `limits.set`, `nodes.drain`, …), so `Authorize` decides each write as it decides a read. Two routes need a
 setting more: triggering a schedule needs `Config.Client`, which inserts the job, and re-queueing a job whose
 attempt still runs needs `AllowRunningRetry`.
 

@@ -228,12 +228,9 @@ default, then the runtime's (queue `default`, priority 100, 25 attempts, no time
 tags, no limit). A field the call sets always wins, and an `ExpiresAt` wins over the kind's `ExpiresIn`. Tags count as
 unset when the call names none, and the kind's then stand in whole: they are never merged with the call's.
 
-**A kind's limit covers every job of it, whoever inserts the job.** Return `Limit: flywheel.LimitKey{Name: "mail-api"}`. An
-insert that knows the registry puts the job under that limit, and may give the `Key` alone. Any other insert leaves the job
-without a limit, and the Runner that claims it makes up for that: it doesn't start the job, but puts it under the limit, with
-no key, and the job runs when there is room. That takes one claim more, so the worker sees 2 as the `Attempt` of the first
-run, but no attempt is spent and no run is recorded. A job whose insert names another limit keeps that. A kind can't name a
-`Key`, which would be that of all its jobs: `Register` panics.
+**A kind's limit covers every job of it, also one from an insert that doesn't know the registry.** The Runner that claims such
+a job puts it under the limit before it runs ([Every job of a kind](limits-and-admission.md#every-job-of-a-kind)). A kind can't
+name a `Key`, which would be that of all its jobs: `Register` panics.
 
 **`OnEnd` is added, not a default.** A job has what its kind declares beside what its insert names
 ([A kind's own list](what-runs-next.md#a-kinds-own-list)).

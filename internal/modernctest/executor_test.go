@@ -368,9 +368,9 @@ func TestModerncRunsJobsSideBySide(t *testing.T) {
 func TestModerncKeepsToALimit(t *testing.T) {
 	t.Parallel()
 	_, ex := openMigrated(t, filepath.Join(t.TempDir(), "jobs.db"))
-	_, err := ex.Exec(t.Context(), `INSERT INTO job_limits (name, source, scope, limit_key, max_concurrent, rate, interval_ms, updated_at)
-		VALUES ('customer', 'declared', 'all', '', 2, 50, 1000, $1)`, time.Now().UTC())
-	require.NoError(t, err)
+	require.NoError(t, flywheel.DeclareLimits(t.Context(), ex, map[string]flywheel.LimitRule{
+		"customer": {MaxConcurrent: 2, Rate: 50, Interval: time.Second},
+	}))
 	const jobs = 12
 	for range jobs {
 		_, err := flywheel.Insert(t.Context(), flywheel.NewClient(ex), sendReport{}, flywheel.InsertOpts{
@@ -397,6 +397,32 @@ func TestModerncKeepsToALimit(t *testing.T) {
 	reclaimed, err := flywheel.Sweep(t.Context(), ex)
 	require.NoError(t, err)
 	assert.Zero(t, reclaimed)
+}
+
+// TestModerncListsLimits proves that the limits, their keys and the times of both are read on this
+// driver.
+func TestModerncListsLimits(t *testing.T) {
+	t.Parallel()
+	_, ex := openMigrated(t, filepath.Join(t.TempDir(), "jobs.db"))
+	ctx, client := t.Context(), flywheel.NewClient(ex)
+	slow := flywheel.LimitKey{Name: "slow-api", Key: "7"}
+	require.NoError(t, flywheel.SetLimit(ctx, ex, slow.Name, &flywheel.LimitRule{Rate: 1, Interval: time.Hour}))
+	for range 2 {
+		_, err := flywheel.Insert(ctx, client, sendReport{}, flywheel.InsertOpts{Queue: "slow", Limit: slow})
+		require.NoError(t, err)
+	}
+	_, err := flywheel.Sweep(ctx, ex)
+	require.NoError(t, err)
+	keys, err := flywheel.ListLimitKeys(ctx, ex, flywheel.LimitKeysParams{Name: slow.Name})
+	require.NoError(t, err)
+	require.Len(t, keys.Items, 1)
+	assert.Equal(t, flywheel.JobCount{N: 1}, keys.Items[0].InUse)
+	assert.Equal(t, flywheel.JobCount{N: 1}, keys.Items[0].Held)
+	assert.WithinDuration(t, time.Now().Add(time.Hour), *keys.Items[0].NextStart, time.Minute)
+	limits, err := flywheel.ListLimits(ctx, ex)
+	require.NoError(t, err)
+	require.Len(t, limits, 1)
+	assert.WithinDuration(t, time.Now(), *limits[0].UpdatedAt, time.Minute)
 }
 
 // TestModerncLosesNoFinalizeWithoutTxlock proves runners that share a file, each of

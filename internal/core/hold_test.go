@@ -220,11 +220,11 @@ func shownHoldSuite(t *testing.T, open dbOpener) {
 		store(jobRow{
 			State: string(StateHeld), LimitName: &customer.Name, LimitKey: &customer.Key,
 			HoldReason: new("limit"), HeldAt: &since,
-		}): {Limit: customer, Hold: &JobHold{Reason: HoldLimit, Name: "customer=42", Since: since}},
+		}): {Limit: customer, Hold: &JobHold{Reason: HoldLimit, Since: since}},
 		store(jobRow{
 			State: string(StateHeld), LimitName: new("mail-api"), LimitKey: new(""),
 			HoldReason: new("limit"), HoldUntil: &until, HeldAt: &since,
-		}): {Limit: &LimitKey{Name: "mail-api"}, Hold: &JobHold{Reason: HoldLimit, Name: "mail-api", Since: since, Until: &until}},
+		}): {Limit: &LimitKey{Name: "mail-api"}, Hold: &JobHold{Reason: HoldLimit, Since: since, Until: &until}},
 		store(jobRow{
 			State: string(StateHeld), LimitName: &customer.Name, LimitKey: &customer.Key,
 			HoldReason: new("due"), HoldUntil: &until, HeldAt: &since,
@@ -285,8 +285,8 @@ func TestAHoldReadsAsJSON(t *testing.T) {
 		return rest
 	}
 	assert.Equal(t, `}`, fields(JobView{}))
-	assert.Equal(t, `,"limit":{"name":"customer","key":"42"},"hold":{"reason":"limit","name":"customer=42","since":"2026-03-08T14:30:00Z"}}`,
-		fields(JobView{Limit: &LimitKey{Name: "customer", Key: "42"}, Hold: &JobHold{Reason: HoldLimit, Name: "customer=42", Since: at}}))
+	assert.Equal(t, `,"limit":{"name":"customer","key":"42"},"hold":{"reason":"limit","since":"2026-03-08T14:30:00Z"}}`,
+		fields(JobView{Limit: &LimitKey{Name: "customer", Key: "42"}, Hold: &JobHold{Reason: HoldLimit, Since: at}}))
 	assert.Equal(t, `,"limit":{"name":"mail-api"},"hold":{"reason":"due","since":"2026-03-08T14:30:00Z","until":"2026-03-08T14:30:00Z"}}`,
 		fields(JobView{Limit: &LimitKey{Name: "mail-api"}, Hold: &JobHold{Reason: HoldDue, Since: at, Until: &at}}))
 }

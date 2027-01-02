@@ -229,7 +229,7 @@ func TestTheHealthPulseReadsOnlyItsHealthQueues(t *testing.T) {
 		fields = append(fields, k)
 	}
 	assert.ElementsMatch(t, []string{
-		"ready", "inflight", "scheduled_ahead", "oldest_ready", "oldest_ready_seconds", "discarded", "slow_running",
+		"ready", "inflight", "scheduled_ahead", "held", "oldest_ready", "oldest_ready_seconds", "discarded", "slow_running",
 	}, fields, "the pulse keeps its fields")
 	assert.EqualValues(t, 1, pulse["ready"].Int64(), "only mail's ready job is counted")
 	assert.EqualValues(t, 0, pulse["inflight"].Int64(), "the running attempt is bulk's")

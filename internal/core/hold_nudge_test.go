@@ -12,17 +12,20 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// The tests of a slot that is freed in a transaction of the caller's: whatever becomes of the jobs
+// The tests of a place that is freed in a transaction of the caller's: whatever becomes of the jobs
 // that wait for it, before the commit or after, the next of them that can have it gets it.
 // hold_nudge_pg_test.go is the PostgreSQL mirror, and has what only row locks can show as well.
 
-// nudges are the keys that the gate has been told to look at, each as often as it has.
+// nudges are the keys that the gate is to look at, each as often as it has been told to, a limit for
+// every key of it, and a queue for every key that has jobs held there. Those that it has looked at once
+// are left out.
 func nudges(t testing.TB, db Executor) []string {
 	t.Helper()
-	return queryStringList(t, db, `SELECT name || '=' || key FROM job_key_nudges ORDER BY name, key`)
+	return queryStringList(t, db, `SELECT CASE scope WHEN 'key' THEN name || '=' || key WHEN 'limit' THEN 'limit ' || name ELSE 'queue ' || queue END
+		FROM job_key_nudges WHERE wake_at IS NULL ORDER BY 1`)
 }
 
-// heldKey has three jobs of a key with one slot, in the order that they get it: the first has it.
+// heldKey has three jobs of a key with one place, in the order that they get it: the first has it.
 func heldKey(t *testing.T, db Executor) []string {
 	t.Helper()
 	jobs := make([]string, 3)
@@ -39,9 +42,9 @@ func TestNudgeOutlivesTheJobThatIsNext(t *testing.T) {
 	nextJobSuite(t, sqliteOpener)
 }
 
-// nextJobSuite cancels the job with the only slot in a transaction of the caller's, and takes the
+// nextJobSuite cancels the job with the only place in a transaction of the caller's, and takes the
 // next one out of its turn: in the same transaction, or once that has committed and before a pass of
-// the gate. The slot goes to the one after.
+// the gate. The place goes to the one after.
 func nextJobSuite(t *testing.T, open dbOpener) {
 	t.Helper()
 	for name, take := range map[string]func(ctx context.Context, db Executor, id string) error{
@@ -83,7 +86,7 @@ func TestBulkCancelInCallerTxFreesItsKey(t *testing.T) {
 }
 
 // bulkNudgeSuite cancels the first 20 of a key's 30 jobs in a transaction of the caller's, in two
-// batches. The first has the job with the slot, and the second those that would be next.
+// batches. The first has the job with the place, and the second those that would be next.
 func bulkNudgeSuite(t *testing.T, open dbOpener) {
 	t.Helper()
 	db, ctx := limitedDB(t, open, 1), t.Context()
@@ -122,7 +125,7 @@ func TestJobThatComesDueInCallerTxIsLetIn(t *testing.T) {
 }
 
 // dueMeanwhileSuite cancels the only job of a key in a transaction that stays open, while another job
-// of the key comes due and finds the slot in use. Nobody was waiting for it when it was given back. On
+// of the key comes due and finds the place in use. Nobody was waiting for it when it was given back. On
 // SQLite the pass that finds the job due waits for the commit, as every writer does.
 func dueMeanwhileSuite(t *testing.T, open dbOpener) {
 	t.Helper()
@@ -154,14 +157,14 @@ func takenNudgeSuite(t *testing.T, open dbOpener) {
 	t.Helper()
 	db, ctx := limitedDB(t, open, 1), t.Context()
 	jobs := heldKey(t, db)
-	storeRule(t, db, "ruleless", limitRule{maxConcurrent: 1})
-	storeRule(t, db, "paced", limitRule{rate: 1, interval: time.Hour})
+	storeRule(t, db, "ruleless", LimitRule{MaxConcurrent: 1})
+	storeRule(t, db, "paced", LimitRule{Rate: 1, Interval: time.Hour})
 	for _, name := range []string{"ruleless", "paced"} {
 		insertLimited(t, db, 3, InsertOpts{Queue: "q", Limit: LimitKey{Name: name}})
 	}
 	passGate(t, db)
 	mustExec(t, db, `DELETE FROM job_limits WHERE name = 'ruleless'`)
-	endAdmitted(t, db)
+	endLetIn(t, db)
 
 	nudged := []LimitKey{{Name: "jobless", Key: "1"}, {Name: "ruleless"}, {Name: "paced"}}
 	require.NoError(t, inTx(ctx, db, func(ex Executor) error {
@@ -192,7 +195,7 @@ func takenNudgeSuite(t *testing.T, open dbOpener) {
 	assert.Equal(t, string(StateAvailable), jobState(t, db, jobs[1]))
 	assert.Equal(t, map[string]int{"succeeded": 1, "available": 2}, statesOf(t, db, LimitKey{Name: "ruleless"}))
 	assert.Equal(t, map[string]int{"succeeded": 1, "held:limit": 2}, statesOf(t, db, LimitKey{Name: "paced"}), "the next start is an hour away")
-	require.NoError(t, new(keyWalk).pass(ctx, db, 0))
+	require.NoError(t, new(keyWalk).pages(ctx, db, 0))
 	assert.Zero(t, countRows(t, db, "job_keys WHERE name = 'jobless'"), "the sweep forgets a key that has nothing")
 }
 
@@ -201,7 +204,7 @@ func TestNudgesAreTakenWithoutHeldJobs(t *testing.T) {
 	lonelyNudgeSuite(t, sqliteOpener)
 }
 
-// lonelyNudgeSuite frees a slot that no job waits for, with a Runner alone, whose gate is off while no
+// lonelyNudgeSuite frees a place that no job waits for, with a Runner alone, whose gate is off while no
 // job is held, a Scheduler alone, and a step and a sweep by hand. None leaves a nudge behind.
 func lonelyNudgeSuite(t *testing.T, open dbOpener) {
 	t.Helper()
@@ -236,12 +239,12 @@ func lonelyNudgeSuite(t *testing.T, open dbOpener) {
 	}
 }
 
-func TestSlotOfALongCallerTxIsPassedOnSoon(t *testing.T) {
+func TestPlaceOfALongCallerTxIsPassedOnSoon(t *testing.T) {
 	t.Parallel()
 	longCallerSuite(t, sqliteOpener)
 }
 
-// longCallerSuite frees a slot in a transaction that stays open for three seconds. Within about a
+// longCallerSuite frees a place in a transaction that stays open for three seconds. Within about a
 // second of its commit the next job starts, with a Runner and no Scheduler, or is let in by a Scheduler
 // for whoever runs it.
 func longCallerSuite(t *testing.T, open dbOpener) {
@@ -265,13 +268,13 @@ func longCallerSuite(t *testing.T, open dbOpener) {
 			require.Equal(t, string(StateHeld), jobState(t, db, jobs[1]))
 			require.NoError(t, tx.Commit(ctx))
 			began := time.Now()
-			soon(t, func() bool { return jobState(t, db, jobs[1]) != string(StateHeld) }, "the next job gets the slot")
+			soon(t, func() bool { return jobState(t, db, jobs[1]) != string(StateHeld) }, "the next job gets the place")
 			assert.Less(t, time.Since(began), 2500*time.Millisecond, "a second, and a busy machine's own")
 		})
 	}
 }
 
-func TestFreedSlotInCallerTxLocksNoJob(t *testing.T) {
+func TestFreedPlaceInCallerTxLocksNoJob(t *testing.T) {
 	t.Parallel()
 	db := limitedDB(t, sqliteOpener, 1)
 	jobs := heldKey(t, db)
@@ -286,4 +289,48 @@ func TestFreedSlotInCallerTxLocksNoJob(t *testing.T) {
 		}
 	}
 	assert.Nil(t, loadJob(t, db, jobs[1]).HoldUntil)
+}
+
+func TestFreedPlaceInCallerTxNudgesKey(t *testing.T) {
+	t.Parallel()
+	nudgeSuite(t, sqliteOpener)
+}
+
+// nudgeSuite frees the only place of a key in a transaction of the caller's: an insert on it ends
+// the expired job that has its active key. The gate is told of the key by the commit and not before,
+// and its next pass lets in the best job that waits.
+func nudgeSuite(t *testing.T, open dbOpener) {
+	t.Helper()
+	db := limitedDB(t, open, 1)
+	insertLimited(t, db, 1, InsertOpts{Queue: "q", UniqueActiveKey: "report-7", ExpiresIn: time.Hour})
+	passGate(t, db)
+	insertLimited(t, db, 1, InsertOpts{Queue: "q"})
+	insertLimited(t, db, 1, InsertOpts{Queue: "q", Priority: 1, ExpiresIn: time.Hour})
+	best := insertLimited(t, db, 1, InsertOpts{Queue: "r", Priority: 50})[0]
+	passGate(t, db)
+	mustExec(t, db, `UPDATE jobs SET expires_at = $1 WHERE expires_at IS NOT NULL`, time.Now().Add(-time.Second))
+
+	insert := func(t *testing.T, tx Executor) {
+		_, err := Enqueue(t.Context(), NewClient(db), "report", nil, InsertOpts{Exec: tx, UniqueActiveKey: "report-7"})
+		require.NoError(t, err)
+	}
+	undone := beginTx(t, db)
+	insert(t, undone)
+	require.NoError(t, undone.Rollback(t.Context()))
+	assert.Equal(t, map[string]int{"available": 1, "held:limit": 3}, statesOf(t, db, customer))
+	assert.Empty(t, nudges(t, db))
+
+	tx := beginTx(t, db)
+	insert(t, tx)
+	if dialectOf(db) == DialectPostgres { // which would wait for the caller, had that locked the key
+		ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+		defer cancel()
+		require.NoError(t, releaseKeys(ctx, db, []LimitKey{customer}))
+	}
+	require.NoError(t, tx.Commit(t.Context()))
+	assert.Equal(t, map[string]int{"expired": 1, "held:limit": 3}, statesOf(t, db, customer))
+	assert.Equal(t, []string{"customer=42"}, nudges(t, db))
+	passGate(t, db)
+	assert.Equal(t, map[string]int{"expired": 1, "available": 1, "held:limit": 2}, statesOf(t, db, customer))
+	assert.Equal(t, string(StateAvailable), jobState(t, db, best), "and not the one that has expired")
 }

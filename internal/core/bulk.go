@@ -755,7 +755,7 @@ func (r *bulkRun) applyBatch(ctx context.Context, ex Executor, ids []string) (bu
 	for _, c := range out.changed {
 		from[c.ID] = JobState(c.State)
 	}
-	return out, freeSlotsOf(ctx, ex, written, from)
+	return out, freePlacesOf(ctx, ex, written, from)
 }
 
 // markNeeded sets StillNeeded on the finished jobs among rows, for a delete, on ex. An
@@ -1256,7 +1256,7 @@ func validateBulkOptions(spec BulkSpec) error {
 // this doesn't name.
 func jobQueryFilters(q JobQuery) bool {
 	return q.Deleted || len(q.IDs) > 0 || len(q.States) > 0 || len(q.Kinds) > 0 || len(q.Queues) > 0 || len(q.Tags) > 0 ||
-		q.ParentJobID != "" || q.SourceJobID != "" ||
+		q.ParentJobID != "" || q.SourceJobID != "" || len(q.LimitNames) > 0 || len(q.LimitKeys) > 0 || len(q.HoldReasons) > 0 ||
 		q.PriorityMin != nil || q.PriorityMax != nil || q.AttemptMin != nil || q.AttemptMax != nil ||
 		!q.CreatedFrom.IsZero() || !q.CreatedTo.IsZero() ||
 		!q.ScheduledFrom.IsZero() || !q.ScheduledTo.IsZero() ||

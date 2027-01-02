@@ -232,8 +232,7 @@ func TestLimitedJobsRunOnAPgxPoolPostgres(t *testing.T) {
 	require.NoError(t, err)
 	t.Cleanup(pool.Close)
 	db := pgxexec.Wrap(pool)
-	mustExec(t, db, `INSERT INTO job_limits (name, source, scope, limit_key, max_concurrent, rate, interval_ms, updated_at)
-		VALUES ('customer', 'declared', 'all', '', 1, 100, 1000, now())`)
+	require.NoError(t, flywheel.DeclareLimits(ctx, db, map[string]flywheel.LimitRule{"customer": {MaxConcurrent: 1, Rate: 100, Interval: time.Second}}))
 	client, reg := flywheel.NewClient(db), flywheel.NewRegistry()
 	var running, most int
 	flywheel.RegisterFunc(reg, func(_ context.Context, job *flywheel.Job[limitedArgs]) (flywheel.Result, error) {
@@ -278,4 +277,43 @@ func TestLimitedJobsRunOnAPgxPoolPostgres(t *testing.T) {
 	assert.Equal(t, 1, most)
 	_, err = flywheel.Sweep(ctx, db)
 	require.NoError(t, err)
+}
+
+// TestLimitsAreListedOnAPgxPoolPostgres sets, changes and lists limits on a pgx pool, which binds and
+// scans every value by the type that PostgreSQL gives it.
+func TestLimitsAreListedOnAPgxPoolPostgres(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	pool, err := pgxpool.New(ctx, flywheeltest.NewPostgresIsolatedDSN(t))
+	require.NoError(t, err)
+	t.Cleanup(pool.Close)
+	db := pgxexec.Wrap(pool)
+	client := flywheel.NewClient(db)
+	slow := flywheel.LimitKey{Name: "slow-api", Key: "7"}
+	require.NoError(t, flywheel.SetLimit(ctx, db, slow.Name, &flywheel.LimitRule{Rate: 1, Interval: time.Hour}))
+	for range 2 {
+		_, err := flywheel.Insert(ctx, client, limitedArgs{}, flywheel.InsertOpts{Queue: "slow", Limit: slow})
+		require.NoError(t, err)
+	}
+	_, err = flywheel.Sweep(ctx, db)
+	require.NoError(t, err)
+	keys, err := flywheel.ListLimitKeys(ctx, db, flywheel.LimitKeysParams{Name: slow.Name})
+	require.NoError(t, err)
+	require.Len(t, keys.Items, 1)
+	assert.Equal(t, flywheel.JobCount{N: 1}, keys.Items[0].InUse)
+	assert.Equal(t, flywheel.JobCount{N: 1}, keys.Items[0].Held)
+	assert.WithinDuration(t, time.Now().Add(time.Hour), *keys.Items[0].NextStart, time.Minute)
+	limits, err := flywheel.ListLimits(ctx, db)
+	require.NoError(t, err)
+	require.Len(t, limits, 1)
+	assert.WithinDuration(t, time.Now(), *limits[0].UpdatedAt, time.Minute)
+	require.NoError(t, flywheel.SetLimit(ctx, db, slow.Name, nil))
+	page, err := flywheel.QueryJobs(ctx, db, flywheel.JobQuery{
+		LimitKeys: []flywheel.LimitKey{slow}, HoldReasons: []flywheel.HoldReason{flywheel.HoldLimit},
+	})
+	require.NoError(t, err)
+	assert.Len(t, page.Items, 1)
+	health, err := flywheel.SampleQueueHealth(ctx, db)
+	require.NoError(t, err)
+	assert.Equal(t, []flywheel.HeldCount{{Queue: "slow", Reason: flywheel.HoldLimit, Count: 1}}, health.Held)
 }

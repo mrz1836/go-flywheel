@@ -262,7 +262,7 @@ func TestKindDefaultLimitCoversPlainInserts(t *testing.T) {
 	plainInsertSuite(t, sqliteOpener)
 }
 
-// plainInsertSuite enqueues jobs of two kinds that have a limit with one slot each, through a client
+// plainInsertSuite enqueues jobs of two kinds that have a limit with one place each, through a client
 // that has no Registry and with plain SQL, beside jobs of a kind without one. The runners hand them
 // to the gate: never two of a limit run at once, the hand-over leaves no run, and every job has as
 // many attempts left as one that was inserted under the limit. Each permit and slot comes back.
@@ -270,7 +270,7 @@ func plainInsertSuite(t *testing.T, open dbOpener) {
 	t.Helper()
 	db := open(t)
 	for _, name := range []string{"reports", "digests"} {
-		storeRule(t, db, name, limitRule{maxConcurrent: 1})
+		storeRule(t, db, name, LimitRule{MaxConcurrent: 1})
 	}
 	work := func(job *Job[json.RawMessage]) (Result, error) {
 		time.Sleep(3 * time.Millisecond)
@@ -304,7 +304,7 @@ func plainInsertSuite(t *testing.T, open dbOpener) {
 		wg.Go(func() { assert.NoError(t, runners[i].RunUntilIdle(ctx)) })
 	}
 	wg.Wait()
-	assert.EqualValues(t, 1, mostAtOnce(t, db), "a limit has one slot")
+	assert.EqualValues(t, 1, mostAtOnce(t, db), "a limit has one place")
 	for _, job := range loadJobs(t, db, "kind <> 'plain' AND id <> $1", failing) {
 		runs := runsOf(t, db, job.ID)
 		if assert.Len(t, runs, 1, "no run for the hand-over") {
@@ -539,7 +539,7 @@ func TestStepRunnerHandsJobsOver(t *testing.T) {
 func steppedHandOverSuite(t *testing.T, open dbOpener) {
 	t.Helper()
 	db := open(t)
-	storeRule(t, db, "reports", limitRule{maxConcurrent: 1})
+	storeRule(t, db, "reports", LimitRule{MaxConcurrent: 1})
 	reg := workerRegistry(limitedKind("report", "reports", nil), listWorker{kind: "plain"})
 	r := rwRunner(t, db, reg, func(cfg *RunnerConfig) { cfg.Queues = []string{"q"} })
 	ctx := clockCtx(t.Context(), clock.NewFixedClock(time.Now().Truncate(time.Microsecond)))
@@ -554,7 +554,7 @@ func steppedHandOverSuite(t *testing.T, open dbOpener) {
 	assert.True(t, ran)
 	assert.Equal(t, string(StateSucceeded), jobState(t, db, report))
 
-	// The limit's slot is in use elsewhere: the step goes on to the next job.
+	// The limit's place is in use elsewhere: the step goes on to the next job.
 	holder := insertJob(t, db, jobRow{
 		Kind: "report", Queue: "h", State: string(StateRunning), LeasedUntil: new(time.Now().Add(time.Hour)),
 		LimitName: new("reports"), LimitKey: new(""),

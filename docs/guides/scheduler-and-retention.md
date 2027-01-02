@@ -168,12 +168,12 @@ not rolled back — so treat a non-nil error as "partial progress", not "nothing
 
 The reads are bounded the same way. Every read that takes a `Limit` — `QueryJobs`, `ListJobs`, `ListChildren`,
 `ListFinished`, `ListRunning`, `SlowRuns`, `RecentFailures`, `ErrorGroups`, `ListRuns`, `ListRunLogs`, `ListAudit`,
-`ListRunFinishes`, `RecentRunFinishes`, `ListNodes`, and `ListNodeStarts` — returns at most `flywheel.MaxReadLimit`
+`ListRunFinishes`, `RecentRunFinishes`, `ListLimitKeys`, `ListNodes`, and `ListNodeStarts` — returns at most `flywheel.MaxReadLimit`
 (200) rows: a larger `Limit` is clamped, so a handler can pass a request's limit straight through. `ListRuns` with no
 `Limit` reads a job's newest 200 attempts; page past them with `BeforeAttempt`. `ChildOutputs` and
 `ChildOutputsWithOptions` are the exception: with no `Limit` they read every matching child, the fold a continuation
 needs, so pass one where you show children. `JobTree` has bounds of its own: 10 levels and 2,000 nodes at most. The
-lists your own code bounds (queues, schedules, and kinds) come back whole.
+lists your own code bounds (queues, schedules, kinds, and limits) come back whole.
 
 <br>
 
@@ -328,7 +328,7 @@ field's zero means, so an empty block leaves retention off.
 
 The heartbeat is **off by default**. Set `HealthSampleInterval` and the scheduler samples queue health
 on that cadence and logs one `jobs: queue health` line: `ready`, `inflight`, `scheduled_ahead`,
-`discarded`, and the lag twice — `oldest_ready` as a duration string for people, and
+`held`, `discarded`, and the lag twice — `oldest_ready` as a duration string for people, and
 `oldest_ready_seconds` as a number.
 
 The number is for a deployment that derives metrics from its logs instead of scraping `/metrics`. It

@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"log/slog"
 	"maps"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -120,7 +121,7 @@ func TestLimitRatePacesStarts(t *testing.T) {
 func rateSuite(t *testing.T, open dbOpener) {
 	t.Helper()
 	db := open(t)
-	storeRule(t, db, customer.Name, limitRule{rate: 10, interval: time.Second})
+	storeRule(t, db, customer.Name, LimitRule{Rate: 10, Interval: time.Second})
 	insertLimited(t, db, 50, InsertOpts{Queue: "q"})
 	ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
 	defer cancel()
@@ -134,17 +135,17 @@ func rateSuite(t *testing.T, open dbOpener) {
 	}
 }
 
-func TestLimitRetryGivesSlotBack(t *testing.T) {
+func TestLimitRetryGivesPlaceBack(t *testing.T) {
 	t.Parallel()
 	givenBackSuite(t, sqliteOpener, Result{}, errors.New("no"))
 }
 
-func TestLimitSnoozeGivesSlotBack(t *testing.T) {
+func TestLimitSnoozeGivesPlaceBack(t *testing.T) {
 	t.Parallel()
 	givenBackSuite(t, sqliteOpener, Result{Snooze: new(time.Hour)}, nil)
 }
 
-// givenBackSuite has the first job of a key with one slot end its attempt with result and err,
+// givenBackSuite has the first job of a key with one place end its attempt with result and err,
 // which puts it off for an hour. The second runs meanwhile.
 func givenBackSuite(t *testing.T, open dbOpener, result Result, err error) {
 	t.Helper()
@@ -165,14 +166,14 @@ func givenBackSuite(t *testing.T, open dbOpener, result Result, err error) {
 	assert.Equal(t, map[string]int{"succeeded": 1, "held:due": 1}, statesOf(t, db, customer))
 }
 
-func TestInterruptedJobKeepsSlot(t *testing.T) {
+func TestInterruptedJobKeepsPlace(t *testing.T) {
 	t.Parallel()
-	interruptedSlotSuite(t, sqliteOpener)
+	interruptedPlaceSuite(t, sqliteOpener)
 }
 
-// interruptedSlotSuite stops a runner at its work: the job goes back to the queue with its slot,
+// interruptedPlaceSuite stops a runner at its work: the job goes back to the queue with its place,
 // and the next one waits on.
-func interruptedSlotSuite(t *testing.T, open dbOpener) {
+func interruptedPlaceSuite(t *testing.T, open dbOpener) {
 	t.Helper()
 	db := limitedDB(t, open, 1)
 	first := insertLimited(t, db, 2, InsertOpts{Queue: "q"})[0]
@@ -195,12 +196,12 @@ func interruptedSlotSuite(t *testing.T, open dbOpener) {
 	assert.Equal(t, string(OutcomeInterrupted), loadRuns(t, db, "job_id = $1", first)[0].Outcome)
 }
 
-func TestExpiredJobGivesSlotBackWithoutScheduler(t *testing.T) {
+func TestExpiredJobGivesPlaceBackWithoutScheduler(t *testing.T) {
 	t.Parallel()
 	expiredHolderSuite(t, sqliteOpener)
 }
 
-// expiredHolderSuite has the job with the only slot expire unclaimed, on a queue that nobody
+// expiredHolderSuite has the job with the only place expire unclaimed, on a queue that nobody
 // serves, while a runner of another queue runs, and nothing else. The next job runs.
 func expiredHolderSuite(t *testing.T, open dbOpener) {
 	t.Helper()
@@ -208,23 +209,12 @@ func expiredHolderSuite(t *testing.T, open dbOpener) {
 	insertLimited(t, db, 1, InsertOpts{Queue: "elsewhere", ExpiresIn: 200 * time.Millisecond})
 	passGate(t, db)
 	insertLimited(t, db, 1, InsertOpts{Queue: "q"})
-	var expired atomic.Int32
-	running(t, limitedRunner(t, db, 0, []string{"q"}, func(cfg *RunnerConfig) {
-		cfg.Observer = &expiryCounter{n: &expired}
-	}))
+	expired := &expiryRecorder{}
+	running(t, limitedRunner(t, db, 0, []string{"q"}, func(cfg *RunnerConfig) { cfg.Observer = expired }))
 	soon(t, func() bool { return statesOf(t, db, customer)["succeeded"] == 1 }, "the next job runs")
 	assert.Equal(t, map[string]int{"expired": 1, "succeeded": 1}, statesOf(t, db, customer))
-	assert.EqualValues(t, 1, expired.Load(), "the runner's Observer hears of it")
+	assert.Len(t, expired.jobs(), 1, "the runner's Observer hears of it")
 }
-
-// expiryCounter is an Observer that counts the jobs that expired.
-type expiryCounter struct {
-	noopObserver
-
-	n *atomic.Int32
-}
-
-func (o *expiryCounter) OnExpire(_ context.Context, ev ExpireEvent) { o.n.Add(int32(len(ev.Jobs))) }
 
 func TestRateOnlyKeyNeverStalls(t *testing.T) {
 	t.Parallel()
@@ -237,13 +227,13 @@ func TestRateOnlyKeyNeverStalls(t *testing.T) {
 func uncappedSuite(t *testing.T, open dbOpener) {
 	t.Helper()
 	for name, tc := range map[string]struct {
-		rule limitRule
+		rule LimitRule
 		// stopped is how many get in before the runner starts.
 		stopped int
 	}{
-		"a rate":              {limitRule{rate: 300, interval: time.Second}, 601},
-		"a full batch":        {limitRule{}, admitBatch},
-		"a burst and its end": {limitRule{rate: 300, interval: time.Second, burst: 50}, 650},
+		"a rate":              {LimitRule{Rate: 300, Interval: time.Second}, 601},
+		"a full batch":        {LimitRule{}, letInBatch},
+		"a burst and its end": {LimitRule{Rate: 300, Interval: time.Second, Burst: 50}, 650},
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
@@ -275,95 +265,6 @@ func uncappedSuite(t *testing.T, open dbOpener) {
 			assert.Equal(t, map[string]int{"succeeded": jobs}, statesOf(t, db, customer))
 		})
 	}
-}
-
-func TestFailedReleaseIsTriedAgain(t *testing.T) {
-	t.Parallel()
-	failedReleaseSuite(t, sqliteOpener)
-}
-
-// failedReleaseSuite fails every release for a second and a half. The result of the attempt that
-// freed the slot stands, one line says what is wrong, and the next job runs once the database
-// lets the release through, with no sweep to help.
-func failedReleaseSuite(t *testing.T, open dbOpener) {
-	t.Helper()
-	db := limitedDB(t, open, 1)
-	insertLimited(t, db, 2, InsertOpts{Queue: "q"})
-	passGate(t, db)
-	until := time.Now().Add(1500 * time.Millisecond)
-	var failed atomic.Int32
-	hookStatements(t, db, stmtHook{before: func(_ context.Context, query string, _ []any) error {
-		if isKeyLock(query) && time.Now().Before(until) {
-			failed.Add(1)
-			return errors.New("the release fails")
-		}
-		return nil
-	}})
-	var log lockedBuffer
-	running(t, limitedRunner(t, db, 0, []string{"q"}, func(cfg *RunnerConfig) { cfg.Logger = slog.New(slog.NewJSONHandler(&log, nil)) }))
-	soon(t, func() bool { return statesOf(t, db, customer)["succeeded"] == 2 }, "both jobs run")
-	assert.EqualValues(t, 2, countRows(t, db, "job_runs WHERE outcome = 'success'"))
-	assert.Positive(t, failed.Load())
-	assert.LessOrEqual(t, failed.Load(), int32(6), "it is tried again each second, and not with each claim")
-	assert.Len(t, log.lines(t), 1, "one line for the streak")
-}
-
-func TestStoppedRunnerReleasesWhatItsJobsFree(t *testing.T) {
-	t.Parallel()
-	stoppedReleaseSuite(t, sqliteOpener)
-}
-
-// stoppedReleaseSuite stops a runner while two of its attempts go on. The one under a limit ends:
-// its key's next job is let in while the other one still runs.
-func stoppedReleaseSuite(t *testing.T, open dbOpener) {
-	t.Helper()
-	db := limitedDB(t, open, 1)
-	limited, slow := make(chan struct{}), make(chan struct{})
-	reg := NewRegistry()
-	until := func(ch <-chan struct{}) (Result, error) {
-		select {
-		case <-ch:
-		case <-t.Context().Done(): // the test has failed
-		}
-		return Result{}, nil
-	}
-	RegisterFunc(reg, func(context.Context, *Job[limitedArgs]) (Result, error) { return until(limited) })
-	RegisterKindFunc(reg, "slow", func(context.Context, *Job[struct{}]) (Result, error) { return until(slow) })
-	r := rwRunner(t, db, reg, func(cfg *RunnerConfig) { cfg.Queues, cfg.Concurrency = []string{"q"}, 2 })
-	insertLimited(t, db, 1, InsertOpts{Queue: "q"})
-	_, err := Enqueue(t.Context(), NewClient(db), "slow", nil, InsertOpts{Queue: "q"})
-	require.NoError(t, err)
-	running(t, r)
-	soon(t, func() bool { return r.InFlight() == 2 }, "both run")
-	next := insertLimited(t, db, 1, InsertOpts{Queue: "q"})[0]
-	passGate(t, db)
-	r.Stop()
-	close(limited)
-	soon(t, func() bool { return jobState(t, db, next) == string(StateAvailable) }, "the next job is let in")
-	assert.Equal(t, 1, r.InFlight())
-	close(slow)
-}
-
-func TestDrainReleasesWhatItsJobsFree(t *testing.T) {
-	t.Parallel()
-	drainedReleaseSuite(t, sqliteOpener)
-}
-
-// drainedReleaseSuite drains a runner that runs no loop which could release what its job frees.
-// The process may end once Drain returns, so the next job has been let in by then.
-func drainedReleaseSuite(t *testing.T, open dbOpener) {
-	t.Helper()
-	db := limitedDB(t, open, 1)
-	insertLimited(t, db, 2, InsertOpts{Queue: "q"})
-	passGate(t, db)
-	r := limitedRunner(t, db, 0, []string{"q"})
-	claimed := claimOneFrom(t, r.cfg.Driver, t.Context(), "q")
-	ctxs, release := r.splitContext(t.Context())
-	defer release()
-	r.pool.admit(1)
-	r.pool.start(func() error { return r.dispatch(ctxs, claimed, func() {}, 0) })
-	require.NoError(t, r.Drain(t.Context()))
-	assert.Equal(t, map[string]int{"succeeded": 1, "available": 1}, statesOf(t, db, customer))
 }
 
 func TestGateGoesOnWhileThereIsMore(t *testing.T) {
@@ -406,48 +307,6 @@ func backlogSuite(t *testing.T, open dbOpener) {
 	assert.Less(t, min(passes[1].Sub(passes[0]), passes[2].Sub(passes[1]), passes[3].Sub(passes[2])), gateSleep)
 }
 
-func TestCompleteTxReleasesTheKey(t *testing.T) {
-	t.Parallel()
-	completedSlotSuite(t, sqliteOpener)
-}
-
-// completedSlotSuite has workers complete their jobs in transactions of their own. The jobs of a
-// key with one slot run one after the other, and nothing but the releases makes the loop go on.
-// The last worker works on after its commit: the heartbeat finds that, and lets the next job in
-// meanwhile.
-func completedSlotSuite(t *testing.T, open dbOpener) {
-	t.Helper()
-	db := limitedDB(t, open, 1)
-	ids := insertLimited(t, db, 5, InsertOpts{Queue: "q"})
-	passGate(t, db)
-	require.Equal(t, map[string]int{"available": 1, "held:limit": 4}, statesOf(t, db, customer))
-	lingers, leave := make(chan struct{}), make(chan struct{})
-	reg := NewRegistry()
-	RegisterFunc(reg, func(ctx context.Context, job *Job[limitedArgs]) (Result, error) {
-		err := inTx(ctx, db, func(ex Executor) error { return CompleteTx(ctx, ex, job, Result{}) })
-		if err == nil && job.ID == ids[3] {
-			close(lingers)
-			select {
-			case <-leave:
-			case <-t.Context().Done(): // the test has failed
-			}
-		}
-		return Result{}, err
-	})
-	r := rwRunner(t, db, reg, func(cfg *RunnerConfig) {
-		cfg.Queues, cfg.Concurrency, cfg.PollInterval = []string{"q"}, 1, time.Minute
-		cfg.HeartbeatInterval = 200 * time.Millisecond
-	})
-	running(t, r)
-	arrives(t, lingers, "the fourth worker has committed")
-	assert.Equal(t, 4, statesOf(t, db, customer)["succeeded"])
-	soon(t, func() bool { return jobState(t, db, ids[4]) == string(StateAvailable) }, "the last job is let in")
-	assert.Equal(t, 1, r.InFlight(), "the worker has not returned")
-	close(leave)
-	soon(t, func() bool { return statesOf(t, db, customer)["succeeded"] == 5 }, "all jobs run")
-	assert.EqualValues(t, 1, mostAtOnce(t, db))
-}
-
 func TestWakeSaysThatAJobIsHeld(t *testing.T) {
 	t.Parallel()
 	heldWakeSuite(t, sqliteOpener)
@@ -481,13 +340,7 @@ func heldWakeSuite(t *testing.T, open dbOpener) {
 			t.Parallel()
 			db := limitedDB(t, open, 1)
 			hub := NewWakeups()
-			var asked atomic.Int32
-			hookStatements(t, db, stmtHook{before: func(_ context.Context, query string, _ []any) error {
-				if strings.Contains(query, "held_at IS NOT NULL") {
-					asked.Add(1)
-				}
-				return nil
-			}})
+			asked := countSent(t, db, func(query string) bool { return strings.Contains(query, "held_at IS NOT NULL") })
 			running(t, limitedRunner(t, db, 0, []string{"q"}, func(cfg *RunnerConfig) {
 				cfg.Wakeups, cfg.PollInterval = hub, time.Minute
 			}))
@@ -510,16 +363,10 @@ func TestGateCostsNothingWithoutHeldJobs(t *testing.T) {
 func unusedGateSuite(t *testing.T, open dbOpener) {
 	t.Helper()
 	db := open(t)
-	var claims, other atomic.Int32
-	hookStatements(t, db, stmtHook{before: func(_ context.Context, query string, _ []any) error {
-		switch {
-		case strings.Contains(query, "ORDER BY priority, scheduled_at"):
-			claims.Add(1)
-		case strings.Contains(query, "job_keys"), strings.Contains(query, "held_at"), strings.Contains(query, "job_limits"):
-			other.Add(1)
-		}
-		return nil
-	}})
+	claims := countSent(t, db, func(query string) bool { return strings.Contains(query, "ORDER BY priority, scheduled_at") })
+	other := countSent(t, db, func(query string) bool {
+		return strings.Contains(query, "job_keys") || strings.Contains(query, "held_at") || strings.Contains(query, "job_limits")
+	})
 	r := limitedRunner(t, db, 0, []string{"q"}, func(cfg *RunnerConfig) { cfg.PollInterval = time.Millisecond })
 	require.NoError(t, r.checkSchema(t.Context()))
 	other.Store(0)
@@ -529,36 +376,12 @@ func unusedGateSuite(t *testing.T, open dbOpener) {
 	assert.LessOrEqual(t, other.Load(), 1+int32(time.Since(began)/gateRefresh))
 }
 
-func TestHoldSearchGoesBackToTheLast(t *testing.T) {
-	t.Parallel()
-	db := newDB(t)
-	var search holdSearch
-	assert.Zero(t, search.back(t.Context(), db), "SQLite keeps nothing of a hold that is over")
-
-	ctx, pg := t.Context(), postgresDialect{}
-	assert.Zero(t, search.back(ctx, pg), "the first goes all the way")
-	search.leftNothing(time.Now().Add(-2*time.Second), 0)
-	assert.InDelta(t, 3*time.Second, search.back(ctx, pg), float64(time.Second/2), "a second before the last")
-	assert.Zero(t, search.back(fixedClockCtx(time.Now()), pg), "a clock of its own may go anywhere")
-	search.full = time.Now().Add(-gateRefresh)
-	assert.Zero(t, search.back(ctx, pg), "every so often it goes all the way")
-	search.leftNothing(time.Now(), time.Second)
-	assert.Zero(t, search.back(ctx, pg), "until one that did has left nothing")
-	search.leftNothing(time.Now(), 0)
-	assert.NotZero(t, search.back(ctx, pg))
-}
-
-// postgresDialect is an executor of which only the dialect is asked.
-type postgresDialect struct{ Executor }
-
-func (postgresDialect) Dialect() Dialect { return DialectPostgres }
-
 func TestGroupWaitsForLimitedChildren(t *testing.T) {
 	t.Parallel()
 	limitedGroupSuite(t, sqliteOpener)
 }
 
-// limitedGroupSuite has a job split its work into children of a key with one slot, one of which
+// limitedGroupSuite has a job split its work into children of a key with one place, one of which
 // fails first. What follows them runs once, after the last, which the others were held for.
 func limitedGroupSuite(t *testing.T, open dbOpener) {
 	t.Helper()
@@ -591,7 +414,7 @@ func TestStepRunnerFindsHeldJobs(t *testing.T) {
 	heldStepSuite(t, sqliteOpener)
 }
 
-// heldStepSuite runs the jobs of a key with one slot one step at a time, by a clock that stands
+// heldStepSuite runs the jobs of a key with one place one step at a time, by a clock that stands
 // still, and then one that is asked for by its id, which waits for its key too.
 func heldStepSuite(t *testing.T, open dbOpener) {
 	t.Helper()
@@ -652,7 +475,7 @@ func holdsActivitySuite(t *testing.T, open dbOpener) {
 	insertLimited(t, db, 2, InsertOpts{Queue: "q"})
 	want := map[string]int{"available": 1, "held:limit": 1}
 	soon(t, func() bool { return maps.Equal(want, statesOf(t, db, customer)) }, "one is let in, and the other waits")
-	endAdmitted(t, db)
+	endLetIn(t, db)
 	time.Sleep(200 * time.Millisecond)
 	assert.Equal(t, map[string]int{"succeeded": 1, "held:limit": 1}, statesOf(t, db, customer))
 	stop()
@@ -685,4 +508,284 @@ func holdTablesSuite(t *testing.T, open dbOpener) {
 			require.ErrorContains(t, err, table)
 		})
 	}
+}
+
+func TestRunUntilIdleFillsFreedPlacesBesideALongJob(t *testing.T) {
+	t.Parallel()
+	busyPoolSuite(t, sqliteOpener)
+}
+
+// busyPoolSuite drains a queue of which one job, under no limit, works until all others have run:
+// those of a key with one place, each of which the one before lets in, and those of a key that a
+// rate has start one after the other.
+func busyPoolSuite(t *testing.T, open dbOpener) {
+	t.Helper()
+	db := limitedDB(t, open, 1)
+	paced := LimitKey{Name: "paced", Key: "7"}
+	storeRule(t, db, paced.Name, LimitRule{Rate: 1, Interval: 700 * time.Millisecond})
+	reg := NewRegistry()
+	var ran atomic.Int32
+	all := make(chan struct{})
+	RegisterFunc(reg, func(context.Context, *Job[limitedArgs]) (Result, error) {
+		if ran.Add(1) == 8 {
+			close(all)
+		}
+		return Result{}, nil
+	})
+	RegisterKindFunc(reg, "long", func(ctx context.Context, _ *Job[struct{}]) (Result, error) {
+		select {
+		case <-all:
+			return Result{}, nil
+		case <-ctx.Done():
+			return Result{}, ctx.Err()
+		}
+	})
+	_, err := Enqueue(t.Context(), NewClient(db), "long", nil, InsertOpts{Queue: "q", Priority: 1})
+	require.NoError(t, err)
+	insertLimited(t, db, 4, InsertOpts{Queue: "q"})
+	insertLimited(t, db, 4, InsertOpts{Queue: "q", Limit: paced})
+	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+	defer cancel()
+	r := rwRunner(t, db, reg, func(cfg *RunnerConfig) { cfg.Queues, cfg.Concurrency = []string{"q"}, 4 })
+	require.NoError(t, r.RunUntilIdle(ctx))
+	assert.EqualValues(t, 9, countRows(t, db, "jobs WHERE state = 'succeeded'"))
+}
+
+func TestRunUntilIdleGivesUpOnAGateThatFails(t *testing.T) {
+	t.Parallel()
+	failingGateSuite(t, sqliteOpener)
+}
+
+// failingGateSuite fails a statement of the gate's or of a release's each time. RunUntilIdle gives
+// up as it does on a claim that fails, and Run claims other jobs all the while.
+func failingGateSuite(t *testing.T, open dbOpener) {
+	t.Helper()
+	broken := errors.New("this statement fails")
+	question := func(query string) bool {
+		return strings.Contains(query, "WITH asked(queue)") && strings.Contains(query, "expires_at")
+	}
+	for name, tc := range map[string]struct {
+		// fails is which statements do.
+		fails func(query string) bool
+		// full has one job at work when the release fails.
+		full bool
+	}{
+		"its question": {fails: question},
+		"its pass":     {fails: isKeyLock},
+		"a release":    {fails: isKeyLock, full: true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			db := limitedDB(t, open, 1)
+			insertLimited(t, db, 2, InsertOpts{Queue: "q"})
+			if tc.full {
+				passGate(t, db)
+			}
+			hookStatements(t, db, stmtHook{before: func(_ context.Context, query string, _ []any) error {
+				if tc.fails(query) {
+					return broken
+				}
+				return nil
+			}})
+			ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+			defer cancel()
+			var log lockedBuffer
+			setup := func(cfg *RunnerConfig) {
+				cfg.MaxPollBackoff, cfg.Logger = 100*time.Millisecond, slog.New(slog.NewJSONHandler(&log, nil))
+			}
+			err := limitedRunner(t, db, 0, []string{"q"}, setup).RunUntilIdle(ctx)
+			require.ErrorIs(t, err, broken)
+			require.NoError(t, ctx.Err(), "it gave up by itself")
+			assert.NotEmpty(t, log.lines(t))
+
+			running(t, limitedRunner(t, db, 0, []string{"q"}, setup))
+			_, err = Enqueue(t.Context(), NewClient(db), "limited", nil, InsertOpts{Queue: "q"})
+			require.NoError(t, err)
+			soon(t, func() bool { return countRows(t, db, "jobs WHERE limit_name IS NULL AND state = 'succeeded'") == 1 }, "Run goes on")
+		})
+	}
+}
+
+func TestLastPacedStartIsNotSleptThrough(t *testing.T) {
+	t.Parallel()
+	lastStartSuite(t, sqliteOpener)
+}
+
+// lastStartSuite has a runner that polls once a minute let in the last jobs of a key ahead of
+// their starts. It is there for each start, though no job is held any more when it next asks.
+func lastStartSuite(t *testing.T, open dbOpener) {
+	t.Helper()
+	db := open(t)
+	storeRule(t, db, customer.Name, LimitRule{Rate: 1, Interval: 900 * time.Millisecond})
+	insertLimited(t, db, 3, InsertOpts{Queue: "q"})
+	r := limitedRunner(t, db, 0, []string{"q"}, func(cfg *RunnerConfig) { cfg.PollInterval = time.Minute })
+	r.gate.asked = time.Now().Add(time.Second - gateRefresh) // it asks again once all are let in
+	r.gate.on = true
+	running(t, r)
+	soon(t, func() bool { return statesOf(t, db, customer)["succeeded"] == 3 }, "all start")
+}
+
+func TestRunnerSleepsToTheNextStart(t *testing.T) {
+	t.Parallel()
+	nextStartSuite(t, sqliteOpener)
+}
+
+// nextStartSuite has a pass of a runner's, and a release, each give out a start a little ahead. The
+// runner sleeps no longer than to the first of those that it knows of, and once that has come it
+// goes on at once, and then to the next.
+func nextStartSuite(t *testing.T, open dbOpener) {
+	t.Helper()
+	db := open(t)
+	storeRule(t, db, customer.Name, LimitRule{MaxConcurrent: 2, Rate: 1, Interval: 1700 * time.Millisecond})
+	insertLimited(t, db, 3, InsertOpts{Queue: "q"})
+	r := limitedRunner(t, db, 0, []string{"q"})
+	require.NoError(t, r.passGate(t.Context(), []string{"q"}, false))
+	require.Len(t, r.gate.starts, 1)
+	assert.LessOrEqual(t, time.Until(r.gate.starts[0]), 1700*time.Millisecond)
+	r.gate.starts[0] = time.Now().Add(300 * time.Millisecond)
+	assert.LessOrEqual(t, r.gate.sleep(time.Minute), 300*time.Millisecond)
+	r.gate.starts = append(r.gate.starts, time.Now())
+	assert.Zero(t, r.gate.sleep(time.Minute), "it has come since the claim")
+
+	r.gate.starts = nil
+	require.Len(t, endLetIn(t, db), 2)
+	mustExec(t, db, `UPDATE job_keys SET next_at = $1`, time.Now().Add(500*time.Millisecond))
+	r.owe(customer)
+	r.releaseOwed(t.Context())
+	require.Len(t, r.gate.starts, 1)
+	assert.LessOrEqual(t, r.gate.sleep(time.Minute), 500*time.Millisecond)
+}
+
+func TestStartLetInElsewhereIsNotSleptThrough(t *testing.T) {
+	t.Parallel()
+	startElsewhereSuite(t, sqliteOpener)
+}
+
+// startElsewhereSuite has another process let in the last job of a key two seconds ahead of its
+// start. The runner, which finds no job held any more, looks at its queue often for a while yet.
+func startElsewhereSuite(t *testing.T, open dbOpener) {
+	t.Helper()
+	db := open(t)
+	r := limitedRunner(t, db, 0, []string{"q"}, func(cfg *RunnerConfig) { cfg.PollInterval = time.Minute })
+	storeRule(t, db, customer.Name, LimitRule{Rate: 1, Interval: time.Hour})
+	holder := insertLimited(t, db, 2, InsertOpts{Queue: "q"})
+	passGate(t, db)
+	endLetIn(t, db)
+	require.NoError(t, r.passGate(t.Context(), []string{"q"}, false))
+	require.LessOrEqual(t, r.gate.sleep(time.Minute), gateSleep)
+	mustExec(t, db, `UPDATE jobs SET state = 'available', hold_reason = NULL, held_at = NULL, scheduled_at = $1 WHERE id = $2`,
+		time.Now().Add(startsAhead), holder[1])
+	r.gate.asked = time.Time{}
+	require.NoError(t, r.passGate(t.Context(), []string{"q"}, false))
+	assert.LessOrEqual(t, r.gate.sleep(time.Minute), gateSleep)
+}
+
+func TestRunUntilIdleWithoutLimitsAsksNothingOfTheGate(t *testing.T) {
+	t.Parallel()
+	pendingOnlySuite(t, sqliteOpener)
+}
+
+// pendingOnlySuite drains a queue whose one job is due a while later. Nothing is held, so the gate
+// is asked once in each refresh, as by a Runner that runs on.
+func pendingOnlySuite(t *testing.T, open dbOpener) {
+	t.Helper()
+	db := open(t)
+	asked := countSent(t, db, func(query string) bool { return strings.Contains(query, "WITH asked(queue)") })
+	_, err := Enqueue(t.Context(), NewClient(db), "limited", nil, InsertOpts{Queue: "q", ScheduleAt: new(time.Now().Add(time.Second))})
+	require.NoError(t, err)
+	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+	defer cancel()
+	began := time.Now()
+	require.NoError(t, limitedRunner(t, db, 0, []string{"q"}).RunUntilIdle(ctx))
+	assert.LessOrEqual(t, asked.Load(), 1+int32(time.Since(began)/gateRefresh))
+}
+
+func TestWakeByHandOpensTheGate(t *testing.T) {
+	t.Parallel()
+	wakeByHandSuite(t, sqliteOpener)
+}
+
+// wakeByHandSuite inserts a job under a limit on a transaction that can't tell of its commit, and
+// wakes its queue by hand once it has, as a host does. It runs at once, though the runner had found
+// no job held and polls once a minute. A wake with no job held costs the runner one question.
+func wakeByHandSuite(t *testing.T, open dbOpener) {
+	t.Helper()
+	db := limitedDB(t, open, 1)
+	hub := NewWakeups()
+	asked := countSent(t, db, func(query string) bool { return strings.Contains(query, "WITH asked(queue)") })
+	r := limitedRunner(t, db, 0, []string{"q"}, func(cfg *RunnerConfig) { cfg.Wakeups, cfg.PollInterval = hub, time.Minute })
+	running(t, r)
+	soon(t, func() bool { return asked.Load() == 1 }, "the runner has asked")
+	began := time.Now()
+	hub.Wake(t.Context(), "q")
+	soon(t, func() bool { return asked.Load() == 2 }, "it asks again")
+	time.Sleep(100 * time.Millisecond)
+	assert.LessOrEqual(t, asked.Load(), 2+int32(time.Since(began)/gateRefresh), "once")
+	assert.Greater(t, r.gate.sleep(time.Minute), gateSleep)
+
+	tx := beginTx(t, db)
+	_, err := Insert(t.Context(), NewClient(db), limitedArgs{}, InsertOpts{Exec: tx, Queue: "q", Limit: customer})
+	require.NoError(t, err)
+	require.NoError(t, tx.Commit(t.Context()))
+	began = time.Now()
+	hub.Wake(t.Context(), "q")
+	soon(t, func() bool { return statesOf(t, db, customer)["succeeded"] == 1 }, "the job runs")
+	assert.Less(t, time.Since(began), gateRefresh-time.Second)
+}
+
+func TestRemoteWakesAskTheGateOnceASecond(t *testing.T) {
+	t.Parallel()
+	remoteWakesSuite(t, sqliteOpener)
+}
+
+// remoteWakesSuite wakes an idle runner 200 times in a second from another process, as the inserts
+// of a busy fleet do. No job is under a limit, and the gate asks for one once a second at most.
+func remoteWakesSuite(t *testing.T, open dbOpener) {
+	t.Helper()
+	db := open(t)
+	hub := NewWakeups()
+	claims := countSent(t, db, func(query string) bool { return strings.Contains(query, "ORDER BY priority, scheduled_at") })
+	gate := countSent(t, db, gateStatement)
+	r := limitedRunner(t, db, 0, []string{"q"}, func(cfg *RunnerConfig) { cfg.Wakeups, cfg.PollInterval = hub, time.Minute })
+	require.NoError(t, r.checkSchema(t.Context()))
+	gate.Store(0)
+	began := time.Now()
+	running(t, r)
+	soon(t, func() bool { return claims.Load() == 1 }, "the runner is idle")
+	for range 200 {
+		hub.wakeRemote([]string{"q"})
+		time.Sleep(5 * time.Millisecond)
+	}
+	assert.Greater(t, claims.Load(), int32(20), "the wakes reach the runner")
+	assert.LessOrEqual(t, gate.Load(), 1+int32(time.Since(began)/gateSleep))
+}
+
+// TestHoldsActivityIsNotLateWithABacklog proves the activity that lets in the held jobs stops early enough
+// for its next turn when more wait than it can look at in one, and so logs no warning each second.
+func TestHoldsActivityIsNotLateWithABacklog(t *testing.T) {
+	t.Parallel()
+	db, now := newDB(t), time.Now().Add(-time.Minute)
+	mustExec(t, db, `WITH RECURSIVE s(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM s WHERE i < $1)
+		INSERT INTO jobs (id, created_at, updated_at, scheduled_at, kind, queue, args, state, max_attempts, tags, metadata, executor_class,
+			limit_name, limit_key, hold_reason, hold_until, held_at)
+		SELECT 'job-' || i, $2, $3, $4, 'limited', 'q', '{}', 'held', 25, '[]', '{}', '', 'customer', '', 'due', $5, $6 FROM s`,
+		8*gateBatch, now, now, now, now, now)
+	var passes atomic.Int64
+	hookStatements(t, db, stmtHook{before: func(_ context.Context, query string, _ []any) error {
+		if strings.HasPrefix(query, "DELETE FROM job_key_nudges") { // once a pass
+			passes.Add(1)
+			time.Sleep(600 * time.Millisecond)
+		}
+		return nil
+	}})
+	sched := newScheduler(t, db)
+	sched.tickInterval = 5 * time.Second // of which the passes may take half
+	acts := sched.activities()
+	holds := acts[slices.IndexFunc(acts, func(a *activity) bool { return a.name == "holds" })]
+	holds.scope = nil // as on the leader
+	handler := &captureHandler{}
+	holds.tick(t.Context(), slog.New(handler))
+	assert.False(t, handler.has(slowPassMessage))
+	assert.Positive(t, countRows(t, db, "jobs WHERE state = 'held'"), "there is a backlog left")
+	assert.GreaterOrEqual(t, passes.Load(), int64(2), "and it has used its time")
 }

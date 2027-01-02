@@ -16,7 +16,7 @@ import (
 )
 
 // The tests of passes of the gate, releases and sweeps beside each other, on connections of their
-// own. On SQLite they take turns, and what is left to show is that none leaves a slot free beside
+// own. On SQLite they take turns, and what is left to show is that none leaves a place free beside
 // a job that waits, or takes one too many. hold_race_pg_test.go steps through what PostgreSQL's
 // row locks allow, statement by statement.
 
@@ -27,19 +27,25 @@ func isKeyLock(query string) bool {
 	return query == lockKeysSQL || strings.Contains(query, "LEFT JOIN job_keys")
 }
 
-// countRollbacks counts the transactions on db that roll back from now on. A batch of the gate
-// that PostgreSQL fails for the sake of another transaction is run again, so a deadlock shows in
-// nothing else.
-func countRollbacks(t testing.TB, db Executor) *atomic.Int32 {
+// countSent counts the statements on db from now on that is says yes to.
+func countSent(t testing.TB, db Executor, is func(query string) bool) *atomic.Int32 {
 	t.Helper()
 	var n atomic.Int32
 	hookStatements(t, db, stmtHook{before: func(_ context.Context, query string, _ []any) error {
-		if query == "ROLLBACK" {
+		if is(query) {
 			n.Add(1)
 		}
 		return nil
 	}})
 	return &n
+}
+
+// countRollbacks counts the transactions on db that roll back from now on. A batch of the gate
+// that PostgreSQL fails for the sake of another transaction is run again, so a deadlock shows in
+// nothing else.
+func countRollbacks(t testing.TB, db Executor) *atomic.Int32 {
+	t.Helper()
+	return countSent(t, db, func(query string) bool { return query == "ROLLBACK" })
 }
 
 // together calls each of fns at once, and waits for all.
@@ -65,8 +71,8 @@ func TestLimitReleaseRacesGate(t *testing.T) {
 	releaseRaceSuite(t, sqliteOpener)
 }
 
-// releaseRaceSuite ends the holder of the only slot while the gate takes the next job, a few
-// dozen times. Whoever comes first, no free slot is left beside a held job.
+// releaseRaceSuite ends the holder of the only place while the gate takes the next job, a few
+// dozen times. Whoever comes first, no free place is left beside a held job.
 func releaseRaceSuite(t *testing.T, open dbOpener) {
 	t.Helper()
 	db := limitedDB(t, open, 1)
@@ -97,10 +103,10 @@ func deletedKeySuite(t *testing.T, open dbOpener) {
 	for range 40 {
 		insertLimited(t, db, 1, InsertOpts{Queue: "q"})
 		passGate(t, db)
-		endAdmitted(t, db)
+		endLetIn(t, db)
 		insertLimited(t, db, 1, InsertOpts{Queue: "q"})
 		insertLimited(t, db, 1, InsertOpts{Queue: "r"})
-		together(t, passOver(t, db, "q"), passOver(t, db, "r"), func() error { return new(keyWalk).pass(t.Context(), db, 0) })
+		together(t, passOver(t, db, "q"), passOver(t, db, "r"), func() error { return new(keyWalk).pages(t.Context(), db, 0) })
 		require.Len(t, jobsIn(t, db, StateAvailable), 1)
 		require.Len(t, jobsIn(t, db, StateHeld), 1)
 		mustExec(t, db, `DELETE FROM jobs`)
@@ -114,7 +120,7 @@ func TestGateWakeKeysDoNotDeadlock(t *testing.T) {
 
 // wokenKeysSuite runs rounds of passes, releases and sweeps of the same few keys beside each
 // other. Some keys have a job that is due, some are due for a look, and some have no row yet.
-// None deadlocks with another, no key goes over its two slots, and in the end all jobs have run.
+// None deadlocks with another, no key goes over its two places, and in the end all jobs have run.
 func wokenKeysSuite(t *testing.T, open dbOpener, rounds int) {
 	t.Helper()
 	db := limitedDB(t, open, 2)
@@ -123,7 +129,7 @@ func wokenKeysSuite(t *testing.T, open dbOpener, rounds int) {
 	key := func(i int) LimitKey { return LimitKey{Name: customer.Name, Key: fmt.Sprintf("k%02d", i)} }
 	r := rand.New(rand.NewPCG(1, 2)) //nolint:gosec // a test's
 	over := func() int64 {
-		return countRows(t, db, `(SELECT 1 FROM jobs WHERE `+slotStatesSQL+` GROUP BY limit_key HAVING count(*) > 2) s`)
+		return countRows(t, db, `(SELECT 1 FROM jobs WHERE `+placeStatesSQL+` GROUP BY limit_key HAVING count(*) > 2) s`)
 	}
 	for range rounds {
 		for i := range keys {
@@ -137,7 +143,7 @@ func wokenKeysSuite(t *testing.T, open dbOpener, rounds int) {
 		case 1:
 			mustExec(t, db, `DELETE FROM job_keys WHERE key < 'k06'`)
 		}
-		endAdmitted(t, db)
+		endLetIn(t, db)
 		owed := make([]LimitKey, keys)
 		for n, i := range r.Perm(keys) {
 			owed[n] = key(i)
@@ -145,11 +151,11 @@ func wokenKeysSuite(t *testing.T, open dbOpener, rounds int) {
 		together(t, passOver(t, db, "q0"), passOver(t, db, "q1"),
 			func() error { return releaseKeys(t.Context(), db, owed[:keys/2]) },
 			func() error { return releaseKeys(t.Context(), db, owed[keys/3:]) },
-			func() error { return new(keyWalk).pass(t.Context(), db, 0) })
+			func() error { return new(keyWalk).pages(t.Context(), db, 0) })
 		require.Zero(t, over())
 	}
-	for len(jobsIn(t, db, StateHeld))+len(endAdmitted(t, db)) > 0 {
-		require.NoError(t, new(keyWalk).pass(t.Context(), db, 0))
+	for len(jobsIn(t, db, StateHeld))+len(endLetIn(t, db)) > 0 {
+		require.NoError(t, new(keyWalk).pages(t.Context(), db, 0))
 		passGate(t, db)
 		require.Zero(t, over())
 	}
@@ -196,9 +202,9 @@ func TestInsertManyEndingHoldersDoesNotDeadlock(t *testing.T) {
 }
 
 // endedHoldersSuite has an InsertMany end the expired jobs that have the active keys of its rows,
-// each of which has the only slot of a key, while the same jobs are cancelled in bulk, and a pass
+// each of which has the only place of a key, while the same jobs are cancelled in bulk, and a pass
 // of the gate and a release go on. The cancel takes them in the opposite order of the keys. Every
-// slot goes to the next job.
+// place goes to the next job.
 func endedHoldersSuite(t *testing.T, open dbOpener) {
 	t.Helper()
 	db := limitedDB(t, open, 1)

@@ -29,8 +29,8 @@ import (
 // The wakes fn's statements note (noteWake) are sent only once they are
 // committed: after the commit of a transaction inTx began, and, for a
 // savepoint, after the commit of the transaction it sits in (pendingWakes).
-// A rollback drops them. So it is with the slots that they free under a limit
-// (freeSlots), but for those of a caller's transaction, which are seen to inside it.
+// A rollback drops them. So it is with the places that they free under a limit
+// (freePlaces), but for those of a caller's transaction, which are seen to inside it.
 func inTx(ctx context.Context, ex Executor, fn func(Executor) error) error {
 	ex = withSQLiteTimes(ex)
 	if b, ok := ex.(Beginner); ok {
@@ -159,8 +159,8 @@ type txScope struct {
 	// own is whether the transaction is one that inTx began, at whatever depth, and so
 	// whether inTx sees it commit.
 	own bool
-	// freed are the limits of which the transaction has freed a slot, each as often as it
-	// has, for the release that follows its commit (freeSlots). It stays empty in a
+	// freed are the limits of which the transaction has freed a place, each as often as it
+	// has, for the release that follows its commit (freePlaces). It stays empty in a
 	// caller's.
 	freed []LimitKey
 }

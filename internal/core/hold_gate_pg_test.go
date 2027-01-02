@@ -21,39 +21,9 @@ func TestHoldChainsFromDueToLimitPostgres(t *testing.T) {
 	onBothIDTypes(t, holdChainSuite)
 }
 
-func TestAttemptsEndFreesItsSlotPostgres(t *testing.T) {
-	t.Parallel()
-	onBothIDTypes(t, freedSlotSuite)
-}
-
-func TestSweepFreesHeldJobThatHasRoomPostgres(t *testing.T) {
-	t.Parallel()
-	onBothIDTypes(t, missedReleaseSuite)
-}
-
-func TestSweepLetsInWhatIsDuePostgres(t *testing.T) {
-	t.Parallel()
-	onBothIDTypes(t, dueSweepSuite)
-}
-
-func TestReclaimedJobKeepsSlotPostgres(t *testing.T) {
-	t.Parallel()
-	onBothIDTypes(t, reclaimedSlotSuite)
-}
-
-func TestKeyRowKeepsItsBurstPostgres(t *testing.T) {
-	t.Parallel()
-	keptBurstSuite(t, postgresOpener)
-}
-
-func TestGateNeverAdmitsExpiredJobPostgres(t *testing.T) {
+func TestGateNeverLetsInExpiredJobPostgres(t *testing.T) {
 	t.Parallel()
 	onBothIDTypes(t, expiredHeldSuite)
-}
-
-func TestPausedQueueDoesNotBlockItsKeyPostgres(t *testing.T) {
-	t.Parallel()
-	onBothIDTypes(t, pausedHolderSuite)
 }
 
 func TestRateSkipsJobThatExpiresBeforeItsStartPostgres(t *testing.T) {
@@ -61,9 +31,9 @@ func TestRateSkipsJobThatExpiresBeforeItsStartPostgres(t *testing.T) {
 	onBothIDTypes(t, expiringStartSuite)
 }
 
-func TestFreedSlotInCallerTxNudgesKeyPostgres(t *testing.T) {
+func TestUnruledLimitIsWarnedOfPostgres(t *testing.T) {
 	t.Parallel()
-	onBothIDTypes(t, nudgeSuite)
+	unruledSuite(t, postgresOpener)
 }
 
 func TestHeldJobsKeepTheirOrderPostgres(t *testing.T) {
@@ -71,7 +41,7 @@ func TestHeldJobsKeepTheirOrderPostgres(t *testing.T) {
 	onBothIDTypes(t, orderSuite)
 }
 
-func TestUsedFromNeverHidesASlotInUsePostgres(t *testing.T) {
+func TestUsedFromNeverHidesAPlaceInUsePostgres(t *testing.T) {
 	t.Parallel()
 	usedFromSuite(t, postgresOpener)
 }
@@ -86,18 +56,8 @@ func TestKeyIsNotWokenForNothingPostgres(t *testing.T) {
 	staleWakeSuite(t, postgresOpener)
 }
 
-func TestKeyWalkGoesOnWhereItStoppedPostgres(t *testing.T) {
-	t.Parallel()
-	walkSuite(t, postgresOpener)
-}
-
-func TestReleaseStatementCountsPostgres(t *testing.T) {
-	t.Parallel()
-	releaseCountSuite(t, postgresOpener)
-}
-
-// TestHoldColumnsWorkWithUUIDIdsPostgres takes the jobs of a key with one slot through a whole life on a
-// database whose ids are uuids: one is a child, one fails first, one expires with the slot, one crashes
+// TestHoldColumnsWorkWithUUIDIdsPostgres takes the jobs of a key with one place through a whole life on a
+// database whose ids are uuids: one is a child, one fails first, one expires with the place, one crashes
 // with it, and one waits on a queue that is paused until the others have ended.
 func TestHoldColumnsWorkWithUUIDIdsPostgres(t *testing.T) {
 	t.Parallel()
@@ -141,4 +101,48 @@ func TestHoldColumnsWorkWithUUIDIdsPostgres(t *testing.T) {
 	assert.Equal(t, map[string]int{"expired": 1, "succeeded": 4}, statesOf(t, db, customer))
 	assert.Equal(t, string(StateSucceeded), jobState(t, db, paused))
 	assert.EqualValues(t, 1, mostAtOnce(t, db))
+}
+
+func TestJobWithALimitNameAloneIsValidPostgres(t *testing.T) {
+	t.Parallel()
+	nameAloneSuite(t, postgresOpener)
+}
+
+// TestBacklogThatCommitsLateDrainsPostgres has 1,800 jobs become visible long after they were due,
+// as the insert of a transaction that took long to commit does, when the searches have gone back
+// to the last one for a while. One search that goes all the way finds them, and the next go on
+// until none is left.
+func TestBacklogThatCommitsLateDrainsPostgres(t *testing.T) {
+	t.Parallel()
+	const jobs = 3*gateBatch + 300
+	late := func(t *testing.T) *testDB {
+		t.Helper()
+		db := limitedDB(t, postgresOpener, 1)
+		items := make([]BatchItem, jobs)
+		for i := range items {
+			items[i] = BatchItem{Kind: "limited", Opts: InsertOpts{Queue: "q", Limit: customer}}
+		}
+		_, err := InsertMany(t.Context(), NewClient(db), items, BatchOpts{})
+		require.NoError(t, err)
+		mustExec(t, db, `UPDATE jobs SET hold_until = now() - interval '10 minutes'`)
+		return db
+	}
+	search := holdSearch{last: time.Now().Add(-time.Second), full: time.Now().Add(-gateRefresh)}
+	want := map[string]int{"available": 1, "held:limit": jobs - 1}
+	t.Run("a Scheduler", func(t *testing.T) {
+		t.Parallel()
+		db, search := late(t), search
+		require.NoError(t, runGate(t.Context(), t.Context(), db, nil, &search, 0))
+		assert.Equal(t, want, statesOf(t, db, customer))
+	})
+	t.Run("a Runner", func(t *testing.T) {
+		t.Parallel()
+		db := late(t)
+		r := limitedRunner(t, db, 0, []string{"q"})
+		r.gate.search, r.gate.on = search, true
+		for n := 0; n == 0 || r.gate.more; n++ {
+			require.NoError(t, r.passGate(t.Context(), []string{"q"}, false))
+		}
+		assert.Equal(t, want, statesOf(t, db, customer))
+	})
 }

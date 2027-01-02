@@ -15,7 +15,8 @@ const (
 	MaxCountCap = 100000
 )
 
-// JobCount is a capped count of the jobs a JobQuery matches.
+// JobCount is a capped count of jobs: of those a JobQuery matches, or of those a
+// limit's key has in use and held (LimitKeyInfo).
 type JobCount struct {
 	// N is the exact count when Capped is false, and the cap when it is true.
 	N int64 `json:"n"`

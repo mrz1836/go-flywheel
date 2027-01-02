@@ -2,10 +2,14 @@ package core
 
 import (
 	"context"
+	"fmt"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/mrz1836/go-foundation/ids"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -103,6 +107,10 @@ func holdsUpgradeSuite(t *testing.T, db *testDB, opts MigrateOpts) {
 		VALUES ('report', 'reports', $1, $2)`, now, now)
 	mustExec(t, withSQLiteTimes(db), `INSERT INTO job_queue_samples (queue, sampled_at, ready, scheduled_ahead, running, paused,
 		oldest_ready_ms) VALUES ('reports', $1, 1, 2, 3, 4, 5)`, now)
+	mustExec(t, withSQLiteTimes(db), `INSERT INTO job_nodes (id, executor_id, host, version, started_at, heartbeat_at)
+		VALUES ('node-1', 'host:1', 'host', '9.9.9', $1, $2)`, time.Now(), time.Now())
+	mustExec(t, withSQLiteTimes(db), `INSERT INTO limiter_buckets (resource, tokens, refilled_at, updated_at) VALUES ('mail', 3, $1, $2)`, now, now)
+	mustExec(t, withSQLiteTimes(db), `INSERT INTO limiter_holds (token, resource, n, expires_at) VALUES ('grant-1', 'mail', 1, $1)`, now)
 	before := storedJobs(t, db)
 	require.Len(t, before, 2*(len(everyState())-1))
 
@@ -124,12 +132,19 @@ func holdsUpgradeSuite(t *testing.T, db *testDB, opts MigrateOpts) {
 	assertNoSchemaOrIndexDrift(t, db)
 
 	assert.Equal(t, before, storedJobs(t, db))
+	assert.EqualValues(t, 1, countRows(t, db, "limiter_buckets WHERE resource = 'mail' AND tokens = 3"), "an older process may still count in it")
+	assert.EqualValues(t, 1, countRows(t, db, "limiter_holds WHERE token = 'grant-1'"))
 	assert.Zero(t, countRows(t, db, `jobs WHERE limit_name IS NOT NULL OR limit_key <> '' OR hold_reason IS NOT NULL
 		OR hold_until IS NOT NULL OR held_at IS NOT NULL`))
 	assert.EqualValues(t, 1, countRows(t, db, "job_kinds WHERE queue = 'reports' AND limit_name IS NULL"))
 	assert.EqualValues(t, 1, countRows(t, db, "job_queue_samples WHERE paused = 4 AND held = 0"))
 
-	_, err := Enqueue(ctx, NewClient(db), "report", nil, InsertOpts{UniqueActiveKey: "customer-" + string(StatePaused)})
+	nodes, err := ListNodes(ctx, db, ListNodesParams{})
+	require.NoError(t, err)
+	require.Len(t, nodes, 1)
+	assert.Empty(t, nodes[0].RuntimeVersion, "a node of the release before says nothing of it")
+
+	_, err = Enqueue(ctx, NewClient(db), "report", nil, InsertOpts{UniqueActiveKey: "customer-" + string(StatePaused)})
 	require.ErrorIs(t, err, ErrAlreadyEnqueued)
 	_, err = Enqueue(ctx, NewClient(db), "report", nil, InsertOpts{UniqueActiveKey: "customer-none"})
 	require.NoError(t, err)
@@ -189,6 +204,187 @@ func olderMigrateSuite(t *testing.T, open dbOpener) {
 	assert.Equal(t, job.ID, loadJob(t, db, job.ID).ID)
 }
 
+func TestUnusedTablesMayBeThereOrNot(t *testing.T) {
+	t.Parallel()
+	unusedTablesSuite(t, sqliteOpener)
+}
+
+// unusedTablesSuite has the tables that nothing of this release uses, with what an older one left in
+// them, and then drops them by hand. Either way no check speaks of them, a Node starts, and Migrate
+// neither takes them away nor makes them again.
+func unusedTablesSuite(t *testing.T, open dbOpener) {
+	t.Helper()
+	db, ctx := open(t), t.Context()
+	nothingMinds := func(t *testing.T) {
+		t.Helper()
+		assertNoSchemaOrIndexDrift(t, db)
+		strict, err := InspectSchemaWithOptions(ctx, db, InspectSchemaOpts{Strict: true})
+		require.NoError(t, err)
+		for _, drift := range strict { // on uuid ids, their type
+			assert.NotContains(t, unusedTables(), drift.Table)
+		}
+		missing, err := SchemaDiff(ctx, db)
+		require.NoError(t, err)
+		assert.Empty(t, missing)
+		driver := driverForTest(t, db)
+		r, err := NewRunner(RunnerConfig{DB: db, Driver: driver, Registry: NewRegistry(), Queues: []string{"default"}})
+		require.NoError(t, err)
+		require.NoError(t, r.checkSchema(ctx))
+		s, err := NewScheduler(SchedulerConfig{DB: db, Client: NewClient(db), Driver: driver})
+		require.NoError(t, err)
+		require.NoError(t, s.checkSchema(ctx))
+		require.NoError(t, MigrateWithOptions(ctx, db, MigrateOpts{Reconcile: true}))
+	}
+	mustExec(t, withSQLiteTimes(db), `INSERT INTO limiter_buckets (resource, tokens, refilled_at, updated_at) VALUES ('mail', 3, $1, $2)`, time.Now(), time.Now())
+	nothingMinds(t)
+	assert.EqualValues(t, 1, countRows(t, db, "limiter_buckets WHERE tokens = 3"))
+
+	for _, table := range unusedTables() {
+		mustExec(t, db, `DROP TABLE `+table)
+	}
+	nothingMinds(t)
+	present, err := presentTables(ctx, db, unusedTables())
+	require.NoError(t, err)
+	assert.Empty(t, present)
+}
+
+func TestTheOlderLimiterHoldsThroughTheUpgrade(t *testing.T) {
+	t.Parallel()
+	olderLimiterSuite(t, newBareSQLite(t), MigrateOpts{})
+}
+
+// olderLimiterSuite has the limiter that v0.53.1 and older releases keep in the database at work, two
+// permits for six workers, while this release migrates the database and runs its first node beside them.
+// It never fails, and never gives out a third.
+func olderLimiterSuite(t *testing.T, db *testDB, opts MigrateOpts) {
+	t.Helper()
+	installReleaseByMigrate(t, db, beforeHolds)
+	var (
+		working, most, granted, denied atomic.Int64
+		stop                           = make(chan struct{})
+		workers                        sync.WaitGroup
+	)
+	for range 6 {
+		workers.Go(func() {
+			for {
+				select {
+				case <-stop:
+					return
+				case <-time.After(time.Millisecond):
+				}
+				token, err := olderAcquire(db, 2)
+				if !assert.NoError(t, err) {
+					return
+				}
+				if token == "" {
+					denied.Add(1)
+					continue
+				}
+				granted.Add(1)
+				now := working.Add(1)
+				for had := most.Load(); now > had && !most.CompareAndSwap(had, now); had = most.Load() {
+				}
+				time.Sleep(3 * time.Millisecond)
+				working.Add(-1)
+				if !assert.NoError(t, olderRelease(db, token)) {
+					return
+				}
+			}
+		})
+	}
+	more := func(what string) { // since now
+		had := granted.Load()
+		require.Eventually(t, func() bool { return granted.Load() >= had+10 }, 20*time.Second, time.Millisecond, what)
+	}
+	more("the older release is at work")
+	require.NoError(t, MigrateWithOptions(t.Context(), db, opts))
+	more("it goes on after the upgrade")
+
+	registry := NewRegistry()
+	RegisterFunc(registry, func(context.Context, *Job[successArgs]) (Result, error) { return Result{}, nil })
+	for range 20 {
+		_, err := Insert(t.Context(), NewClient(db), successArgs{}, InsertOpts{})
+		require.NoError(t, err)
+	}
+	driver := driverForTest(t, db)
+	runner, err := NewRunner(RunnerConfig{DB: db, Driver: driver, Registry: registry, Queues: []string{"default"}, Concurrency: 2})
+	require.NoError(t, err)
+	scheduler, err := NewScheduler(SchedulerConfig{DB: db, Client: NewClient(db), Driver: driver})
+	require.NoError(t, err)
+	require.NoError(t, scheduler.checkSchema(t.Context()))
+	_, err = scheduler.Sweep(t.Context())
+	require.NoError(t, err)
+	require.NoError(t, runner.RunUntilIdle(t.Context()))
+	assert.EqualValues(t, 20, countRows(t, db, "jobs WHERE state = 'succeeded'"))
+	more("and beside this one")
+
+	close(stop)
+	workers.Wait()
+	assert.EqualValues(t, 2, most.Load(), "two at once, and never a third")
+	assert.Positive(t, denied.Load())
+	assert.Zero(t, countRows(t, db, "limiter_holds"))
+}
+
+// olderAcquire asks for one permit of most, with the statements of v0.53.1, and returns its token, empty
+// when there is none.
+func olderAcquire(db Executor, most int64) (token string, err error) {
+	ctx := context.Background()
+	err = inTx(ctx, withSQLiteTimes(db), func(ex Executor) error {
+		clk := clockOf(ctx, ex)
+		var a sqlArgs
+		if _, err := ex.Exec(ctx, fmt.Sprintf(`INSERT INTO limiter_buckets (resource, tokens, refilled_at, updated_at) `+
+			`VALUES (%s, %s, %s, %s) ON CONFLICT DO NOTHING`, a.bind("mail"), a.bind(0), a.now(clk), a.now(clk)), a.vals...); err != nil {
+			return err
+		}
+		var (
+			resource                                 string
+			tokens                                   int64
+			refilled, updated                        time.Time
+			capOverride, rateOverride, burstOverride *int
+		)
+		now, lock := clk.at, ""
+		dest := []any{&resource, &tokens, &refilled, &updated, &capOverride, &rateOverride, &burstOverride}
+		columns := `resource, tokens, refilled_at, updated_at, max_concurrent_override, rate_override, burst_override`
+		if clk.postgres {
+			columns, lock, dest = columns+`, now()`, ` FOR UPDATE`, append(dest, &now)
+		}
+		if err := ex.QueryRow(ctx, `SELECT `+columns+` FROM limiter_buckets WHERE resource = $1 LIMIT 1`+lock, "mail").Scan(dest...); err != nil {
+			return err
+		}
+		if _, err := ex.Exec(ctx, `DELETE FROM limiter_holds WHERE resource = $1 AND expires_at < $2`, "mail", now); err != nil {
+			return err
+		}
+		var held int64
+		if err := ex.QueryRow(ctx, `SELECT COALESCE(SUM(n), 0) FROM limiter_holds WHERE resource = $1`, "mail").Scan(&held); err != nil {
+			return err
+		}
+		if _, err := ex.Exec(ctx, `UPDATE limiter_buckets SET refilled_at = $1, tokens = $2, updated_at = $3 WHERE resource = $4`,
+			refilled, tokens, now, "mail"); err != nil {
+			return err
+		}
+		if held >= most {
+			return nil
+		}
+		token = ids.NewID()
+		_, err := ex.Exec(ctx, `INSERT INTO limiter_holds (token, resource, n, expires_at) VALUES ($1, $2, $3, $4)`,
+			token, "mail", 1, now.Add(time.Minute))
+		return err
+	})
+	return token, err
+}
+
+// olderRelease gives the permit of token back, with the statements of v0.53.1.
+func olderRelease(db Executor, token string) error {
+	ctx := context.Background()
+	return inTx(ctx, withSQLiteTimes(db), func(ex Executor) error {
+		if _, err := ex.Exec(ctx, `UPDATE limiter_holds SET n = n - $1 WHERE token = $2`, 1, token); err != nil {
+			return err
+		}
+		_, err := ex.Exec(ctx, `DELETE FROM limiter_holds WHERE token = $1 AND n <= 0`, token)
+		return err
+	})
+}
+
 func TestARetiredIndexStaysWhileItsReplacementIsNotReady(t *testing.T) {
 	t.Parallel()
 	retirementWaitsSuite(t, newDB(t), func(db Executor) {
@@ -221,15 +417,17 @@ func TestUpgradeRestoresADroppedSampleTable(t *testing.T) {
 	droppedSamplesSuite(t, newBareSQLite(t))
 }
 
-// droppedSamplesSuite migrates a database whose job_queue_samples somebody has dropped. Migrate
-// puts it back, but only after the schema files, so none may need it there.
+// droppedSamplesSuite migrates a database whose job_queue_samples and job_nodes somebody has
+// dropped. Migrate puts them back, but only after the schema files, so none may need them there.
 func droppedSamplesSuite(t *testing.T, db Executor) {
 	t.Helper()
 	installReleaseByMigrate(t, db, beforeHolds)
 	mustExec(t, db, "DROP TABLE job_queue_samples")
+	mustExec(t, db, "DROP TABLE job_nodes")
 	require.NoError(t, Migrate(t.Context(), db))
 	assertNoSchemaOrIndexDrift(t, db)
 	assert.Zero(t, countRows(t, db, "job_queue_samples WHERE held > 0"), "the column is there")
+	assert.Zero(t, countRows(t, db, "job_nodes WHERE runtime_version <> ''"), "and so is this one")
 }
 
 func TestMigrateRebuildsTheLimitTablesAsTheFilesDo(t *testing.T) {
@@ -242,7 +440,7 @@ func TestMigrateRebuildsTheLimitTablesAsTheFilesDo(t *testing.T) {
 func rebuiltLimitsSuite(t *testing.T, db Executor) {
 	t.Helper()
 	ctx := t.Context()
-	tables := []string{"jobs", "job_kinds", "job_limits", "job_keys", "job_key_nudges"}
+	tables := []string{"jobs", "job_kinds", "job_nodes", "job_limits", "job_keys", "job_key_nudges"}
 	catalog := func() schemaCatalog {
 		c, err := readSchemaCatalog(ctx, db, tables)
 		require.NoError(t, err)

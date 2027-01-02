@@ -258,6 +258,18 @@ all the same, with [the upgrade guide](UPGRADING.md#from-v0511) and BREAKING rel
 were lost work, with nothing wrong in the job, and a compatibility switch would have kept that as a choice. A `Node` changed
 with it: its [default](#changing-a-default) for `DrainTimeout`, which a negative value undoes.
 
+**Example: the release after v0.53.1.** [Limits](guides/limits-and-admission.md) took the place of `DBLimiter`, `SetLimiterBudget` and
+`ListLimiters`. The compiler names each use, [the upgrade guide](UPGRADING.md#from-v0531) has the new form of each, and there was no
+announcement release. Three things it doesn't name:
+
+- The operator API's `/v1/limiters` became `/v1/limits`, with other bodies and other actions, though within `/v1` routes are
+  only added.
+- `flywheel limits` and its `--json` changed with it.
+- Jobs have a sixth live state, `held`, as soon as you give one a limit.
+
+The old limiter's two tables stay [in the schema](#the-schema), so that it goes on holding in the processes of the older release
+until [you replace them](UPGRADING.md#replace-a-dblimiter).
+
 <br>
 
 ## Supported versions
@@ -287,7 +299,8 @@ a default, in a new numbered schema file.
 it is part of this promise: a database migrated for a release keeps working with the previous release's
 binaries. So both can run on it during a deploy, on one SQLite file too: no job goes to two of them. Use what the
 release adds only once the older one is gone, such as [an
-expiry](UPGRADING.md#no-expiry-before-every-process-is-replaced).
+expiry](UPGRADING.md#no-expiry-before-every-process-is-replaced) or [a
+limit](UPGRADING.md#no-limit-before-every-process-is-replaced).
 
 Two upgrades are exceptions. Stop every process of the older release before them:
 

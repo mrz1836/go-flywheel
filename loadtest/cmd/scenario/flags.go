@@ -130,7 +130,7 @@ func parseFlags(args []string, stderr io.Writer) (options, error) {
 		"attempts the replay restores per job (0 selects a small default)")
 
 	fs.StringVar(&limiter, "limiter", string(loadtest.LimiterNone),
-		"pre-claim admission gate: none, token-bucket, db")
+		"pre-claim admission gate: none, token-bucket")
 	fs.IntVar(&opts.cfg.Rate, "rate", 0, "limiter rate in operations/second (0 disables the rate cap)")
 	fs.IntVar(&opts.cfg.Burst, "burst", 0, "limiter burst capacity (0 defaults to the rate)")
 	fs.IntVar(&opts.cfg.MaxConcurrent, "max-concurrent", 0,
@@ -198,7 +198,7 @@ func parseFlags(args []string, stderr io.Writer) (options, error) {
 		return options{}, fmt.Errorf("scenario: -indexes %q is not one of full, correctness-only", indexes)
 	}
 	if !opts.cfg.Limiter.Valid() {
-		return options{}, fmt.Errorf("scenario: -limiter %q is not one of none, token-bucket, db", limiter)
+		return options{}, fmt.Errorf("scenario: -limiter %q is not one of none, token-bucket", limiter)
 	}
 	if opts.cfg.LogLines < 0 {
 		return options{}, fmt.Errorf("scenario: -log-lines must not be negative, got %d", opts.cfg.LogLines)

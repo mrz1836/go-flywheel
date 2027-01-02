@@ -16,12 +16,12 @@ import (
 
 // The plans of the gate's statements, each as it is sent. hold_plan_pg_test.go is the PostgreSQL mirror.
 
-// useGate has every statement of the gate sent on db, whose jobs are seedPlanJobs': a runner's question and its
-// pass, a Scheduler's, a release, a nudge and a sweep, with a paused queue.
+// useGate has every statement of the gate sent on db: a runner's question and its pass, a Scheduler's,
+// a release, a nudge and a sweep, with a paused queue.
 func useGate(t *testing.T, db *testDB) {
 	t.Helper()
 	ctx := t.Context()
-	storeRule(t, db, customer.Name, limitRule{maxConcurrent: 5, rate: 100, interval: time.Second, burst: 50})
+	storeRule(t, db, customer.Name, LimitRule{MaxConcurrent: 5, Rate: 100, Interval: time.Second, Burst: 50})
 	for _, refresh := range []bool{false, true} {
 		_, err := askGate(ctx, db, []string{"q", "r"}, time.Minute, refresh)
 		require.NoError(t, err)
@@ -32,20 +32,16 @@ func useGate(t *testing.T, db *testDB) {
 	require.NoError(t, err)
 	_, err = gatePass(ctx, db, nil, 0)
 	require.NoError(t, err)
-	endAdmitted(t, db)
+	endLetIn(t, db)
 	require.NoError(t, releaseKeys(ctx, db, planKeys()))
 	require.NoError(t, inTx(ctx, db, func(ex Executor) error {
-		names, err := heldNames(ctx, ex)
-		if err != nil {
-			return err
-		}
-		return errors.Join(nudgeKeys(ctx, ex, planKeys()), nudgeHeld(ctx, ex, names, "q"), nudgeHeld(ctx, ex, names, ""))
+		return errors.Join(nudgeKeys(ctx, ex, planKeys()), nudgeLimits(ctx, ex, customer.Name), nudgeJobsOn(ctx, ex, "q"))
 	}))
 	_, err = gatePass(ctx, db, nil, 0) // which takes the nudges
 	require.NoError(t, err)
 	mustExec(t, db, `DELETE FROM job_queues`)
 	require.NoError(t, PauseQueue(ctx, db, "q"))
-	require.NoError(t, new(keyWalk).pass(ctx, db, 0))
+	require.NoError(t, new(keyWalk).pages(ctx, db, 0))
 }
 
 // planKeyCount is how many keys have the held jobs that the plans are made over.

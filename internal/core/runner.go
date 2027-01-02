@@ -263,10 +263,9 @@ type RunnerConfig struct {
 	// required when Limiter is set: the gate runs before the claim, so the resource
 	// must be knowable without inspecting a job.
 	//
-	// A Runner is therefore the unit of resource scoping. A host protecting several
-	// downstreams runs one Runner per downstream — each with its own queue and its
-	// own resource (NodeConfig.Runners is a slice) — rather than one Runner sorting
-	// jobs by destination after claiming them. Work that only dispatches other work
+	// A Runner is therefore the unit of resource scoping. What depends on the job,
+	// such as whose it is, and what every process must share, is a limit that the
+	// job names instead (InsertOpts.Limit). Work that only dispatches other work
 	// runs ungated, or on a resource distinct from the one its children consume, so
 	// a coordinator never holds the capacity its children need.
 	Resource string
@@ -821,7 +820,7 @@ func (r *Runner) run(ctx context.Context, untilIdle bool) (result error) {
 			return r.stopResult(untilIdle)
 		}
 
-		// The slots that this Runner's jobs have freed under a limit go to the next ones, and the
+		// The places that this Runner's jobs have freed under a limit go to the next ones, and the
 		// held jobs that there is room for are let in, so that the claim finds them.
 		if err := r.passGate(ctx, queues, untilIdle); err != nil {
 			r.pool.release(reserved)
@@ -980,7 +979,7 @@ func (r *Runner) idle(
 }
 
 // poolEmpty waits until no attempt of r's is at work, and reports that, or until there may be a job
-// under a limit for the next claim: when an attempt has freed a slot of its key, when one of the
+// under a limit for the next claim: when an attempt has freed a place of its key, when one of the
 // Runner's queues is woken, and after wait while the gate is busy.
 func (r *Runner) poolEmpty(ctx context.Context, wait time.Duration, woken <-chan struct{}) (bool, error) {
 	var poll <-chan time.Time
@@ -1013,17 +1012,13 @@ func (r *Runner) poolEmpty(ctx context.Context, wait time.Duration, woken <-chan
 // the same transaction, and job_limits, job_keys and job_key_nudges, by which
 // held jobs are let in before a claim; unless QueueStateRefresh is negative,
 // job_queues, whose paused set and concurrency caps every iteration reads before
-// it claims; with CaptureLogs set, job_run_logs, which every attempt's captured
-// lines are written to; and, when the Limiter is a DBLimiter, limiter_buckets
-// with its overrides, on the limiter's own handle, since every Acquire reads
-// them. A database missing any
-// of them fails the run before anything is claimed: claiming first would lease
-// a job, fail its stub insert or its finalize, and leave the lease sweep to
-// reclaim the same jobs forever; and a limiter whose every Acquire fails would
-// either claim nothing or, failing open, claim past its limit. A probe that
-// cannot reach the database is not a verdict and is retried on the next run —
-// see probeSchema. A handle a Node has already found whole is passed over
-// (TrustRunnerSchema).
+// it claims; and, with CaptureLogs set, job_run_logs, which every attempt's
+// captured lines are written to. A database missing any of them fails the run
+// before anything is claimed: claiming first would lease a job, fail its stub
+// insert or its finalize, and leave the lease sweep to reclaim the same jobs
+// forever. A probe that cannot reach the database is not a verdict and is retried
+// on the next run — see probeSchema. A handle a Node has already found whole is
+// passed over (TrustRunnerSchema).
 func (r *Runner) checkSchema(ctx context.Context) error {
 	if r.schemaChecked.Load() {
 		return nil
@@ -1041,13 +1036,6 @@ func (r *Runner) checkSchema(ctx context.Context) error {
 		if checked, err = probeSchema(ctx, r.cfg.DB, tables...); err != nil {
 			return fmt.Errorf("jobs: runner schema check: %w", err)
 		}
-	}
-	if limiter, ok := r.cfg.Limiter.(*DBLimiter); ok && !isSameHandle(limiter.db, r.trusted) {
-		limiterChecked, err := probeSchema(ctx, limiter.db, "limiter_buckets")
-		if err != nil {
-			return fmt.Errorf("jobs: runner schema check: %w", err)
-		}
-		checked = checked && limiterChecked
 	}
 	if checked {
 		r.schemaChecked.Store(true)
