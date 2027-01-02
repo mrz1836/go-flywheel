@@ -25,6 +25,16 @@ import (
 // the DriverOpts limits CompleteTx applies. Without it a wrapper is taken for a
 // Driver of the host's own: that check is skipped, and CompleteTx applies the
 // default limits.
+//
+// A Driver of the host's own does two things for a job under a limit
+// (InsertOpts.Limit):
+//   - Dequeue sets RawJob.Limit from the columns limit_name and limit_key.
+//     Without it, the next job of the key waits for the lease sweep, and each
+//     claim of a job whose kind names a limit costs one more statement.
+//   - Finalize stores a retry or a snooze as held, not as retryable or scheduled,
+//     with hold_reason due, hold_until its due time and held_at now. It returns
+//     FinalizeOutcome.Held. Otherwise the job counts against the limit while it
+//     waits. A job that a shutdown stopped is available all the same.
 type Driver interface {
 	// Dequeue atomically claims up to limit ready jobs from the given queues for
 	// the given executor class, leasing each for the lease duration. Unless
@@ -222,8 +232,8 @@ type DriverOpts struct {
 	// FollowUpChunkSize is the number of rows per INSERT when a finalize
 	// enqueues a worker's Result.FollowUps. Zero or negative selects 500, and
 	// above what one statement can bind, 2,978 jobs with an expiry on PostgreSQL and 1,560
-	// on SQLite, reads that maximum. It bounds how long the finalize transaction
-	// holds its row lock while fanning out.
+	// on SQLite, reads that maximum. When one of them has a Limit, it is 2,730 and 1,424. It
+	// bounds how long the finalize transaction holds its row lock while fanning out.
 	FollowUpChunkSize int
 
 	// FollowUpLimit is the maximum number of follow-ups one attempt may enqueue.
@@ -306,9 +316,9 @@ func (o DriverOpts) sweepBatchSize() int {
 
 // followUpChunkSize resolves the follow-up insert chunk size on dialect, applying
 // the default for a non-positive value and, above it, the most rows one insert
-// can bind.
-func (o DriverOpts) followUpChunkSize(dialect Dialect) int {
-	return boundedOr(o.FollowUpChunkSize, defaultFollowUpChunk, maxBinds(dialect)/insertJobBinds(dialect, true))
+// with these columns can bind.
+func (o DriverOpts) followUpChunkSize(dialect Dialect, with insertWith) int {
+	return boundedOr(o.FollowUpChunkSize, defaultFollowUpChunk, maxBinds(dialect)/insertJobBinds(dialect, with))
 }
 
 // followUpLimit resolves the per-attempt follow-up ceiling, applying the default
@@ -357,6 +367,7 @@ func rawFromRow(r claimedRow, attempt int, leaseToken string) (RawJob, error) {
 		Tags:        tags,
 		CreatedAt:   r.CreatedAt,
 		ScheduledAt: r.ScheduledAt,
+		Limit:       limitKeyOf(r.LimitName, r.LimitKey),
 		Metadata:    []byte(r.Metadata),
 		hasKindList: r.HasKindList,
 		lists:       claimedLists(r.Lists), //nolint:gosec // claimedListsSQL reads 1 or 2
@@ -379,7 +390,8 @@ type claimedRow struct {
 // claim names them in its RETURNING list, and the SQLite claim in its SELECT.
 func claimedColumns(d Dialect) string {
 	columns := `jobs.id, jobs.kind, jobs.queue, jobs.args, jobs.attempt, jobs.max_attempts,
-    jobs.timeout_ms, jobs.parent_job_id, jobs.tags, jobs.created_at, jobs.scheduled_at, jobs.metadata, ` + hasKindListSQL(d)
+    jobs.timeout_ms, jobs.parent_job_id, jobs.tags, jobs.created_at, jobs.scheduled_at, jobs.metadata,
+    jobs.limit_name, jobs.limit_key, ` + hasKindListSQL(d)
 	if d == DialectSQLite {
 		columns += `, ` + claimedListsSQL
 	}
@@ -402,7 +414,7 @@ func claimedDestPostgres(r *claimedRow) []any {
 	return []any{
 		&r.ID, &r.Kind, &r.Queue, &r.Args, &r.Attempt, &r.MaxAttempts,
 		&r.TimeoutMs, &r.ParentJobID, &r.Tags, &r.CreatedAt, &r.ScheduledAt, &r.Metadata,
-		&r.HasKindList,
+		&r.LimitName, &r.LimitKey, &r.HasKindList,
 	}
 }
 

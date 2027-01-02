@@ -45,3 +45,15 @@ func TestAuditHookRunsInTheControlsTransactionPostgres(t *testing.T) {
 	t.Parallel()
 	runAuditHook(t, newPostgresWorld(t))
 }
+
+// TestJobsAreFilteredByLimitPostgres is runLimitFilters on PostgreSQL.
+func TestJobsAreFilteredByLimitPostgres(t *testing.T) {
+	t.Parallel()
+	runLimitFilters(t, newPostgresWorld(t))
+}
+
+// TestLimitsOfAnyNameAreServedPostgres is runLimitNames on PostgreSQL.
+func TestLimitsOfAnyNameAreServedPostgres(t *testing.T) {
+	t.Parallel()
+	runLimitNames(t, newPostgresWorld(t))
+}

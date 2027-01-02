@@ -67,6 +67,9 @@ type kindDefaults struct {
 	expiresIn     time.Duration
 	executorClass ExecutorClass
 	tags          []string
+	// limitName is the limit the kind's jobs are under. An insert that doesn't know it leaves
+	// that to the Runner that claims the job (Runner.handOver).
+	limitName string
 	// onEnd is the kind's own list of what follows the end of its jobs, as a row stores
 	// it. It is no option an insert may leave zero: every job of the kind has it, beside
 	// what its insert names (jobs.on_end), so applyTo leaves it alone.
@@ -76,8 +79,15 @@ type kindDefaults struct {
 // kindDefaultsOf keeps the fields of opts, the Defaults of kind, that an insert reads.
 // The tags are copied and the args of the OnEnd list encoded, so a worker that reuses
 // what it returned cannot change them later. It refuses an OnEnd that no job of the kind
-// could store, and one that names kind itself: each of its jobs would start another.
+// could store, and one that names kind itself: each of its jobs would start another. And it
+// refuses a limit that no job can have, and one with a key, which would be that of every job.
 func kindDefaultsOf(kind string, opts InsertOpts) (*kindDefaults, error) {
+	if err := opts.Limit.check(); err != nil {
+		return nil, err
+	}
+	if opts.Limit.Key != "" {
+		return nil, newValidationError("limit", "has a key: a kind names the limit, and each insert may give a key")
+	}
 	onEnd, err := storeContinuations("on_end", opts.OnEnd)
 	if err != nil {
 		return nil, err
@@ -93,6 +103,7 @@ func kindDefaultsOf(kind string, opts InsertOpts) (*kindDefaults, error) {
 		expiresIn:     max(opts.ExpiresIn, 0),
 		executorClass: opts.ExecutorClass,
 		tags:          slices.Clone(opts.Tags),
+		limitName:     opts.Limit.Name,
 		onEnd:         onEnd,
 	}, nil
 }
@@ -124,6 +135,9 @@ func (d *kindDefaults) applyTo(opts InsertOpts) InsertOpts {
 	if len(opts.Tags) == 0 {
 		opts.Tags = d.tags
 	}
+	if opts.Limit.Name == "" {
+		opts.Limit.Name = d.limitName
+	}
 	return opts
 }
 
@@ -151,8 +165,8 @@ func NewRegistry() *Registry {
 // naming the kind and what failed, when w's args schema fails to build or is not
 // valid JSON, or its example args are not valid JSON, and the kind is not
 // registered. So it does when w's Defaults return an OnEnd that no job could store, or
-// that names w's own kind, and when the kind begins with "flywheel:", which the runtime
-// keeps for its own.
+// that names w's own kind, or a Limit that no job can have or that has a Key, and when the
+// kind begins with "flywheel:", which the runtime keeps for its own.
 func Register[A Args](reg *Registry, w Worker[A]) {
 	kind := w.Kind()
 
@@ -311,6 +325,15 @@ func (reg *Registry) defaultsFor(kind string) *kindDefaults {
 	}
 	e, _ := reg.lookup(kind)
 	return e.defaults
+}
+
+// limitOf returns the limit that kind puts its jobs under, by its worker's Defaults in reg, and
+// "" for none.
+func (reg *Registry) limitOf(kind string) string {
+	if d := reg.defaultsFor(kind); d != nil {
+		return d.limitName
+	}
+	return ""
 }
 
 // follows reports whether something follows every job of kind, by its worker's Defaults

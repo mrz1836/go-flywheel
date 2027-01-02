@@ -22,10 +22,10 @@ while a node runs, and wake idle runners as soon as work is committed.
 
 **The node registry.** Set `NodeConfig.RegistryInterval` and a `Node` registers itself in `job_nodes`.
 Before it starts anything it writes a row for this process lifetime — a new id, its `host:pid` (the
-`executor_id` its runners stamp on every run), its host, the `Version` and `Commit` you give it, its
-runners' names, queues, executor classes, and slots, and every kind their registries register — then
-heartbeats it with each runner's jobs in flight, rewrites it at once when `AddRunner` or `RemoveRunner`
-changes its runners, and stamps its stop time when `Run` returns:
+`executor_id` its runners stamp on every run), its host, the `Version` and `Commit` you give it, the
+release of go-flywheel that it runs, its runners' names, queues, executor classes, and slots, and every kind
+their registries register — then heartbeats it with each runner's jobs in flight, rewrites it at once when
+`AddRunner` or `RemoveRunner` changes its runners, and stamps its stop time when `Run` returns:
 
 <!-- snippet:register-node -->
 ```go
@@ -86,8 +86,8 @@ the set it last read, with a warning; one that has never read it claims every qu
 start, with `ErrSchemaOutdated`, until `job_queues` exists — unless `QueueStateRefresh` is negative, which
 turns the check off and claims every queue.
 
-A queue can also be capped rather than paused: see
-[Changing limits at runtime](limits-and-admission.md#changing-limits-at-runtime).
+Jobs under a limit on a paused queue [hold up no others of their key](limits-and-admission.md#when-a-place-comes-free) for
+long. A queue can also be [capped](limits-and-admission.md#a-cap-on-a-queue) rather than paused.
 
 `flywheel nodes`, `flywheel nodes drain`, `flywheel queues`, and `flywheel queues pause|resume` do the same
 from the [CLI](../../cmd/flywheel/README.md). [`docs/INTEGRATING.md`](../INTEGRATING.md#nodes-and-queue-state)
@@ -98,8 +98,9 @@ covers the reads, the tables, and the rule that joins a run to its node, and the
 
 ## Adding and removing runners while a node runs
 
-A host whose work comes and goes (a runner per tenant, per provider, or per any resource that is switched
-on and off) adds runners to a running `Node` and removes them again, without a restart:
+A host whose work comes and goes, such as a provider that is switched on and off, adds runners to a running `Node` and
+removes them again, without a restart. A customer needs no runner of its own for a fair share of the work: give each
+[a limit](limits-and-admission.md) instead, which takes no more than a key on the job.
 
 <!-- snippet:add-runner -->
 ```go
@@ -184,6 +185,7 @@ milliseconds, on a connection of its own, never in your transaction. The listene
 `LISTEN`s there and wakes the runners serving each queue named, so a job committed in one process is claimed in
 another within milliseconds. Each side keeps one connection of `DB` out of the pool, so size it two larger. With
 bare runners rather than a `Node`, run the listener yourself: `go hub.Listen(ctx)`.
+[`examples/fair-customers`](../../examples/fair-customers/main.go) is a whole service that is wired this way.
 
 **What needs a line of your own.** A control such as `RetryJob` or `ResumeQueue` takes a database, not a
 component, so it finds the hub on its context: `flywheel.WithWakeups(ctx, hub)`. An insert in your own
@@ -208,4 +210,4 @@ change the status ([docs/RUNBOOK.md](../RUNBOOK.md#symptom-jobs-wake-up-listener
 
 ---
 
-**Next: [The scheduler and retention](scheduler-and-retention.md)** · [All documentation](../README.md) · Related: [Limits and admission](limits-and-admission.md), [Workers and concurrency](workers-and-concurrency.md), [The scheduler and retention](scheduler-and-retention.md)
+**Next: [The scheduler and retention](scheduler-and-retention.md)** · [All documentation](../README.md) · Related: [Limits](limits-and-admission.md), [Workers and concurrency](workers-and-concurrency.md), [The scheduler and retention](scheduler-and-retention.md)

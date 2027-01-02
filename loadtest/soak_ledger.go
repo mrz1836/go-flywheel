@@ -51,7 +51,8 @@ func createLedger(ctx context.Context, admin pgdb, schema string) error {
 			started_at  timestamptz NOT NULL,
 			ended_at    timestamptz,
 			outcome     text NOT NULL DEFAULT '',
-			effect_key  text NOT NULL DEFAULT ''
+			effect_key  text NOT NULL DEFAULT '',
+			limit_key   text NOT NULL DEFAULT ''
 		) WITH (fillfactor = 70)`,
 		`CREATE INDEX attempts_job ON ` + schema + `.attempts (job_id, started_at)`,
 		`CREATE INDEX attempts_started ON ` + schema + `.attempts (started_at)`,
@@ -85,8 +86,8 @@ func newLedgerWriter(pool *pgxpool.Pool, schema, incarnation string, logger *slo
 		incarnation: incarnation,
 		logger:      logger,
 		startSQL: `INSERT INTO ` + schema + `.attempts
-			(run_id, job_id, incarnation, behavior, parent_id, child_index, attempt, started_at)
-			VALUES ($1, $2, $3, $4, $5, $6, $7, $8) ON CONFLICT (run_id) DO NOTHING`,
+			(run_id, job_id, incarnation, behavior, parent_id, child_index, attempt, started_at, limit_key)
+			VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9) ON CONFLICT (run_id) DO NOTHING`,
 		endSQL: `UPDATE ` + schema + `.attempts SET ended_at = $2, outcome = $3, effect_key = $4 WHERE run_id = $1`,
 	}
 }
@@ -97,7 +98,7 @@ func newLedgerWriter(pool *pgxpool.Pool, schema, incarnation string, logger *slo
 func (l *ledgerWriter) begin(ctx context.Context, a soakAttempt, attempt int) {
 	retryLedger(ctx, l.logger, "start", func(c context.Context) error {
 		_, err := l.pool.Exec(c, l.startSQL, a.RunID, a.JobID, l.incarnation, a.Behavior, a.Parent, a.ChildIndex,
-			attempt, a.StartedAt)
+			attempt, a.StartedAt, a.LimitKey)
 		return err
 	})
 }
@@ -149,14 +150,14 @@ type ledgerReader struct {
 }
 
 // attemptColumns are the columns scanAttempt reads, in order.
-const attemptColumns = `run_id, job_id, incarnation, behavior, parent_id, child_index, started_at, ended_at`
+const attemptColumns = `run_id, job_id, incarnation, behavior, parent_id, child_index, started_at, ended_at, limit_key`
 
 // scanAttempt reads one attempt row.
 func scanAttempt(rows pgx.Rows) (soakAttempt, error) {
 	var a soakAttempt
 	var ended *time.Time
 	if err := rows.Scan(&a.RunID, &a.JobID, &a.Incarnation, &a.Behavior, &a.Parent, &a.ChildIndex,
-		&a.StartedAt, &ended); err != nil {
+		&a.StartedAt, &ended, &a.LimitKey); err != nil {
 		return soakAttempt{}, fmt.Errorf("loadtest: read an attempt: %w", err)
 	}
 	if ended != nil {
@@ -251,30 +252,44 @@ func (r *ledgerReader) finishedSince(
 // attempts. It holds one job's attempts at a time, so a day-long ledger costs
 // the supervisor no more memory than a minute-long one.
 func (r *ledgerReader) eachJob(ctx context.Context, fn func([]soakAttempt)) (int64, error) {
-	rows, err := r.pool.Query(ctx, `SELECT `+attemptColumns+` FROM `+r.schema+`.attempts ORDER BY job_id, started_at`)
+	return r.each(ctx, "job_id", func(a soakAttempt) string { return a.JobID }, fn)
+}
+
+// eachKey is eachJob by limit key: it calls fn with the attempts of each key.
+func (r *ledgerReader) eachKey(ctx context.Context, fn func([]soakAttempt)) (int64, error) {
+	return r.each(ctx, "limit_key", func(a soakAttempt) string { return a.LimitKey }, fn)
+}
+
+// each streams the whole ledger in the order of column, which is what of reads of
+// an attempt, and calls fn with the attempts that share it.
+func (r *ledgerReader) each(
+	ctx context.Context, column string, of func(soakAttempt) string, fn func([]soakAttempt),
+) (int64, error) {
+	rows, err := r.pool.Query(ctx, `SELECT `+attemptColumns+` FROM `+r.schema+`.attempts
+		WHERE `+column+` <> '' ORDER BY `+column+`, started_at`)
 	if err != nil {
 		return 0, fmt.Errorf("loadtest: stream the attempt ledger: %w", err)
 	}
 	defer rows.Close()
 	var n int64
-	var job []soakAttempt
+	var group []soakAttempt
 	for rows.Next() {
 		a, err := scanAttempt(rows)
 		if err != nil {
 			return n, err
 		}
 		n++
-		if len(job) > 0 && job[0].JobID != a.JobID {
-			fn(job)
-			job = job[:0]
+		if len(group) > 0 && of(group[0]) != of(a) {
+			fn(group)
+			group = group[:0]
 		}
-		job = append(job, a)
+		group = append(group, a)
 	}
 	if err := rows.Err(); err != nil {
 		return n, fmt.Errorf("loadtest: stream the attempt ledger: %w", err)
 	}
-	if len(job) > 0 {
-		fn(job)
+	if len(group) > 0 {
+		fn(group)
 	}
 	return n, nil
 }

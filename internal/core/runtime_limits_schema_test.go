@@ -9,16 +9,13 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// progressAndLimitColumns are the columns that carry an attempt's progress, a
-// limiter's overrides, and a queue's concurrency cap.
+// progressAndLimitColumns are the columns that carry an attempt's progress and a
+// queue's concurrency cap.
 //
 //nolint:gochecknoglobals // shared expectation fixture
 var progressAndLimitColumns = []SchemaDrift{
 	{Table: "job_runs", Column: "progress"},
 	{Table: "job_runs", Column: "progress_at"},
-	{Table: "limiter_buckets", Column: "max_concurrent_override"},
-	{Table: "limiter_buckets", Column: "rate_override"},
-	{Table: "limiter_buckets", Column: "burst_override"},
 	{Table: "job_queues", Column: "max_concurrency"},
 }
 
@@ -88,23 +85,17 @@ func TestTheRuntimeRefusesASchemaWithoutTheProgressAndLimitColumns(t *testing.T)
 		assert.Contains(t, err.Error(), "job_queues.max_concurrency")
 	})
 
-	t.Run("a Runner with a DBLimiter needs the overrides", func(t *testing.T) {
+	t.Run("a Runner needs a limit's rule whole", func(t *testing.T) {
 		t.Parallel()
 		db := newDB(t)
-		dropColumns(t, db, SchemaDrift{Table: "limiter_buckets", Column: "max_concurrent_override"})
-		limiter, err := NewDBLimiter(db, DBLimiterConfig{MaxConcurrent: 2, HoldTTL: time.Minute})
-		require.NoError(t, err)
+		dropColumns(t, db, SchemaDrift{Table: "job_limits", Column: "burst"})
 
-		err = rwRunner(t, db, NewRegistry(), func(c *RunnerConfig) {
-			c.QueueStateRefresh = -1
-			c.Limiter = limiter
-			c.Resource = "vendor"
-		}).RunUntilIdle(context.Background())
+		err := rwRunner(t, db, NewRegistry(), func(c *RunnerConfig) { c.QueueStateRefresh = -1 }).RunUntilIdle(context.Background())
 		require.ErrorIs(t, err, ErrSchemaOutdated)
-		assert.Contains(t, err.Error(), "limiter_buckets.max_concurrent_override")
+		assert.Contains(t, err.Error(), "job_limits.burst")
 	})
 
-	t.Run("a Runner with neither starts without those columns", func(t *testing.T) {
+	t.Run("a Runner that reads no queue state starts without the cap", func(t *testing.T) {
 		t.Parallel()
 		db := newDB(t)
 		dropColumns(t, db, progressAndLimitColumns[2:]...)
@@ -115,6 +106,6 @@ func TestTheRuntimeRefusesASchemaWithoutTheProgressAndLimitColumns(t *testing.T)
 		require.NoError(t, err)
 
 		r := rwRunner(t, db, reg, func(c *RunnerConfig) { c.QueueStateRefresh = -1 })
-		require.NoError(t, r.RunUntilIdle(ctx), "no queue state and no limiter: neither table's new columns are read")
+		require.NoError(t, r.RunUntilIdle(ctx), "no queue state: the table is not read")
 	})
 }

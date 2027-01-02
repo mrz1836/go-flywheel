@@ -56,6 +56,47 @@ func filterCases() []filterCase {
 			pg: []string{"jobs.source_job_id = $1"}, pgArgs: []any{"s1"},
 		},
 		{
+			name: "a limit's keys",
+			q:    JobQuery{LimitKeys: []LimitKey{{Name: "customer", Key: "42"}, {Name: "mail-api"}}},
+			pg:   []string{"(jobs.limit_name = $1 AND jobs.limit_key = $2 OR jobs.limit_name = $3 AND jobs.limit_key = $4)"}, pgArgs: []any{"customer", "42", "mail-api", ""},
+		},
+		{
+			name: "limits whatever the key",
+			q:    JobQuery{LimitNames: []string{"customer", "mail-api"}},
+			pg:   []string{"jobs.limit_name IN ($1,$2)"}, pgArgs: []any{"customer", "mail-api"},
+		},
+		{
+			name: "a limit's slots",
+			q:    JobQuery{LimitNames: []string{"mail-api"}, States: []JobState{StateRunning}},
+			pg: []string{
+				"jobs.state || '' = 'running'", "jobs.limit_name IN ($1)",
+				"jobs.state || '' IN ('available', 'running', 'retryable', 'scheduled')",
+			},
+			pgArgs: []any{"mail-api"},
+		},
+		{
+			name: "a limit's finished jobs",
+			q:    JobQuery{LimitNames: []string{"mail-api"}, States: []JobState{StateSucceeded}},
+			pg:   []string{"jobs.state = 'succeeded'", "jobs.limit_name IN ($1)"}, pgArgs: []any{"mail-api"},
+		},
+		{
+			name: "a limit's paused jobs", // which no index of the limits has
+			q:    JobQuery{LimitNames: []string{"mail-api"}, States: []JobState{StatePaused}},
+			pg:   []string{"jobs.state = 'paused'", "jobs.limit_name IN ($1)"}, pgArgs: []any{"mail-api"},
+		},
+		{
+			name: "held for a limit", q: JobQuery{HoldReasons: []HoldReason{HoldLimit}, States: []JobState{StateHeld}},
+			pg: []string{"jobs.state || '' = 'held'", "jobs.hold_reason = 'limit'"},
+		},
+		{
+			name: "held for a due time", q: JobQuery{HoldReasons: []HoldReason{HoldDue}},
+			pg: []string{"jobs.hold_reason = 'due'", "jobs.held_at IS NOT NULL"},
+		},
+		{
+			name: "held for any reason", q: JobQuery{HoldReasons: []HoldReason{HoldLimit, HoldDue}},
+			pg: []string{"jobs.held_at IS NOT NULL"},
+		},
+		{
 			name: "priority", q: JobQuery{PriorityMin: new(1), PriorityMax: new(9)},
 			pg: []string{"jobs.priority >= $1", "jobs.priority <= $2"}, pgArgs: []any{1, 9},
 		},
@@ -150,7 +191,7 @@ func filterCases() []filterCase {
 				ErrorClasses: []ErrorClass{ErrorTransient}, Fingerprint: "0123456789abcdef", ErrorContains: "boom",
 			},
 			pg: []string{
-				"jobs.state IN ('succeeded', 'discarded')",
+				"jobs.state || '' IN ('succeeded', 'discarded')",
 				"jobs.id IN ($1)", "jobs.kind IN ($2)", "jobs.queue IN ($3,$4)", "jobs.parent_job_id = $5",
 				"jobs.source_job_id = $6",
 				"jobs.priority >= $7", "jobs.priority <= $8", "jobs.attempt >= $9", "jobs.attempt <= $10",

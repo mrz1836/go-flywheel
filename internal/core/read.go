@@ -56,6 +56,11 @@ type JobView struct {
 	// ListRunning reads the attempt's own started_at for that.
 	UpdatedAt time.Time `json:"updated_at"`
 	Tags      []string  `json:"tags"`
+	// Limit is the limit the job is under, and whose budget of it the job counts against; nil
+	// for a job under no limit.
+	Limit *LimitKey `json:"limit,omitempty"`
+	// Hold says why a held job is held, and since when; nil in any other state.
+	Hold *JobHold `json:"hold,omitempty"`
 }
 
 // JobRunView is the public read projection of a single job attempt — one
@@ -307,7 +312,8 @@ func jobViewColumns() []string {
 
 // jobViewSelect is jobViewColumns as a select list.
 const jobViewSelect = "id, kind, queue, state, parent_job_id, created_at, attempt, max_attempts, " +
-	"priority, executor_class, scheduled_at, expires_at, finalized_at, updated_at, tags"
+	"priority, executor_class, scheduled_at, expires_at, finalized_at, updated_at, tags, " +
+	"limit_name, limit_key, hold_reason, hold_until, held_at"
 
 // jobViewDest returns where a row selected as jobViewColumns scans to: r's
 // fields, in the list's order. An id scans into a string, so a uuid id reads as
@@ -316,6 +322,7 @@ func jobViewDest(r *jobRow) []any {
 	return []any{
 		&r.ID, &r.Kind, &r.Queue, &r.State, &r.ParentJobID, &r.CreatedAt, &r.Attempt, &r.MaxAttempts,
 		&r.Priority, &r.ExecutorClass, &r.ScheduledAt, &r.ExpiresAt, &r.FinalizedAt, &r.UpdatedAt, (*[]byte)(&r.Tags),
+		&r.LimitName, &r.LimitKey, &r.HoldReason, &r.HoldUntil, &r.HeldAt,
 	}
 }
 
@@ -463,7 +470,7 @@ func CountRuns(ctx context.Context, db Executor) (int64, error) {
 // "pending work remaining" telemetry. A job past its expiry counts until a pass
 // ends it.
 func CountActiveJobs(ctx context.Context, db Executor) (int64, error) {
-	n, err := countActive(ctx, db)
+	n, _, err := countActive(ctx, db)
 	if err != nil {
 		return 0, fmt.Errorf("flywheel: count active jobs: %w", err)
 	}
@@ -471,17 +478,15 @@ func CountActiveJobs(ctx context.Context, db Executor) (int64, error) {
 }
 
 // countActive counts the live jobs in a non-terminal state, for CountActiveJobs and for
-// RunUntilIdle (Runner.pendingCount), in one statement:
+// RunUntilIdle (Runner.pendingCount), and those of them that are held, in one statement:
 //
-//	SELECT count(*) FROM jobs WHERE state IN ($1,…) AND deleted_at IS NULL
-func countActive(ctx context.Context, db Executor) (int64, error) {
-	var (
-		a sqlArgs
-		n int64
-	)
-	err := withSQLiteTimes(db).QueryRow(ctx, "SELECT count(*) FROM jobs WHERE state IN "+
-		a.bindList(nonTerminalStateStrings())+" AND deleted_at IS NULL", a.vals...).Scan(&n)
-	return n, err
+//	SELECT count(*), count(CASE WHEN state = 'held' THEN 1 END) FROM jobs
+//	WHERE state IN ($1,…) AND deleted_at IS NULL
+func countActive(ctx context.Context, db Executor) (active, held int64, err error) {
+	var a sqlArgs
+	err = withSQLiteTimes(db).QueryRow(ctx, "SELECT count(*), count(CASE WHEN state = 'held' THEN 1 END) FROM jobs WHERE state IN "+
+		a.bindList(nonTerminalStateStrings())+" AND deleted_at IS NULL", a.vals...).Scan(&active, &held)
+	return active, held, err
 }
 
 // jobRunColumns are every column of job_runs, in the order jobRunDest scans
@@ -539,6 +544,8 @@ func jobViewFromRow(r jobRow) JobView {
 		FinalizedAt:   r.FinalizedAt,
 		UpdatedAt:     r.UpdatedAt,
 		Tags:          tags,
+		Limit:         limitOf(r),
+		Hold:          holdOf(r),
 	}
 }
 

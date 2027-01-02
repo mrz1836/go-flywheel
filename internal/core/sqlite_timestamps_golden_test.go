@@ -308,6 +308,36 @@ func TestSQLiteTimestampsGolden(t *testing.T) {
 		},
 	)
 
+	// A held job, and the limit it is under, through the runtime's own binding of times.
+	heldID := insert("idle", goldenArgs{}, core.InsertOpts{})
+	for _, write := range []struct {
+		query string
+		args  []any
+	}{
+		{`UPDATE jobs SET state = 'held', hold_reason = 'limit', limit_name = 'customer', limit_key = '42', hold_until = $1, held_at = $2
+			WHERE id = $3`, []any{hostNow, hostNow, heldID}},
+		{`INSERT INTO job_limits (name, source, limit_key, updated_at) VALUES ('customer', 'declared', '', $1)`, []any{hostNow}},
+		{`INSERT INTO job_keys (name, key, next_at, wake_at, used_from, updated_at)
+			VALUES ('customer', '42', $1, $2, $3, $4)`, []any{hostNow, hostNow, hostNow, hostNow}},
+		{`INSERT INTO job_key_nudges (scope, name, wake_at) VALUES ('limit', 'customer', $1)`, []any{hostNow}},
+	} {
+		_, err = core.WithSQLiteTimes(db).Exec(t.Context(), write.query, write.args...)
+		require.NoError(t, err)
+	}
+	for _, column := range []goldenRow{
+		{table: "jobs", column: "hold_until", where: "limit_name = 'customer'"},
+		{table: "jobs", column: "held_at", where: "limit_name = 'customer'"},
+		{table: "job_limits", column: "updated_at", where: "name = 'customer'"},
+		{table: "job_keys", column: "next_at", where: "name = 'customer'"},
+		{table: "job_keys", column: "wake_at", where: "name = 'customer'"},
+		{table: "job_keys", column: "used_from", where: "name = 'customer'"},
+		{table: "job_keys", column: "updated_at", where: "name = 'customer'"},
+		{table: "job_key_nudges", column: "wake_at", where: "name = 'customer'"},
+	} {
+		column.want, column.why = "2026-03-08 14:45:00.987654321+00:00", "the time as the runtime binds it, in UTC"
+		pin("after a hold", column)
+	}
+
 	// A periodic definition upserted at +4s, fired by a tick at +94s (its first
 	// fire is due at +64s), then paused at +95s.
 	const slug = "golden-report"
@@ -401,29 +431,34 @@ func TestSQLiteTimestampsGolden(t *testing.T) {
 		},
 	)
 
-	// A DB limiter's grant with a concurrency hold, at +7s.
-	limiter, err := core.NewDBLimiter(db, core.DBLimiterConfig{
-		Rate: 10, Interval: time.Second, MaxConcurrent: 2, HoldTTL: time.Minute,
+	// An override of a limit, at +7s, and the gate's look at a key with a rate.
+	require.NoError(t, core.SetLimit(at(7*time.Second), db, "golden-api", &core.LimitRule{Rate: 1, Interval: time.Minute}))
+	_, err = core.Insert(at(7*time.Second), core.NewClient(db), goldenArgs{}, core.InsertOpts{
+		Queue: "idle", Limit: core.LimitKey{Name: "golden-api"},
 	})
 	require.NoError(t, err)
-	grant, err := limiter.Acquire(at(7*time.Second), "golden-api", 1)
+	_, err = core.Sweep(at(7*time.Second), db)
 	require.NoError(t, err)
-	require.Equal(t, 1, grant.N)
-	pin("after the limiter's grant",
+	pin("after the limit let a job in",
 		goldenRow{
-			"limiter_buckets", "refilled_at", "resource = $1",
+			"job_limits", "updated_at", "name = $1",
 			[]any{"golden-api"},
-			"2026-03-08 14:30:07.123456789+00:00", "", "the limiter's grant: the clock",
+			"2026-03-08 14:30:07.123456789+00:00", "", "the override: the clock",
 		},
 		goldenRow{
-			"limiter_buckets", "updated_at", "resource = $1",
+			"jobs", "scheduled_at", "limit_name = $1",
 			[]any{"golden-api"},
-			"2026-03-08 14:30:07.123456789+00:00", "", "the limiter's grant: the clock",
+			"2026-03-08 14:30:07.123456789+00:00", "", "the job's start: the clock",
 		},
 		goldenRow{
-			"limiter_holds", "expires_at", "resource = $1",
+			"job_keys", "next_at", "name = $1",
 			[]any{"golden-api"},
-			"2026-03-08 14:31:07.123456789+00:00", "", "the limiter's hold: the clock plus HoldTTL",
+			"2026-03-08 14:31:07.123456789+00:00", "", "the key's next start: the clock plus the pace",
+		},
+		goldenRow{
+			"job_keys", "updated_at", "name = $1",
+			[]any{"golden-api"},
+			"2026-03-08 14:30:07.123456789+00:00", "", "the key's row: the clock",
 		},
 	)
 
@@ -586,7 +621,8 @@ func assertEveryTimeColumnCovered(t *testing.T, db core.Executor, covered map[st
 	tables := []string{
 		"jobs", "job_runs", "job_periodics", "job_run_finishes", "job_stats_hourly", "job_stats_progress",
 		"job_audit", "job_kinds", "job_error_groups_hourly", "job_queue_samples", "job_nodes", "job_queues",
-		"job_run_logs", "limiter_buckets", "limiter_holds", "job_leaders", "job_schema_migrations",
+		"job_run_logs", "job_leaders", "job_limits", "job_keys", "job_key_nudges",
+		"job_schema_migrations",
 	}
 	total := 0
 	for _, table := range tables {
@@ -604,5 +640,5 @@ func assertEveryTimeColumnCovered(t *testing.T, db core.Executor, covered map[st
 		require.NoError(t, rows.Err())
 		require.NoError(t, rows.Close())
 	}
-	assert.Equal(t, 38, total, "the runtime's tables carry 38 time columns")
+	assert.Equal(t, 43, total, "the runtime's tables carry 43 time columns")
 }

@@ -69,6 +69,52 @@ func TestRunDoctorRepairsAnInvalidIndexPostgres(t *testing.T) {
 	assert.Contains(t, out.String(), "status:       OK")
 }
 
+// TestEveryCommandFinishesACutShortUniqueIndexPostgres is the same leftover of a unique index,
+// which the next command that migrates builds again, whichever it is. A plain migrate reports a
+// performance index, whose absence costs speed alone, with the command that repairs it.
+func TestEveryCommandFinishesACutShortUniqueIndexPostgres(t *testing.T) {
+	t.Parallel()
+	dsn := newCLIPostgresDSN(t)
+	cfg := writeCLIPostgresConfig(t, t.TempDir(), dsn)
+	_, err := runRoot(t.Context(), "--config", cfg, "migrate")
+	require.NoError(t, err)
+	db, err := openDB(t.Context(), &Config{DB: DBConfig{Postgres: dsn}, Runtime: defaultConfig().Runtime})
+	require.NoError(t, err)
+	t.Cleanup(db.close)
+
+	for name, run := range map[string]func() error{
+		"migrate": func() error {
+			_, err := runRoot(t.Context(), "--config", cfg, "migrate")
+			return err
+		},
+		"migrate --concurrently": func() error {
+			_, err := runRoot(t.Context(), "--config", cfg, "migrate", "--concurrently", "--lock-timeout", "5s")
+			return err
+		},
+		"doctor": func() error {
+			_, err := runRoot(t.Context(), "--config", cfg, "doctor")
+			return err
+		},
+		"the start of serve": func() error { return migrateOnStart(t.Context(), db.ex) },
+	} {
+		for _, index := range []string{"jobs_active_key", "jobs_unique_key", "job_runs_job_attempt", "idx_job_periodics_slug"} {
+			invalidateIndex(t, db, index)
+		}
+		require.NoError(t, run(), name)
+		drift, err := flywheel.InspectIndexes(t.Context(), db.ex)
+		require.NoError(t, err)
+		assert.Empty(t, drift, name)
+	}
+
+	invalidateIndex(t, db, "jobs_finished")
+	_, err = runRoot(t.Context(), "--config", cfg, "migrate")
+	require.ErrorIs(t, err, flywheel.ErrIndexDrift)
+	assert.ErrorContains(t, err, "jobs_finished: invalid")
+	assert.ErrorContains(t, err, "re-run `flywheel migrate --concurrently`")
+	_, err = runRoot(t.Context(), "--config", cfg, "migrate", "--concurrently")
+	require.NoError(t, err)
+}
+
 // newCLIPostgresDSN returns the DSN of a fresh, empty PostgreSQL schema, dropped
 // on cleanup.
 func newCLIPostgresDSN(t *testing.T) string {

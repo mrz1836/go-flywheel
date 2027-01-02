@@ -146,7 +146,7 @@ func atClock(ctx context.Context, at time.Time) context.Context {
 // injectedClockSuite proves an attached clock still drives every area's time
 // on one dialect, exactly: the insert's stamps and due time, the claim's lease,
 // the sweep's expiry, a finalize's stamps and snooze, a periodic's due time, the
-// retention cutoff, the database limiter's refill, node staleness, and the
+// retention cutoff, a limit's rate, node staleness, and the
 // running list's expired lease. It must pass whichever clock the runtime
 // otherwise uses.
 func injectedClockSuite(t *testing.T, open dbOpener, newDriver clockDriverFunc) {
@@ -247,21 +247,22 @@ func injectedClockSuite(t *testing.T, open dbOpener, newDriver clockDriverFunc) 
 		require.NoError(t, err, "and the one half an hour before it is kept")
 	})
 
-	t.Run("the database limiter's refill", func(t *testing.T) {
+	t.Run("a limit's rate", func(t *testing.T) {
 		t.Parallel()
 		db := open(t)
-		l, err := NewDBLimiter(db, DBLimiterConfig{Rate: 1, Interval: time.Minute, Burst: 1})
-		require.NoError(t, err)
-		g, err := l.Acquire(atClock(ctx, base), "clock.res", 1)
-		require.NoError(t, err)
-		assert.Equal(t, 1, g.N)
-		g, err = l.Acquire(atClock(ctx, base.Add(30*time.Second)), "clock.res", 1)
-		require.NoError(t, err)
-		assert.Zero(t, g.N, "half a token has refilled")
-		assert.Equal(t, 30*time.Second, g.RetryAfter)
-		g, err = l.Acquire(atClock(ctx, base.Add(time.Minute)), "clock.res", 1)
-		require.NoError(t, err)
-		assert.Equal(t, 1, g.N, "a whole one has")
+		declare(t, db, customer.Name, LimitRule{Rate: 1, Interval: time.Minute})
+		for range 2 {
+			_, err := Insert(atClock(ctx, base), NewClient(db), limitedArgs{}, InsertOpts{Queue: "q", Limit: customer})
+			require.NoError(t, err)
+		}
+		for _, step := range []struct {
+			after time.Duration
+			let   int
+		}{{0, 1}, {30 * time.Second, 0}, {time.Minute, 1}} {
+			_, err := gatePass(atClock(ctx, base.Add(step.after)), db, nil, 0)
+			require.NoError(t, err)
+			assert.Len(t, endLetIn(t, db), step.let, "after %s", step.after)
+		}
 	})
 
 	t.Run("node staleness", func(t *testing.T) {

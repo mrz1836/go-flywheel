@@ -20,7 +20,7 @@ history that records who changed what, and why.
 
 ## Changing one job
 
-**A waiting job can be moved, reprioritized, held, released, or cancelled in place, and a finished one retried, deleted,
+**A waiting job can be moved, reprioritized, paused, resumed, or cancelled in place, and a finished one retried, deleted,
 restored, or erased.** Each of these controls changes one job by its id and keeps its id, its lineage, and its history,
 which a fresh enqueue would lose:
 
@@ -41,18 +41,29 @@ case err != nil:
 ```
 
 **Moving and reprioritizing.** `RescheduleJob` sets the `scheduled_at` of a waiting job — `available`,
-`retryable`, `scheduled`, or `paused` — to the time you give, as `InsertOpts.ScheduleAt` does, and keeps
-its state: a time in the past makes an available job due at once, and a paused job stays paused. An
+`retryable`, `scheduled`, `paused`, or `held` — to the time you give, as `InsertOpts.ScheduleAt` does. A time in
+the past makes an available job due at once, and a paused job stays paused. An
 [expiry](expiring-jobs.md#bringing-a-job-back) that the new time reaches, or that has passed, is cleared.
 `SetJobPriority` gives a waiting job another priority, at least 1; runners claim the lowest first. Setting
 the priority a job already has changes nothing.
 
-**Holding and releasing.** `PauseJob` holds an `available`, `retryable`, or `scheduled` job in `paused`, where
+**Pausing and resuming.** `PauseJob` moves an `available`, `retryable`, `scheduled`, or `held` job to `paused`, where
 no runner claims it, and `ResumeJob` returns a paused job to `available` with its `scheduled_at` kept, so a job
 paused while deferred stays deferred. Pausing a paused job, or resuming one that isn't paused, changes nothing.
 A pause doesn't stop a job's expiry: [to keep one that has an expiry](expiring-jobs.md#pausing-and-keeping-a-job), reschedule
 it.
 `PauseByParent` and `ResumeByParent` do the same for all of a parent's children.
+
+<a name="paused-or-held"></a>**Paused or held.** `paused` is an operator's word, and only an operator resumes the job. `held`
+is the runtime's own, for a job under a [limit](limits-and-admission.md#jobs-that-wait): it keeps the job out of the claim until
+its time has come and there is room, and lets it go by itself. `JobView.Hold` says why, what the job waits
+for, since when, and when the runtime looks at it again. Both are unfinished work, and both still expire. Each control here
+takes a held job as it takes one that is `available`. One that moves it to another state ends its hold.
+
+**No control goes round a limit.** A resume, a retry, a replay, a reschedule and a restore make a job under one `held`, where
+another would be `available`, until its time has come and its limit has room. A control that takes a job from its place, as a
+cancel and a pause do, gives the place to the next job at once, or within about a second of your commit in a transaction of
+yours. A new priority changes the order in which the held jobs are let in.
 
 **Cancelling and retrying.** `CancelJob` ends a job that hasn't finished, a running one too ([Cancelling a running
 job](leases-and-cancellation.md#cancelling-a-running-job)), and whatever [follows a failure of it](what-runs-next.md)
@@ -257,7 +268,7 @@ if err := flywheel.PauseQueue(ctx, db, "refunds"); err != nil {
 }
 undos := flywheel.JobQuery{
     Kinds: []string{"refund"}, CreatedFrom: mistake, Limit: flywheel.MaxReadLimit,
-    States: []flywheel.JobState{flywheel.StateAvailable, flywheel.StateRetryable, flywheel.StateScheduled},
+    States: []flywheel.JobState{flywheel.StateAvailable, flywheel.StateRetryable, flywheel.StateScheduled, flywheel.StateHeld},
 }
 page, err := flywheel.QueryJobs(ctx, db, undos) // page.NextCursor, as undos.Cursor, reads the next
 if err != nil {
@@ -283,7 +294,7 @@ only, as it is for `QueryJobs`.
 
 **Every operator control records who ran it, and why.** Put the operator on the request's context once,
 with `WithActor`, and each control called with that context writes one entry to `job_audit` for every job,
-queue, schedule, node or limiter it changes:
+queue, schedule, node or limit it changes:
 
 | Target | Controls |
 |---|---|
@@ -292,7 +303,7 @@ queue, schedule, node or limiter it changes:
 | A schedule | `SetPeriodicActive`, `DeletePeriodic`, `PausePeriodic`, `ResumePeriodic`, `TriggerPeriodic`, `SkipMissedFires`, and `ReplacePeriodics` for each schedule it switches on or off |
 | A queue | `PauseQueue`, `ResumeQueue`, `SetQueueConcurrency` |
 | A node | `RequestDrain` |
-| A limiter | `SetLimiterBudget` |
+| A limit | `SetLimit`, `SetKeyLimit` |
 
 <!-- snippet:with-actor -->
 ```go
@@ -305,7 +316,7 @@ ctx = flywheel.WithActor(ctx, flywheel.Actor{
 err := flywheel.CancelJob(ctx, db, jobID) // one "cancelled" entry, from the state the job was in
 ```
 
-An entry names its target (a job's id, a schedule's slug, a queue's name, a node's id, or a limiter's resource),
+An entry names its target (a job's id, a schedule's slug, a queue's name, a node's id, or a limit's name),
 the action, the actor, and details: the state a job changed from, and what the call was told to do, such as a
 retry's options, whether a cancel fenced a running attempt, or the parent a batched call was scoped to. A
 control called with no actor is recorded as `system`, with the context's request id. The runtime requires no

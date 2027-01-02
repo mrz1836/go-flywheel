@@ -1,6 +1,7 @@
 package core
 
 import (
+	"cmp"
 	"context"
 	"database/sql"
 	"errors"
@@ -38,11 +39,23 @@ type QueueHealth struct {
 	// so until it is claimed again its age includes the time it had run. A job past its
 	// expiry counts as it does in Ready.
 	OldestReadyAge time.Duration `json:"oldest_ready_age"`
+	// Held is how many jobs the runtime keeps out of the claim, by queue and by why (JobView.Hold),
+	// sorted by both: a queue has no entry for a reason that holds none of its jobs. Together
+	// they are the held jobs of CountsByState. Most often this is work that waits for its limit
+	// to have room (HoldLimit), which more runners would not start any sooner.
+	Held []HeldCount `json:"held"`
 	// SampledAt is the instant the snapshot was taken, by the clock its ages are
 	// measured on: the context's when it carries one, else the database's on
 	// PostgreSQL and the process's on SQLite. A caller can reason about
 	// staleness deterministically.
 	SampledAt time.Time `json:"sampled_at"`
+}
+
+// HeldCount is how many jobs of one queue are held for one reason.
+type HeldCount struct {
+	Queue  string     `json:"queue"`
+	Reason HoldReason `json:"reason"`
+	Count  int64      `json:"count"`
 }
 
 // QueueHealthOpts narrows a queue-health sample to the jobs on chosen queues.
@@ -64,7 +77,8 @@ type QueueHealthOpts struct {
 //
 // It runs four index-backed reads, none of which mutate: a count per state over
 // every state but succeeded (soft-deleted excluded; one range of the jobs_state
-// index per state), a ready count and a scheduled-ahead count over the claimable
+// index per state, and the held jobs by queue and reason from jobs_held, which has
+// them alone), a ready count and a scheduled-ahead count over the claimable
 // states (both served by the jobs_ready partial index), and an ordered
 // single-row read for the oldest ready scheduled_at. The lag is read by ordering
 // rather than MIN(scheduled_at) because SQLite returns a bare aggregate as text
@@ -99,7 +113,7 @@ func SampleQueueHealth(ctx context.Context, db Executor) (QueueHealth, error) {
 // queues, so every figure, the lag included, is theirs alone: a bulk queue's
 // oldest ready job, however old, leaves a scoped sample's lag alone. The
 // ready, scheduled-ahead, and oldest-ready reads stay on the jobs_ready index,
-// whose key leads with the queue. No index is keyed by both state and queue,
+// whose key leads with the queue, as jobs_held's does. No index is keyed by both state and queue,
 // so the count by state reads jobs_state's ranges and checks each job's queue,
 // or, where ExplorerIndexSet's jobs_explore_queue is installed, may read the
 // queues' jobs through it and check each one's state. Without queues, the
@@ -116,25 +130,31 @@ func SampleQueueHealthWithOptions(ctx context.Context, db Executor, opts QueueHe
 	if err != nil {
 		return QueueHealth{}, fmt.Errorf("flywheel: queue health: %w", err)
 	}
-	qh := QueueHealth{CountsByState: map[string]int64{}, SampledAt: now}
+	qh := QueueHealth{CountsByState: map[string]int64{}, Held: []HeldCount{}, SampledAt: now}
 
-	// Counts by state, succeeded aside, soft-deleted jobs left out. The running
-	// count doubles as InFlight, so no separate query is needed.
+	// Counts by state, succeeded aside, soft-deleted jobs left out, and the held ones by
+	// queue and reason. The running count doubles as InFlight, so no separate query is needed.
 	var a sqlArgs
 	var (
-		state string
-		n     int64
+		state, queue string
+		n, due       int64
 	)
-	query := "SELECT state, count(*) AS n FROM jobs WHERE state IN " + a.bindList(queueHealthStates()) +
-		queueScopeSQL(&a, opts.Queues) + " AND deleted_at IS NULL GROUP BY state"
-	if err := scanEach(ctx, ex, []any{&state, &n}, func() {
-		qh.CountsByState[state] = n
-		if state == string(StateRunning) {
+	query := healthCountsSQL(&a, opts.Queues)
+	if err := scanEach(ctx, ex, []any{&state, &queue, &n, &due}, func() {
+		switch state {
+		case string(StateHeld):
+			qh.addHeld(queue, due, n)
+			return
+		case string(StateRunning):
 			qh.InFlight = n
 		}
+		qh.CountsByState[state] = n
 	}, query, a.vals...); err != nil {
 		return QueueHealth{}, fmt.Errorf("flywheel: queue health counts: %w", err)
 	}
+	slices.SortFunc(qh.Held, func(a, b HeldCount) int {
+		return cmp.Or(cmp.Compare(a.Queue, b.Queue), cmp.Compare(a.Reason, b.Reason))
+	})
 
 	// Ready now: claimable and due.
 	a = sqlArgs{}
@@ -180,6 +200,39 @@ func queueScopeSQL(a *sqlArgs, queues []string) string {
 		return ""
 	}
 	return " AND queue IN " + a.bindList(queues)
+}
+
+// healthCountsSQL counts the jobs on queues, every queue for none, by state, and the held ones by queue, as
+// rows of state, queue and two counts. Of a held job's queue the counts are those without an end of
+// their hold, which are held for their limit, and those with one, which are held for their due time.
+//
+// A limit can hold a million jobs, and hold_reason is in no index, so to group them by it would read
+// each from the table. So jobs_held alone is counted, each of its entries once. The count by state
+// leaves the held out, or they would be read there once more.
+//
+// The queues are found one by one, as the gate finds them, and each has its part of the index. So
+// no statistics can have the planner sort a million jobs by their queue.
+func healthCountsSQL(a *sqlArgs, queues []string) string {
+	if len(queues) == 0 {
+		queues = nil
+	}
+	states := slices.DeleteFunc(queueHealthStates(), func(s string) bool { return s == string(StateHeld) })
+	held := func(which string) string {
+		return "(SELECT count(*) FROM jobs WHERE queue = asked.queue AND held_at IS NOT NULL AND deleted_at IS NULL AND " + which + ")"
+	}
+	return "WITH asked(queue) AS (" + askedQueuesSQL(a, queues) + ") SELECT state, '', count(*), 0 FROM jobs WHERE state IN " +
+		a.bindList(states) + queueScopeSQL(a, queues) + " AND deleted_at IS NULL GROUP BY state UNION ALL SELECT 'held', queue, " +
+		held("hold_until IS NULL") + ", " + held("hold_until IS NOT NULL") + " FROM asked"
+}
+
+// addHeld adds the held jobs of a queue to qh: those that wait for their time, and those for their limit.
+func (qh *QueueHealth) addHeld(queue string, due, limit int64) {
+	for _, c := range []HeldCount{{Queue: queue, Reason: HoldDue, Count: due}, {Queue: queue, Reason: HoldLimit, Count: limit}} {
+		if c.Count > 0 {
+			qh.Held = append(qh.Held, c)
+			qh.CountsByState[string(StateHeld)] += c.Count
+		}
+	}
 }
 
 // queueHealthStates is every job state SampleQueueHealth counts: all of them but

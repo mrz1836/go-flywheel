@@ -88,6 +88,26 @@ func TestCompareSchemaRules(t *testing.T) {
 			want:   []SchemaDrift{typeDrift("jobs.kind", "text", "varchar(255)", false)},
 		},
 		{
+			name: "another collation on a limit's key", dialect: DialectPostgres,
+			change: func(f map[string]expectedTable) {
+				setColumn(f, "jobs.limit_key", func(c *expectedColumn) { c.Collation = "" })
+			},
+			want: []SchemaDrift{typeDrift("jobs.limit_key", `text COLLATE "C"`, "text", true)},
+		},
+		{
+			name: "a collation that merges a limit's keys", dialect: DialectPostgres,
+			change: func(f map[string]expectedTable) {
+				setColumn(f, "job_keys.key", func(c *expectedColumn) { c.Collation, c.foldsText = "ignore_case", true })
+			},
+			want: []SchemaDrift{typeDrift("job_keys.key", `text COLLATE "C"`, `text COLLATE "ignore_case"`, false)},
+		},
+		{
+			name: "a collation where the runtime declares none", dialect: DialectPostgres,
+			change: func(f map[string]expectedTable) {
+				setColumn(f, "jobs.queue", func(c *expectedColumn) { c.Collation = "C" })
+			},
+		},
+		{
 			name: "varchar long enough for a UUID on an id", dialect: DialectPostgres,
 			change: func(f map[string]expectedTable) { setColumn(f, "jobs.lease_token", typed("varchar", 36, 0)) },
 			want:   []SchemaDrift{typeDrift("jobs.lease_token", "text", "varchar(36)", true)},
@@ -306,7 +326,7 @@ func TestCompareSchemaRules(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
-			want, err := expectedSchemaAt(tc.dialect, 1)
+			want, err := latestExpectedSchema(tc.dialect)
 			require.NoError(t, err)
 			found := foundFrom(want)
 			tc.change(found)

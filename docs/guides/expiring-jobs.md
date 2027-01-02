@@ -104,8 +104,8 @@ runner doesn't claim such a job.
 - **Every start counts, not only the first.** A job that failed, that a [stopping
   process](workers-and-concurrency.md#stopping-and-draining) handed back, or whose process died, isn't started again once its
   expiry has passed. So give work that takes long an expiry with room for a second start, or none.
-- **Waiting doesn't stop the clock.** A job also expires while it or its queue is paused, while a
-  [limiter](limits-and-admission.md) holds its runner back, and on a queue that no runner serves.
+- **Waiting doesn't stop the clock.** A job also expires while it waits for its [limit](limits-and-admission.md) to have room,
+  while it or its queue is paused, and on a queue that no runner serves.
 - **The clock is the database's** on PostgreSQL, and the process's on SQLite, as for a job's due time. An `ExpiresAt` that your
   program works out has the error of your program's clock.
 

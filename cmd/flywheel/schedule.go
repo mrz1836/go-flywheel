@@ -332,7 +332,7 @@ func describeLiveJob(ctx context.Context, db flywheel.Executor, id string) strin
 		return fmt.Sprintf("job %s failed and waits for its next attempt. To make that now: flywheel jobs retry %s", id, id)
 	case flywheel.StatePaused:
 		return fmt.Sprintf("job %s is paused. To let it run: flywheel jobs resume %s", id, id)
-	case flywheel.StateAvailable, flywheel.StateScheduled:
+	case flywheel.StateAvailable, flywheel.StateScheduled, flywheel.StateHeld:
 		return fmt.Sprintf("job %s waits to run. Wait for it, or drop it: flywheel jobs cancel %s", id, id)
 	default:
 		return fmt.Sprintf("job %s has finished meanwhile. Try again", id)

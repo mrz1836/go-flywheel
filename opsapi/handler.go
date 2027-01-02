@@ -53,7 +53,9 @@ func newHandler(cfg Config) (*handler, error) {
 		byPath[rt.path] = append(byPath[rt.path], rt)
 	}
 	for _, p := range paths {
-		h.mux.Handle(cfg.BasePath+p, h.path(byPath[p]))
+		// A limit's key is the rest of its path, since a wildcard of one part never is a slash alone. That
+		// it is one part, with its slashes encoded, is for path to see.
+		h.mux.Handle(cfg.BasePath+strings.Replace(p, "{key}", "{key...}", 1), h.path(byPath[p]))
 	}
 	h.mux.HandleFunc(cfg.BasePath+"/", func(w http.ResponseWriter, r *http.Request) {
 		h.writeError(w, r, apiError{status: http.StatusNotFound, code: codeRouteNotFound, message: "no such route"})
@@ -82,8 +84,11 @@ func (h *handler) path(rts []*route) http.Handler {
 	}
 	allowed := strings.Join(allow, ", ")
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		r.Pattern = h.cfg.BasePath + rts[0].path // as the document has it, for Authorize and OnError
 		rt, ok := byMethod[r.Method]
 		switch {
+		case strings.Count(r.URL.EscapedPath(), "/") != strings.Count(r.Pattern, "/"):
+			h.writeError(w, r, classify(r.Context(), invalid("path", "has a slash in the key, or behind it: percent-encode one that is part of it, as %2F")))
 		case !ok:
 			w.Header().Set("Allow", allowed)
 			h.writeError(w, r, apiError{status: http.StatusMethodNotAllowed, code: codeMethodNotAllowed, message: "method not allowed"})
@@ -152,8 +157,8 @@ func (h *handler) authorize(r *http.Request, rt *route, t Target) (flywheel.Acto
 	return actor, nil
 }
 
-// target is what r names on rt: its path's job, run, schedule or queue, and the
-// values of the kind and queue parameters rt reads, as given.
+// target is what r names on rt: its path's job, run, schedule, queue, node or limit,
+// and the values of the kind and queue parameters rt reads, as given.
 func (rt *route) target(r *http.Request) Target {
 	var t Target
 	if id := r.PathValue("id"); id != "" {
@@ -167,7 +172,8 @@ func (rt *route) target(r *http.Request) Target {
 	if queue := r.PathValue("queue"); queue != "" {
 		t.Queues = []string{queue}
 	}
-	t.NodeID, t.Resource = r.PathValue("node"), r.PathValue("resource")
+	t.NodeID = r.PathValue("node")
+	t.Limit = flywheel.LimitKey{Name: r.PathValue("name"), Key: r.PathValue("key")}
 	values := r.URL.Query()
 	for _, p := range rt.params {
 		switch p.name {

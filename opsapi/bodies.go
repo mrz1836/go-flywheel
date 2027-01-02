@@ -3,6 +3,7 @@ package opsapi
 import (
 	"encoding/json"
 	"errors"
+	"reflect"
 	"time"
 
 	flywheel "github.com/mrz1836/go-flywheel"
@@ -52,7 +53,8 @@ type retryRequest struct {
 type rescheduleRequest struct {
 	reasonRequest
 	// At is when the job becomes due, an RFC 3339 time. A time in the past
-	// makes an available job claimable at once; a paused job stays paused.
+	// makes an available job claimable at once. A paused job stays so, and one
+	// under a limit is held until that has room.
 	At time.Time `json:"at"`
 }
 
@@ -93,13 +95,17 @@ func (b *replayRequest) opts() flywheel.ReplayOpts {
 }
 
 // bulkFilter is a bulk action's filter: the filter fields of flywheel.JobQuery,
-// named as the query parameters of GET /v1/jobs are.
+// named as the query parameters of GET /v1/jobs are. An entry of limit_keys is an
+// object here, with its name and its key.
 type bulkFilter struct {
 	IDs              []string              `json:"ids,omitempty"`
 	States           []flywheel.JobState   `json:"states,omitempty"`
 	Kinds            []string              `json:"kinds,omitempty"`
 	Queues           []string              `json:"queues,omitempty"`
 	Tags             []string              `json:"tags,omitempty"`
+	LimitNames       []string              `json:"limit_names,omitempty"`
+	LimitKeys        []flywheel.LimitKey   `json:"limit_keys,omitempty"`
+	HoldReasons      []flywheel.HoldReason `json:"hold_reasons,omitempty"`
 	ParentJobID      string                `json:"parent_job_id,omitempty"`
 	SourceJobID      string                `json:"source_job_id,omitempty"`
 	PriorityMin      *int                  `json:"priority_min,omitempty"`
@@ -122,7 +128,9 @@ type bulkFilter struct {
 // query is f as flywheel.JobQuery.
 func (f *bulkFilter) query() flywheel.JobQuery {
 	return flywheel.JobQuery{
-		IDs: f.IDs, States: f.States, Kinds: f.Kinds, Queues: f.Queues, Tags: f.Tags, ParentJobID: f.ParentJobID, SourceJobID: f.SourceJobID,
+		IDs: f.IDs, States: f.States, Kinds: f.Kinds, Queues: f.Queues, Tags: f.Tags,
+		LimitNames: f.LimitNames, LimitKeys: f.LimitKeys, HoldReasons: f.HoldReasons,
+		ParentJobID: f.ParentJobID, SourceJobID: f.SourceJobID,
 		PriorityMin: f.PriorityMin, PriorityMax: f.PriorityMax, AttemptMin: f.AttemptMin, AttemptMax: f.AttemptMax,
 		CreatedFrom: f.CreatedFrom, CreatedTo: f.CreatedTo, ScheduledFrom: f.ScheduledFrom, ScheduledTo: f.ScheduledTo,
 		FinalizedFrom: f.FinalizedFrom, FinalizedTo: f.FinalizedTo,
@@ -169,25 +177,35 @@ type concurrencyRequest struct {
 	MaxConcurrency *int `json:"max_concurrency,omitempty"`
 }
 
-// budgetRequest is the body of a shared limiter's overrides. It replaces all
-// three, as flywheel.SetLimiterBudget does: a field null, or absent, clears its
-// override, so {} clears them all.
-type budgetRequest struct {
+// limitRequest is the body of an override of a limit's rule, for every key or for one: a rule as
+// the reads return it. It is the whole rule, and replaces the one in force whole: a field that is
+// absent is zero, and not what it was. A rule with a max_concurrent of 0 and no rate lifts the
+// limit, and one with neither is refused.
+type limitRequest struct {
 	reasonRequest
-	// MaxConcurrent overrides the limiter's MaxConcurrent, the most holds at
-	// once across every process, from 1 up. It applies only to a limiter
-	// configured with a positive HoldTTL.
-	MaxConcurrent *int `json:"max_concurrent,omitempty"`
-	// Rate overrides the limiter's Rate, the tokens added per Interval, from 1
-	// up. It applies only to a limiter configured with a positive Interval.
-	Rate *int `json:"rate,omitempty"`
-	// Burst overrides the limiter's Burst, the most tokens it holds, from 1 up.
-	Burst *int `json:"burst,omitempty"`
+	MaxConcurrent given[int] `json:"max_concurrent,omitzero"`
+	Rate          given[int] `json:"rate,omitzero"`
+	// IntervalMs is the time that the rate counts in, in milliseconds, and at most a year. A
+	// rate needs one.
+	IntervalMs given[int64] `json:"interval_ms,omitzero"`
+	Burst      given[int]   `json:"burst,omitzero"`
 }
 
-// budget is b as flywheel.LimiterBudget.
-func (b *budgetRequest) budget() flywheel.LimiterBudget {
-	return flywheel.LimiterBudget{MaxConcurrent: b.MaxConcurrent, Rate: b.Rate, Burst: b.Burst}
+// rule is b as flywheel.LimitRule.
+func (b *limitRequest) rule() (*flywheel.LimitRule, error) {
+	const year = int64(365 * 24 * time.Hour / time.Millisecond)
+	switch ms := b.IntervalMs.value; {
+	case !b.MaxConcurrent.set && !b.Rate.set:
+		return nil, invalid("max_concurrent", "or a rate is required: 0 lifts the limit, and a DELETE goes back to the rule beneath")
+	case ms < 0:
+		return nil, invalid("interval_ms", "must not be negative")
+	case ms > year:
+		return nil, invalid("interval_ms", "must be at most a year of 365 days")
+	}
+	return &flywheel.LimitRule{
+		MaxConcurrent: b.MaxConcurrent.value, Rate: b.Rate.value, Burst: b.Burst.value,
+		Interval: time.Duration(b.IntervalMs.value) * time.Millisecond,
+	}, nil
 }
 
 // triggerResult is what a schedule's trigger enqueued.
@@ -207,6 +225,28 @@ type skipMissedResult struct {
 
 // errNotADuration is a body duration that is not a string.
 var errNotADuration = errors.New("opsapi: a duration is a string such as 90s or 1h30m")
+
+// given is a field of a request body that says something by being absent. A null is refused, since
+// it may come from a value that the client forgot to set, and its absence would mean no cap.
+type given[T any] struct {
+	value T
+	set   bool
+}
+
+// UnmarshalJSON reads g from the JSON of a T.
+func (g *given[T]) UnmarshalJSON(b []byte) error {
+	if string(b) == "null" {
+		return errNull
+	}
+	g.set = true
+	return json.Unmarshal(b, &g.value)
+}
+
+// of is the type of the field's value.
+func (given[T]) of() reflect.Type { return reflect.TypeFor[T]() }
+
+// errNull is a null where a value was meant.
+var errNull = errors.New("opsapi: a null where a value was meant")
 
 // duration is a duration in a request body: a string in Go's syntax, such as
 // "90s" or "1h30m", as a query parameter writes one.

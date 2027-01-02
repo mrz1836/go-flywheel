@@ -92,8 +92,8 @@ func TestMigrateCancelledWaitingForATablePostgres(t *testing.T) {
 
 // TestMigrateCancelledInAConcurrentBuildPostgres cancels a Migrate as it starts
 // the concurrent build of each index in turn. A build cancelled part-way leaves
-// an invalid index, and Migrate replaces only a performance one, so a correctness
-// index's build runs to its end: the next Migrate always completes.
+// an invalid index, and a unique one holds no key for sure, so a correctness
+// index's build runs to its end. The next Migrate always completes.
 func TestMigrateCancelledInAConcurrentBuildPostgres(t *testing.T) {
 	t.Parallel()
 	for _, kind := range []IndexKind{IndexCorrectness, IndexPerformance} {
@@ -146,7 +146,7 @@ func TestMigrateCancelledInAConcurrentBuildPostgres(t *testing.T) {
 func TestMigrateStartsNoBuildOnceCancelledPostgres(t *testing.T) {
 	t.Parallel()
 	db := NewPostgresIsolatedDB(t)
-	mustExec(t, db, `DROP INDEX jobs_unique_key, jobs_unique_active_key`)
+	mustExec(t, db, `DROP INDEX jobs_unique_key, jobs_active_key`)
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
 	session := testDBOf(t, db).session()

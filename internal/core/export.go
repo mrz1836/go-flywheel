@@ -131,7 +131,8 @@ func SchemaSQL(dialect string) (string, error) {
 // files after it. `flywheel schema diff` prints them. Indexes and storage
 // parameters are not in them: InstallIndexes and InstallStorageParameters
 // install those, as at every deploy. On a database the later files have reached, a
-// column they dropped is not in them either.
+// column they dropped is not in them either. limiter_buckets and limiter_holds, which
+// nothing of this release uses, never are.
 //
 // A difference no added table or column settles, such as a json column where the
 // runtime declares jsonb, returns a *SchemaIncompatibleError naming every one, and no
@@ -152,6 +153,7 @@ func SchemaDiff(ctx context.Context, db Executor) ([]string, error) {
 	if err != nil {
 		return nil, fmt.Errorf("flywheel: SchemaDiff: %w", err)
 	}
+	want.Tables = slices.DeleteFunc(want.Tables, func(t expectedTable) bool { return slices.Contains(unusedTables(), t.Name) })
 	found, err := readTableColumns(ctx, ex, want.tableNames())
 	if err != nil {
 		return nil, fmt.Errorf("flywheel: SchemaDiff: %w", err)

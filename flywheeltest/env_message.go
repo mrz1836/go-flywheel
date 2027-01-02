@@ -33,6 +33,10 @@ func (e *Env) notClaimedMessage(err error) string {
 		return err.Error() + "\n  the Env's clock reads " + showTime(notDue.Now) +
 			": env.Advance moves it, and runs the job when it is due"
 	}
+	if held, ok := errors.AsType[*core.JobHeldError](err); ok {
+		return err.Error() + fmt.Sprintf("\n  the rule of %s has no room for it now: run or end the jobs that are in its way, "+
+			"or move the clock on if it has a rate", held.Limit)
+	}
 	if errors.Is(err, core.ErrJobNotFound) {
 		return err.Error() + "\n  it was deleted, or enqueued on another database, or in a transaction that is not committed yet"
 	}

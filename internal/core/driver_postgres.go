@@ -100,11 +100,12 @@ SET state = CASE WHEN expired.spent THEN 'discarded' ELSE 'available' END,
 FROM expired
 WHERE jobs.id = expired.id
 RETURNING jobs.id, jobs.state, jobs.kind, jobs.queue, jobs.attempt, jobs.max_attempts, jobs.parent_job_id,
-    expired.leased_until, %[5]s`, spent, expiredBefore, batch, at, hasNextSQL)
+    expired.leased_until, %[5]s, jobs.limit_name, jobs.limit_key`, spent, expiredBefore, batch, at, hasNextSQL)
 
 	reclaimed, err := queryAll(ctx, ex, func(r *reclaimRow) []any {
 		return []any{
 			&r.ID, &r.State, &r.Kind, &r.Queue, &r.Attempt, &r.MaxAttempts, &r.ParentJobID, &r.LeasedUntil, &r.HasNext,
+			&r.LimitName, &r.LimitKey,
 		}
 	}, sql, a.vals...)
 	if err != nil {

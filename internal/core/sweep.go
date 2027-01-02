@@ -50,6 +50,10 @@ func Sweep(ctx context.Context, db Executor) (int, error) {
 // Scheduler's is safe, since two sweeps take disjoint batches. The jobs it
 // returns to available wake the hub on ctx (WithWakeups), when there is one.
 //
+// Then it lets in the held jobs for which their limits have room (InsertOpts.Limit),
+// once, on whatever queue: those that are due, and those that were left behind by a
+// process that died. They are not in the count, and a failure there is returned beside it.
+//
 // db must be able to begin a transaction, since each batch runs in its own: a
 // transaction is refused with a *ValidationError naming DB, or Driver for a
 // built-in Driver built on one. A database whose dialect the runtime does not
@@ -77,7 +81,10 @@ func SweepWithOptions(ctx context.Context, db Executor, opts SweepOpts) (int, er
 	if err := ensureUTCTimes(ctx, ctx, db, slog.Default()); err != nil {
 		return 0, err
 	}
-	return sweepLeases(ctx, driver, opts.Client, nil, opts.Observer, slog.Default())
+	n, err := sweepLeases(ctx, driver, opts.Client, nil, opts.Observer, slog.Default())
+	work := maintenanceContext(ctx, opts.Client, nil, slog.Default())
+	db = driverDB(driver, db)
+	return n, errors.Join(err, new(keyWalk).pages(work, db, 0), runGate(ctx, work, db, nil, &holdSearch{}, 0))
 }
 
 // sweepLeases runs one reclaim pass through driver, reports it to observer, when
@@ -146,6 +153,7 @@ type reclaimedJob struct {
 	Attempt, MaxAttempts   int
 	ParentJobID            *string
 	HasNext                bool
+	Limit                  LimitKey
 }
 
 // reclaimRow is one expired lease as a dialect's reclaim reads it, with the
@@ -161,6 +169,8 @@ type reclaimRow struct {
 	LeasedUntil time.Time
 	// HasNext is whether something follows the job (transition.HasNext).
 	HasNext bool
+	// LimitName and LimitKey are the limit the job is under, nil for none.
+	LimitName, LimitKey *string
 }
 
 // inReclaimOrder returns rows as reclaimed jobs, oldest expired lease first and
@@ -178,6 +188,7 @@ func inReclaimOrder(rows []reclaimRow) []reclaimedJob {
 		jobs[i] = reclaimedJob{
 			ID: r.ID, State: r.State, Kind: r.Kind, Queue: r.Queue,
 			Attempt: r.Attempt, MaxAttempts: r.MaxAttempts, ParentJobID: r.ParentJobID, HasNext: r.HasNext,
+			Limit: limitKeyOf(r.LimitName, r.LimitKey),
 		}
 	}
 	return jobs
@@ -265,6 +276,10 @@ func (d *baseDriver) sweep(ctx context.Context, now time.Time, reclaim reclaimFu
 // batch's jobs in reclaim order, each with its crashed run and the state the
 // reclaim applied.
 //
+// A job that it discards frees its place under a limit. One that goes back to work
+// keeps it, as it did since its process died: only the lease tells that its worker is
+// gone.
+//
 // inTx opens the transaction on the driver's executor, holding SQLite's write
 // lock from its BEGIN, and every statement in it is plain SQL on its executor.
 //
@@ -308,7 +323,11 @@ func (d *baseDriver) sweepBatch(
 		}
 		noteReclaimed(ctx, ex, jobs)
 		swept = make([]SweptJob, len(jobs))
+		var freed []LimitKey
 		for i, j := range jobs {
+			if j.State == string(StateDiscarded) {
+				freed = append(freed, j.Limit)
+			}
 			swept[i] = SweptJob{
 				JobEvent: JobEvent{
 					JobID: j.ID, RunID: runs[j.ID], Kind: j.Kind, Queue: j.Queue, Attempt: j.Attempt,
@@ -317,7 +336,7 @@ func (d *baseDriver) sweepBatch(
 				State:       JobState(j.State),
 			}
 		}
-		return nil
+		return freePlaces(ctx, ex, freed...)
 	})
 	if err != nil {
 		return nil, fmt.Errorf("jobs: sweep: %w", err)

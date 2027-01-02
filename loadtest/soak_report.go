@@ -33,6 +33,8 @@ const (
 	checkFaultsRecovered  = "faults-recovered"
 	checkUnexpectedExits  = "unexpected-exits"
 	checkPlateau          = "plateau"
+	checkLimitHeld        = "limit-held"
+	checkNoDeadlock       = "no-deadlock"
 	indicativeUnder       = 6 * time.Hour
 	plateauProjection     = 7 * 24 * time.Hour
 	plateauShareOfSize    = 0.10
@@ -192,10 +194,9 @@ type SoakTransactions struct {
 
 // SoakWindow is one injected fault and its recovery.
 type SoakWindow struct {
-	// Kind is the fault: kill-worker, terminate-backends, kill-scheduler or
-	// failover.
+	// Kind is the fault: one of SoakFaultKinds, or failover.
 	Kind string `json:"kind"`
-	// Target is the process incarnation a kill stopped.
+	// Target is the process incarnation a kill stopped, or a suspension froze.
 	Target string `json:"target,omitempty"`
 	// DueAt is when the schedule wanted the fault, InjectedAt when it happened:
 	// a fault due while another window was open waits for it to close.
@@ -627,6 +628,9 @@ func WriteSoakSummary(w io.Writer, r Report) error {
 	p("| Faults | every %s, rotating %s |\n", c.FaultEvery, strings.ReplaceAll(c.FaultKinds, ",", ", "))
 	if c.FailoverCmd != "" {
 		p("| Failovers | at %s |\n", strings.ReplaceAll(c.FailoverAt, ",", ", "))
+	}
+	if c.LimitKeys > 0 {
+		p("| Limit | %d keys, each with at most %d jobs at once |\n", c.LimitKeys, c.LimitCap)
 	}
 	p("| Seed | %d |\n\n", c.Seed)
 

@@ -32,8 +32,8 @@ also discards a job on its `MaxCrashes`-th crash, counted over the job's life, w
 **One clock decides when a job is due and when a lease expires: on PostgreSQL, the database's.** The
 runtime writes and compares these times with the database's `now()`: a job's creation and default due time, the
 claim's check that a job is due and has not expired, its lease, a renewal, a retry's or a snooze's due time (its delay added
-to `now()`), the sweep's cutoff for leases, a periodic's due check and next fire, the retention cutoffs, the database limiter's
-refills and holds, a node's heartbeat, and the flags and ages the reads report. A host whose clock is off therefore cannot
+to `now()`), the sweep's cutoff for leases, a periodic's due check and next fire, the retention cutoffs, the rate of a
+limit, a node's heartbeat, and the flags and ages the reads report. A host whose clock is off therefore cannot
 claim a job before it is due, nor reclaim a lease another host is still renewing. An attempt's duration and its execution
 timeout are measured on the worker's own monotonic clock, since they time the work. Inside your transaction, an insert's
 `now()` is your transaction's. Two times are those of their own statement instead, `statement_timestamp()`: the one an
@@ -80,7 +80,7 @@ job was purged, cancelled or reclaimed between its claim and its start, there is
 <a name="no-start-after-the-expiry"></a>**No attempt starts at or after a job's [expiry](guides/expiring-jobs.md).** The
 statement that claims jobs leaves out one whose `expires_at` has come, so this rests on no scheduler. It holds for the first
 attempt and for every later one: a retry, the end of a snooze, a job that a shutdown handed back, one whose process died. A
-job that still waits then, paused or not, ends as `expired`. Its state and what follows it are written in one transaction, and
+job that still waits then, paused, held or neither, ends as `expired`. Its state and what follows it are written in one transaction, and
 of a claim and that end only one gets the job. Nor does a job past its expiry hold its `UniqueActiveKey` against an insert,
 which ends it first. Its limits:
 
@@ -218,6 +218,32 @@ counted. The row of a batch can't be deleted until its items have finished, and 
 so its `UniqueKey` holds for as long. Two things are not covered: a child that finished before its parent declared
 what follows can be removed until it does, and a statement of your own that deletes from `jobs` asks nobody.
 
+<a name="a-limit-holds-across-the-fleet"></a>**No more jobs of one key have a place than their [limit](guides/limits-and-admission.md)
+allows, over every process and queue.** With a `MaxConcurrent` of N, at most N jobs with the same name and key are claimed or
+ready to be claimed at any moment. One transaction holds the key, counts the jobs that have a place, and lets in what fits, so
+two processes can't both give away the last one. A place is the job's own state, and no counter beside it: it comes and goes in
+the transaction that writes the state, so no crash loses one or leaves one taken. Under a `Rate`, the jobs of a key become due
+one `Interval / Rate` apart, after at most `Burst` together, whichever process lets them in.
+
+**No job that waits for a limit is forgotten.** The end of a job lets in the next one of its key, in a transaction of its own
+right after the commit. Where a process dies between the two, the lease sweep does it. It looks at 10,000 of the keys in use
+each `SweepInterval`, so it takes half a minute at most at the defaults, and longer only with more keys than that. `Sweep` and
+`SweepWithOptions` look at all of them.
+
+Their limits:
+
+- **What counts is the place, and not the worker.** A cancel frees the place at once, and so does the sweep when it discards a
+  job, though a worker that ignores its context goes on. Until it returns, more than `MaxConcurrent` can be at work. A
+  retry with `AllowRunning` runs two attempts of one job in one place.
+- **When the runners are behind, starts bunch up.** Jobs become due at the pace of the rate, and wait for a slot like any other.
+  At most `Burst` and two seconds' worth of the rate wait so, and no more than `MaxConcurrent`, and then start together
+  ([with numbers](guides/limits-and-admission.md#how-fast-they-start)).
+- **Within a key, the order is that of the claim,** by priority and due time. It isn't strict: a job that fails gives its place to
+  the next one, and one whose row is locked at that moment is passed over.
+- **A name without a rule holds nothing back.**
+- **It rests on every process running a release that knows limits,** and on nobody writing a job's `state` by hand.
+  [An older one](UPGRADING.md#no-limit-before-every-process-is-replaced) can pass a limit.
+
 **Each wall-clock time a cron names is one fire, even when the clocks change.** In the cron's zone, a time the
 clocks skip fires at the first moment after the gap, and a time they repeat fires the first time only. Skipped
 times that land on one moment are one fire. A cron that runs in every hour of the day follows real time instead:
@@ -229,7 +255,7 @@ skips a fire while an earlier one is live, and a fire past its kind's expiry isn
 
 **A periodic schedule with `OverlapSkip` has at most one live fire.** Each of its fires carries the unique
 active key `flywheel:periodic:` plus its slug, beside the bucket's unique key, so the database's unique index
-refuses a second fire while one is available, scheduled, running, retryable or paused: across any number of
+refuses a second fire while one is available, scheduled, running, retryable, paused or held: across any number of
 Schedulers ticking the schedule at once, with or without the election, and against a manual run, since
 `TriggerPeriodic` carries the key too. A bucket refused this way is skipped, never queued for later. A fire that has
 [expired](#no-start-after-the-expiry) refuses nothing: the next one ends it. What the
@@ -320,11 +346,9 @@ waits for the attempt that held the job. And a job that the sweep, or a retry wi
 cancelled or expire before its old worker returns. `EndedJob.AttemptMayRun` says so to the job that follows. A retry of the
 first job doesn't stop what follows it already: an undo asks `EndedJob.StillEnded` before it undoes anything.
 
-**A lowered limit holds back new work; it never revokes work already admitted.** A `SetLimiterBudget`
-override below what a limiter has granted grants nothing new until enough permits are released or expire,
-and a `SetQueueConcurrency` cap below what a runner runs only holds back its claims while its running jobs
-finish. Each lands on the next `Acquire` or within one queue-state refresh, not at the instant it commits,
-and a queue's cap binds each runner on its own: it is not a fleet-wide count.
+**A lowered limit holds back new work, and takes nothing back.** The jobs that have a place under a rule go on, and no other
+gets in until there is room under the new one. So it is with a `SetQueueConcurrency` cap below what a runner runs. A rule holds
+at once, for all processes together. A cap lands within one queue-state refresh, and binds each runner on its own.
 
 **Wake-ups are hints.** With a `Wakeups` hub, go-flywheel wakes runners once it commits work that makes jobs
 runnable, so an idle runner claims the work at once rather than at its next poll. No delivery depends on a
@@ -348,8 +372,8 @@ claimable already.
 rolling deploy's overlap, or a scheduler on every node. They elect one leader through a lease, a row of
 `job_leaders`, and only the leader runs what `Scheduler.Run` drives:
 
-- the periodic tick, the lease sweep, the expiry pass, retention, the queue-health pulse, the stats rollup, the queue
-  samples, and the reconcile of declared periodics, and, inside a registering `Node`, the prune of old
+- the periodic tick, the pass that lets held jobs in, the lease sweep, the expiry pass, retention, the queue-health pulse, the
+  stats rollup, the queue samples, and the reconcile of declared periodics, and, inside a registering `Node`, the prune of old
   node rows;
 - every Scheduler still applies its declared `Periodics` on start, and retries what it could not apply,
   so each deploy lands its declaration whether or not it leads. `ReplacePeriodics` applies a new declaration
@@ -366,8 +390,8 @@ The guarantees, and what each rests on:
   by a timer of its own, whatever the table says. A renewal stuck on a dead connection does not hold it in
   office.
 - **Every pass is fenced.** A counter, the fence, grows each time the lease passes to another holder.
-  Every transaction a leader's pass begins (a sweep batch, an expiry batch, a retention batch, a rollup hour, a fire's
-  history, a queue sample) first checks that the lease is still its holder's, under its fence, and
+  Every transaction a leader's pass begins (a sweep batch, a pass over held jobs, an expiry batch, a retention batch, a rollup
+  hour, a fire's history, a queue sample) first checks that the lease is still its holder's, under its fence, and
   unexpired. A pass that finds otherwise writes nothing and ends the leader's term at once. On PostgreSQL
   the check holds the row `FOR KEY SHARE` until the transaction ends, so a takeover waits for a pass in
   flight, and limits the transaction's idle time to one lease, so a leader frozen inside one has its
@@ -385,7 +409,7 @@ The guarantees, and what each rests on:
 **`Tick`, `Sweep`, `ExpireJobs`, `PruneRetention`, `RollupStats`, `ReconcilePeriodics`, `ReplacePeriodics` and
 `SampleHealth` act whether or not the Scheduler leads.** The election gates only the activities `Run`
 drives, so a host that drives maintenance by hand keeps doing so. Two sweeps take disjoint batches, two expiry passes do
-too, and fires collapse on their bucket.
+too, two that let held jobs in take turns at each key, and fires collapse on their bucket.
 
 **`Sweep` and `SweepWithOptions` are the same pass without a Scheduler,** ungated in the same way. The
 driver decides the reclaim grace and the crash limit, so pass the runners' driver when it has options. `ExpireJobs` and

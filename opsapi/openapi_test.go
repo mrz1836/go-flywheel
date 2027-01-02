@@ -46,7 +46,7 @@ const regenerate = "FLYWHEEL_UPDATE_GOLDEN=1 go test -run TestOpenAPIDocumentIsC
 func closedEnums() []string {
 	return []string{
 		"ActorType", "AnomalySignal", "AuditAction", "AuditOrder", "AuditTarget", "EndCondition", "EndReason", "ErrorClass",
-		"JobSort", "JobState", "RunOutcome", "SeriesInterval", "StatsGroupBy",
+		"HoldReason", "JobSort", "JobState", "LimitSource", "RunOutcome", "SeriesInterval", "StatsGroupBy",
 	}
 }
 
@@ -56,7 +56,7 @@ const infoDescription = `go-flywheel's reads and controls, served as JSON to ope
 
 The host authenticates every request. Each operation names, in x-flywheel-action, the action the host's Authorize callback is asked to allow; every read's action ends in ".read", and no write's does.
 
-Times are RFC 3339, and durations in a response are integer nanoseconds. A list parameter is repeated, one value each. A parameter an operation does not list, and one given twice that takes one value, are refused. A missing parameter means what the read function's zero value means.
+Times are RFC 3339, and durations in a response are integer nanoseconds, or milliseconds in a field whose name ends in _ms. A list parameter is repeated, one value each. A parameter an operation does not list, and one given twice that takes one value, are refused. A missing parameter means what the read function's zero value means.
 
 A list holds at most 200 rows: a larger limit is clamped, not refused. A paged read returns an opaque cursor; pass it back unchanged.
 
@@ -107,7 +107,7 @@ func familyDescriptions() map[string]string {
 		"stats":        "Stats, series, anomalies, error groups and baselines.",
 		"periodics":    "The schedules, their fires and next fires, and the schedule controls: pause, resume, trigger, and skipping missed fires.",
 		"kinds":        "The published kind catalog.",
-		"limiters":     "The shared limiters' state, and their overrides.",
+		"limits":       "The limits: their rules, the keys in use, and the overrides of a rule.",
 		"nodes":        "The nodes, their starts, the scheduler's leader, and draining a node.",
 		"retention":    "What retention would delete now.",
 		"audit":        "The control history: who changed what, and why.",
@@ -127,6 +127,7 @@ func requestTwins() map[string][]any {
 		"replayRequest": {flywheel.ReplayOpts{}},
 		"bulkFilter":    {flywheel.JobQuery{}},
 		"bulkRequest":   {flywheel.BulkSpec{}},
+		"limitRequest":  {flywheel.LimitRule{}},
 	}
 }
 
@@ -741,7 +742,7 @@ func (g *docGen) parameters(rt *route) []any {
 		if p.required {
 			param["required"] = true
 		}
-		if p.kind == kindStrings {
+		if p.kind == kindStrings || p.kind == kindLimitKeys {
 			param["style"], param["explode"] = "form", true
 		}
 		out = append(out, param)
@@ -758,8 +759,14 @@ func pathDoc(path, name string) string {
 		return "The queue's name."
 	case name == "node":
 		return "The node's id."
-	case name == "resource":
-		return "The limiter's resource."
+	case name == "name":
+		return "The limit's name, percent-encoded. A name has no = in it, begins and ends with no space, and is at most 256 " +
+			"bytes of UTF-8 without a NUL. Don't call a limit /, . or ..: the first can't be reached, and " +
+			"the dots have to come as %2E or %2E%2E, which a browser can't send. Left as they are, they are cut from the path."
+	case name == "key":
+		return "The key whose rule it is, percent-encoded, its slashes too: at most 256 bytes of UTF-8 without a NUL, and not empty. A " +
+			"key that is . or .. has to come as %2E or %2E%2E, which a browser can't send. Left as it is, it is an error, and no " +
+			"rule changes."
 	case strings.HasPrefix(path, "/v1/runs/"):
 		return "The run's id."
 	case strings.Contains(path, "/children"):
@@ -799,6 +806,8 @@ func kindOf(t reflect.Type) paramKind {
 		return kindLevel
 	case t == cursorType:
 		return kindFinishedCursor
+	case t == reflect.TypeFor[[]flywheel.LimitKey]():
+		return kindLimitKeys
 	case t.Kind() == reflect.Slice && t.Elem().Kind() == reflect.String:
 		return kindStrings
 	case t.Kind() == reflect.Pointer && t.Elem().Kind() == reflect.Int:
@@ -820,6 +829,8 @@ func kindHint(k paramKind) string {
 	switch k {
 	case kindStrings:
 		return "Repeat the parameter, one value each."
+	case kindLimitKeys:
+		return "Repeat the parameter, one limit each, written <name>=<key>, or <name> alone for the jobs without a key."
 	case kindTime:
 		return "An RFC 3339 time."
 	case kindDuration:
@@ -850,7 +861,7 @@ func (g *docGen) paramSchema(k paramKind, t reflect.Type) map[string]any {
 		}
 	}
 	switch k {
-	case kindStrings:
+	case kindStrings, kindLimitKeys:
 		return map[string]any{"type": "array", "items": str}
 	case kindString:
 		return str
@@ -992,6 +1003,9 @@ func (g *docGen) requestProperties(t reflect.Type, props map[string]any, require
 		if base.Kind() == reflect.Pointer {
 			base = base.Elem()
 		}
+		if v, ok := reflect.Zero(base).Interface().(interface{ of() reflect.Type }); ok {
+			base = v.of()
+		}
 		switch {
 		case base == reflect.TypeFor[duration]():
 			s = map[string]any{"type": "string"}
@@ -1056,7 +1070,9 @@ func (g *docGen) properties(t reflect.Type, props map[string]any, required *[]an
 		}
 		desc := g.docsFor(t).fields[t.Name()][f.Name]
 		if base := f.Type; base == durationType || (base.Kind() == reflect.Pointer && base.Elem() == durationType) {
-			desc = strings.TrimSpace(desc + " In nanoseconds.")
+			if !strings.HasSuffix(name, "_ms") { // whose type writes its own JSON, and says so
+				desc = strings.TrimSpace(desc + " In nanoseconds.")
+			}
 		}
 		if desc != "" {
 			s = withDescription(s, desc)

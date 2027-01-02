@@ -237,6 +237,9 @@ func jsonField(t reflect.Type, name string) (reflect.StructField, bool) {
 
 // jsonHint says what a body field of type t holds.
 func jsonHint(t reflect.Type) string {
+	if g, ok := reflect.Zero(t).Interface().(interface{ of() reflect.Type }); ok {
+		return jsonHint(g.of())
+	}
 	switch {
 	case t == reflect.TypeFor[time.Time]():
 		return "an RFC 3339 time"
@@ -354,6 +357,31 @@ func peekQuery(body []byte, t *Target) {
 	}
 	_ = json.Unmarshal(body, &b)
 	t.Kinds, t.Queues = b.Query.Kinds, b.Query.Queues
+}
+
+// queryField returns err, which a bulk action returned, with a field of the filter named by its place in
+// the body, as in query.states. Those that the body has beside the filter keep their name.
+func queryField(err error) error {
+	refused, ok := errors.AsType[*flywheel.ValidationError](err)
+	if !ok {
+		return err
+	}
+	if _, beside := jsonField(reflect.TypeFor[bulkRequest](), refused.Field); beside {
+		return err
+	}
+	if _, in := jsonField(reflect.TypeFor[bulkFilter](), refused.Field); !in {
+		return err
+	}
+	return invalid("query."+refused.Field, refused.Message)
+}
+
+// limitField returns err, which a limit's control returned, with a rule's field named as the body
+// names it. A name and a key are the path's.
+func limitField(err error) error {
+	if refused, ok := errors.AsType[*flywheel.ValidationError](err); ok && refused.Field == "interval" {
+		return invalid("interval_ms", refused.Message)
+	}
+	return err
 }
 
 // previewReplay reports what the replay b describes would change, under

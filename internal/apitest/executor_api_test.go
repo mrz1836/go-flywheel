@@ -6,7 +6,6 @@ import (
 	"errors"
 	"path/filepath"
 	"testing"
-	"time"
 
 	_ "github.com/glebarez/go-sqlite" // the "sqlite" database/sql driver
 	flywheel "github.com/mrz1836/go-flywheel"
@@ -88,7 +87,6 @@ func assertConstructorsRefuse(t *testing.T, pool, tx flywheel.Executor,
 			DB: db, Driver: driver, Registry: flywheel.NewRegistry(), Queues: []string{"default"},
 		}
 	}
-	limiter := flywheel.DBLimiterConfig{Rate: 10, Interval: time.Second}
 	cases := []struct {
 		name  string
 		field string
@@ -124,10 +122,6 @@ func assertConstructorsRefuse(t *testing.T, pool, tx flywheel.Executor,
 			_, err = flywheel.NewScheduler(flywheel.SchedulerConfig{
 				DB: pool, Client: client, Driver: driver,
 			})
-			return err
-		}},
-		{name: "NewDBLimiter", field: "DB", build: func(on flywheel.Executor) error {
-			_, err := flywheel.NewDBLimiter(on, limiter)
 			return err
 		}},
 		{name: "NewNode", field: "DB", build: func(on flywheel.Executor) error {

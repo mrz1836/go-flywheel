@@ -613,3 +613,11 @@ func TestAnInvalidActorRefusesTheControl(t *testing.T) {
 		assertBoundaryStored(t, onlyAuditRow(t, db, "inv-s"))
 	})
 }
+
+// auditEntriesFor reads target's control history.
+func auditEntriesFor(t *testing.T, db Executor, target AuditTarget, id string) []AuditEntry {
+	t.Helper()
+	page, err := ListAudit(context.Background(), db, ListAuditParams{TargetType: target, TargetID: id})
+	require.NoError(t, err)
+	return page.Entries
+}

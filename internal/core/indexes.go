@@ -43,7 +43,7 @@ type Index struct {
 // InstallIndexes; Migrate applies exactly this set.
 //
 // Omitting an IndexCorrectness entry does not degrade performance, it removes a
-// guarantee: without jobs_unique_key and jobs_unique_active_key the database
+// guarantee: without jobs_unique_key and jobs_active_key the database
 // accepts duplicate enqueues and ErrAlreadyEnqueued is never returned.
 //
 // # This is an install-time step, not a source for migration files
@@ -128,21 +128,28 @@ type IndexOpts struct {
 	// PostgreSQL, which builds it without blocking the table's writers. A plain
 	// CREATE INDEX holds a SHARE lock for the whole build, and on a live jobs table
 	// that stalls every claim and finalize until it finishes — seconds at a million
-	// rows. It has no effect on SQLite, which has no concurrent build and takes one
-	// write at a time anyway.
+	// rows. An index that this release has replaced is dropped the same way. It has no
+	// effect on SQLite, which has no concurrent build and takes one write at a time
+	// anyway.
 	//
 	// A concurrent build cannot run inside a transaction, so db must not be one. A
-	// concurrent build that fails part-way — a deadlock, a cancelled deploy — leaves
-	// an index PostgreSQL marks invalid: present, maintained on every write, never
-	// used by a query. InspectIndexes reports it (IndexDrift.Invalid), and a re-run
-	// with Concurrently repairs an invalid performance index by dropping and
-	// rebuilding it concurrently. An invalid correctness index is reported as drift
-	// rather than repaired, because dropping a unique index — even an invalid one —
-	// is a guarantee the host gives up on purpose, through Reconcile. So that a
-	// cancelled context leaves none behind, the concurrent build of a correctness
+	// concurrent build that fails part-way — a deadlock, a statement timeout, a killed
+	// session — leaves an index PostgreSQL marks invalid: present, maintained on every
+	// write, never used by a query. InspectIndexes reports it (IndexDrift.Invalid), and
+	// the next run repairs it. A performance index is dropped and built again, with
+	// Concurrently alone: a run without it reports the index as drift. Any other is built
+	// again in its place, with REINDEX INDEX, concurrently or not as the run is, so that
+	// what it refuses already it refuses until the new one is complete.
+	//
+	// A unique index that is not complete is a guarantee that is not there. So that a
+	// cancelled context leaves none such behind, the concurrent build of a correctness
 	// index runs to its end once it has started, which can be a wait for a
 	// transaction another session holds open, and the cancellation is returned
 	// after it. A line logged through slog.Default() names the index meanwhile.
+	//
+	// Of two installs that build at once, PostgreSQL can fail one with a deadlock. Nothing is
+	// lost by it: an install returns nil only when every index is in place, and the next one
+	// completes what is not.
 	Concurrently bool
 
 	// LockTimeout, when positive, bounds how long each schema statement waits to
@@ -150,7 +157,7 @@ type IndexOpts struct {
 	// queued behind a long-running transaction blocks every later query on the
 	// table while it waits; with a timeout it fails instead, and the install can be
 	// retried at a quieter moment. Zero waits indefinitely, as PostgreSQL does by
-	// default. It does not apply to a concurrent build, whose waits block no one.
+	// default. It does not apply to a concurrent build or drop, whose waits block no one.
 	LockTimeout time.Duration
 
 	// ExtraIndexes are indexes the host chooses to install beside IndexSet's —
@@ -178,8 +185,9 @@ type InspectIndexOpts struct {
 
 // ExplorerIndexSet returns the opt-in indexes that serve QueryJobs' and
 // CountJobs' common shapes on the jobs table, for the given dialect name, in
-// order: jobs_explore_kind, jobs_explore_queue, jobs_explore_state, and, on
-// PostgreSQL alone, jobs_explore_tags. Each is IndexPerformance.
+// order: jobs_explore_kind, jobs_explore_queue, jobs_explore_state, on
+// PostgreSQL alone jobs_explore_tags, and jobs_explore_limit. Each is
+// IndexPerformance.
 //
 //   - jobs_explore_kind (kind, id) serves a kind filter newest or oldest first,
 //     and its count.
@@ -188,6 +196,11 @@ type InspectIndexOpts struct {
 //     where jobs_state alone would sort every job in that state.
 //   - jobs_explore_tags, a GIN index on tags (jsonb_path_ops) over the jobs that
 //     carry any, serves a tag filter.
+//   - jobs_explore_limit (limit_name, limit_key, id) over the jobs under a limit
+//     serves a filter by one key of a limit (JobQuery.LimitKeys), newest or oldest
+//     first. Without it the jobs that wait for the limit to have room, and those in
+//     the states available, retryable, scheduled and running, are found by the
+//     runtime's own indexes, and only the others as a kind's are.
 //
 // They are never part of IndexSet, Indexes, Migrate, or a plain InstallIndexes,
 // and InspectIndexes never reports them, because each costs every write on
@@ -209,7 +222,8 @@ func ExplorerIndexSet(dialect string) ([]Index, error) {
 
 // explorerIndexes is ExplorerIndexSet's entries for dialect, which IndexSet has
 // already gated. The B-tree entries are portable; the tags index is PostgreSQL's
-// GIN, which SQLite cannot express.
+// GIN, which SQLite cannot express. A new entry goes last: hosts take the others by
+// their place.
 func explorerIndexes(dialect string) []Index {
 	set := []Index{
 		{
@@ -231,7 +245,10 @@ func explorerIndexes(dialect string) []Index {
 			DDL: `CREATE INDEX IF NOT EXISTS jobs_explore_tags ON jobs USING gin (tags jsonb_path_ops) WHERE tags <> '[]'::jsonb AND deleted_at IS NULL`,
 		})
 	}
-	return set
+	return append(set, Index{
+		Name: "jobs_explore_limit", Kind: IndexPerformance, Table: "jobs",
+		DDL: `CREATE INDEX IF NOT EXISTS jobs_explore_limit ON jobs (limit_name, limit_key, id) WHERE limit_name IS NOT NULL AND deleted_at IS NULL`,
+	})
 }
 
 // checkExtraIndexes refuses an extra index whose name set declares, which would
@@ -285,6 +302,7 @@ func InstallIndexes(ctx context.Context, db Executor) error {
 // runtime's is left alone. An index whose definition has drifted is, by default,
 // reported as an IndexDriftError and left in place; set IndexOpts.Reconcile to
 // drop and recreate it instead — see IndexOpts.Reconcile for the lock that takes.
+// One that a concurrent build left invalid is built again (IndexOpts.Concurrently).
 //
 // It creates no tables and alters no columns: on a database that lacks the
 // runtime's tables it fails on the first statement.
@@ -305,12 +323,19 @@ func InstallIndexesWithOptions(ctx context.Context, db Executor, opts IndexOpts)
 // the error so each entry point can prefix its own.
 //
 // It acts only on what needs action — inspectIndexes returns absent, drifted, and
-// retired indexes, and a matching index appears in none. An absent index is created
-// (the normal first install). A drifted index is dropped and recreated when the
-// caller opted in, or collected and returned as an IndexDriftError when it did
-// not: the library never takes the rebuild's ACCESS EXCLUSIVE lock uninvited. A
-// retired index — one the runtime once installed and no longer declares — is
-// dropped unconditionally, since that takes no lock worth deferring.
+// retired indexes, and a matching index appears in none (installIndex). Then it reads
+// the catalog again, and that reading decides the rest, not what its own statements
+// returned: another install may be at work, and CREATE INDEX IF NOT EXISTS passes over an
+// index of the name whether or not its build ever finished. Any index that is not in place
+// is returned as an IndexDriftError.
+//
+// A retired index — one the runtime once installed and no longer declares — is
+// dropped without an opt-in, but only when every other is in place: until the index that
+// replaces it is complete, the old one is all that holds the unique keys. That can't
+// change between the reading and the drop. An index that is valid stays so, and no install
+// drops one that holds a key except to replace it in the same transaction (reconcileIndex).
+// So two installs at once need no lock between them, for which one would wait as long as the
+// other builds, or as the server takes to notice that the other's host is gone.
 //
 // opts.ExtraIndexes follow IndexSet's entries through the same steps, so a
 // host's extra index is created, repaired, and reconciled by the same rules; a
@@ -325,52 +350,73 @@ func applyIndexes(ctx context.Context, ex Executor, opts IndexOpts) error {
 		return err
 	}
 	drift, err := inspectIndexes(ctx, ex, set, opts.ExtraIndexes)
-	if err != nil {
+	if err != nil || len(drift) == 0 {
 		return err
 	}
 	concurrent := opts.Concurrently && dialect == DialectPostgres
-	var drifted []IndexDrift
 	for _, d := range drift {
-		switch {
-		case d.Retired:
-			// A superseded index the runtime no longer declares, still installed.
-			// Drop it unconditionally — DROP INDEX IF EXISTS is cheap, idempotent,
-			// and loses no data, so unlike a drift rebuild it needs no opt-in. It runs
-			// after the desired-set entries above, so any covering replacement is
-			// created before its predecessor is dropped.
-			if _, err := ex.Exec(ctx, `DROP INDEX IF EXISTS `+quoteIdent(d.Name)); err != nil {
-				return fmt.Errorf("drop retired index %s: %w", d.Name, err)
-			}
-		case d.Installed == "":
-			// Absent: a first install, not drift. Create it. inspectIndexes preserves
-			// IndexSet order, so absent indexes are created in that order.
-			var err error
-			if concurrent && d.Kind == IndexCorrectness {
-				err = buildCorrectnessIndex(ctx, ex, d, slog.Default())
-			} else {
-				err = createIndex(ctx, ex, d.Expected, concurrent, opts.LockTimeout)
-			}
-			if err != nil {
-				return fmt.Errorf("create index %s: %w", d.Name, err)
-			}
-		case d.Invalid && concurrent && d.Kind == IndexPerformance:
-			// The leftover of a failed concurrent build. It serves no query, so
-			// replacing it concurrently gives up nothing and blocks no writer.
-			if err := repairInvalidIndex(ctx, ex, d); err != nil {
-				return err
-			}
-		case opts.Reconcile:
-			if err := reconcileIndex(ctx, ex, d, opts.LockTimeout); err != nil {
-				return err
-			}
-		default:
-			drifted = append(drifted, d)
+		if err := installIndex(ctx, ex, d, opts, concurrent); err != nil {
+			return err
 		}
 	}
-	if len(drifted) > 0 {
-		return &IndexDriftError{Drift: drifted}
+
+	if drift, err = inspectIndexes(ctx, ex, set, opts.ExtraIndexes); err != nil {
+		return err
+	}
+	var missing, retired []IndexDrift
+	for _, d := range drift {
+		if d.Retired {
+			retired = append(retired, d)
+		} else {
+			missing = append(missing, d)
+		}
+	}
+	if len(missing) > 0 {
+		return &IndexDriftError{Drift: missing}
+	}
+	for _, d := range retired {
+		if err := dropIndex(ctx, ex, d.Name, concurrent, opts.LockTimeout); err != nil {
+			return fmt.Errorf("drop retired index %s: %w", d.Name, err)
+		}
 	}
 	return nil
+}
+
+// installIndex puts one index that inspectIndexes returned in place, if it may. An absent
+// index is created (the normal first install). One that a build cut short left invalid is
+// built again. A drifted index is dropped and recreated when the caller opted in, and left
+// alone when it did not: the library never takes the rebuild's ACCESS EXCLUSIVE lock
+// uninvited. A retired one is left for applyIndexes to drop.
+func installIndex(ctx context.Context, ex Executor, d IndexDrift, opts IndexOpts, concurrent bool) error {
+	switch {
+	case d.Retired:
+		return nil
+	case d.Installed == "":
+		// Absent: a first install, not drift. inspectIndexes preserves IndexSet order, so
+		// absent indexes are created in that order.
+		var err error
+		if concurrent && d.Kind == IndexCorrectness {
+			err = buildCorrectnessIndex(ctx, ex, d, slog.Default())
+		} else {
+			err = createIndex(ctx, ex, d.Expected, concurrent, opts.LockTimeout)
+		}
+		if err != nil {
+			return fmt.Errorf("create index %s: %w", d.Name, err)
+		}
+		return nil
+	case d.Invalid && d.Kind == IndexPerformance && concurrent:
+		// It serves no query, so replacing it concurrently gives up nothing and blocks no writer.
+		return repairInvalidIndex(ctx, ex, d)
+	case d.Invalid && d.Kind != IndexPerformance && d.asDeclared():
+		if err := rebuildInvalidIndex(ctx, ex, d, concurrent, opts.LockTimeout); err != nil {
+			return fmt.Errorf("rebuild invalid index %s: %w", d.Name, err)
+		}
+		return nil
+	case opts.Reconcile:
+		return reconcileIndex(ctx, ex, d, opts.LockTimeout)
+	default:
+		return nil
+	}
 }
 
 // reconcileIndex drops and recreates one drifted index inside a single
@@ -416,11 +462,26 @@ func createIndex(ctx context.Context, ex Executor, ddl string, concurrent bool, 
 	})
 }
 
-// buildCorrectnessIndex builds one absent correctness index concurrently. Once it
-// has started, the build is not cancelled with ctx: an interrupted one leaves an
-// invalid index, which the next run reports as drift instead of finishing. When
-// ctx ends during it, it says on logger what it is waiting for, and returns ctx's
-// error once the index is built.
+// dropIndex drops a retired index. A plain drop needs an ACCESS EXCLUSIVE lock on the
+// table for an instant, but while it waits for the transactions that are open, every later
+// query on the table waits behind it: hence the lock timeout. A concurrent drop, which runs
+// as a bare statement as a concurrent build does, holds nobody up.
+func dropIndex(ctx context.Context, ex Executor, name string, concurrent bool, lockTimeout time.Duration) error {
+	if concurrent {
+		_, err := ex.Exec(ctx, `DROP INDEX CONCURRENTLY IF EXISTS `+quoteIdent(name))
+		return err
+	}
+	return withLockTimeout(ctx, ex, lockTimeout, func(tx Executor) error {
+		_, err := tx.Exec(ctx, `DROP INDEX IF EXISTS `+quoteIdent(name))
+		return err
+	})
+}
+
+// buildCorrectnessIndex builds one correctness index concurrently, an absent one or, in its
+// place, one that is invalid. Once it has started, the build is not cancelled with ctx: an
+// interrupted one leaves an invalid index, and until the next run finishes it the database may
+// accept a duplicate. When ctx ends during it, it says on logger what it is waiting for, and
+// returns ctx's error once the index is built.
 //
 // ctx does end the wait to start it, a pool's for a connection included, so the
 // build runs on a connection taken first when ex can lend one (ConnPinner).
@@ -442,11 +503,57 @@ func buildCorrectnessIndex(ctx context.Context, ex Executor, d IndexDrift, logge
 			"index", d.Name)
 	})
 	defer stop()
-	if err := createIndex(context.WithoutCancel(ctx), ex, d.Expected, true, 0); err != nil {
+	build := concurrentIndexDDL(d.Expected)
+	if d.Invalid {
+		build = `REINDEX INDEX CONCURRENTLY ` + quoteIdent(d.Name)
+	}
+	if _, err := ex.Exec(context.WithoutCancel(ctx), build); err != nil {
 		return err
 	}
 	return ctx.Err()
 }
+
+// rebuildInvalidIndex builds an index that a failed concurrent build left invalid again, in
+// its place. REINDEX never leaves the name without an index. An invalid unique index may already
+// refuse a duplicate of the jobs it knows, and one of its name that another session has
+// completed by now may be all that holds the keys: dropping it, as repairInvalidIndex does,
+// could free one.
+//
+// The concurrent form blocks nobody, and builds a second index that then takes the name. The
+// plain one holds the table's writers up for as long as it takes, as a plain CREATE INDEX does,
+// and with them the readers that plan a query on the table meanwhile.
+//
+// The second index of a rebuild that was itself cut short is dropped first, so that a rebuild
+// which never gets to its end leaves one index for every write to maintain, and not one more
+// each time. That is done here and nowhere else: while the index itself is valid, such a name
+// may well be that of an operator's REINDEX at work.
+func rebuildInvalidIndex(ctx context.Context, ex Executor, d IndexDrift, concurrent bool, lockTimeout time.Duration) error {
+	left, err := queryStrings(ctx, ex, rebuildLeftoversSQL, quoteIdent(d.Name), d.Name+"_cc")
+	if err != nil {
+		return fmt.Errorf("look for what an earlier rebuild left: %w", err)
+	}
+	for _, name := range left {
+		if err := dropIndex(ctx, ex, name, concurrent, lockTimeout); err != nil {
+			return fmt.Errorf("drop %s, which an earlier rebuild left: %w", name, err)
+		}
+	}
+	if concurrent {
+		return buildCorrectnessIndex(ctx, ex, d, slog.Default())
+	}
+	return withLockTimeout(ctx, ex, lockTimeout, func(tx Executor) error {
+		_, err := tx.Exec(ctx, `REINDEX INDEX `+quoteIdent(d.Name))
+		return err
+	})
+}
+
+// rebuildLeftoversSQL finds the indexes that a REINDEX INDEX CONCURRENTLY of the index $1, a
+// quoted name, left behind: the one it was building, or the one it had replaced and not dropped
+// yet. PostgreSQL names them for the index, with _ccnew or _ccold and perhaps a number: $2 is
+// the name as far as _cc.
+const rebuildLeftoversSQL = `SELECT c.relname FROM pg_index x JOIN pg_class c ON c.oid = x.indexrelid
+	WHERE x.indrelid = (SELECT indrelid FROM pg_index WHERE indexrelid = to_regclass($1)) AND NOT x.indisvalid
+	  AND starts_with(c.relname, $2) AND c.relname ~ '_cc(new|old)[0-9]*$'
+	ORDER BY c.relname`
 
 // repairInvalidIndex replaces an index a failed concurrent build left invalid,
 // without blocking writers: DROP INDEX CONCURRENTLY, then a fresh concurrent
@@ -513,10 +620,9 @@ type IndexDrift struct {
 	// Name is the index name, as both the runtime and the catalog call it.
 	Name string
 	// Kind is what the index is declared to be, by the runtime or by the host
-	// that passed it in ExtraIndexes. An invalid index is rebuilt concurrently only
-	// when it is IndexPerformance, and otherwise through reconciliation. It is
-	// empty for a retired index, which nothing declares, and for a host's index
-	// passed without one.
+	// that passed it in ExtraIndexes. It decides how an install repairs an invalid index
+	// (IndexOpts.Concurrently). It is empty for a retired index, which nothing declares,
+	// and for a host's index passed without one.
 	Kind IndexKind
 	// Installed is the definition the catalog reports, or the empty string when
 	// the index is absent.
@@ -527,17 +633,23 @@ type IndexDrift struct {
 	Expected string
 	// Retired is true when this is not a drifted runtime index but a superseded one
 	// the runtime once installed and no longer declares (retiredIndexNames). The
-	// installer drops it; InspectIndexes surfaces it so a host that hand-applies DDL
-	// sees the straggler, but it is never counted as drift and never fails an
-	// install.
+	// installer drops it once every declared index is in place; InspectIndexes surfaces
+	// it so a host that hand-applies DDL sees the straggler, but it is never counted as
+	// drift and never fails an install.
 	Retired bool
 	// Invalid is true when the index is installed but PostgreSQL marks it invalid
 	// (pg_index.indisvalid is false) — the leftover of a CREATE INDEX CONCURRENTLY
-	// that failed part-way. Its definition may match exactly, which is why a check
-	// that compared definitions alone would pass it; but the planner never uses it,
-	// while every write still pays to maintain it. It is drift: see
+	// that failed part-way, or the index of one that is still at work. Its definition may
+	// match exactly, which is why a check that compared definitions alone would pass it; but
+	// the planner never uses it, while every write still pays to maintain it. It is drift: see
 	// IndexOpts.Concurrently for how a re-install repairs it.
 	Invalid bool
+}
+
+// asDeclared reports whether the installed definition is the declared one, in the reduction
+// that makes the two comparable (normalizeIndexDef).
+func (d IndexDrift) asDeclared() bool {
+	return normalizeIndexDef(d.Installed) == normalizeIndexDef(d.Expected)
 }
 
 // InspectIndexes reports every runtime index that is absent from db or whose
@@ -665,9 +777,9 @@ func readInstalledIndexDefs(ctx context.Context, ex Executor, extraNames []strin
 	switch d := dialectOf(ex); d {
 	case DialectPostgres:
 		var a sqlArgs
-		tables := `i.tablename IN ('jobs', 'job_runs', 'job_periodics', 'limiter_buckets', 'limiter_holds',
+		tables := `i.tablename IN ('jobs', 'job_runs', 'job_periodics',
 			                      'job_run_finishes', 'job_stats_hourly', 'job_audit', 'job_error_groups_hourly',
-			                      'job_queue_samples', 'job_nodes', 'job_run_logs')`
+			                      'job_queue_samples', 'job_nodes', 'job_run_logs', 'job_keys')`
 		if len(extraNames) > 0 {
 			tables = "(" + tables + " OR i.indexname IN " + a.bindList(extraNames) + ")"
 		}
@@ -774,10 +886,10 @@ func normalizeIndexDef(def string) string {
 }
 
 // retiredIndexNames lists indexes the runtime once installed and no longer wants.
-// applyIndexes drops each — DROP INDEX IF EXISTS — whenever it is found installed,
-// on every Migrate and InstallIndexes (not gated on the reconcile opt-in, unlike a
-// drift rebuild: dropping a superseded index takes no lock worth deferring and
-// loses no data, so there is nothing for a host to opt into). InspectIndexes
+// applyIndexes drops each whenever it is found installed and every declared index is
+// in place, on every Migrate and InstallIndexes (not gated on the reconcile opt-in,
+// unlike a drift rebuild: dropping a superseded index needs its lock for an instant
+// and loses no data, so there is nothing for a host to opt into). InspectIndexes
 // surfaces any that survive as an informational straggler.
 //
 // It is an explicit, hardcoded list, and must never become "drop anything not in
@@ -785,11 +897,11 @@ func normalizeIndexDef(def string) string {
 // from IndexSet but absent from here too is left strictly alone, so an index a host
 // added for its own purposes on the same table is never touched.
 //
-// The list is currently empty: the runtime declares no superseded index. It stays
-// as the seam a future retirement adds a name to — until then applyIndexes drops
-// nothing here and InspectIndexes reports no straggler.
+// jobs_unique_active_key and jobs_expiring don't cover the state held. jobs_active_key
+// and jobs_expiry took their places. A release that still declares the old two builds
+// them again when it migrates the database, and the next Migrate of this one drops them.
 func retiredIndexNames() []string {
-	return nil
+	return []string{"jobs_unique_active_key", "jobs_expiring"}
 }
 
 // runtimeIndexes is the dialect-independent index set. PostgreSQL and SQLite
@@ -812,10 +924,10 @@ func runtimeIndexes() []Index {
 			// Correctness: at most one active job per key. Unlike jobs_unique_key
 			// the constraint is scoped to live states, so the key frees up once
 			// the job reaches a terminal state and the same key can enqueue again.
-			// paused is one of the live states: a held job still owns its key, so a
-			// second active enqueue of that key is still refused while it is paused.
-			Name: "jobs_unique_active_key", Kind: IndexCorrectness, Table: "jobs",
-			DDL: `CREATE UNIQUE INDEX IF NOT EXISTS jobs_unique_active_key ON jobs (unique_active_key) WHERE unique_active_key IS NOT NULL AND state IN ('available', 'running', 'retryable', 'scheduled', 'paused')`,
+			// paused and held are live states: such a job still owns its key, so a
+			// second active enqueue of that key is refused while it waits.
+			Name: "jobs_active_key", Kind: IndexCorrectness, Table: "jobs",
+			DDL: `CREATE UNIQUE INDEX IF NOT EXISTS jobs_active_key ON jobs (unique_active_key) WHERE unique_active_key IS NOT NULL AND state IN ('available', 'running', 'retryable', 'scheduled', 'paused', 'held')`,
 		},
 		{
 			// Performance: the claim hot path.
@@ -880,8 +992,35 @@ func runtimeIndexes() []Index {
 			// any, SQLite takes jobs_state for such a query, and reads and sorts every waiting
 			// job. The query must also say that few of them are past their expiry, with
 			// likelihood(expires_at <= …, 0.000001).
-			Name: "jobs_expiring", Kind: IndexPerformance, Table: "jobs",
-			DDL: `CREATE INDEX IF NOT EXISTS jobs_expiring ON jobs (expires_at) WHERE expires_at IS NOT NULL AND state IN ('available', 'retryable', 'scheduled', 'paused') AND deleted_at IS NULL`,
+			Name: "jobs_expiry", Kind: IndexPerformance, Table: "jobs",
+			DDL: `CREATE INDEX IF NOT EXISTS jobs_expiry ON jobs (expires_at) WHERE expires_at IS NOT NULL AND state IN ('available', 'retryable', 'scheduled', 'paused', 'held') AND deleted_at IS NULL`,
+		},
+		{
+			// Performance: a queue's held jobs, how many there are, and which holds are up.
+			//
+			// This index and the two after it name no bare state in their predicates, and the
+			// queries they serve name none either. PostgreSQL could otherwise take jobs_state
+			// for such a query: with statistics from before the first job was held, a scan of
+			// every held job looks as cheap to it as a probe for one. held_at is set in a held
+			// job and in no other, and a job under no limit fails each predicate at its first
+			// test for NULL, which is all that these indexes cost it.
+			Name: "jobs_held", Kind: IndexPerformance, Table: "jobs",
+			DDL: `CREATE INDEX IF NOT EXISTS jobs_held ON jobs (queue, hold_until) WHERE held_at IS NOT NULL AND deleted_at IS NULL`,
+		},
+		{
+			// Performance: a key's best jobs held for its limit, on one queue, and which queues
+			// it has any on.
+			Name: "jobs_limit_held", Kind: IndexPerformance, Table: "jobs",
+			DDL: `CREATE INDEX IF NOT EXISTS jobs_limit_held ON jobs (limit_name, limit_key, queue, priority, scheduled_at) WHERE hold_reason = 'limit' AND deleted_at IS NULL`,
+		},
+		{
+			// Performance: how many jobs of a key have a place. The lock on the key's row makes
+			// the count right, and this makes it fast. A job is due when it is let in, so those
+			// that count are at the end of the key's range, and job_keys.used_from says where
+			// they begin: what lies before are the entries of jobs that have finished, which
+			// PostgreSQL can't remove while some old transaction could still see them.
+			Name: "jobs_limit_used", Kind: IndexPerformance, Table: "jobs",
+			DDL: `CREATE INDEX IF NOT EXISTS jobs_limit_used ON jobs (limit_name, limit_key, scheduled_at, state) WHERE limit_name IS NOT NULL AND state || '' IN ('available', 'running', 'retryable', 'scheduled') AND deleted_at IS NULL`,
 		},
 		{
 			// Performance: counts by state, the telemetry read.
@@ -947,21 +1086,6 @@ func runtimeIndexes() []Index {
 			DDL: `CREATE UNIQUE INDEX IF NOT EXISTS idx_job_periodics_slug ON job_periodics (slug)`,
 		},
 		{
-			// Performance: the DBLimiter's inline expiry reclaim. Acquire runs
-			// DELETE ... WHERE resource = ? AND expires_at < ? before every held
-			// count, and the composite key serves that predicate directly. It is a
-			// performance index, not a correctness one: admission stays correct
-			// without it (the reclaim still runs), only slower at depth.
-			Name: "limiter_holds_resource", Kind: IndexPerformance, Table: "limiter_holds",
-			DDL: `CREATE INDEX IF NOT EXISTS limiter_holds_resource ON limiter_holds (resource, expires_at)`,
-		},
-		{
-			// Performance: the sweeper's global expiry scan, which is not scoped to a
-			// resource and so wants expires_at leading.
-			Name: "limiter_holds_expiry", Kind: IndexPerformance, Table: "limiter_holds",
-			DDL: `CREATE INDEX IF NOT EXISTS limiter_holds_expiry ON limiter_holds (expires_at)`,
-		},
-		{
 			// Performance: one target's history, newest or oldest first — what
 			// ListAudit reads for a job or a schedule.
 			Name: "job_audit_target", Kind: IndexPerformance, Table: "job_audit",
@@ -992,6 +1116,12 @@ func runtimeIndexes() []Index {
 			// of which the table's key, the node id, can serve.
 			Name: "job_nodes_heartbeat", Kind: IndexPerformance, Table: "job_nodes",
 			DDL: `CREATE INDEX IF NOT EXISTS job_nodes_heartbeat ON job_nodes (heartbeat_at)`,
+		},
+		{
+			// Performance: the keys the runtime should look at again. A key that waits for
+			// nothing but the end of one of its jobs is not in it.
+			Name: "job_keys_wake", Kind: IndexPerformance, Table: "job_keys",
+			DDL: `CREATE INDEX IF NOT EXISTS job_keys_wake ON job_keys (wake_at) WHERE wake_at IS NOT NULL`,
 		},
 		{
 			// Performance: deleting a job's run-log lines with its runs, by job_id,

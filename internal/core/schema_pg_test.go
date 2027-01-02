@@ -158,13 +158,15 @@ func TestAnInvalidIndexIsDriftAndConcurrentlyRepairsItPostgres(t *testing.T) {
 	assert.Empty(t, drift, "the concurrent re-install rebuilt it valid")
 }
 
-// TestAnInvalidCorrectnessIndexIsNotRepairedUninvitedPostgres pins the
-// boundary: dropping a unique index, even an invalid one, gives up a guarantee,
-// so Concurrently alone reports it and only Reconcile rebuilds it.
-func TestAnInvalidCorrectnessIndexIsNotRepairedUninvitedPostgres(t *testing.T) {
+// TestAnInvalidIndexOfAnotherDefinitionIsNotReplacedUninvitedPostgres pins the
+// boundary: a cut-short build of the runtime's own definition is built again in its place,
+// but replacing a unique index of another one gives up a guarantee, so Concurrently alone
+// reports it and only Reconcile does it.
+func TestAnInvalidIndexOfAnotherDefinitionIsNotReplacedUninvitedPostgres(t *testing.T) {
 	t.Parallel()
 	db := NewPostgresIsolatedDB(t)
 	ctx := context.Background()
+	driftRuntimeIndexPG(t, db, "jobs_unique_key", `CREATE UNIQUE INDEX jobs_unique_key ON jobs (unique_key, kind)`)
 	_, err := db.Exec(ctx, `UPDATE pg_index SET indisvalid = false
 		WHERE indexrelid = (SELECT c.oid FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
 		                    WHERE n.nspname = current_schema() AND c.relname = 'jobs_unique_key')`)
@@ -203,4 +205,21 @@ func TestLockTimeoutBoundsTheWaitPostgres(t *testing.T) {
 	require.Error(t, err, "the build cannot take its lock while another transaction holds the table")
 	assert.Contains(t, err.Error(), "lock timeout")
 	assert.Less(t, time.Since(start), 5*time.Second, "and it gave up promptly")
+}
+
+// TestACollationThatMergesKeysIsIncompatiblePostgres declares a limit's keys with a collation that
+// ignores case. The keys Ada and ada would share one budget and one lock, and nothing would say so.
+func TestACollationThatMergesKeysIsIncompatiblePostgres(t *testing.T) {
+	t.Parallel()
+	db := NewPostgresIsolatedDB(t)
+	mustExec(t, db, `CREATE COLLATION ignore_case (provider = icu, locale = 'und-u-ks-level2', deterministic = false)`)
+	mustExec(t, db, `ALTER TABLE job_keys ALTER COLUMN key TYPE text COLLATE ignore_case`)
+	mustExec(t, db, `ALTER TABLE job_limits ALTER COLUMN limit_key TYPE text COLLATE "POSIX"`)
+
+	drift, err := InspectSchemaWithOptions(t.Context(), db, InspectSchemaOpts{Strict: true})
+	require.NoError(t, err)
+	assert.ElementsMatch(t, []SchemaDrift{
+		{Table: "job_keys", Column: "key", Kind: SchemaDriftType, Expected: `text COLLATE "C"`, Found: `text COLLATE "ignore_case"`},
+		{Table: "job_limits", Column: "limit_key", Kind: SchemaDriftType, Expected: `text COLLATE "C"`, Found: `text COLLATE "POSIX"`, Compatible: true},
+	}, drift)
 }

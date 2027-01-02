@@ -48,6 +48,8 @@ type catalogColumn struct {
 	// datetime_precision.
 	Length    sql.NullInt64
 	Precision sql.NullInt64
+	// Collation is PostgreSQL's collation_name, empty for the database's own.
+	Collation string
 	// PrimaryKey is the column's position in SQLite's primary key, 0 outside it.
 	PrimaryKey int
 	// Hidden is SQLite's table_xinfo hidden flag: generated and virtual columns.
@@ -107,7 +109,7 @@ func readSchemaCatalog(ctx context.Context, ex Executor, tables []string) (schem
 func readPostgresTable(ctx context.Context, ex Executor, name string) (catalogTable, error) {
 	table := catalogTable{Name: name}
 	err := queryEach(ctx, ex, `SELECT column_name, udt_name, is_nullable, COALESCE(column_default, ''),
-			character_maximum_length, datetime_precision
+			character_maximum_length, datetime_precision, COALESCE(collation_name, '')
 		FROM information_schema.columns
 		WHERE table_schema = current_schema() AND table_name = $1
 		ORDER BY ordinal_position`, []any{name}, func(rows Rows) error {
@@ -115,7 +117,7 @@ func readPostgresTable(ctx context.Context, ex Executor, name string) (catalogTa
 			c        catalogColumn
 			nullable string
 		)
-		if err := rows.Scan(&c.Name, &c.Type, &nullable, &c.Default, &c.Length, &c.Precision); err != nil {
+		if err := rows.Scan(&c.Name, &c.Type, &nullable, &c.Default, &c.Length, &c.Precision, &c.Collation); err != nil {
 			return err
 		}
 		c.NotNull = nullable == "NO"

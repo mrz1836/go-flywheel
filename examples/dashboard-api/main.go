@@ -1,6 +1,6 @@
 // Command dashboard-api serves a flywheel database's operator API: every read
 // the runtime offers (jobs, runs, the finish feed, logs, queues, stats,
-// schedules, kinds, limiters, nodes, retention and the control history) as
+// schedules, kinds, limits, nodes, retention and the control history) as
 // versioned JSON under /v1, described by the OpenAPI document at
 // /v1/openapi.json. It is the shape an external dashboard service takes when it
 // imports flywheel and reads the runtime's tables from its own database.

@@ -2,6 +2,7 @@ package core
 
 import (
 	"context"
+	"slices"
 	"strings"
 	"testing"
 
@@ -20,7 +21,7 @@ func explorerSet(t *testing.T, dialect string) []Index {
 // explorerIndexNames lists every explorer index's name, whichever dialect has it.
 //
 //nolint:gochecknoglobals // shared expectation
-var explorerIndexNames = []string{"jobs_explore_kind", "jobs_explore_queue", "jobs_explore_state", "jobs_explore_tags"}
+var explorerIndexNames = []string{"jobs_explore_kind", "jobs_explore_queue", "jobs_explore_state", "jobs_explore_tags", "jobs_explore_limit"}
 
 // TestExplorerIndexesAreNeverInstalledByDefault proves the explorer set is
 // opt-in: no default install path creates or lists an entry, retirement never
@@ -73,22 +74,23 @@ func TestInstalledExplorerIndexesInspectClean(t *testing.T) {
 	t.Run("the_set", func(t *testing.T) {
 		pg := explorerSet(t, "postgres")
 		lite := explorerSet(t, "sqlite")
-		require.Len(t, pg, 4)
-		require.Len(t, lite, 3, "the GIN tags index is PostgreSQL's alone")
+		require.Len(t, pg, 5)
+		require.Len(t, lite, 4, "the GIN tags index is PostgreSQL's alone")
 		shapes := map[string]string{
 			"jobs_explore_kind":  "ON jobs (kind, id) WHERE deleted_at IS NULL",
 			"jobs_explore_queue": "ON jobs (queue, id) WHERE deleted_at IS NULL",
 			"jobs_explore_state": "ON jobs (state, id) WHERE deleted_at IS NULL",
 			"jobs_explore_tags":  "ON jobs USING gin (tags jsonb_path_ops) WHERE tags <> '[]'::jsonb AND deleted_at IS NULL",
+			"jobs_explore_limit": "ON jobs (limit_name, limit_key, id) WHERE limit_name IS NOT NULL AND deleted_at IS NULL",
 		}
 		for i, idx := range pg {
-			assert.Equal(t, explorerIndexNames[i], idx.Name, "kind, queue, state, tags, in that order")
+			assert.Equal(t, explorerIndexNames[i], idx.Name, "kind, queue, state, tags, limit, in that order")
 			assert.Equal(t, IndexPerformance, idx.Kind)
 			assert.Equal(t, "jobs", idx.Table)
 			assert.True(t, strings.HasPrefix(idx.DDL, "CREATE INDEX IF NOT EXISTS "+idx.Name+" "), idx.DDL)
 			assert.True(t, strings.HasSuffix(idx.DDL, shapes[idx.Name]), idx.DDL)
 		}
-		assert.Equal(t, pg[:3], lite, "SQLite's entries are PostgreSQL's first three")
+		assert.Equal(t, append(slices.Clone(pg[:3]), pg[4]), lite, "SQLite's entries are PostgreSQL's but for the tags")
 
 		_, err := ExplorerIndexSet("mysql")
 		require.ErrorIs(t, err, ErrUnsupportedDialect)
@@ -99,7 +101,7 @@ func TestInstalledExplorerIndexesInspectClean(t *testing.T) {
 		set := explorerSet(t, "sqlite")
 		drift, err := InspectIndexesWithOptions(ctx, db, InspectIndexOpts{ExtraIndexes: set})
 		require.NoError(t, err)
-		require.Len(t, drift, 3, "an extra index not yet installed is reported absent")
+		require.Len(t, drift, 4, "an extra index not yet installed is reported absent")
 		for i, d := range drift {
 			assert.Equal(t, set[i].Name, d.Name)
 			assert.Empty(t, d.Installed)
@@ -142,7 +144,7 @@ func TestInstalledExplorerIndexesInspectClean(t *testing.T) {
 
 		drift, err := InspectIndexesWithOptions(ctx, db, InspectIndexOpts{ExtraIndexes: set})
 		require.NoError(t, err)
-		require.Len(t, drift, 3, "the drifted one and the two absent ones")
+		require.Len(t, drift, 4, "the drifted one and the three absent ones")
 		assert.Equal(t, "jobs_explore_kind", drift[0].Name)
 		assert.NotEmpty(t, drift[0].Installed)
 		assert.Equal(t, set[0].DDL, drift[0].Expected)

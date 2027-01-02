@@ -79,6 +79,11 @@ type Scheduler struct {
 
 	// wakeups is SchedulerConfig.Wakeups.
 	wakeups *Wakeups
+
+	// keyWalk is where the sweep's walk over the keys of limits goes on, and holdSearch is
+	// how far back the holds activity looks for holds that are up.
+	keyWalk    keyWalk
+	holdSearch holdSearch
 }
 
 // SchedulerConfig configures a Scheduler. DB and Client are required; Driver and
@@ -128,8 +133,9 @@ type SchedulerConfig struct {
 	// negative selects 10. A definition's MaxCatchUp overrides it, and
 	// CatchUpLatest and CatchUpNone fire one bucket at most.
 	BackfillCap int
-	// TickInterval is the cadence at which due periodic definitions are checked.
-	// Optional; defaults to one second.
+	// TickInterval is the cadence at which due periodic definitions are checked, and at
+	// which the held jobs are let in that are due and for which their limits have room
+	// (InsertOpts.Limit). Optional; defaults to one second.
 	TickInterval time.Duration
 	// SweepInterval is the cadence of the stuck-lease reclaim sweep. Optional;
 	// defaults to 30 seconds.
@@ -637,8 +643,9 @@ func (a *activity) tick(ctx context.Context, logger *slog.Logger) {
 // Run ticks periodic definitions and runs the stuck-lease sweep until ctx is
 // cancelled. The sweep runs on a 30-second cadence — frequent enough that a
 // crashed executor's jobs come back promptly, cheap enough to be a single
-// indexed scan. Every five seconds (ExpiryInterval) it ends the jobs that still wait past
-// their expiry, which is one read of an index when there is none. When retention is enabled
+// indexed scan. Every second (TickInterval) it lets in the held jobs for which there is room,
+// and every five seconds (ExpiryInterval) it ends the jobs that still wait past
+// their expiry, each of which is one read of an index when there is none. When retention is enabled
 // (RetentionMaxAge > 0) it also runs a retention sweep on its own cadence, when
 // HealthSampleInterval is set it logs a queue-health pulse on that cadence, and when
 // QueueSampleInterval is set it samples every queue's depth on that one.
@@ -681,8 +688,8 @@ func (a *activity) tick(ctx context.Context, logger *slog.Logger) {
 // batched, and is what makes a Node's DrainTimeout a meaningful bound on shutdown.
 //
 // The one early return is a schema older than the binary: before starting any
-// activity, Run checks that the tables its sweep writes, job_periodics (which its
-// tick reads), with the stats rollup on, the rollup's tables, with
+// activity, Run checks that the tables its sweep and its gate for held jobs use,
+// job_periodics (which its tick reads), with the stats rollup on, the rollup's tables, with
 // QueueSampleInterval set, job_queue_samples, and with the election on,
 // job_leaders carry every column, and returns ErrSchemaOutdated naming what is
 // missing.
@@ -749,6 +756,7 @@ func (s *Scheduler) activities() []*activity {
 	acts := []*activity{
 		{name: "periodic", interval: s.tickInterval, run: s.tickOnce, scope: leaderOnly},
 		{name: "sweep", interval: s.sweepInterval, run: s.sweepOnce, scope: leaderOnly},
+		{name: "holds", interval: s.tickInterval, run: s.holdsOnce, scope: leaderOnly},
 	}
 	if s.expiryInterval > 0 {
 		acts = append(acts, &activity{
@@ -804,6 +812,15 @@ func (s *Scheduler) tickOnce(ctx context.Context) {
 func (s *Scheduler) sweepOnce(ctx context.Context) {
 	if _, err := s.Sweep(ctx); err != nil {
 		s.logMaintenanceError(ctx, "jobs: lease sweep failed", err)
+	}
+}
+
+// holdsOnce lets in the held jobs for which there is room, on every queue. It begins no pass once
+// half of its interval has gone by, so that one which has more to do than it can isn't late.
+func (s *Scheduler) holdsOnce(ctx context.Context) {
+	work := maintenanceContext(ctx, s.client, s.wakeups, s.logger)
+	if err := runGate(ctx, work, driverDB(s.driver, s.db), nil, &s.holdSearch, s.tickInterval/2); err != nil {
+		s.logMaintenanceError(ctx, "jobs: gate pass failed", err)
 	}
 }
 
@@ -934,6 +951,7 @@ func (s *Scheduler) logHealth(ctx context.Context) {
 		"ready", qh.Ready,
 		"inflight", qh.InFlight,
 		"scheduled_ahead", qh.ScheduledAhead,
+		"held", qh.CountsByState[string(StateHeld)],
 		"oldest_ready", qh.OldestReadyAge.String(),
 		"oldest_ready_seconds", qh.OldestReadyAge.Seconds(),
 		"discarded", qh.CountsByState[string(StateDiscarded)],
@@ -1035,11 +1053,20 @@ const duePeriodicsSQL = `SELECT ` + periodicColumns + ` FROM job_periodics ` +
 // the sweep activity Run drives, so a host that sweeps by hand keeps doing so.
 // Two sweeps take disjoint batches. The package-level Sweep runs the same pass
 // without a Scheduler.
+//
+// Then it lets in the held jobs for which their limits have room (InsertOpts.Limit), on
+// whatever queue. Run does that each TickInterval for the jobs that are due. What a sweep adds
+// is the ones that were left behind, by a process that died just after a job of theirs had ended,
+// say. It looks at up to 10,000 of the keys in use, and goes on with the others the next time. None
+// of this is in the count or in the event, and a failure there is returned beside them.
 func (s *Scheduler) Sweep(ctx context.Context) (int, error) {
 	if err := ensureUTCTimes(ctx, ctx, s.db, s.logger); err != nil {
 		return 0, err
 	}
-	return sweepLeases(ctx, s.driver, s.client, s.wakeups, s.observer, s.logger)
+	n, err := sweepLeases(ctx, s.driver, s.client, s.wakeups, s.observer, s.logger)
+	work := maintenanceContext(ctx, s.client, s.wakeups, s.logger)
+	db := driverDB(s.driver, s.db)
+	return n, errors.Join(err, s.keyWalk.pages(work, db, keyPages), runGate(ctx, work, db, nil, &holdSearch{}, s.tickInterval))
 }
 
 // ExpireJobs ends the jobs that still wait past their expiry, once, and returns how many. A

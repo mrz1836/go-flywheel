@@ -46,6 +46,10 @@ var instruments = map[string]instrument{
 	observers.MetricQueueReady:       {"flywheel.queue.ready", "{job}", "Jobs claimable now."},
 	observers.MetricQueueInFlight:    {"flywheel.queue.inflight", "{job}", "Jobs running now."},
 	observers.MetricQueueOldestReady: {"flywheel.queue.oldest_ready", "s", "How long the oldest claimable job has waited."},
+	observers.MetricJobsHeld: {
+		"flywheel.jobs.held", "{job}",
+		"Jobs kept out of the claim until their time comes or their limit has room, by queue and reason.",
+	},
 }
 
 // instrumentFor returns the instrument the metric name is recorded into: its

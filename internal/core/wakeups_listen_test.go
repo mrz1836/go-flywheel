@@ -573,6 +573,11 @@ func TestListenSharesOneConnection(t *testing.T) {
 	stopA := listenInBackground(t, hub)
 	stopB := listenInBackground(t, hub)
 	requireListenerState(t, hub, "listening")
+	require.Eventually(t, func() bool { // one of the two is enough to listen
+		hub.listener.mu.Lock()
+		defer hub.listener.mu.Unlock()
+		return hub.listener.refs == 2
+	}, 5*time.Second, time.Millisecond, "both calls have begun")
 	require.Len(t, db.lent(), 1, "one connection for both")
 
 	stopA()

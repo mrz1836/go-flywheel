@@ -69,6 +69,8 @@ const (
 	faultKillWorker        = "kill-worker"
 	faultTerminateBackends = "terminate-backends"
 	faultKillScheduler     = "kill-scheduler"
+	// faultSuspendWorker freezes one worker process for a while (soakSuspension).
+	faultSuspendWorker = "suspend-worker"
 	// faultFailover is the failover command. It is scheduled by FailoverAt, never
 	// by the rotation.
 	faultFailover = "failover"
@@ -76,9 +78,9 @@ const (
 
 // SoakFaultKinds lists the faults Config.FaultKinds accepts, in their default
 // rotation order: SIGKILL one worker process, terminate every database backend
-// the run opened, and SIGKILL the scheduler process.
+// the run opened, SIGKILL the scheduler process, and suspend one worker process.
 func SoakFaultKinds() []string {
-	return []string{faultKillWorker, faultTerminateBackends, faultKillScheduler}
+	return []string{faultKillWorker, faultTerminateBackends, faultKillScheduler, faultSuspendWorker}
 }
 
 // soakFieldsSet reports whether any soak-only field is set, so another mix can
@@ -86,7 +88,7 @@ func SoakFaultKinds() []string {
 func (c Config) soakFieldsSet() bool {
 	return c.Processes != 0 || c.ReclaimGrace != 0 || c.SweepInterval != 0 || c.CheckInterval != 0 ||
 		c.FaultEvery != 0 || c.FaultKinds != "" || c.FailoverCmd != "" || c.FailoverAt != "" ||
-		c.RecoverTimeout != 0
+		c.RecoverTimeout != 0 || c.LimitKeys != 0 || c.LimitCap != 0
 }
 
 // refuseForSoak rejects the settings of other mixes that the soak cannot honor.
@@ -125,6 +127,10 @@ func (c Config) validateSoak() (Config, error) {
 			"loadtest: Processes, SweepInterval, CheckInterval, FaultEvery and RecoverTimeout must not be "+
 				"negative: %w", ErrInvalidConfig,
 		)
+	}
+	if c.LimitKeys < 0 || c.LimitCap < 0 || (c.LimitKeys > 0) != (c.LimitCap > 0) {
+		return Config{}, fmt.Errorf("loadtest: LimitKeys (-limit-keys) %d and LimitCap (-limit-cap) %d go together: "+
+			"set both to a positive number, or neither: %w", c.LimitKeys, c.LimitCap, ErrInvalidConfig)
 	}
 	if c.Processes == 0 {
 		c.Processes = defaultSoakProcesses
@@ -361,6 +367,13 @@ func (c Config) soakEnvelope() time.Duration {
 // lands on the tail of the last one.
 func (c Config) soakQuietGap() time.Duration {
 	return leaseFor(c) + c.soakReclaimGrace() + c.soakSweepInterval()
+}
+
+// soakSuspension is how long suspend-worker freezes a process: longer than its
+// leases, which run out meanwhile, and well inside the envelope, so the sweep
+// takes none of its jobs.
+func (c Config) soakSuspension() time.Duration {
+	return min(2*leaseFor(c), c.soakEnvelope()/2)
 }
 
 // soakLedgerConnections is each worker process's ledger pool: small, because a

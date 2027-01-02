@@ -61,10 +61,11 @@ func queryStringList(t testing.TB, ex Executor, query string, args ...any) []str
 
 // allJobColumns are every column of jobs a jobRow holds, in the order
 // jobRowDest scans them: the columns an insert writes (insertJobColumns, and the
-// expiry), then the four a claim and a finalize write. The runtime itself never
-// reads a whole job, so this is the one column list the tests keep of their
-// own.
-const allJobColumns = insertJobColumns + `, expires_at, leased_until, lease_token, finalized_at, on_children_end`
+// expiry), then the four a claim and a finalize write, then the job's limit and its
+// hold. The runtime itself never reads a whole job, so this is the one column list
+// the tests keep of their own.
+const allJobColumns = insertJobColumns + `, expires_at, leased_until, lease_token, finalized_at, on_children_end, ` +
+	`limit_name, limit_key, hold_reason, hold_until, held_at`
 
 // jobRowDest returns where a row selected as allJobColumns scans to: r's
 // fields, in the list's order. An id scans into a string, so a uuid id reads as
@@ -75,12 +76,14 @@ func jobRowDest(r *jobRow) []any {
 		&r.Priority, &r.State, &r.Attempt, &r.MaxAttempts, &r.TimeoutMs, &r.ScheduledAt,
 		&r.UniqueKey, &r.UniqueActiveKey, &r.ParentJobID, &r.ExecutorClass, (*[]byte)(&r.Tags),
 		(*[]byte)(&r.OnEnd), &r.SourceJobID, &r.ExpiresAt, &r.LeasedUntil, &r.LeaseToken, &r.FinalizedAt, (*[]byte)(&r.OnChildrenEnd),
+		&r.LimitName, &r.LimitKey, &r.HoldReason, &r.HoldUntil, &r.HeldAt,
 	}
 }
 
 // jobRowArgs lists r's fields in allJobColumns' order.
 func jobRowArgs(r *jobRow) []any {
-	return append(insertArgs(r), r.ExpiresAt, r.LeasedUntil, r.LeaseToken, r.FinalizedAt, r.OnChildrenEnd)
+	return append(insertArgs(r), r.ExpiresAt, r.LeasedUntil, r.LeaseToken, r.FinalizedAt, r.OnChildrenEnd,
+		r.LimitName, deref(r.LimitKey), r.HoldReason, r.HoldUntil, r.HeldAt)
 }
 
 // findJob reads job id unless it is soft-deleted. A missing job is
@@ -140,7 +143,8 @@ func loadJobs(t testing.TB, ex Executor, where string, args ...any) []jobRow {
 // defaults a job the runtime enqueues gets and a fixture leaves zero: the kind
 // is required and the JSON columns are never empty (completeRow); the id is
 // minted; the times are the context clock's now; and the queue, state,
-// priority and attempt budget take the runtime's defaults. A state that is not
+// priority and attempt budget take the runtime's defaults. A held job is held for
+// its due time since it was created, unless row says otherwise. A state that is not
 // a job state is refused. It fills row in place and returns the database's
 // error, so a test of a refused insert sees it.
 func createJob(ctx context.Context, ex Executor, row *jobRow) error {
@@ -175,7 +179,10 @@ func createJob(ctx context.Context, ex Executor, row *jobRow) error {
 	if row.ScheduledAt.IsZero() {
 		row.ScheduledAt = now
 	}
-	_, err := withSQLiteTimes(ex).Exec(ctx, `INSERT INTO jobs (`+allJobColumns+`) VALUES (`+placeholderList(25)+`)`,
+	if row.State == string(StateHeld) && row.HeldAt == nil {
+		row.HoldReason, row.HoldUntil, row.HeldAt = new(string(HoldDue)), &row.ScheduledAt, &row.CreatedAt
+	}
+	_, err := withSQLiteTimes(ex).Exec(ctx, `INSERT INTO jobs (`+allJobColumns+`) VALUES (`+placeholderList(30)+`)`,
 		jobRowArgs(row)...)
 	return err
 }
@@ -352,9 +359,9 @@ func insertNode(t testing.TB, ex Executor, node jobNodeRow) jobNodeRow {
 	if len(node.Kinds) == 0 {
 		node.Kinds = jsonText("[]")
 	}
-	mustExec(t, withSQLiteTimes(ex), `INSERT INTO job_nodes (`+jobNodeColumns+`) VALUES (`+placeholderList(13)+`)`,
+	mustExec(t, withSQLiteTimes(ex), `INSERT INTO job_nodes (`+jobNodeColumns+`) VALUES (`+placeholderList(14)+`)`,
 		node.ID, node.ExecutorID, node.Host, node.Version, node.CommitHash, node.StartedAt, node.HeartbeatAt,
-		node.StoppedAt, node.Scheduler, node.Draining, node.DrainRequestedAt, node.Runners, node.Kinds)
+		node.StoppedAt, node.Scheduler, node.Draining, node.DrainRequestedAt, node.Runners, node.Kinds, node.RuntimeVersion)
 	return node
 }
 

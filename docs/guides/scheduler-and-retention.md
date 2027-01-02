@@ -22,14 +22,15 @@ to turn on retention and choose its windows, and the queue-health line it can lo
 
 ## Maintenance activities
 
-The `Scheduler` runs up to eight maintenance activities, each on its own goroutine and its own
-cadence. Two always run, the expiry pass and the reconcile run unless you turn them off, and the rest run when you turn them
+The `Scheduler` runs up to nine maintenance activities, each on its own goroutine and its own
+cadence. Three always run, the expiry pass and the reconcile run unless you turn them off, and the rest run when you turn them
 on:
 
 | Activity | Cadence | Turned on by |
 |---|---|---|
 | The [periodic](periodic-jobs.md) tick | `TickInterval` (1 s) | always |
-| The lease sweep | `SweepInterval` (30 s) | always |
+| The pass that lets [held jobs](job-controls.md#paused-or-held) in when they are due and their limit has room | `TickInterval` (1 s) | always |
+| The lease sweep, and then a look at the keys of limits for jobs that were left behind | `SweepInterval` (30 s) | always |
 | The expiry pass, which ends [jobs that expired](expiring-jobs.md#how-an-expired-job-ends) | `ExpiryInterval` (5 s) | always, unless `ExpiryInterval` is negative |
 | The [retention](#retention) prune | `RetentionInterval` (1 h) | `RetentionMaxAge` or `AuditRetention` |
 | The [queue-health heartbeat](#the-queue-health-heartbeat) | `HealthSampleInterval` | `HealthSampleInterval` |
@@ -45,7 +46,7 @@ first pass runs one interval after the scheduler starts, so a scheduler that res
 it.
 
 The expiry pass costs a database without such jobs next to nothing: one read of an index that holds only the waiting jobs
-with an expiry. No `Driver` sees it.
+with an expiry. So does the pass over the held jobs where there are none. No `Driver` sees either.
 
 <!-- snippet:node-scheduler -->
 ```go
@@ -167,12 +168,12 @@ not rolled back — so treat a non-nil error as "partial progress", not "nothing
 
 The reads are bounded the same way. Every read that takes a `Limit` — `QueryJobs`, `ListJobs`, `ListChildren`,
 `ListFinished`, `ListRunning`, `SlowRuns`, `RecentFailures`, `ErrorGroups`, `ListRuns`, `ListRunLogs`, `ListAudit`,
-`ListRunFinishes`, `RecentRunFinishes`, `ListNodes`, and `ListNodeStarts` — returns at most `flywheel.MaxReadLimit`
+`ListRunFinishes`, `RecentRunFinishes`, `ListLimitKeys`, `ListNodes`, and `ListNodeStarts` — returns at most `flywheel.MaxReadLimit`
 (200) rows: a larger `Limit` is clamped, so a handler can pass a request's limit straight through. `ListRuns` with no
 `Limit` reads a job's newest 200 attempts; page past them with `BeforeAttempt`. `ChildOutputs` and
 `ChildOutputsWithOptions` are the exception: with no `Limit` they read every matching child, the fold a continuation
 needs, so pass one where you show children. `JobTree` has bounds of its own: 10 levels and 2,000 nodes at most. The
-lists your own code bounds (queues, schedules, and kinds) come back whole.
+lists your own code bounds (queues, schedules, kinds, and limits) come back whole.
 
 <br>
 
@@ -327,7 +328,7 @@ field's zero means, so an empty block leaves retention off.
 
 The heartbeat is **off by default**. Set `HealthSampleInterval` and the scheduler samples queue health
 on that cadence and logs one `jobs: queue health` line: `ready`, `inflight`, `scheduled_ahead`,
-`discarded`, and the lag twice — `oldest_ready` as a duration string for people, and
+`held`, `discarded`, and the lag twice — `oldest_ready` as a duration string for people, and
 `oldest_ready_seconds` as a number.
 
 The number is for a deployment that derives metrics from its logs instead of scraping `/metrics`. It

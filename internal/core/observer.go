@@ -102,7 +102,9 @@ type Observer interface {
 type ClaimEvent struct {
 	ExecutorClass ExecutorClass
 	Queues        []string
-	Claimed       int
+	// Claimed is how many jobs the claim took. Those among them that the Runner only put
+	// under the limit of their kind (Defaults) start with a later claim.
+	Claimed int
 	// Duration is how long the claim round trip took. It is the queue's contention
 	// signal: a rising claim p99 with flat depth means executors are contending for
 	// the same rows, not that work is arriving faster.
@@ -275,8 +277,8 @@ type ExpiredJob struct {
 	// ran. Zero is a job that still waited for its first attempt, and any other expired while
 	// it waited for the next.
 	Attempt int
-	// From is the state the job waited in: StateAvailable, StateScheduled, StateRetryable, or
-	// StatePaused.
+	// From is the state the job waited in: StateAvailable, StateScheduled, StateRetryable,
+	// StatePaused, or StateHeld.
 	From JobState
 	// ExpiresAt is the expiry it waited past.
 	ExpiresAt time.Time

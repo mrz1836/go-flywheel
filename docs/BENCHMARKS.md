@@ -698,9 +698,8 @@ are 1.03× and 0.99× the empty queue's. On 17 it would, at 56× and about 125×
   and half a second at a million. `flywheel serve` runs one runner per queue on PostgreSQL. On SQLite, where
   every runner's polls take a turn at the file, it and the examples serve `default` and `periodic` from one runner,
   and [more slots](#jobs-side-by-side-on-sqlite) do what more runners do on PostgreSQL.
-- **For a cap across the fleet, share a `DBLimiter`.** `Concurrency` and `SetQueueConcurrency` cap each runner;
-  a `DBLimiter` given to every runner that serves a queue, under one `Resource`, caps them together, in every
-  process on the database.
+- **For a cap across the fleet, put the jobs under a limit.** `Concurrency` and `SetQueueConcurrency` cap each runner;
+  [a limit](guides/limits-and-admission.md) caps its jobs in every process on the database.
 
 ### Environment and reproducing
 
@@ -892,7 +891,7 @@ by the byte should weigh that against the bloat and throughput it buys.
   the two with a mechanism that plainly applies here.
 - **`fillfactor` does not enable HOT updates on this table**, and the common claim that it does is
   false here. A HOT update requires that no index-relevant column change, and `state` sits in the
-  *predicate* of `jobs_ready`, `jobs_unique_active_key`, and `jobs_running_leased`, and is a key of
+  *predicate* of `jobs_ready`, `jobs_active_key`, and `jobs_running_leased`, and is a key of
   `jobs_state`, `jobs_finished`, and `jobs_parent_state`. A predicate or key column is index-relevant, so
   every state transition is non-HOT whatever the fillfactor is — before these settings, and before
   `jobs_state` existed. What fillfactor buys is same-page placement for the new tuple version.
@@ -1251,8 +1250,8 @@ where the HOT ratios above come from.
 
 ## The job query and its opt-in indexes
 
-`QueryJobs` and `CountJobs` read `jobs` by any filter, and `ExplorerIndexSet` holds four indexes a host may
-add for their common shapes. The reads were measured on **Apple M1 Max, 10 cores, 32 GB, macOS 15.8.3,
+`QueryJobs` and `CountJobs` read `jobs` by any filter, and `ExplorerIndexSet` holds indexes a host may
+add for their common shapes. Four of them are measured here, and the one by limit is not. The reads were measured on **Apple M1 Max, 10 cores, 32 GB, macOS 15.8.3,
 PostgreSQL 17.12** (Homebrew) on the same machine, Go 1.27.5, with the reads as plain SQL ([The job reads as
 plain SQL](#the-job-reads-as-plain-sql) compares them with the reads before the SQL rewrite); the plans and
 each call's spread are in [`benchmarks/explorer-plans-1m.txt`](benchmarks/explorer-plans-1m.txt). The write
@@ -1712,8 +1711,8 @@ depth.
 **So fairness is expressed at enqueue time, through priority banding, and the claim path is untouched.**
 The ranking F1 pays on every claim is instead paid once per job by the producer, which writes each
 parent's *n*-th child into the same priority band; the shipped `(priority, scheduled_at)` claim then
-interleaves the parents for free at `0.06 ms`. [Fairness across
-parents](guides/enqueueing.md#fairness-across-parents) is the how-to; these plans are why it is
+interleaves the parents for free at `0.06 ms`. [Fair shares of a
+queue](guides/enqueueing.md#fair-shares-of-a-queue) is the how-to; these plans are why it is
 the mechanism. Nothing in the claim path changed for it, on either database.
 
 ### Banding interleaves where FIFO starves
@@ -2139,8 +2138,10 @@ because a snooze counts as a decided attempt, which is the poll rate the gate ex
 
 ## Limiter overrides
 
-`SetLimiterBudget` stores a `DBLimiter`'s overrides on the bucket row `Acquire` already locks, so applying
-them costs no statement: the question is only whether reading and applying them slows `Acquire`. A
+Measured for the `DBLimiter` of v0.53.1 and older releases, which [is gone](UPGRADING.md#dblimiter-is-gone).
+
+`SetLimiterBudget` stored a `DBLimiter`'s overrides on the bucket row `Acquire` already locked, so applying
+them cost no statement: the question is only whether reading and applying them slows `Acquire`. A
 same-binary benchmark, one `Acquire` and its `Release` per iteration on a limiter capped at 16 concurrent
 holds, on a resource with no override and on one whose cap an override lowers to 8, `-count 6`
 (`docs/benchmarks/limiter-overrides.txt`):
@@ -2308,9 +2309,9 @@ with the load of each run, [`claim-finalize-sql-rounds.txt`](benchmarks/claim-fi
 
 The statements around each job's own claim and finalize moved the same way: the lease sweep's reclaim, the
 stubs it crashes and its crash budget; the follow-ups a finalize writes and its look at the job's group; `DBLimiter`'s
-acquire, release and hold sweep; and the flush of captured log lines
+acquire, release and hold sweep, while [there was one](UPGRADING.md#dblimiter-is-gone); and the flush of captured log lines
 ([What a runner runs](DATABASE.md#what-a-runner-runs),
-[What the sweep and the limiter run](DATABASE.md#what-the-sweep-and-the-limiter-run)). The statements are the
+[What the sweep and the limits run](DATABASE.md#what-the-sweep-and-the-limits-run)). The statements are the
 same, so the measurable difference is again what building them cost: **allocations fell by a fifth to two
 thirds on every call whose statements moved, a `DBLimiter` acquire and release allocates 61 % less on
 PostgreSQL, a 100,000-job drain with log capture allocates 28 % less with the same throughput, and no call got
@@ -3105,6 +3106,119 @@ The PostgreSQL mirrors take `-tags=integration` and `FLYWHEEL_TEST_DATABASE_URL`
 
 <br/>
 
+## Limits per key
+
+A job under no limit should pay nothing for those that are under one, and a job that its limit holds should cost the claim
+nothing ([Limits](guides/limits-and-admission.md)). What a limit costs is paid where its jobs are let in: in the gate, when jobs
+come due, and in the release of a key's next job, when one ends.
+
+**A claim beside held jobs.** `BenchmarkClaimBesideHeldPostgres` claims 8 jobs at a time in three databases. Beside the
+100,000 that are ready, one has 1,000,000 held jobs, one as many that have finished, and one neither. It claims once in each
+before it claims again, so what else the machine does falls on all three. 4,000 claims of each, the middle one of three runs:
+
+| Beside | p50 | p99 |
+|---|---|---|
+| no other jobs | 722 µs | 2,003 µs |
+| 1,000,000 finished jobs | 763 µs | 1,677 µs |
+| 1,000,000 held jobs | 741 µs | 1,658 µs |
+
+Held jobs cost a claim no more than finished ones. In the three runs both made it 3 to 8 % slower, which is what a larger table
+costs: an index on the state is one level deeper.
+
+**Against the previous release.** `loadtest/cmd/limits` runs four runners and a Scheduler against a million jobs that wait.
+Before is `v0.53.1`, and after is this release:
+
+| | Before | After | Ratio (middle half) |
+|---|---|---|---|
+| No limit: drain with 64 slots, jobs/s | 8,454 | 8,531 | 1.01× (0.98 to 1.03) |
+| No limit: finalize, one job at a time, p50 | 0.400 ms | 0.404 ms | 1.01× (1.01 to 1.01) |
+| No limit: statements/s of 4 idle runners and a Scheduler | 41.8 | 43.8 | 1.05× (1.05 to 1.05) |
+| One key, cap 50, 64 slots, jobs that do nothing, jobs/s | 5,197 | 6,300 | 1.21× (1.17 to 1.24) |
+| The same with jobs of 10 ms, jobs/s | 3,111 | 3,615 | 1.17× (1.11 to 1.25) |
+| The same with jobs of 100 ms, jobs/s | 479 | 482 | 1.01× (1.00 to 1.01) |
+| Jobs that do nothing, one inserted for each that ends, jobs/s | 4,113 | 3,993 | 0.97× (0.96 to 1.02) |
+| One key beside an idle transaction, its first minute, jobs/s | 2,338 | 1,563 | 0.67× (0.66 to 0.67) |
+| The same, its fifth minute, jobs/s | 647 | 217 | 0.34× (0.33 to 0.34) |
+
+- **The cap was a `DBLimiter` before,** on every runner, and is a limit with one key after.
+- **The ratio is the median over pairs of rounds,** seven of most, three of the stream, and two beside the transaction, with the
+  middle half of them. Each round is a process of its own, on a fresh copy of a seeded database, and the two sides take turns.
+  What slows both rounds of a pair is not in it.
+- **A round counts the jobs that finished,** from their runs, in the 10 seconds after the first two. It fails when more
+  than 50 of those runs overlapped, or when no job was left at its end.
+- **The idle runners send 2 statements a second more:** the Scheduler asks each second whether there is anything for the gate,
+  and each runner every five seconds whether any job is held.
+- **The shorter the jobs, the more the cap costs.** Jobs of 100 ms fill their 50 places on both sides. A job that does nothing is
+  over before its place can be given to the next.
+- **An idle transaction slows a busy key, and the more the longer it is open.** From 6,300 jobs a second the key fell to 1,563 in
+  the first minute and to 217 in the fifth. PostgreSQL can't remove the old versions of rows that the transaction might still
+  read, and each claim steps over them. A job under a limit leaves one more than another. Look for such a transaction first when
+  a busy key gets slower ([how](guides/limits-and-admission.md#old-transactions-slow-a-limit-down)).
+
+**Letting jobs in.** `BenchmarkGatePassPostgres` has 500 jobs of 500 keys come due at once. Each key has room for one, and
+jobs held on three queues, one of which is paused and has 1,000,000 of them. A pass over them took 36.8 ms at the median and
+41.4 ms at the 99th percentile, of 300.
+
+And `loadtest/cmd/limits` has 64 slots work through 1,000,000 jobs of 100,000 keys with a cap of 2, where nearly every end
+lets in another job. The first of these is what the runner waits for, and the second is how long a place stays empty:
+
+| 6,668 jobs a second | p50 | p99 |
+|---|---|---|
+| Finalize | 1.86 ms | 4.73 ms |
+| From the end of a job to the start of its key's next | 4.53 ms | 11.36 ms |
+
+**With processes that die.** The [soak](#soak-with-real-faults) ran for half an hour with 1,000 keys and a cap of 2, in four
+worker processes. Processes were killed and suspended, connections were cut, and some jobs were paused, moved or cancelled
+all the while ([report](benchmarks/limits-soak-30m.md)):
+
+| Check | Verdict | What it covered |
+|---|---|---|
+| limit-held | pass | 449,338 attempts of 1,000 keys, and never more than 2 of a key at once |
+| no-deadlock | pass | PostgreSQL broke no deadlock |
+| no-lost | pass | 358,937 jobs, every one of which finished |
+| no-overlap | pass | 449,457 attempts, no two of one job at once |
+| faults-recovered | pass | 65 faults: 17 kills of a worker, 16 of the scheduler, 16 suspensions, 16 cuts |
+
+The report's verdict is "inconclusive" for one check alone, whether the tables stop growing, which takes a run of six hours.
+
+On SQLite, `TestLimitHoldsThroughFaults` does the same with three processes on one file, and up to six times in each run kills or
+suspends one. 40 runs of it took 20,000 jobs through, of 20 keys with a cap of 2. None passed its cap, and every job ended.
+
+With the lock on a key's row left out on purpose, the soak reports attempts over the cap within a minute.
+
+**Environment:** Apple M1 Max, 10 cores, go1.27.5 darwin/arm64, and PostgreSQL 18.7 on the same machine with its default
+settings but for `max_connections = 300`. Other programs ran on it, so compare the ratios.
+
+```bash
+export FLYWHEEL_LOADTEST_DATABASE_URL="postgres://localhost:5432/flywheel_test?sslmode=disable"
+export FLYWHEEL_TEST_DATABASE_URL="$FLYWHEEL_LOADTEST_DATABASE_URL"
+
+# The previous release's side, built in a worktree of it from two files of this one.
+git worktree add ../previous v0.53.1
+mkdir ../previous/loadtest/cmd/limits
+cp loadtest/cmd/limits/{round,previous}.go ../previous/loadtest/cmd/limits/
+(cd ../previous && go build -tags=loadtest,previous -o limits ./loadtest/cmd/limits)
+
+# Both sides in turn, and many keys. It makes databases of its own on the server, and drops them.
+go run -tags=loadtest ./loadtest/cmd/limits -previous ../previous/limits -pairs 7 -out docs/benchmarks/limits.json
+
+# The claim and the gate.
+go test -tags=integration -run '^$' -bench BenchmarkClaimBesideHeldPostgres -benchtime 4000x -count 3 -timeout 30m ./internal/core/
+go test -tags=integration -run '^$' -bench BenchmarkGatePassPostgres -benchtime 300x ./internal/core/
+
+# Faults, on PostgreSQL and on SQLite.
+go run -tags=loadtest ./loadtest/cmd/scenario -mix soak -jobs 5000 -limit-keys 1000 -limit-cap 2 \
+  -processes 4 -runners 2 -workers 16 -duration 30m -timeout 45m \
+  -retention 5m -retention-interval 30s -storage-tuning \
+  -lease 5s -reclaim-grace 10s -sweep-interval 2s -fault-every 20s \
+  -out docs/benchmarks/limits-soak-30m.json -summary-out docs/benchmarks/limits-soak-30m.md
+go test -run 'TestLimitHoldsThroughFaults$' -count 40 -timeout 30m ./internal/apitest/
+```
+
+The server needs 240 connections for the soak (`max_connections`), and room for three copies of a database of a million jobs.
+
+<br/>
+
 ## Running the harness yourself
 
 The harness lives behind its own build tag and is excluded from the default test matrix, so it never
@@ -3313,15 +3427,22 @@ scenario command: `-mix soak`.
   | fan-out | 8% | enqueues three children on success |
   | group | 7% | enqueues three children and a continuation that runs once all three have finished |
 
+  With `-limit-keys` and `-limit-cap`, each job is under a limit. It has one of that many keys, drawn from the seed, and its
+  children and its continuation have the same one. At most the cap of a key may run at once. An operator then goes from key
+  to key, ten a second, and pauses, reschedules or cancels some of its fast jobs, the running ones included, and resumes what
+  was paused.
+
 - **Faults, one at a time.** `kill-worker` SIGKILLs one worker process's group. `kill-scheduler` SIGKILLs the
   scheduler's. `terminate-backends` runs `pg_terminate_backend` on every connection the run opened (each
-  carries an `application_name` with the run's prefix), except the outage probe's. `-fault-every` rotates
+  carries an `application_name` with the run's prefix), except the outage probe's. `suspend-worker` freezes one
+  worker process with SIGSTOP, and wakes it after two leases, or half the envelope (below) when that is less. Meanwhile it
+  keeps its connections, its locks and its open transactions. `-fault-every` rotates
   through `-fault-kinds`, and `-failover-cmd` runs at each offset in `-failover-at`. Each fault opens a window
   that closes when recovery is observed. A fault due while a window is open waits, and the delay is
   recorded. After each window the loop waits lease + grace + sweep, one whole crash-recovery cycle, before
   the next fault. Schedulers elect a leader, and a killed one cannot resign, so `kill-scheduler`'s
   deadline also counts the replacement's wait to lead: the killed one's lease and a poll, 20 s with the
-  defaults. The runs below predate the election.
+  defaults. The runs below predate the election and the suspension.
 
 ### What it checks
 
@@ -3340,6 +3461,8 @@ inconclusive, with counts and a reason.
 | **follow-ups-complete** | Each fan-out or group parent seen succeeded has exactly one job per child slot, and a group parent exactly one continuation, which finished. |
 | **faults-recovered** | Every window closed by its deadline, inside the envelope, and every failover command exited 0. |
 | **unexpected-exits** | Every process exit was a fault's SIGKILL, or a clean stop after the final SIGTERM. |
+| **limit-held** | With `-limit-keys`: no attempt started while `-limit-cap` others of its key ran, across all processes. An attempt left open by a killed process ran until the supervisor reaped that process. Those of a job that the operator cancelled are left out, since a cancel gives the job's place away while its worker may still run. |
+| **no-deadlock** | With `-limit-keys`: PostgreSQL's count of the deadlocks it broke in the database didn't rise. It counts everybody's, so give the run a database that nothing else uses. |
 | **plateau** | Each table retention prunes has stopped growing: its high-water mark in the run's final third rose above the one in its middle third by no more than a tenth of its size, projected over seven days (16 MiB at least). The settling after each failover is left out. It is inconclusive unless each third spans three retention cycles (retention plus its interval) and autovacuum ran at least three times on `jobs` in the final third. See [`TUNING.md`](TUNING.md#retention-and-table-growth). |
 
 Times in the ledger are the host's wall clock, which every process shares. The database's clock would add a

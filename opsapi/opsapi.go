@@ -5,7 +5,7 @@
 // cancel, pause and resume, reschedule, priority, delete, restore and purge for
 // one job; pause, resume, cancel and replay for a parent's children; replay by
 // kind or failure window; bulk actions and their previews; queue, schedule and
-// limiter controls; and node drain.
+// limit controls; and node drain.
 //
 // It never authenticates anyone itself. Every request passes through the
 // host's Authorize first, which names the actor the request acts as or refuses
@@ -83,8 +83,9 @@ const (
 	ActionPeriodicsRead Action = "periodics.read"
 	// ActionKindsRead reads the published kind catalog.
 	ActionKindsRead Action = "kinds.read"
-	// ActionLimitersRead reads the shared limiters' state.
-	ActionLimitersRead Action = "limiters.read"
+	// ActionLimitsRead reads the limits with their rules, the keys of one, and one
+	// key.
+	ActionLimitsRead Action = "limits.read"
 	// ActionNodesRead reads the nodes, their starts, and the scheduler's leader.
 	ActionNodesRead Action = "nodes.read"
 	// ActionRetentionRead reads what retention would delete now.
@@ -109,7 +110,7 @@ const (
 	// ActionJobsCancel cancels one job that has not finished (POST
 	// /v1/jobs/{id}/cancel).
 	ActionJobsCancel Action = "jobs.cancel"
-	// ActionJobsPause holds one waiting job in the paused state (POST
+	// ActionJobsPause pauses one waiting job, so that no runner claims it (POST
 	// /v1/jobs/{id}/pause).
 	ActionJobsPause Action = "jobs.pause"
 	// ActionJobsResume returns one paused job to available (POST
@@ -187,9 +188,12 @@ const (
 	// ActionPeriodicsSkipMissed moves a schedule's next fire past the fires it
 	// missed (POST /v1/periodics/{slug}/skip-missed).
 	ActionPeriodicsSkipMissed Action = "periodics.skip_missed"
-	// ActionLimitersSetBudget sets or clears a shared limiter's overrides (PUT
-	// /v1/limiters/{resource}/budget).
-	ActionLimitersSetBudget Action = "limiters.set_budget"
+	// ActionLimitsSet overrides the rule of a limit (PUT /v1/limits/{name}/override), or
+	// that of one key (PUT /v1/limits/{name}/keys/{key}). Target.Limit says which.
+	ActionLimitsSet Action = "limits.set"
+	// ActionLimitsClear removes such an override, so that the rule beneath it holds
+	// again (DELETE of the same paths).
+	ActionLimitsClear Action = "limits.clear"
 	// ActionNodesDrain asks a node to stop taking work (POST
 	// /v1/nodes/{node}/drain).
 	ActionNodesDrain Action = "nodes.drain"
@@ -223,8 +227,10 @@ type Target struct {
 	Queues []string
 	// NodeID is the node /v1/nodes/{node}/drain names.
 	NodeID string
-	// Resource is the limiter /v1/limiters/{resource}/budget names.
-	Resource string
+	// Limit is the limit a /v1/limits/{name} route names, with the key that
+	// /v1/limits/{name}/keys/{key} does. An empty Key is no key: a write is then about
+	// every key that has no rule of its own.
+	Limit flywheel.LimitKey
 }
 
 // Config configures New. DB and Authorize are required; every other field's

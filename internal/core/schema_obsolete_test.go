@@ -63,7 +63,7 @@ func TestProcessesThatRepairAtOnceAllSucceed(t *testing.T) {
 
 // migrateWithOlderRelease does to db what the Migrate of v0.50.0 does to a database that
 // this release has migrated. It accepts the version it doesn't know, and puts back each
-// column that its own last schema has and the database lacks.
+// column and table that its own last schema has and the database lacks.
 func migrateWithOlderRelease(t *testing.T, db Executor) {
 	t.Helper()
 	ctx, d := t.Context(), dialectOf(db)

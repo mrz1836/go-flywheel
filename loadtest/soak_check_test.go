@@ -134,6 +134,58 @@ func TestSoakDetectsOverlappingAttempts(t *testing.T) {
 	})
 }
 
+// TestSoakDetectsJobsOverTheirLimit proves the limit's check: a third attempt of a
+// key beside two others is found under a cap of two, and not once one has ended, its
+// process has died, or its job was cancelled. Then the verdicts of it and of the
+// deadlocks.
+func TestSoakDetectsJobsOverTheirLimit(t *testing.T) {
+	t.Parallel()
+
+	deaths := map[string]time.Time{"worker-1.1": at(4)}
+	job := func(id, inc string, start, end float64) soakAttempt {
+		a := attempt(id, inc, start, end)
+		a.JobID = id
+		return a
+	}
+	a, b := job("a", "worker-2.1", 0, 10), job("b", "worker-1.1", 1, -1)
+	for _, tc := range []struct {
+		name  string
+		third soakAttempt
+		want  int
+	}{
+		{"beside both", job("c", "worker-2.1", 3, 5), 1},
+		{"after the process of one has died", job("c", "worker-2.1", 4, 5), 0},
+		{"after one has ended", job("c", "worker-2.1", 10, 12), 0},
+		{"of a job that was cancelled", job("gone", "worker-2.1", 3, 5), 0},
+	} {
+		if got := startsOverCap([]soakAttempt{a, b, tc.third}, 2, deaths, map[string]bool{"gone": true}); got != tc.want {
+			t.Errorf("a third attempt %s: %d over the cap, want %d", tc.name, got, tc.want)
+		}
+	}
+	alive := job("b", "worker-2.1", 1, -1)
+	if got := startsOverCap([]soakAttempt{a, alive, job("c", "worker-2.1", 9, 12)}, 2, deaths, nil); got != 1 {
+		t.Errorf("an attempt that is still open counts for as long as its process lives: %d over the cap, want 1", got)
+	}
+
+	for _, tc := range []struct {
+		got  SoakCheck
+		want string
+	}{
+		{limitCheck(10, 2, 0, 50, nil), VerdictPass},
+		{limitCheck(10, 2, 1, 50, nil), VerdictFail},
+		{limitCheck(10, 2, 0, 0, nil), VerdictInconclusive},
+		{limitCheck(10, 2, 0, 50, errCannotBegin), VerdictInconclusive},
+		{deadlockCheck(3, 3, nil), VerdictPass},
+		{deadlockCheck(3, 4, nil), VerdictFail},
+		{deadlockCheck(3, 0, nil), VerdictInconclusive},
+		{deadlockCheck(3, 3, errCannotBegin), VerdictInconclusive},
+	} {
+		if tc.got.Verdict != tc.want {
+			t.Errorf("%+v, want %s", tc.got, tc.want)
+		}
+	}
+}
+
 // TestEveryFinishedStateIsHandled proves the tracker retires and counts a job that ended
 // in any of the runtime's finished states, and goes on following one in any other.
 func TestEveryFinishedStateIsHandled(t *testing.T) {

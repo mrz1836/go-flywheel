@@ -201,19 +201,16 @@ func TestMigrationWaitsForTheLockHolderPostgres(t *testing.T) {
 }
 
 // TestMigrationLockIsReleasedWhenTheMigrationFailsPostgres covers the error path:
-// a migration that fails inside the lock — here on an invalid correctness index,
+// a migration that fails inside the lock — here on an index of another definition,
 // which it reports rather than rebuilds — still releases it, so the next
 // migration is not blocked behind a pooled connection that kept it.
 func TestMigrationLockIsReleasedWhenTheMigrationFailsPostgres(t *testing.T) {
 	t.Parallel()
 	db := NewPostgresIsolatedDB(t)
 	assert.True(t, migrationLockFree(t, db), "a successful migration released the lock")
-	_, err := db.Exec(context.Background(), `UPDATE pg_index SET indisvalid = false
-		WHERE indexrelid = (SELECT c.oid FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
-		                    WHERE n.nspname = current_schema() AND c.relname = 'jobs_unique_key')`)
-	require.NoError(t, err)
+	driftRuntimeIndexPG(t, db, "jobs_unique_key", `CREATE UNIQUE INDEX jobs_unique_key ON jobs (unique_key, kind)`)
 
-	err = MigrateWithOptions(t.Context(), db, MigrateOpts{Concurrently: true})
+	err := MigrateWithOptions(t.Context(), db, MigrateOpts{Concurrently: true})
 	require.ErrorIs(t, err, ErrIndexDrift)
 	assert.True(t, migrationLockFree(t, db), "a failed migration released the lock")
 }

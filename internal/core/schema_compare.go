@@ -48,6 +48,11 @@ type expectedTable struct {
 // expectedColumn is one column of an expectedTable, spelled the way the
 // database's catalog reads it back.
 type expectedColumn struct {
+	// Collation is PostgreSQL's collation_name, empty for the database's own.
+	Collation string `json:"collation,omitempty"`
+	// foldsText is whether the collation is a nondeterministic one of PostgreSQL's, by which two
+	// texts can be equal that aren't the same, as Ada and ada. No schema file declares one.
+	foldsText bool
 	// Default is the default as the catalog reads it back ('{}'::jsonb on
 	// PostgreSQL), empty when there is none.
 	Default string `json:"default,omitempty"`
@@ -181,7 +186,8 @@ func readTableColumns(ctx context.Context, ex Executor, tables []string) (map[st
 			}
 			c.Default = sqliteDefaultText(c.Default)
 		} else {
-			if err := rows.Scan(&table, &c.Name, &c.Type, &nullable, &c.Default, &c.Length, &c.Precision, &pk); err != nil {
+			if err := rows.Scan(&table, &c.Name, &c.Type, &nullable, &c.Default, &c.Collation, &c.foldsText,
+				&c.Length, &c.Precision, &pk); err != nil {
 				return err
 			}
 			c.NotNull = nullable == "NO"
@@ -220,8 +226,10 @@ func readTableColumns(ctx context.Context, ex Executor, tables []string) (map[st
 // information_schema, each with its position in the table's primary key (0
 // outside it), read from pg_index. %s is the list's placeholders.
 const postgresColumnsSQL = `SELECT c.table_name, c.column_name, c.udt_name, c.is_nullable,
-	COALESCE(c.column_default, ''), COALESCE(c.character_maximum_length, 0),
-	COALESCE(c.datetime_precision, 0), COALESCE(pk.position, 0)
+	COALESCE(c.column_default, ''), COALESCE(c.collation_name, ''),
+	EXISTS (SELECT 1 FROM pg_collation k JOIN pg_namespace n ON n.oid = k.collnamespace
+		WHERE k.collname = c.collation_name AND n.nspname = c.collation_schema AND NOT k.collisdeterministic),
+	COALESCE(c.character_maximum_length, 0), COALESCE(c.datetime_precision, 0), COALESCE(pk.position, 0)
 FROM information_schema.columns c
 LEFT JOIN (
 	SELECT t.relname AS table_name, a.attname AS column_name, k.n AS position
@@ -252,7 +260,7 @@ ORDER BY m.name, p.cid`
 var idColumns = map[string]bool{
 	"jobs.id": true, "jobs.parent_job_id": true, "jobs.source_job_id": true, "jobs.lease_token": true,
 	"job_runs.id": true, "job_runs.job_id": true,
-	"job_periodics.id": true, "job_audit.id": true, "job_nodes.id": true, "limiter_holds.token": true,
+	"job_periodics.id": true, "job_audit.id": true, "job_nodes.id": true,
 	"job_run_finishes.run_id": true, "job_run_logs.run_id": true, "job_run_logs.job_id": true,
 	"job_stats_hourly.slowest_run_id":      true,
 	"job_error_groups_hourly.first_run_id": true, "job_error_groups_hourly.last_run_id": true,
@@ -383,8 +391,13 @@ func compareType(d Dialect, column string, want, found expectedColumn, mixedIDs 
 		}
 		return true, sqliteTypeCompatible(column, want.Type, found.Type)
 	}
+	if want.Collation != "" && found.foldsText {
+		// It would take two keys of a limit for one.
+		return true, false
+	}
 	if want.Type == found.Type && want.Length == found.Length && want.Precision == found.Precision {
-		return false, false
+		// The runtime puts a limit's keys in order itself, so another collation serves too.
+		return want.Collation != "" && want.Collation != found.Collation, true
 	}
 	if want.Type != "text" {
 		return true, false
@@ -489,7 +502,8 @@ func normalizeDefault(d Dialect, def string) string {
 }
 
 // renderType renders a column's type as DDL spells it: the catalog's name, with
-// a PostgreSQL length, and a time precision other than the default 6.
+// a PostgreSQL length, a time precision other than the default 6, and a collation
+// other than the database's own.
 func renderType(d Dialect, c expectedColumn) string {
 	if d != DialectPostgres {
 		return c.Type
@@ -499,6 +513,8 @@ func renderType(d Dialect, c expectedColumn) string {
 		return c.Type + "(" + strconv.FormatInt(c.Length, 10) + ")"
 	case c.Precision != defaultTimePrecision && isPostgresTimeType(c.Type):
 		return c.Type + "(" + strconv.FormatInt(c.Precision, 10) + ")"
+	case c.Collation != "":
+		return c.Type + " COLLATE " + quoteIdent(c.Collation)
 	}
 	return c.Type
 }

@@ -4,6 +4,7 @@ package loadtest
 
 import (
 	"bufio"
+	"context"
 	"encoding/json"
 	"errors"
 	"flag"
@@ -228,6 +229,20 @@ func (p *soakProc) kill() error {
 		return fmt.Errorf("loadtest: %s did not die of SIGKILL (%s): %w", p.id, p.exitDescription(), errSoakChild)
 	}
 	return nil
+}
+
+// suspend freezes the incarnation's process group for d, as a paused virtual
+// machine or an overloaded host does: it keeps its connections, its locks and its
+// open transactions, and runs none of its code. It wakes the group however it ends.
+func (p *soakProc) suspend(ctx context.Context, d time.Duration) error {
+	if err := syscall.Kill(-p.cmd.Process.Pid, syscall.SIGSTOP); err != nil {
+		return fmt.Errorf("loadtest: suspend %s: %w", p.id, err)
+	}
+	err := sleepCtx(ctx, d)
+	if cont := syscall.Kill(-p.cmd.Process.Pid, syscall.SIGCONT); cont != nil {
+		return fmt.Errorf("loadtest: wake %s: %w", p.id, cont)
+	}
+	return err
 }
 
 // terminate asks the incarnation to stop with SIGTERM, which a child answers by

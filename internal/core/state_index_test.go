@@ -90,7 +90,7 @@ func TestCountActiveJobsReachesTheStateIndexSQLite(t *testing.T) {
 
 	var a sqlArgs
 	plan := sqlitePlan(t, db,
-		"SELECT count(*) FROM jobs WHERE state IN "+a.bindList(nonTerminalStateStrings())+" AND deleted_at IS NULL",
+		"SELECT count(*), count(CASE WHEN state = 'held' THEN 1 END) FROM jobs WHERE state IN "+a.bindList(nonTerminalStateStrings())+" AND deleted_at IS NULL",
 		a.vals...)
 
 	assert.Contains(t, plan, "jobs_state",

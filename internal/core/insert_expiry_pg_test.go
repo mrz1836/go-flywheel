@@ -259,10 +259,10 @@ func TestExpiredHolderReadUsesTheKeysIndexPostgres(t *testing.T) {
 					require.NoError(t, err)
 					plan := strings.Join(lines, "\n")
 					if i == 0 {
-						assertScansOnly(t, plan, "jobs_unique_active_key", mode)
+						assertScansOnly(t, plan, "jobs_active_key", mode)
 						continue
 					}
-					assert.Contains(t, plan, "Bitmap Index Scan on jobs_unique_active_key", mode)
+					assert.Contains(t, plan, "Bitmap Index Scan on jobs_active_key", mode)
 					assert.Contains(t, plan, "Bitmap Index Scan on jobs_unique_key", mode)
 					assert.NotContains(t, plan, "Seq Scan", mode)
 				}

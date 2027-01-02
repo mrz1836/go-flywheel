@@ -14,11 +14,10 @@ import (
 // BenchmarkSweepAndChildrenCalls measures, one call at a time, the statements
 // around a job's own claim and finalize: a sweep that reclaims 100 expired
 // leases and crashes their stubs, a finalize that inserts 10 follow-ups, a
-// child's finalize that ends its group, a flush of 100 captured log
-// lines, and a DBLimiter acquire with its release. It runs on a SQLite file in
-// WAL mode with _txlock=immediate, the configuration the runbook asks a host
-// for; its PostgreSQL mirror is BenchmarkSweepAndChildrenCallsPostgres, which
-// leaves the limiter to BenchmarkDBLimiterAcquirePostgres.
+// child's finalize that ends its group, and a flush of 100 captured log
+// lines. It runs on a SQLite file in WAL mode with _txlock=immediate, the
+// configuration the runbook asks a host for; its PostgreSQL mirror is
+// BenchmarkSweepAndChildrenCallsPostgres.
 //
 // Each call works on rows seeded before the timer starts, so the time and the
 // allocations reported are the call's own. Run it at a fixed count, so every
@@ -26,15 +25,15 @@ import (
 //
 //	go test -run '^$' -bench BenchmarkSweepAndChildrenCalls -benchtime 200x -benchmem ./internal/core/
 func BenchmarkSweepAndChildrenCalls(b *testing.B) {
-	benchSweepAndChildrenCalls(b, openBenchSQLite, true)
+	benchSweepAndChildrenCalls(b, openBenchSQLite)
 }
 
 // benchSweepBatch is how many expired leases one measured sweep reclaims.
 const benchSweepBatch = 100
 
 // benchSweepAndChildrenCalls runs the sub-benchmarks on databases open returns,
-// a fresh one for each; withLimiter adds the limiter's.
-func benchSweepAndChildrenCalls(b *testing.B, open func(*testing.B) *testDB, withLimiter bool) {
+// a fresh one for each.
+func benchSweepAndChildrenCalls(b *testing.B, open func(*testing.B) *testDB) {
 	b.Helper()
 	ctx := context.Background()
 	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
@@ -103,26 +102,6 @@ func benchSweepAndChildrenCalls(b *testing.B, open func(*testing.B) *testDB, wit
 		b.ResetTimer()
 		for i := range b.N {
 			buffers[i].flush(ctx, db, logger, false)
-		}
-	})
-
-	if !withLimiter {
-		return
-	}
-	b.Run("limiterAcquireRelease", func(b *testing.B) {
-		db := open(b)
-		lim, err := NewDBLimiter(db, DBLimiterConfig{MaxConcurrent: 16, HoldTTL: time.Minute})
-		if err != nil {
-			b.Fatal(err)
-		}
-		b.ReportAllocs()
-		b.ResetTimer()
-		for range b.N {
-			g, err := lim.Acquire(ctx, "bench", 1)
-			if err != nil || g.N != 1 {
-				b.Fatalf("granted %d: %v", g.N, err)
-			}
-			lim.Release(ctx, g)
 		}
 	})
 }

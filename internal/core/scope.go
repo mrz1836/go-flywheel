@@ -71,23 +71,24 @@ type scopeTransition struct {
 	action  AuditAction
 	source  []string
 	updates func(now dbClock) map[string]any
-	// wakes wakes the queues of the children each batch changed, once it
-	// commits, when the context carries a hub: the resume. The batch reads no
+	// back is whether it puts the children back to work: the resume. Those under a
+	// limit are then held (holdLimited), and the queues of all that a batch changed
+	// are woken once it commits, when the context carries a hub. The batch reads no
 	// scheduled_at, so a child paused while deferred costs a woken runner one
 	// empty claim.
-	wakes bool
+	back bool
 }
 
-// PauseByParent holds every claimable child of a parent — available, retryable,
-// or scheduled — in the paused state, so no further child is claimed. It is
+// PauseByParent pauses every waiting child of a parent — available, retryable,
+// scheduled, or held — so no further child is claimed. It is
 // state-guarded: a terminal child is never touched (counted in SkippedTerminal),
 // and a running child is left to finalize (counted in SkippedRunning). A running
 // attempt is not interrupted, and its job is not paused: if it is retried or
-// snoozed, it is claimed again. Call again to hold it. A held child still expires
+// snoozed, it is claimed again. Call again to pause it. A paused child still expires
 // at its expiry, as PauseJob says.
 //
 // The work is bounded — one transaction per batch, BatchSize children each —
-// exactly like the lease sweep. A held child leaves the claimable scope, so the
+// exactly like the lease sweep. A paused child leaves the scope, so the
 // loop terminates on a short batch with no cursor. Cancellation is checked between
 // batches and committed batches are kept, so a cancelled pause is partial progress,
 // returned alongside the wrapped context error. A batch that deadlocks with another
@@ -105,7 +106,7 @@ func PauseByParent(ctx context.Context, db Executor, parentJobID string, opts Sc
 	return scopeByParent(ctx, db, parentJobID, opts, scopeTransition{
 		op:      "pause",
 		action:  AuditPaused,
-		source:  claimableStates,
+		source:  stateStrings(pausableStates()),
 		updates: func(now dbClock) map[string]any { return stateUpdates(StatePaused, now) },
 	})
 }
@@ -114,7 +115,8 @@ func PauseByParent(ctx context.Context, db Executor, parentJobID string, opts Sc
 // only jobs paused by PauseByParent — its source state is paused alone — so a child
 // deferred to a future time by its own backoff is not disturbed. A resumed child
 // keeps its scheduled_at, so one paused while deferred stays deferred rather than
-// becoming claimable early, and its expiry, as ResumeJob says.
+// becoming claimable early, and its expiry, as ResumeJob says. One under a limit is
+// held, as ResumeJob leaves it too.
 //
 // It is bounded and cancellable on the same terms as PauseByParent, and records
 // one AuditResumed entry per child it changed the way PauseByParent records its
@@ -125,12 +127,12 @@ func ResumeByParent(ctx context.Context, db Executor, parentJobID string, opts S
 		action:  AuditResumed,
 		source:  []string{string(StatePaused)},
 		updates: func(now dbClock) map[string]any { return stateUpdates(StateAvailable, now) },
-		wakes:   true,
+		back:    true,
 	})
 }
 
 // CancelByParent moves every non-running, non-terminal child of a parent — paused,
-// available, retryable, or scheduled — to the terminal cancelled state, stamping
+// held, available, retryable, or scheduled — to the terminal cancelled state, stamping
 // finalized_at and releasing any lease. A running child is left to finalize
 // (SkippedRunning) and a terminal child is left exactly as it is (SkippedTerminal),
 // so a succeeded child's state and finalized_at are never overwritten.
@@ -186,16 +188,17 @@ func scopeByParent(
 	// terminal children first is what keeps a cancel's own freshly-cancelled rows out
 	// of SkippedTerminal: after the loop those rows are terminal too, and a post-hoc
 	// count could not tell them from ones that were terminal all along.
-	if err := ex.QueryRow(ctx,
-		`SELECT count(*) FROM jobs WHERE parent_job_id = $1 AND state = $2 AND deleted_at IS NULL`,
-		parentJobID, string(StateRunning),
-	).Scan(&result.SkippedRunning); err != nil {
+	count := func(states []string) (n int64, err error) {
+		var a sqlArgs
+		query := "SELECT count(*) FROM jobs WHERE parent_job_id = " + a.bind(parentJobID) +
+			" AND " + inStatesSQL(&a, states) + " AND deleted_at IS NULL"
+		err = ex.QueryRow(ctx, query, a.vals...).Scan(&n)
+		return n, err
+	}
+	if result.SkippedRunning, err = count([]string{string(StateRunning)}); err != nil {
 		return ScopeResult{}, fmt.Errorf("flywheel: %s by parent: count running: %w", t.op, err)
 	}
-	var a sqlArgs
-	terminal := "SELECT count(*) FROM jobs WHERE parent_job_id = " + a.bind(parentJobID) +
-		" AND state IN " + a.bindList(terminalStateStrings()) + " AND deleted_at IS NULL"
-	if err := ex.QueryRow(ctx, terminal, a.vals...).Scan(&result.SkippedTerminal); err != nil {
+	if result.SkippedTerminal, err = count(terminalStateStrings()); err != nil {
 		return ScopeResult{}, fmt.Errorf("flywheel: %s by parent: count terminal: %w", t.op, err)
 	}
 
@@ -259,8 +262,8 @@ func scopeBatch(
 			id, parent string
 			ids        []string
 		)
-		q := "SELECT id, parent_job_id FROM jobs WHERE parent_job_id = " + a.bind(parentJobID) + " AND state IN " +
-			a.bindList(t.source) + " AND deleted_at IS NULL " + limitSQL(&a, dialectOf(ex), batchSize)
+		q := "SELECT id, parent_job_id FROM jobs WHERE parent_job_id = " + a.bind(parentJobID) + " AND " +
+			inStatesSQL(&a, t.source) + " AND deleted_at IS NULL " + limitSQL(&a, dialectOf(ex), batchSize)
 		if e := scanEach(ctx, ex, []any{&id, &parent}, func() { ids = append(ids, id) }, q, a.vals...); e != nil {
 			return e
 		}
@@ -273,9 +276,9 @@ func scopeBatch(
 			return e
 		}
 		now := clockOf(ctx, ex)
-		wakes := t.wakes && wakeupsFrom(ctx) != nil
+		wakes := t.back && wakeupsFrom(ctx) != nil
 		moved, e := updateJobs(ctx, ex, t.updates(now), func(a *sqlArgs) string {
-			return "id IN " + a.bindList(ids) + " AND state IN " + a.bindList(t.source)
+			return "id IN " + a.bindList(ids) + " AND " + inStatesSQL(a, t.source)
 		}, wakes)
 		if e != nil {
 			return e
@@ -284,8 +287,13 @@ func scopeBatch(
 		if changed == 0 {
 			return nil
 		}
+		if t.back {
+			if e := holdLimited(ctx, ex, now, moved...); e != nil {
+				return e
+			}
+		}
 		if wakes {
-			noteRunnable(ctx, ex, queuesOf(moved)...)
+			noteBack(ctx, ex, moved...)
 		}
 		if t.action == AuditCancelled {
 			moves := make([]transition, len(moved))
@@ -307,7 +315,10 @@ func scopeBatch(
 			}
 			changes[i] = auditChange{target: AuditTargetJob, targetID: m.ID, action: t.action, details: details}
 		}
-		return recordAudit(ctx, ex, actor, now, changes)
+		if e := recordAudit(ctx, ex, actor, now, changes); e != nil {
+			return e
+		}
+		return freePlacesOf(ctx, ex, moved, states)
 	})
 	return selected, changed, err
 }

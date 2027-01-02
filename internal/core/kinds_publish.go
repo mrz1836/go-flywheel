@@ -32,7 +32,7 @@ type PublishKindsOpts struct {
 var kindRecordColumns = []string{
 	"description", "args_schema", "example_args", "queue", "priority", "max_attempts", "timeout_ms",
 	"executor_class", "validates_args", "custom_backoff", "classifies_errors", "published_by", "published_at",
-	"on_end", "expires_in_ms",
+	"on_end", "expires_in_ms", "limit_name",
 }
 
 // kindColumns are job_kinds' columns, in the order a publish binds them and
@@ -41,10 +41,10 @@ var kindRecordColumns = []string{
 // it lacks.
 const kindColumns = `kind, description, args_schema, example_args, queue, priority, max_attempts, timeout_ms, ` +
 	`executor_class, validates_args, custom_backoff, classifies_errors, published_by, first_published_at, ` +
-	`published_at, on_end, expires_in_ms`
+	`published_at, on_end, expires_in_ms, limit_name`
 
 // kindColumnCount is how many values one catalog row binds.
-const kindColumnCount = 17
+const kindColumnCount = 18
 
 // listKindsSQL reads the whole catalog, ordered by kind.
 const listKindsSQL = `SELECT ` + kindColumns + ` FROM job_kinds ORDER BY kind`
@@ -52,7 +52,7 @@ const listKindsSQL = `SELECT ` + kindColumns + ` FROM job_kinds ORDER BY kind`
 // publishKindsSQL returns the statement that upserts n catalog rows, each
 // binding kindColumnCount values in kindColumns' order:
 //
-//	INSERT INTO job_kinds (kind, …, expires_in_ms) VALUES ($1, …, $17), …
+//	INSERT INTO job_kinds (kind, …, limit_name) VALUES ($1, …, $18), …
 //	ON CONFLICT (kind) DO UPDATE SET description = excluded.description, …
 //
 // A kind already listed takes every column of kindRecordColumns from the
@@ -80,7 +80,7 @@ func kindDest(r *jobKindRow) []any {
 	return []any{
 		&r.Kind, &r.Description, &r.ArgsSchema, &r.ExampleArgs, &r.Queue, &r.Priority, &r.MaxAttempts,
 		&r.TimeoutMs, &r.ExecutorClass, &r.ValidatesArgs, &r.CustomBackoff, &r.ClassifiesErrors, &r.PublishedBy,
-		&r.FirstPublishedAt, &r.PublishedAt, &r.OnEnd, &r.ExpiresInMs,
+		&r.FirstPublishedAt, &r.PublishedAt, &r.OnEnd, &r.ExpiresInMs, &r.LimitName,
 	}
 }
 
@@ -137,6 +137,10 @@ func PublishKindsWithOptions(ctx context.Context, db Executor, reg *Registry, op
 			ms := k.ExpiresInMs
 			expiresInMs = &ms
 		}
+		var limitName *string
+		if k.LimitName != "" {
+			limitName = &k.LimitName
+		}
 		var onEnd jsonText
 		if len(k.OnEnd) > 0 {
 			if onEnd, err = json.Marshal(k.OnEnd); err != nil {
@@ -146,7 +150,7 @@ func PublishKindsWithOptions(ctx context.Context, db Executor, reg *Registry, op
 		args = append(args,
 			k.Kind, k.Description, jsonOrNull(jsonText(k.ArgsSchema)), jsonOrNull(jsonText(k.ExampleArgs)),
 			k.Queue, k.Priority, k.MaxAttempts, timeoutMs, string(k.ExecutorClass), k.ValidatesArgs, k.CustomBackoff,
-			k.ClassifiesErrors, publisher, now, now, jsonOrNull(onEnd), expiresInMs)
+			k.ClassifiesErrors, publisher, now, now, jsonOrNull(onEnd), expiresInMs, limitName)
 	}
 	_, err = withSQLiteTimes(db).Exec(ctx, publishKindsSQL(len(kinds)), args...)
 	if err != nil {
@@ -187,7 +191,7 @@ func ListKinds(ctx context.Context, db Executor) ([]KindRecord, error) {
 			FirstPublishedAt: row.FirstPublishedAt,
 			PublishedAt:      row.PublishedAt,
 		}
-		out[i].TimeoutMs, out[i].ExpiresInMs = deref(row.TimeoutMs), deref(row.ExpiresInMs)
+		out[i].TimeoutMs, out[i].ExpiresInMs, out[i].LimitName = deref(row.TimeoutMs), deref(row.ExpiresInMs), deref(row.LimitName)
 		// Best effort, like a JobDetail's: a list that does not decode is a hand-written row.
 		if stored := storedJSON(row.OnEnd); stored != nil && json.Unmarshal(stored, &out[i].OnEnd) != nil {
 			out[i].OnEnd = nil

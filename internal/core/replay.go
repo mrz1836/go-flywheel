@@ -3,6 +3,7 @@ package core
 import (
 	"context"
 	"fmt"
+	"math/bits"
 	"slices"
 	"strings"
 	"time"
@@ -19,6 +20,9 @@ import (
 // RetryJobWithOptions is the way to re-queue such a job deliberately.
 // RetryOpts.IfState is refused with a *ValidationError: States chooses a replay's
 // jobs.
+//
+// A job under a limit (InsertOpts.Limit) is held where another would be available, until it is
+// due and its limit lets it in, as RetryJob leaves one.
 //
 // It clears an expiry (InsertOpts.ExpiresAt) that the job's new due time reaches, each by
 // its own under a Stagger, or that has passed, as RetryJobWithOptions does. A later one
@@ -135,8 +139,8 @@ func (o ReplayOpts) replayStates() []JobState {
 // exactly the children it changed. An actor the history can't record is refused
 // with a *ValidationError before anything is read.
 func ReplayByParent(ctx context.Context, db Executor, parentJobID string, opts ReplayOpts) (ScopeResult, error) {
-	scope := func(a *sqlArgs) []string {
-		return applyKindFilter(a, []string{"parent_job_id = " + a.bind(parentJobID)}, opts.Kinds)
+	scope := func(a *sqlArgs, states []string) []string {
+		return applyKindFilter(a, []string{"parent_job_id = " + a.bind(parentJobID), inStatesSQL(a, states)}, opts.Kinds)
 	}
 	return replay(ctx, db, scope, "replay by parent", auditScope{via: "parent", parentJobID: parentJobID}, opts)
 }
@@ -159,16 +163,17 @@ func Replay(ctx context.Context, db Executor, opts ReplayOpts) (ScopeResult, err
 	if len(opts.Kinds) == 0 && opts.FailedSince.IsZero() {
 		return ScopeResult{}, ErrReplayUnbounded
 	}
-	scope := func(a *sqlArgs) []string {
-		return applyKindFilter(a, nil, opts.Kinds)
+	scope := func(a *sqlArgs, states []string) []string {
+		return applyKindFilter(a, []string{"state IN " + a.bindList(states)}, opts.Kinds)
 	}
 	return replay(ctx, db, scope, "replay", auditScope{via: "replay"}, opts)
 }
 
 // replayScope writes the conditions that bound a replay's cohort, its lineage
-// and its kinds, binding each value on a, for a statement on jobs to join with
-// AND into its own.
-type replayScope func(a *sqlArgs) []string
+// and its kinds, to the jobs in one of states, binding each value on a, for a statement on
+// jobs to join with AND into its own. It writes the states because they are what finds the jobs
+// of a Replay, and must not be where the parent does (inStatesSQL).
+type replayScope func(a *sqlArgs, states []string) []string
 
 // applyKindFilter adds the kind bound to conds when kinds names any, binding
 // each kind on a, and returns conds as they were otherwise. It is shared by both
@@ -264,29 +269,27 @@ func replay(
 	// the replay's own freshly-available rows out of SkippedTerminal: after the loop
 	// those rows are available, and a post-hoc count could not tell them from ones
 	// that were never targeted.
-	if result.SkippedRunning, err = countReplayScope(ctx, ex, scope, func(a *sqlArgs) []string {
-		return []string{"state = " + a.bind(string(StateRunning))}
-	}); err != nil {
+	if result.SkippedRunning, err = countReplayScope(ctx, ex, scope, []string{string(StateRunning)}, nil); err != nil {
 		return ScopeResult{}, fmt.Errorf("flywheel: %s: count running: %w", label, err)
 	}
-	if result.SkippedTerminal, err = countReplayScope(ctx, ex, scope, func(a *sqlArgs) []string {
-		terminal, untargeted := "state IN "+a.bindList(terminalStateStrings()), "state NOT IN "+a.bindList(stateStrs)
+	if result.SkippedTerminal, err = countReplayScope(ctx, ex, scope, terminalStateStrings(), func(a *sqlArgs) []string {
+		untargeted := "state NOT IN " + a.bindList(stateStrs)
 		if slices.Contains(states, StateSucceeded) {
 			untargeted = "(" + untargeted + " OR kind = '" + BatchKind + "')"
 		}
-		return []string{terminal, untargeted}
+		return []string{untargeted}
 	}); err != nil {
 		return ScopeResult{}, fmt.Errorf("flywheel: %s: count terminal: %w", label, err)
 	}
 	// The row of a batch has always succeeded, and there is nothing in it to run again.
 	if slices.Contains(states, StateSucceeded) {
 		all := scope
-		scope = func(a *sqlArgs) []string { return append(all(a), notBatchSQL) }
+		scope = func(a *sqlArgs, states []string) []string { return append(all(a, states), notBatchSQL) }
 	}
 	// A targeted job that is finished while its attempt is still running is left as it is, and
 	// counted with the running attempts the replay never interrupts.
 	if namesFenced(stateStrs) {
-		running, err := countReplayScope(ctx, ex, scope, func(a *sqlArgs) []string {
+		running, err := countReplayScope(ctx, ex, scope, stateStrings(fencedStates()), func(a *sqlArgs) []string {
 			return since(a, []string{fencedAttemptStillRuns("jobs")})
 		})
 		if err != nil {
@@ -300,9 +303,8 @@ func replay(
 	// per batch. Only counted when staggering — the common uniform replay skips it.
 	total := 0
 	if opts.Stagger > 0 {
-		n, err := countReplayScope(ctx, ex, scope, func(a *sqlArgs) []string {
-			conds := skipAttemptsStillRunning([]string{"state IN " + a.bindList(stateStrs)}, stateStrs)
-			return since(a, conds)
+		n, err := countReplayScope(ctx, ex, scope, stateStrs, func(a *sqlArgs) []string {
+			return since(a, skipAttemptsStillRunning(nil, stateStrs))
 		})
 		if err != nil {
 			return ScopeResult{}, fmt.Errorf("flywheel: %s: count changeable: %w", label, err)
@@ -366,13 +368,17 @@ func skipAttemptsStillRunning(conds, stateStrs []string) []string {
 	return append(conds, "NOT "+fencedAttemptStillRuns("jobs"))
 }
 
-// countReplayScope counts, on ex, the live jobs in scope that also match the
-// conditions more writes. The values bind in the order the conditions are
-// written: the scope's, then more's.
-func countReplayScope(ctx context.Context, ex Executor, scope replayScope, more func(a *sqlArgs) []string) (int64, error) {
+// countReplayScope counts, on ex, the jobs in scope and in one of states, soft-deleted ones
+// left out, that also match the conditions more writes, if any. The values bind in the order
+// the conditions are written: the scope's, then more's.
+func countReplayScope(
+	ctx context.Context, ex Executor, scope replayScope, states []string, more func(a *sqlArgs) []string,
+) (int64, error) {
 	var a sqlArgs
-	conds := scope(&a)
-	conds = append(conds, more(&a)...)
+	conds := scope(&a, states)
+	if more != nil {
+		conds = append(conds, more(&a)...)
+	}
 	var n int64
 	err := ex.QueryRow(ctx, "SELECT count(*) FROM jobs WHERE "+strings.Join(conds, " AND ")+" AND deleted_at IS NULL",
 		a.vals...).Scan(&n)
@@ -446,7 +452,7 @@ type replayCandidate struct {
 // advancing a keyset cursor over id.
 //
 // No job goes live while another holds its UniqueActiveKey, because
-// jobs_unique_active_key allows one live job per key and a violation would fail
+// jobs_active_key allows one live job per key and a violation would fail
 // the batch. The SELECT reads, with each row, whether another job holds its key
 // live (activeKeyHeld), and
 // liveReplayCandidates keeps the rows that may go live: every unkeyed row and, per
@@ -509,7 +515,7 @@ func replayBatch(
 		// Stagger's first jobs are due at once, so it wakes.
 		wakes := wakeupsFrom(ctx) != nil && opts.Delay <= 0
 		replayed, e := updateJobs(ctx, ex, upd, func(a *sqlArgs) string {
-			guard := "id IN " + a.bindList(live) + " AND state IN " + a.bindList(stateStrs) + " AND NOT " + activeKeyHeld("jobs")
+			guard := "id IN " + a.bindList(live) + " AND " + inStatesSQL(a, stateStrs) + " AND NOT " + activeKeyHeld("jobs")
 			if namesFenced(stateStrs) {
 				guard += " AND NOT " + fencedAttemptStillRuns("jobs")
 			}
@@ -519,17 +525,23 @@ func replayBatch(
 			return e
 		}
 		b.changed = int64(len(replayed))
+		if err := holdLimited(ctx, ex, clockOf(ctx, ex), replayed...); err != nil {
+			return err
+		}
 		if wakes {
-			noteRunnable(ctx, ex, queuesOf(replayed)...)
+			noteBack(ctx, ex, replayed...)
 		}
 		moves := make([]transition, len(replayed))
 		for i, r := range replayed {
-			moves[i] = transition{JobID: r.ID, From: states[r.ID], To: StateAvailable, HasNext: r.HasNext}
+			moves[i] = transition{JobID: r.ID, From: states[r.ID], To: r.backAs(), HasNext: r.HasNext}
 		}
 		if err := afterTransitions(ctx, ex, moves); err != nil {
 			return err
 		}
-		return recordAudit(ctx, ex, actor, clockOf(ctx, ex), replayChanges(replayed, states, opts, audit))
+		if err := recordAudit(ctx, ex, actor, clockOf(ctx, ex), replayChanges(replayed, states, opts, audit)); err != nil {
+			return err
+		}
+		return freePlacesOf(ctx, ex, replayed, states)
 	})
 	return b, err
 }
@@ -548,7 +560,7 @@ func readReplayBatch(
 	batchSize int,
 ) ([]replayCandidate, error) {
 	var a sqlArgs
-	conds := skipAttemptsStillRunning(append(scope(&a), "state IN "+a.bindList(stateStrs)), stateStrs)
+	conds := skipAttemptsStillRunning(scope(&a, stateStrs), stateStrs)
 	if !opts.FailedSince.IsZero() {
 		conds = append(conds, "finalized_at >= "+a.bind(opts.FailedSince))
 	}
@@ -603,7 +615,7 @@ func liveReplayCandidates(rows []replayCandidate) []string {
 
 // activeKeyHeld is a correlated SQL predicate over the row the query names outer,
 // a jobs row or a projection of its id and unique_active_key: true when another
-// job holds that row's UniqueActiveKey live. It is jobs_unique_active_key's own
+// job holds that row's UniqueActiveKey live. It is jobs_active_key's own
 // predicate — the key, in exactly the index's live states, on an aliased jobs with
 // no deleted_at condition, since the index has none — so it is true exactly when
 // the index would reject the row going live. A row with no key matches nothing.
@@ -653,10 +665,12 @@ func scheduledAtValue(ids []string, base time.Time, window time.Duration, total,
 
 // staggerOffset is how far into window job i of total lands: window*i/total,
 // which never decreases as i grows and is always short of window. The product is
-// mulDiv's, since three hours times a million jobs is past an int64 of
+// taken at 128 bits, since three hours times a million jobs is past an int64 of
 // nanoseconds. total is counted before the walk, so a cohort that grew since can
 // reach an i at or past it, and that job takes the last slot. window and total
-// are positive.
+// are positive, and i is not negative, so the quotient is short of window.
 func staggerOffset(window time.Duration, i, total int64) time.Duration {
-	return time.Duration(mulDiv(int64(window), min(i, total-1), total))
+	hi, lo := bits.Mul64(uint64(window), uint64(min(i, total-1))) //nolint:gosec // neither is negative
+	offset, _ := bits.Div64(hi, lo, uint64(total))                //nolint:gosec // it is positive
+	return time.Duration(offset)                                  //nolint:gosec // it is short of window
 }

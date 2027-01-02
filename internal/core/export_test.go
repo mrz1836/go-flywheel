@@ -53,13 +53,10 @@ func TestSchemaDiff(t *testing.T) {
 
 	refused := newBareSQLite(t)
 	installLegacySchema(t, refused)
-	_, err := refused.Exec(t.Context(), `DROP TABLE limiter_holds`)
-	require.NoError(t, err)
-	_, err = refused.Exec(t.Context(), `CREATE TABLE limiter_holds (token text, resource text NOT NULL, n text NOT NULL,
-		expires_at datetime NOT NULL, PRIMARY KEY (token))`)
-	require.NoError(t, err)
+	mustExec(t, refused, `ALTER TABLE job_periodics DROP COLUMN interval_seconds`)
+	mustExec(t, refused, `ALTER TABLE job_periodics ADD COLUMN interval_seconds text`)
 	assertSchemaDiffRefuses(t, refused, []SchemaDrift{
-		{Table: "limiter_holds", Column: "n", Kind: SchemaDriftType, Expected: "INTEGER", Found: "TEXT"},
+		{Table: "job_periodics", Column: "interval_seconds", Kind: SchemaDriftType, Expected: "INTEGER", Found: "TEXT"},
 	})
 
 	stmts, err := SchemaDiff(t.Context(), newDB(t))

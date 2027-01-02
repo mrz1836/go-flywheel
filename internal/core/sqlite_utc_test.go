@@ -212,7 +212,7 @@ func assertEveryTimeIsCanonical(t testing.TB, db Executor) {
 			}
 		}
 	}
-	assert.Equal(t, 37, checked, "the runtime's sixteen tables carry 37 time columns")
+	assert.Equal(t, 42, checked, "the runtime's seventeen tables carry 42 time columns")
 }
 
 // TestMigrateRewritesAMixedZoneDatabaseSQLite proves Migrate converts every time

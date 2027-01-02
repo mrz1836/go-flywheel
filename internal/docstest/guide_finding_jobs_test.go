@@ -57,7 +57,7 @@ func findingQuery(ctx context.Context, db flywheel.Executor) (flywheel.JobPage, 
 // findingExplorerIndexes installs two of the opt-in indexes with the schema.
 func findingExplorerIndexes(ctx context.Context, db flywheel.Executor) error {
 	// snippet:explorer-indexes
-	set, err := flywheel.ExplorerIndexSet("postgres") // kind, queue, state, tags
+	set, err := flywheel.ExplorerIndexSet("postgres") // kind, queue, state, tags, limit
 	if err != nil {
 		return err
 	}

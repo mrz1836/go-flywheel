@@ -39,6 +39,7 @@ var facadeExempt = map[string]string{
 	"StepRunnerJob":  "is StepRunner for one job, for the same packages",
 	"WhyNotClaimed":  "says why StepRunnerJob would refuse a job, without running one, for the same packages",
 	"JobNotDueError": "is StepRunnerJob's refusal of a job whose time has not come, for the same packages",
+	"JobHeldError":   "is StepRunnerJob's refusal of a job whose limit has no room for it, for the same packages",
 	"WithEnded":      "makes a job that follows another without enqueueing one, for flywheeltest, which has it for a host's tests",
 	"NextDue":        "reads when the next job or schedule is due, for the same packages",
 	"NextExpiry":     "reads which job expires next, for the same packages",

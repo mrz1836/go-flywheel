@@ -55,9 +55,10 @@ type KindInfo struct {
 	TimeoutMs        int             `json:"timeout_ms,omitempty"`    // its Defaults' timeout, else its Timeouter's; 0 leaves the runner's
 	ExpiresInMs      int64           `json:"expires_in_ms,omitempty"` // its Defaults' ExpiresIn, how long after it is due a job may still start; 0 when it declares none
 	ExecutorClass    ExecutorClass   `json:"executor_class,omitempty"`
-	ValidatesArgs    bool            `json:"validates_args"`    // implements ArgsValidator
-	CustomBackoff    bool            `json:"custom_backoff"`    // implements Retryable
-	ClassifiesErrors bool            `json:"classifies_errors"` // implements Classifier
+	LimitName        string          `json:"limit_name,omitempty"` // the limit its Defaults put its jobs under; empty when they name none
+	ValidatesArgs    bool            `json:"validates_args"`       // implements ArgsValidator
+	CustomBackoff    bool            `json:"custom_backoff"`       // implements Retryable
+	ClassifiesErrors bool            `json:"classifies_errors"`    // implements Classifier
 	// OnEnd is what follows the end of every job of the kind, by its Defaults. A field an
 	// entry leaves out is decided when a job is inserted or ends (Continuation).
 	OnEnd []ContinuationView `json:"on_end,omitempty"`
@@ -161,6 +162,7 @@ func describeKind[A Args](kind string, w Worker[A], d *kindDefaults) KindInfo {
 		info.Priority = orInt(d.priority, defaultPriority)
 		info.MaxAttempts = orInt(d.maxAttempts, defaultMaxAttempts)
 		info.ExecutorClass = d.executorClass
+		info.LimitName = d.limitName
 		if d.timeout > 0 {
 			info.TimeoutMs = int(d.timeout.Milliseconds())
 		}

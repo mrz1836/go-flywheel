@@ -45,6 +45,8 @@ func newJobsCmd(configPath *string) *cobra.Command {
 // repeated flag matches any of its values; different flags must all match.
 type jobFilterFlags struct {
 	states, kinds, queues, tags []string
+	limitNames, limitKeys       []string
+	holds                       []string
 	parent, source              string
 	createdAfter, createdBefore string
 	errorClasses                []string
@@ -59,6 +61,12 @@ func (f *jobFilterFlags) register(cmd *cobra.Command) {
 	cmd.Flags().StringArrayVar(&f.kinds, "kind", nil, "filter by job kind; repeat for any of several")
 	cmd.Flags().StringArrayVar(&f.queues, "queue", nil, "filter by queue; repeat for any of several")
 	cmd.Flags().StringArrayVar(&f.tags, "tag", nil, "filter by tag: a job carrying any of the repeated tags")
+	cmd.Flags().StringArrayVar(&f.limitNames, "limit-name", nil,
+		"filter by the name of the limit, whatever the key; repeat for any of several")
+	cmd.Flags().StringArrayVar(&f.limitKeys, "limit-key", nil,
+		"filter by limit and key: name=key, or a name alone for the jobs without a key; repeat for any of several")
+	cmd.Flags().StringArrayVar(&f.holds, "hold", nil,
+		"only held jobs, by why: limit waits for its limit to have room, due for its time; repeat for either")
 	cmd.Flags().StringVar(&f.parent, "parent", "", "only the children of this job, by its id")
 	cmd.Flags().StringVar(&f.source, "source", "", "only the jobs that follow this job, by its id: its continuations, and its batch's")
 	cmd.Flags().StringVar(&f.createdAfter, "created-after", "", "only jobs created at or after this RFC 3339 time")
@@ -85,7 +93,13 @@ func (f *jobFilterFlags) query() (flywheel.JobQuery, error) {
 	for _, c := range f.errorClasses {
 		q.ErrorClasses = append(q.ErrorClasses, flywheel.ErrorClass(c))
 	}
-	var err error
+	for _, r := range f.holds {
+		q.HoldReasons = append(q.HoldReasons, flywheel.HoldReason(r))
+	}
+	err := limitFilter(&q, f.limitNames, f.limitKeys)
+	if err != nil {
+		return flywheel.JobQuery{}, err
+	}
 	if q.CreatedFrom, err = parseCreatedFlag("--created-after", f.createdAfter); err != nil {
 		return flywheel.JobQuery{}, err
 	}
@@ -527,6 +541,12 @@ func writeJobDetail(out io.Writer, job flywheel.JobDetail, runs []flywheel.JobRu
 		state += " (it has expired, and waits for the scheduler to end it)"
 	}
 	field("state", state)
+	if job.Limit != nil {
+		field("limit", job.Limit.String())
+	}
+	if job.Hold != nil {
+		field("held", describeHold(*job.Hold, now))
+	}
 	field("attempt", fmt.Sprintf("%d/%d", job.Attempt, job.MaxAttempts))
 	field("priority", strconv.Itoa(job.Priority))
 	field("enqueued", localTime(job.EnqueuedAt))
@@ -621,7 +641,7 @@ func newJobsRetryCmd(configPath *string) *cobra.Command {
 	cmd := &cobra.Command{
 		Use:   "retry <job-id>",
 		Short: "Return a job to available so it runs again",
-		Long: `A waiting, failed, or paused job returns to available. A terminal job
+		Long: `A waiting, failed, paused, or held job returns to available. A terminal job
 (succeeded, cancelled, discarded, expired) needs --force. A cancelled or expired
 job whose attempt still runs is refused until that attempt returns. A running job is
 refused: wait for it to finish, or pass --allow-running to re-queue it while its

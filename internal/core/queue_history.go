@@ -38,13 +38,14 @@ type QueueDepthPoint struct {
 	// sampler was off, or the queue held no live job — and every count is then
 	// zero.
 	Samples int `json:"samples"`
-	// Ready, ScheduledAhead, Running, Paused, and OldestReadyAge are each the
+	// Ready, ScheduledAhead, Running, Paused, Held, and OldestReadyAge are each the
 	// bucket's maximum over its samples, so a spike shows rather than averaging
 	// away. Each sample is QueueDepth's reading at its instant.
 	Ready          int64         `json:"ready"`
 	ScheduledAhead int64         `json:"scheduled_ahead"`
 	Running        int64         `json:"running"`
 	Paused         int64         `json:"paused"`
+	Held           int64         `json:"held"`
 	OldestReadyAge time.Duration `json:"oldest_ready_age"`
 }
 
@@ -103,7 +104,7 @@ func QueueDepthHistory(ctx context.Context, db Executor, p QueueHistoryParams) (
 	)
 	// One destination list for the whole history: a day of minute samples is
 	// 1,440 rows.
-	dest := []any{&sampled, &s.Ready, &s.ScheduledAhead, &s.Running, &s.Paused, &s.OldestReadyMs}
+	dest := []any{&sampled, &s.Ready, &s.ScheduledAhead, &s.Running, &s.Paused, &s.OldestReadyMs, &s.Held}
 	for rows.Next() {
 		if err := rows.Scan(dest...); err != nil {
 			return nil, fmt.Errorf("flywheel: QueueDepthHistory: scan: %w", err)
@@ -121,6 +122,7 @@ func QueueDepthHistory(ctx context.Context, db Executor, p QueueHistoryParams) (
 		pt.ScheduledAhead = max(pt.ScheduledAhead, s.ScheduledAhead)
 		pt.Running = max(pt.Running, s.Running)
 		pt.Paused = max(pt.Paused, s.Paused)
+		pt.Held = max(pt.Held, s.Held)
 		pt.OldestReadyAge = max(pt.OldestReadyAge, time.Duration(s.OldestReadyMs)*time.Millisecond)
 	}
 	if err := rows.Err(); err != nil {
@@ -134,7 +136,7 @@ func QueueDepthHistory(ctx context.Context, db Executor, p QueueHistoryParams) (
 
 // queueHistorySQL reads one queue's samples in [$2, $3), oldest first: one
 // range of job_queue_samples' primary key, (queue, sampled_at).
-const queueHistorySQL = `SELECT sampled_at, ready, scheduled_ahead, running, paused, oldest_ready_ms ` +
+const queueHistorySQL = `SELECT sampled_at, ready, scheduled_ahead, running, paused, oldest_ready_ms, held ` +
 	`FROM job_queue_samples WHERE queue = $1 AND sampled_at >= $2 AND sampled_at < $3 ORDER BY sampled_at`
 
 // historyStep resolves a history's bucket width for [from, to): a positive
@@ -190,8 +192,8 @@ func (s *Scheduler) sampleQueuesOnce(ctx context.Context) {
 // writeQueueSamples binds them, and queueSampleColumnCount the values one sample
 // binds.
 const (
-	queueSampleColumns     = `queue, sampled_at, ready, scheduled_ahead, running, paused, oldest_ready_ms`
-	queueSampleColumnCount = 7
+	queueSampleColumns     = `queue, sampled_at, ready, scheduled_ahead, running, paused, oldest_ready_ms, held`
+	queueSampleColumnCount = 8
 )
 
 // insertQueueSamplesSQL is the statement that writes n samples, one VALUES
@@ -201,8 +203,8 @@ const (
 //	INSERT INTO job_queue_samples (queue, sampled_at, …) VALUES ($1, $2, …), …
 //	ON CONFLICT DO NOTHING
 //
-// At seven values a queue, a statement fits 4,680 queues under SQLite's limit
-// of 32,766 values and 9,362 under PostgreSQL's 65,535, so writeQueueSamples
+// At eight values a queue, a statement fits 4,095 queues under SQLite's limit
+// of 32,766 values and 8,191 under PostgreSQL's 65,535, so writeQueueSamples
 // sends one for a sample of every queue but the widest.
 func insertQueueSamplesSQL(n int) string {
 	const head = `INSERT INTO job_queue_samples (` + queueSampleColumns + `) VALUES `
@@ -250,7 +252,7 @@ func writeQueueSamples(ctx context.Context, ex Executor, depths []QueueDepth, no
 		args := make([]any, 0, len(chunk)*queueSampleColumnCount)
 		for _, d := range chunk {
 			args = append(args, d.Queue, now, d.Ready, d.ScheduledAhead, d.Running, d.Paused,
-				d.OldestReadyAge.Milliseconds())
+				d.OldestReadyAge.Milliseconds(), d.Held)
 		}
 		if _, err := ex.Exec(ctx, insertQueueSamplesSQL(len(chunk)), args...); err != nil {
 			return err

@@ -20,6 +20,7 @@ const schemaSetupDoc = "../../docs/guides/schema-setup.md"
 var numberWords = []string{
 	"zero", "one", "two", "three", "four", "five", "six", "seven", "eight", "nine", "ten",
 	"eleven", "twelve", "thirteen", "fourteen", "fifteen", "sixteen", "seventeen", "eighteen", "nineteen", "twenty",
+	"twenty-one", "twenty-two", "twenty-three", "twenty-four", "twenty-five",
 }
 
 // schemaSetupGuide returns the whole schema-setup guide, with its line breaks

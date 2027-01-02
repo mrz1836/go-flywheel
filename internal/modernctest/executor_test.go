@@ -3,6 +3,7 @@ package modernctest_test
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"path/filepath"
 	"sync"
 	"sync/atomic"
@@ -359,6 +360,69 @@ func TestModerncRunsJobsSideBySide(t *testing.T) {
 			requireEachRanOnce(t, ex, jobs)
 		})
 	}
+}
+
+// TestModerncKeepsToALimit proves that what lets held jobs in works on this driver, which gives
+// a time back by the column it is in: no more jobs of a key run at once than its rule allows,
+// they start no faster than that, and all run, one of them after a failure.
+func TestModerncKeepsToALimit(t *testing.T) {
+	t.Parallel()
+	_, ex := openMigrated(t, filepath.Join(t.TempDir(), "jobs.db"))
+	require.NoError(t, flywheel.DeclareLimits(t.Context(), ex, map[string]flywheel.LimitRule{
+		"customer": {MaxConcurrent: 2, Rate: 50, Interval: time.Second},
+	}))
+	const jobs = 12
+	for range jobs {
+		_, err := flywheel.Insert(t.Context(), flywheel.NewClient(ex), sendReport{}, flywheel.InsertOpts{
+			Limit: flywheel.LimitKey{Name: "customer", Key: "42"},
+		})
+		require.NoError(t, err)
+	}
+	var calls, working, most atomic.Int32
+	began := time.Now()
+	require.NoError(t, drain(t, runner(t, ex, 4, func(context.Context) error {
+		if n := working.Add(1); n > most.Load() {
+			most.Store(n)
+		}
+		defer working.Add(-1)
+		time.Sleep(5 * time.Millisecond)
+		if calls.Add(1) == 1 {
+			return errors.New("not yet")
+		}
+		return nil
+	})))
+	assert.EqualValues(t, jobs+1, calls.Load())
+	assert.LessOrEqual(t, most.Load(), int32(2))
+	assert.Greater(t, time.Since(began), jobs*20*time.Millisecond, "a start each 20 ms")
+	reclaimed, err := flywheel.Sweep(t.Context(), ex)
+	require.NoError(t, err)
+	assert.Zero(t, reclaimed)
+}
+
+// TestModerncListsLimits proves that the limits, their keys and the times of both are read on this
+// driver.
+func TestModerncListsLimits(t *testing.T) {
+	t.Parallel()
+	_, ex := openMigrated(t, filepath.Join(t.TempDir(), "jobs.db"))
+	ctx, client := t.Context(), flywheel.NewClient(ex)
+	slow := flywheel.LimitKey{Name: "slow-api", Key: "7"}
+	require.NoError(t, flywheel.SetLimit(ctx, ex, slow.Name, &flywheel.LimitRule{Rate: 1, Interval: time.Hour}))
+	for range 2 {
+		_, err := flywheel.Insert(ctx, client, sendReport{}, flywheel.InsertOpts{Queue: "slow", Limit: slow})
+		require.NoError(t, err)
+	}
+	_, err := flywheel.Sweep(ctx, ex)
+	require.NoError(t, err)
+	keys, err := flywheel.ListLimitKeys(ctx, ex, flywheel.LimitKeysParams{Name: slow.Name})
+	require.NoError(t, err)
+	require.Len(t, keys.Items, 1)
+	assert.Equal(t, flywheel.JobCount{N: 1}, keys.Items[0].InUse)
+	assert.Equal(t, flywheel.JobCount{N: 1}, keys.Items[0].Held)
+	assert.WithinDuration(t, time.Now().Add(time.Hour), *keys.Items[0].NextStart, time.Minute)
+	limits, err := flywheel.ListLimits(ctx, ex)
+	require.NoError(t, err)
+	require.Len(t, limits, 1)
+	assert.WithinDuration(t, time.Now(), *limits[0].UpdatedAt, time.Minute)
 }
 
 // TestModerncLosesNoFinalizeWithoutTxlock proves runners that share a file, each of

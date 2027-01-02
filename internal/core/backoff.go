@@ -12,12 +12,12 @@ const backoffJitterSpread = 0.5 // ±25% — the jitter multiplier spans [0.75, 
 
 // sleep waits d out, reporting ctx's error when the wait was cut short.
 func sleep(ctx context.Context, d time.Duration) error {
-	return sleepUnlessWoken(ctx, d, nil)
+	return sleepUnlessWoken(ctx, d, nil, nil)
 }
 
-// sleepUnlessWoken is sleep that also ends, with no error, when woken closes. A
-// nil woken never closes.
-func sleepUnlessWoken(ctx context.Context, d time.Duration, woken <-chan struct{}) error {
+// sleepUnlessWoken is sleep that also ends, with no error, when woken closes or owing
+// has a token, which it takes. A nil channel never ends it.
+func sleepUnlessWoken(ctx context.Context, d time.Duration, woken, owing <-chan struct{}) error {
 	if d <= 0 {
 		return nil
 	}
@@ -29,6 +29,8 @@ func sleepUnlessWoken(ctx context.Context, d time.Duration, woken <-chan struct{
 	case <-timer.C:
 		return nil
 	case <-woken:
+		return nil
+	case <-owing:
 		return nil
 	}
 }

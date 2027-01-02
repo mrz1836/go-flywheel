@@ -38,8 +38,9 @@ If your database is behind the release you run, start with
 | Question | API | Served by | Median at 1M runs |
 |---|---|---|---|
 | What is running now, for how long, is it stuck? | `ListRunning` | `jobs_running_leased` + `job_runs` PK | 1.9 ms |
-| How deep is each queue, how far behind? | `QueueDepths` | `jobs_ready`, `jobs_state` | 2.1 ms |
+| How deep is each queue, how far behind? | `QueueDepths` | `jobs_ready`, `jobs_state`, `jobs_held` | 2.1 ms |
 | What is in flight, per kind? | `CountActiveByKind` | `jobs_state` | 1.6 ms |
+| Who waits under a [limit](guides/limits-and-admission.md), how many, and by which rule? | `ListLimits`, `ListLimitKeys`, `GetLimitKey` | `job_limits`, `jobs_limit_used`, `jobs_limit_held` | not measured |
 | What just finished, and how? | `ListFinished`, `RecentFailures` | `jobs_finished` | 0.6–0.7 ms |
 | What finished since the last poll? | `ListRunFinishes` | `job_run_finishes` PK + `job_runs` PK | 9 ms |
 | What finished most recently, newest first, paged back? | `RecentRunFinishes` | `job_run_finishes` PK, backwards + `job_runs` PK | as `ListRunFinishes` |
@@ -206,9 +207,11 @@ a live database give your tool's connection the lock timeout you give your own m
 leave the timeout to you on purpose: a `SET` in a file would override yours. The columns that
 `0003_periodic_policies.sql` adds to `job_periodics` and `0005_interrupted_attempts.sql` to `job_stats_hourly` carry
 constant defaults, which PostgreSQL 11 and later apply from the catalog without rewriting the table, so the lock is held
-only while each statement runs, once it has it. The two that `0006_job_expiry.sql` adds are nullable, with no default. Apply
-the files before step 3: the indexes `jobs_source` and `jobs_expiring` are on columns that `0004_continuations.sql` and
-`0006_job_expiry.sql` add.
+only while each statement runs, once it has it. So do three of `0007_keyed_limits.sql`: `limit_key` of `jobs`, `held` of
+`job_queue_samples` and `runtime_version` of `job_nodes`. What else it adds to `jobs`, and the two columns of
+`0006_job_expiry.sql`, are nullable, with no default. Apply
+the files before step 3: some indexes, `jobs_source`, `jobs_expiry` and `jobs_held` among them, are on columns that a later
+file than the first adds.
 
 **3. Install the storage parameters and the indexes at deploy**, from your install or deploy path:
 
@@ -226,19 +229,21 @@ err := flywheel.InstallIndexesWithOptions(ctx, db, flywheel.IndexOpts{
 The files leave both out on purpose. `InstallIndexes` compares each installed index's definition with the
 runtime's, where `CREATE INDEX IF NOT EXISTS` matches on the name alone; with `Concurrently` it builds a
 missing one with `CREATE INDEX CONCURRENTLY`, which can't run inside a migration's transaction; and it
-repairs a build an interruption left invalid. A concurrent build waits for the transactions already open when it starts — it
+repairs a build an interruption left invalid. Once all are in place it drops an index that they replaced, with
+`Concurrently` by a `DROP INDEX CONCURRENTLY`. A concurrent build waits for the transactions already open when it starts — it
 blocks no one, but it cannot finish before a long-running transaction does. If one is interrupted it leaves
 an *invalid* index behind; `InspectIndexes` reports it (`IndexDrift.Invalid`), and re-running
-`InstallIndexesWithOptions` with `Concurrently` replaces it. Both calls are idempotent, so run them at
-every deploy, after the files.
+`InstallIndexesWithOptions` with `Concurrently` [builds it again](DATABASE.md#an-invalid-index), a unique one in its place,
+without freeing a key it holds. Two installs at the same moment can fail one of them with `deadlock detected`, and that
+one's next run completes what is missing. Both calls are idempotent, so run them at every deploy, after the files.
 
 **4. Keep the parity check in CI.** For a schema that matches this release, the gaps, the index drift and
 the storage drift are empty, and the strict report has no entry with `Compatible` false:
 
 ```go
 schemaGaps, _ := flywheel.InspectSchema(ctx, db)              // missing tables and columns, and obsolete columns
-indexDrift, _ := flywheel.InspectIndexes(ctx, db)             // missing, drifted, or invalid indexes
-storageDrift, _ := flywheel.InspectStorageParameters(ctx, db) // the jobs table's storage parameters
+indexDrift, _ := flywheel.InspectIndexes(ctx, db)             // missing, drifted, invalid, or retired indexes
+storageDrift, _ := flywheel.InspectStorageParameters(ctx, db) // the storage parameters of jobs and job_keys
 // Also each column whose type, default or nullability differs, and each table whose primary key does,
 // with Compatible set where the runtime works with it unchanged (a uuid id column, say).
 strict, _ := flywheel.InspectSchemaWithOptions(ctx, db, flywheel.InspectSchemaOpts{Strict: true})
@@ -327,7 +332,8 @@ of the previous release never reads or writes what the release added, so it keep
 something new once the deploy has replaced the previous release's processes. A schedule's overlap and
 catch-up policies, for one, take effect once every scheduler runs the release that brings them: a
 scheduler of the previous release that leads meanwhile fires every schedule as `allow` and `missed`. The first
-[expiry](UPGRADING.md#no-expiry-before-every-process-is-replaced) waits until then too.
+[expiry](UPGRADING.md#no-expiry-before-every-process-is-replaced) and the first
+[limit](UPGRADING.md#no-limit-before-every-process-is-replaced) wait until then too.
 
 **The upgrade from v0.50.0 or older can't be rolled out this way.** Stop every process of the old release first
 ([the upgrade guide](UPGRADING.md#stop-everything-then-migrate)).
@@ -345,7 +351,7 @@ later release starts.
 On a library-owned install:
 
 ```bash
-flywheel doctor # schema: up to date · version: 6 · differences: none · indexes: in sync · …
+flywheel doctor # schema: up to date · version: 7 · differences: none · indexes: in sync · …
 ```
 
 On a host-owned one, the parity check of step 4 above: empty gaps, index drift and storage drift, and no
@@ -359,6 +365,11 @@ recorded version it doesn't carry, since a later release's schema only adds to i
 
 - **Before you go back to a release that doesn't know [expiries](UPGRADING.md#no-expiry-before-every-process-is-replaced),**
   stop giving jobs one, and let those that have one end. Then clear out the jobs that are `expired`, as below.
+- **Before you go back to v0.53.1 or older with jobs under [a limit](UPGRADING.md#no-limit-before-every-process-is-replaced),**
+  stop every process of the newer release, and let the held jobs go, as below. The older one would never run them.
+- **If you have dropped the two tables of the [`DBLimiter`](UPGRADING.md#replace-a-dblimiter),** a runner of v0.53.1 or older
+  that has one refuses to start. The `Migrate` of such a release creates them again, empty. On a host-owned schema, take their two
+  `CREATE TABLE`s from `0001_baseline.sql`.
 - **There is no such way back to v0.50.0 or older.** Those releases would end jobs without enqueueing what follows them.
   Restore the backup you made before that upgrade
   ([how to make one](UPGRADING.md#stop-everything-then-migrate), on SQLite too).
@@ -383,6 +394,14 @@ flywheel jobs ls --state expired      # none is left
   runs that they had are missing from the [stats](#turning-the-stats-on) of the hours that aren't counted yet.
 - **In Go,** a [replay](guides/expiring-jobs.md#bringing-a-job-back) takes them by their state, and so does a
   [`BulkDelete`](guides/job-controls.md#bulk-controls-by-filter).
+
+**Let the held jobs go before you go back.** With every process of the newer release stopped, and before the older one starts:
+
+```sql
+UPDATE jobs SET state = 'available', hold_reason = NULL, hold_until = NULL, held_at = NULL WHERE state = 'held';
+```
+
+The older release then runs each at its time, without a limit.
 
 <br>
 
@@ -444,15 +463,19 @@ building a Scheduler, calls `SweepWithOptions` with its runners' driver, and for
 `priority`, `executor_class`, `parent_job_id`, `source_job_id` (the job this one
 [follows](guides/what-runs-next.md), `NULL` for most), `created_at` (enqueue time), `scheduled_at` (claimable at;
 moves on retry and snooze), `expires_at` (no attempt starts at or after it; `NULL` for a job that never
-[expires](guides/expiring-jobs.md)), `finalized_at` (set once, on reaching a terminal state), `updated_at` (moves on
-every transition, *on every lease renewal*, and on a finished parent when a child ends and something is to follow —
-a liveness signal, not a start time), `deleted_at` (set while the job is deleted, `NULL` otherwise: say
-`deleted_at IS NULL` to read live jobs).
+[expires](guides/expiring-jobs.md)), `limit_name` (the limit the job is under, `NULL` for none), `limit_key` (the key
+the limit counts it by, empty for a job without one), `finalized_at` (set once, on reaching a terminal state),
+`updated_at` (moves on every transition, *on every lease renewal*, and on a finished parent when a child ends
+and something is to follow — a liveness signal, not a start time), `deleted_at` (set while the job is deleted,
+`NULL` otherwise: say `deleted_at IS NULL` to read live jobs).
 
-- **`state` is one of nine.** `available`, `scheduled` and `retryable` wait for a runner, `paused` for a resume, and
-  `running` is at work. `succeeded`, `cancelled`, `discarded` and `expired` are finished, and stay so unless somebody retries
-  the job. In Go, `flywheel.TerminalStates()` and `NonTerminalStates()` have the two lists. In SQL that asks whether a job
+- **`state` is one of ten.** `available`, `scheduled` and `retryable` wait for a runner, `paused` for a resume, `held` for
+  the runtime to let the job go, and `running` is at work. `succeeded`, `cancelled`, `discarded` and `expired` are finished,
+  and stay so unless somebody retries the job. In Go, `flywheel.TerminalStates()` and `NonTerminalStates()` have the two lists. In SQL that asks whether a job
   has finished, `finalized_at IS NOT NULL` needs no list.
+- **Why a job is `held`** is in `hold_reason`: `due` while it waits for its time, `limit` while its limit has no room.
+  `held_at` is since when, and `hold_until` when the runtime looks at it again by itself, if it does. All three are stable
+  for SQL, and `NULL` in every other state.
 - **A job past its `expires_at` that still reads as waiting** is about to be ended by the scheduler. Nothing starts it any
   more.
 - **A row of the kind `flywheel:batch` is no work.** It stands for a [batch](guides/what-runs-next.md#batches), as the
@@ -549,11 +572,11 @@ made the change, and never updated. Rows outlive the jobs and schedules they nam
 |---|---|
 | `id` | the entry's id |
 | `created_at` | when the control made the change, in UTC; the entries one transaction wrote share it and order by `id` |
-| `target_type`, `target_id` | what changed: `job` and the job's id, `periodic` and the schedule's slug, `queue` and the queue's name, `node` and the node's id, or `limiter` and the limiter's resource. `target_id` is text whatever type your schema gives `jobs.id`: compare it with bound values, never join it to another table's key |
-| `action` | `retried`, `replayed`, `cancelled`, `paused`, `resumed`, `deleted`, `restored`, `purged`, `rescheduled` or `reprioritized` on a job; `paused`, `resumed`, `activated`, `deactivated`, `deleted`, `triggered` or `fires_skipped` on a schedule; `paused`, `resumed` or `limits_set` on a queue; `limits_set` on a limiter; or `drain_requested` on a node |
+| `target_type`, `target_id` | what changed: `job` and the job's id, `periodic` and the schedule's slug, `queue` and the queue's name, `node` and the node's id, or `limiter` and the name of a limit, with the key behind it for the rule of one key (`customer=42`). `target_id` is text whatever type your schema gives `jobs.id`: compare it with bound values, never join it to another table's key |
+| `action` | `retried`, `replayed`, `cancelled`, `paused`, `resumed`, `deleted`, `restored`, `purged`, `rescheduled` or `reprioritized` on a job; `paused`, `resumed`, `activated`, `deactivated`, `deleted`, `triggered` or `fires_skipped` on a schedule; `paused`, `resumed` or `limits_set` on a queue; `limits_set` on a limit; or `drain_requested` on a node |
 | `actor_type`, `actor_id` | who ran the control: `user`, `agent`, or `system` (a control called with no actor), and the host's id for them |
 | `reason`, `source`, `request_id` | why they ran it, the channel they used (`cli` from the CLI), and the request it came from; `''` when absent |
-| `details` | a JSON object: `from_state` on every job entry; the retry options (`force`, `allow_running`, `reset_attempts`, `budget`, `delay_ms`) on `retried` and `replayed`; `was_running` on `cancelled`; `kind` and `state` on `deleted`, `restored` and `purged`, with the `unique_key` and `unique_active_key` a `deleted` job had and the `deleted_at` of a `restored` one; `from` and `to`, the old and new time in UTC or priority, on `rescheduled` and `reprioritized`; `cleared_expiry`, the [expiry](guides/expiring-jobs.md#bringing-a-job-back) in UTC that a `retried` or `rescheduled` job had and lost; `via` (`parent`, `replay` or `bulk`) on the entries a batched control wrote, with `parent_job_id` for `parent` and `operation_id` for `bulk`; `job_id`, the job the run enqueued, on `triggered`; `from` and `to`, the next fire before and after in UTC, on `fires_skipped`; `from` and `to`, the limit before and after, on `limits_set`; `{}` on every other entry |
+| `details` | a JSON object: `from_state` on every job entry; the retry options (`force`, `allow_running`, `reset_attempts`, `budget`, `delay_ms`) on `retried` and `replayed`; `was_running` on `cancelled`; `kind` and `state` on `deleted`, `restored` and `purged`, with the `unique_key` and `unique_active_key` a `deleted` job had and the `deleted_at` of a `restored` one; `from` and `to`, the old and new time in UTC or priority, on `rescheduled` and `reprioritized`; `cleared_expiry`, the [expiry](guides/expiring-jobs.md#bringing-a-job-back) in UTC that a `retried` or `rescheduled` job had and lost; `via` (`parent`, `replay` or `bulk`) on the entries a batched control wrote, with `parent_job_id` for `parent` and `operation_id` for `bulk`; `job_id`, the job the run enqueued, on `triggered`; `from` and `to`, the next fire before and after in UTC, on `fires_skipped`; `from` and `to`, the cap or the override before and after, on `limits_set`, `null` for none, also where a declared rule was in force; `{}` on every other entry |
 
 **`job_kinds`** — the published kind catalog: one row per kind `PublishKinds` has published, upserted
 by each publish and never deleted, so a kind no release registers any more keeps its row with an old
@@ -592,7 +615,7 @@ Stable for SQL; `QueueDepthHistory` reads them in buckets:
 | Column | Meaning |
 |---|---|
 | `queue`, `sampled_at` | the queue and the instant, in UTC; the primary key |
-| `ready`, `scheduled_ahead`, `running`, `paused` | what `QueueDepths` reported for the queue at that instant |
+| `ready`, `scheduled_ahead`, `running`, `paused`, `held` | what `QueueDepths` reported for the queue at that instant |
 | `oldest_ready_ms` | how long the queue's oldest ready job had been claimable, in milliseconds; 0 when nothing was ready |
 
 **`job_nodes`** — the node registry: one row per process lifetime of a Node with `RegistryInterval` set,
@@ -611,6 +634,7 @@ Stable for SQL; `ListNodes` reads it:
 | `draining`, `drain_requested_at` | whether the node has stopped its runners' claims, and when `RequestDrain` asked it to; NULL until then |
 | `runners` | a JSON array, one object per runner on the node, in the order it joined: its `name` (left out when unset), `queues`, `executor_class`, `concurrency`, and `in_flight` at the last write |
 | `kinds` | a JSON array: every kind the node's runners' registries register, sorted |
+| `runtime_version` | the release of go-flywheel that the node runs, which the node writes itself; `devel` for a build of none, and `''` for a node of an older release, from before the column |
 
 **`job_queues`** — the queue state: one row per queue an operator has paused or capped, created by
 `PauseQueue` or `SetQueueConcurrency` and kept after `ResumeQueue`. Stable for SQL; `ListQueues` reads it:
@@ -623,14 +647,9 @@ Stable for SQL; `ListNodes` reads it:
 | `max_concurrency` | the most of the queue's jobs a Runner serving it runs at once, set by `SetQueueConcurrency`; NULL with no cap |
 | `updated_at` | when a pause, a resume, or a cap last changed the row, in UTC |
 
-**`limiter_buckets`** — a `DBLimiter`'s state for one resource, one row per resource it has admitted
-against. Its tokens and refill time are internal; the key and the overrides are stable for SQL, and
-`ListLimiters` reads them:
-
-| Column | Meaning |
-|---|---|
-| `resource` | the resource; the primary key |
-| `max_concurrent_override`, `rate_override`, `burst_override` | the overrides `SetLimiterBudget` set, each replacing the limiter's configured `MaxConcurrent`, `Rate`, or `Burst` on every `Acquire` (`rate_override` only with a positive `Interval`, `max_concurrent_override` only with a positive `HoldTTL`); NULL keeps the configured value |
+**`job_limits`, `job_keys` and `job_key_nudges`** — the rules of the [limits](guides/limits-and-admission.md), the keys in use, and
+those of them that the runtime is to look at again. All three are internal: read them through `ListLimits`, `ListLimitKeys` and `GetLimitKey`, and
+change a rule with `SetLimit`. To put a job under a limit from SQL, see [Direct SQL](#a-job-from-sql).
 
 **`job_run_logs`** — the lines workers logged, one row per line an attempt captured: written only by a
 Runner with `RunnerConfig.CaptureLogs` set, on the attempt's heartbeat and once after its finalize, never
@@ -695,10 +714,11 @@ and pass the same executor to every read.
 
 Every list read returns at most `MaxReadLimit` (200) rows: `QueryJobs`, `ListChildren`, `ListRunFinishes`,
 `RecentRunFinishes`, `ListJobs`, `ListFinished`, `ListRunning`, `SlowRuns`, `RecentFailures`, `ListRuns`, `ListAudit`,
-`ListLimiters`, `ListNodes`, and `ListNodeStarts`. A larger `Limit` is clamped rather than refused, so a handler
+`ListLimitKeys`, `ListNodes`, and `ListNodeStarts`. A larger `Limit` is clamped rather than refused, so a handler
 can pass a request's limit through; one that asks for a row more than its page, to learn whether another
-follows, keeps its page below 200. `ListKinds` and `ListQueues` return every row: they list your kinds
-and queues, which your code and configuration bound, and a cut list would hide one.
+follows, keeps its page below 200. `ListKinds`, `ListQueues` and `ListLimits` return every row: they list your kinds,
+your queues and the names of your limits, which are few, since programs give them, and a cut list would hide one. The keys of
+a limit can be as many as your customers, and come in pages.
 
 ### Live: what is happening now
 
@@ -714,7 +734,7 @@ percent, a message, and up to eight counters, or nil until the first write. It i
 behind the worker, and a run that ends keeps its last one, which `ListRuns`, `LatestRun`, and `GetJob`
 return as `JobRunView.Progress` with `ProgressAt`.
 
-**`QueueDepths(ctx, db)`** — per queue: ready now, scheduled ahead, running, paused, and the oldest ready
+**`QueueDepths(ctx, db)`** — per queue: ready now, scheduled ahead, running, paused, held, and the oldest ready
 job's age (the lag). The same access paths as `SampleQueueHealth`, the whole-queue gauge snapshot behind
 `/metrics`, which counts every state but `succeeded`: succeeded jobs are most of a retained table, and a
 sample that counted them would read it all on every scrape. Both count a job past its [expiry](guides/expiring-jobs.md) as
@@ -855,6 +875,9 @@ filtered job list. Every field narrows the match, and the values within a field 
 |---|---|
 | `States`, `Kinds`, `Queues` | any of the values |
 | `Tags` | a job carrying any of the tags |
+| `LimitNames` | a job under any of the limits with these names, at most 200, whatever its key |
+| `LimitKeys` | a job under any of exactly these limits, name and key, at most 200. An empty `Key` matches the jobs that give none, and not those of every key |
+| `HoldReasons` | a held job, by why it is held: `limit` waits for its limit to have room, and `due` is under a limit and not due yet |
 | `IDs` | these ids, at most 200 |
 | `ParentJobID` | the children of one job |
 | `SourceJobID` | the jobs that follow one job, or the end of its children: its [continuations](guides/what-runs-next.md), whatever became of them. The index `jobs_source` serves it |
@@ -897,8 +920,9 @@ A page holds `Limit` items: 50 at zero, never more than 200. `NextCursor` is set
 exists; pass it back as `Cursor` with the same sort. It is opaque, prefixed `jq1.`, bound to its sort and
 not to the filter: a cursor used with a changed filter reads that filter's rows past the cursor's key.
 Before any statement runs, a query is refused with a `*ValidationError` naming its field: an unknown
-state or sort, a minimum above its maximum, an empty or inverted window, more than 200 ids, the finished
-sort without terminal states or the scheduled sort without waiting ones (`states`), a containment filter
+state or sort, a minimum above its maximum, an empty or inverted window, more than 200 ids, names or limits (`ids`,
+`limit_names`, `limit_keys`), a limit's name that is empty or has an `=` in it (the same two), an unknown reason of a hold
+(`hold_reasons`), the finished sort without terminal states or the scheduled sort without waiting ones (`states`), a containment filter
 that is not an object or searches more than seven days, an unknown error class (`error_classes`), a
 fingerprint that is not 16 lowercase hex characters (`fingerprint`), an `ErrorContains` that searches no
 created window or one wider than seven days (`error_contains`), and a cursor that is malformed or from
@@ -914,7 +938,7 @@ plus one, so it never reads further, and it ignores the query's sort, cursor, an
 
 ### The explorer index set (opt-in)
 
-`ExplorerIndexSet(dialect)` returns four indexes that make the query's common shapes fast. They are
+`ExplorerIndexSet(dialect)` returns five indexes that make the query's common shapes fast. They are
 outside `IndexSet`: `Migrate`, `InstallIndexes`, and `InspectIndexes` never install or report them, and
 you choose which to pay for.
 
@@ -924,6 +948,7 @@ you choose which to pay for.
 | `jobs_explore_queue` `(queue, id)` | a queue filter, the same | 65 MB |
 | `jobs_explore_state` `(state, id)` | one state, newest or oldest first | 65 MB |
 | `jobs_explore_tags`, GIN on `tags` (PostgreSQL) | a tag filter; only tagged jobs enter it | 0.8 MB with a tenth of jobs tagged |
+| `jobs_explore_limit` `(limit_name, limit_key, id)` | one key of a limit, newest or oldest first; only jobs under a limit enter it. Without it the runtime's own indexes serve a key's jobs that wait for the limit, and those in the states `available`, `running`, `retryable` and `scheduled` | not measured |
 
 **What one buys.** A filter whose matches are common among the newest jobs is served by a short walk of
 the primary key, index or not. One whose matches are rare there, or long past, walks far without its
@@ -1077,7 +1102,7 @@ wrote error groups hold none until `RebuildStats` re-rolls them.
 **`QueueDepthHistory(ctx, db, QueueHistoryParams{Queue, From, To, Step})`** — one queue's depth over
 `[From, To)` (`To` zero is now), one `QueueDepthPoint` per bucket, empty buckets included. Each point holds
 the bucket's `Start`, how many `Samples` fell in it, and the maximum of each of `Ready`, `ScheduledAhead`,
-`Running`, `Paused`, and `OldestReadyAge` over them, so a spike shows rather than averaging away. A
+`Running`, `Paused`, `Held`, and `OldestReadyAge` over them, so a spike shows rather than averaging away. A
 bucket with no sample — the sampler was off, or the queue held no live job — has `Samples` 0. `Step` is a
 whole number of minutes; zero selects the smallest that keeps the points at or under `MaxHistoryPoints`
 (1,440): a day reads one-minute buckets, a month thirty-minute ones. Buckets start on `Step` boundaries of
@@ -1088,7 +1113,7 @@ set: one primary-key range read of the queue's samples in the window.
 
 ### Who changed what: the control history
 
-Every operator control writes one `job_audit` entry for each job, schedule, queue, limiter or node it changes,
+Every operator control writes one `job_audit` entry for each job, schedule, queue, limit or node it changes,
 in the transaction that makes the change, attributed to the
 actor on its context (`WithActor`; `system` when there is none). A call that changes nothing writes
 nothing. A schedule's entries name its slug, a `triggered` entry's details carry the `job_id` the run
@@ -1112,26 +1137,30 @@ that transaction, writes its record there and needs no hook.
 `SchedulerConfig.AuditRetention` prunes entries older than it on the retention cadence, and
 `DeleteAuditEntries` / `DeleteAuditEntriesWithOptions` do it on demand, oldest first, in batches.
 
-### The kind catalog and limiter state
+### The kind catalog and the limits
 
 **`ListKinds(ctx, db)`** — every kind of the published catalog, sorted by kind, as `KindRecord` values:
 the `KindInfo` a process's `PublishKinds` wrote (the description, args schema and example, the queue,
-priority, attempts, timeout, and expiry an insert of the kind defaults to, what follows its jobs, and which optional
-interfaces its worker implements), its last publisher, and when it was first and last published. It is one ordered read
+priority, attempts, timeout, and expiry an insert of the kind defaults to, the limit its jobs are under, what follows them,
+and which optional interfaces its worker implements), its last publisher, and when it was first and last published. It is one ordered read
 of `job_kinds`, a table as small as your list of kinds. Against a database without the table it fails,
 naming it. A process that holds the registry reads the same catalog, live, from `Registry.Kinds`.
 
-**`ListLimiters(ctx, db)`** — each shared `DBLimiter` resource's state, sorted by resource, at most
-`MaxReadLimit` of them: `Tokens` and `UpdatedAt` as the rate bucket last stored them (its tokens before
-any refill since), `Held`, the permits its live concurrency holds take, counted as `Acquire` counts them,
-and `NextHoldExpiry`, the soonest of those holds' expiries, nil when nothing is held. It costs three
-reads: the buckets by primary key, one grouped sum over those resources' live holds (served by
-`limiter_holds_resource`), and one single-row read per held resource for its soonest expiry. It takes no
-lock and leaves an expired hold for `Acquire` or the sweeper to reclaim. A limiter with no cap and neither
-an `Interval` nor a `HoldTTL` admits without a round trip and writes no bucket, so it is not listed. A
-resource's configured budget is your `DBLimiterConfig`, so the result carries none; `Overrides` carries the
-`LimiterBudget` that `SetLimiterBudget` set on the resource at runtime (`MaxConcurrent`, `Rate`, and
-`Burst`, each nil when not overridden), whether or not a given process's limiter can apply it.
+**`ListLimits(ctx, db)`** — every limit, one entry for each name: the rule in force and where it comes from (`declared` or
+`override`), the declared rule beneath an override, when it was last changed, and how many keys have a rule of their own
+(`KeyOverrides`), which holds over this one. `Unlimited` says that the jobs run without any limit. An entry with no `Source`
+and no `KeyOverrides` is a name that jobs or kinds give and no rule has, which is often a misspelling. A name that only jobs
+give which are due later, or paused, is not listed. It costs one read of the kinds, a few steps in an index for each name,
+however many jobs are held, and the count: 50,000 keys with a rule of their own take about 5 ms, and a million 0.2 s.
+
+**`ListLimitKeys(ctx, db, LimitKeysParams{Name, Overridden, Cursor, Limit})`** — the keys of one limit that are in use, a page at
+a time and sorted by key: how many jobs of each run or are ready to (`InUse`), how many wait for the limit (`Held`), the rule
+that the key goes by, where that comes from (`key_override` for one of its own), and when its rate lets the next job start
+(`NextStart`, nil for at once). With `Overridden` they are the keys that have a rule of their own, in use or not. Each count
+stops at `DefaultCountCap`. It goes from one key to the next through an index, so it costs what its page does.
+
+**`GetLimitKey(ctx, db, LimitKey{Name, Key})`** — the same of one key, in use or not: which rule a customer has, say. With an
+empty `Key` it is that of the jobs which give none, whose rule is the limit's own.
 
 ### Nodes and queue state
 
@@ -1157,7 +1186,7 @@ Node per process. To take a node out of service, `RequestDrain(ctx, db, nodeID)`
 recording who asked and why in the control history; the node reports `Draining`, then `Drained`.
 
 **`ListQueues(ctx, db)`** — every queue that holds an unfinished job or has ever been paused or capped,
-sorted by name: `QueueDepths`' figures (ready, scheduled ahead, running, paused jobs, and the oldest ready
+sorted by name: `QueueDepths`' figures (ready, scheduled ahead, running, paused, held jobs, and the oldest ready
 job's age), zero for a queue no job holds, the queue's own pause — `IsPaused`, `PausedAt`, and `PausedBy`,
 the type, id, and reason of the actor who paused it — and `MaxConcurrency`, its concurrency cap, nil with
 none. It costs what `QueueDepths` costs, plus one read of `job_queues`, a row per queue ever paused or
@@ -1194,7 +1223,7 @@ holds a row per process lifetime, pruned at `NodeRetention`, which is also how f
 |---|---|---|---|
 | Running now | `ListRunning(WithBaseline)` | 5–10 s | one indexed read of the running set + one rollup read |
 | One job, until it finishes | `WaitForJob` | 0.5 s doubling to 5 s (built in) | one primary-key read |
-| Queue depth | `QueueDepths` | 10–30 s | three grouped index reads + one ordered read per queue with ready work |
+| Queue depth | `QueueDepths` | 10–30 s | four grouped index reads + one ordered read per queue with ready work |
 | Recently finished | `ListFinished` | 10–30 s | three `LIMIT n` index range scans |
 | An activity feed | `ListRunFinishes`, from its cursor | the view's refresh, 5–60 s | one range of the finish log, at most 1,000 entries, each joined to its run by key |
 | The latest finishes | `RecentRunFinishes`, its first page | 5–60 s | one backward range of the finish log, at most 1,000 entries, each joined to its run by key |
@@ -1379,12 +1408,12 @@ func authorize(r *http.Request, act opsapi.Action, t opsapi.Target) (flywheel.Ac
   | `queues.read` | `/v1/queues`, `/v1/queues/{queue}/history` |
   | `stats.read` | `/v1/stats`, and its `/series`, `/anomalies`, `/error-groups` and `/baselines` |
   | `periodics.read` | `/v1/periodics`, and `/v1/periodics/{slug}/history` and `/next` |
-  | `kinds.read`, `limiters.read` | `/v1/kinds`, `/v1/limiters` |
+  | `kinds.read`, `limits.read` | `/v1/kinds`; `/v1/limits`, `/v1/limits/{name}/keys`, `/v1/limits/{name}/keys/{key}` |
   | `nodes.read` | `/v1/nodes`, `/v1/nodes/starts`, `/v1/scheduler/leader` |
   | `retention.read`, `audit.read`, `openapi.read` | `/v1/retention`, `/v1/audit`, `/v1/openapi.json` |
 
 - **The target.** `Target` is what the request names: the path's job id, run id, schedule slug, queue, node
-  id or limiter resource, and the values of its `kind`, `kinds`, `queue` and `queues` parameters, or the
+  id or limit, and the values of its `kind`, `kinds`, `queue` and `queues` parameters, or the
   kinds and queues a write's body names, as given. Empty `Kinds` or `Queues` means the request is not
   narrowed by kind or queue. A route that names one job names it by id alone, since no statement runs before
   `Authorize`; to scope operators by kind there, read the job in `Authorize`:
@@ -1505,7 +1534,10 @@ api, err := opsapi.New(opsapi.Config{
 | `POST /v1/periodics/{slug}/pause`, `/resume` | `periodics.pause`, `periodics.resume` | `PausePeriodic`, `ResumePeriodic` | 204 |
 | `POST /v1/periodics/{slug}/trigger` | `periodics.trigger` | `TriggerPeriodic` | 200, `{"job_id"}` |
 | `POST /v1/periodics/{slug}/skip-missed` | `periodics.skip_missed` | `SkipMissedFires` | 200, `{"next_fire_at"}` |
-| `PUT /v1/limiters/{resource}/budget` | `limiters.set_budget` | `SetLimiterBudget` | 204 |
+| `PUT /v1/limits/{name}/override` | `limits.set` | `SetLimit` | 204 |
+| `DELETE /v1/limits/{name}/override` | `limits.clear` | `SetLimit` with no rule, so that the declared one holds again | 204 |
+| `PUT /v1/limits/{name}/keys/{key}` | `limits.set` | `SetKeyLimit` | 204 |
+| `DELETE /v1/limits/{name}/keys/{key}` | `limits.clear` | `SetKeyLimit` with no rule, so that the limit's holds again | 204 |
 | `POST /v1/nodes/{node}/drain` | `nodes.drain` | `RequestDrain` | 204 |
 
 - **Two routes have switches of their own.** `/retry-running` re-queues a job whose attempt is still
@@ -1517,13 +1549,19 @@ api, err := opsapi.New(opsapi.Config{
   fields are the control's options in snake_case: `force`, `reset_attempts`, `budget` and `delay` on a retry;
   `at` on a reschedule; `priority`; `batch_size` on the children controls; `states`, `kinds`, `failed_since`,
   `stagger` and the retry options on a replay; `max_concurrency` (`null` clears the cap); `max_concurrent`,
-  `rate` and `burst` (each `null`, or absent, clears its override). A bulk body is `query` (the filter fields
+  `rate`, `interval_ms` and `burst`, the whole rule of a limit, as `GET /v1/limits` has it. Such a rule has a
+  `max_concurrent` or a `rate`, and none of its fields may be `null`. A bulk body is `query` (the filter fields
   of `GET /v1/jobs`, by the same names) or `ids`, with `max_jobs`, `batch_size`, `after`, `max_id`,
-  `operation_id`, `reschedule_at`, `retry` and `stagger`. A cancel by `query` leaves
+  `operation_id`, `reschedule_at`, `retry` and `stagger`. In `query`, `limit_keys` is a list of objects,
+  `{"name": "customer", "key": "42"}`, where the URL of a list writes `limit_keys=customer=42`. A cancel by `query` leaves
   [every waiting continuation](guides/job-controls.md#a-bulk-cancel-and-the-undos) alone, unless the query is by
-  `source_job_id`. Durations are strings, `"90s"` or `"1h30m"`; times are RFC 3339. A field the route does not read, a value of the wrong type, data
+  `source_job_id`. Durations are strings, `"90s"` or `"1h30m"`, but for a field whose name ends in `_ms`; times are
+  RFC 3339. A field the route does not read, a value of the wrong type, data
   after the object, and any query parameter are each a 400 naming the field by its path (`query.kind`); a body
   over 8 MiB is a 413. The document lists every body.
+- **Percent-encode the name of a limit and its key,** slashes included. A key may hold any character. One that is `.` or `..`
+  has to come as `%2E` or `%2E%2E`, which `encodeURIComponent` doesn't do and a browser can't send. Left as it is, your router
+  cuts it from the path, and what remains is an error: no other rule changes. Don't call a limit `.`, `..` or `/`.
 - **The reason.** Every body takes `reason`, recorded in the history with your actor. A write that changes
   state needs one, the body's or the `Actor.Reason` your `Authorize` returned (a ticket id from a header, say),
   or it is a 400 naming `reason` and nothing runs; set `Config.ReasonOptional` to drop the rule. At most
@@ -1564,7 +1602,7 @@ does.
 | retry, retry-running | 204: the job is retried again, its `scheduled_at` now, and another entry is recorded |
 | cancel | 409 `job_terminal` |
 | delete, purge | 404 `job_not_found` |
-| pause, resume, priority, restore; queue pause, resume, concurrency; schedule pause, resume; budget; drain | 204, and nothing changes or is recorded |
+| pause, resume, priority, restore; queue pause, resume, concurrency; schedule pause, resume; a limit, set or cleared; drain | 204, and nothing changes or is recorded |
 | reschedule | 204: the same time is written again, with another entry |
 | children controls, replay | 200, `changed` 0 |
 | bulk | 200: whatever the selection still holds in the action's source states is changed again |
@@ -1599,6 +1637,8 @@ or by checking `Origin` against your own in `Authorize`.
 - **`UpsertPeriodic`, `DeletePeriodic` and `SetPeriodicActive`.** A schedule's definition belongs to your
   code, which declares it at start or with `ReplacePeriodics`: one changed over HTTP is undone by the next of
   either. Pause and resume are the switch an operator needs.
+- **`DeclareLimits`.** The rules that your program ships with are in its code. `PUT /v1/limits/{name}/override` overrides one, and
+  outlasts your deploys.
 - **Enqueueing.** A job's arguments are typed by your workers, and a new job is your application's business,
   not an operator's control.
 - **`RetryJob`.** `/retry` calls `RetryJobWithOptions`, whose zero options are `RetryJob`.
@@ -1671,12 +1711,32 @@ WHERE state = 'expired' AND finalized_at >= now() - interval '1 day' AND deleted
 GROUP BY kind, queue ORDER BY expired DESC;
 ```
 
+**Who waits under a limit, and for how long:** the runbook has it, where
+[a customer's jobs take for ever](RUNBOOK.md#symptom-a-customers-jobs-take-for-ever).
+
 **Runs that finished in a window,** through the finish log:
 
 ```sql
 SELECT r.* FROM job_run_finishes f JOIN job_runs r ON r.id = f.run_id
 WHERE f.finished_at >= $1 AND f.finished_at < $2;
 ```
+
+<a name="a-job-from-sql"></a>**A job from SQL, under a [limit](guides/limits-and-admission.md), PostgreSQL.** For a trigger, say, or a
+program in another language. A Go program has `Insert`, which checks what this doesn't:
+
+```sql
+INSERT INTO jobs (id, created_at, updated_at, scheduled_at, kind, queue, args,
+                  state, limit_name, limit_key, hold_reason, hold_until, held_at)
+VALUES (uuidv7(), now(), now(), now(), 'customer_report', 'default', '{"Customer": "ada", "Number": 7}',
+        'held', 'customer', 'ada', 'due', now(), now());
+```
+
+- **Write the six columns of the second line together,** as they are here. The runtime lets the job in when `hold_until` has
+  come and there is room. One that is `available` with a `limit_name` would run at once, whatever the limit says.
+- **For a job that is due later,** set `scheduled_at` and `hold_until` to that time.
+- **For a job without a limit,** leave all six out. If its kind's worker names a limit, [that holds all the
+  same](guides/limits-and-admission.md#every-job-of-a-kind), with no key.
+- **Nothing wakes a runner.** A scheduler finds the job within a second.
 
 ### Anti-patterns
 

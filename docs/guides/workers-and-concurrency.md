@@ -124,8 +124,9 @@ text: here, nothing checks a job's args for one.
 **`Concurrency` is the pool size.** A runner keeps up to that many jobs in flight, claims to fill
 whatever slots are free, and dispatches each job independently, so a slot can claim again as soon as its own
 job finalizes. One slow job holds one slot, never the loop: at `Concurrency: 8`, a single 60-second job leaves
-the other seven slots claiming and running throughout. An operator can cap a queue lower while the runner runs:
-see [Changing limits at runtime](limits-and-admission.md#changing-limits-at-runtime).
+the other seven slots claiming and running throughout. To bound the jobs of one customer, or of all processes together, use
+a [limit](limits-and-admission.md). An operator can also [cap a queue](limits-and-admission.md#a-cap-on-a-queue) lower while
+the runner runs.
 
 At `Concurrency: 1`, the default on PostgreSQL and on SQLite, a runner runs each job on its own loop goroutine,
 strictly one after another. Above 1, workers run beside each other, so whatever they share must be safe for that.
@@ -163,7 +164,7 @@ It depends on what a job spends its time on:
 
 | A job mostly | Slots |
 |---|---|
-| waits: for a request, a command, another service | many. A waiting job costs this machine little, so the limit is what the other side can take |
+| waits: for a request, a command, another service | many. A waiting job costs this machine little, so what counts is what the other side can take, and a [limit](limits-and-admission.md) keeps the whole fleet to that |
 | computes | about as many as the CPUs you want to give to jobs |
 | writes to the database its jobs are in | on PostgreSQL, as many as its connections and its disk can take. On SQLite, a few: more bring little |
 
@@ -226,28 +227,33 @@ A job moves between these states. A runner claims it from `available`, `retryabl
 stateDiagram-v2
     direction LR
     [*] --> available: Insert
+    [*] --> held: Insert, under a limit
+    held --> available: let in
     available --> running: claimed
     running --> succeeded: the worker returns
     running --> retryable: an error, attempts left
     retryable --> running: claimed after a backoff
     running --> scheduled: Snooze
     scheduled --> running: claimed when due
+    running --> held: an error or Snooze, under a limit
     running --> available: its process stopped or died
     running --> discarded: no attempts left, or a permanent error
     running --> cancelled: Cancel
     available --> expired: not started in time
     retryable --> expired
     scheduled --> expired
+    held --> expired
     succeeded --> [*]
     discarded --> [*]
     cancelled --> [*]
     expired --> [*]
 ```
 
-Operators move jobs too: a waiting job can be paused, which holds it until it is resumed as `available`, and any
-unfinished job can be cancelled ([Job controls](job-controls.md)). A job enqueued for a later time is `available`
-with a due time in the future, not `scheduled`. Only a job that was given [an expiry](expiring-jobs.md) can end as
-`expired`, a paused one too.
+Only a job under a [limit](limits-and-admission.md#jobs-that-wait) is ever `held`: until it is due, for its retry too, and then
+until there is room for it. A job without one that is enqueued for a later time is `available` with a due time in the future,
+not `scheduled`. Operators move jobs too: a waiting job can be paused until it is resumed, and any unfinished job can be
+cancelled ([Job controls](job-controls.md)). Only a job that was given [an expiry](expiring-jobs.md) can end as `expired`, a
+paused or held one too.
 
 **An error is retried unless its class says otherwise.** Every failed attempt is recorded with an error class:
 
@@ -467,4 +473,4 @@ connection's pragmas), and the `Registry`, `Driver`, and database handle are all
 
 ---
 
-**Next: [Deploys and job kinds](deploys-and-kinds.md)** · [All documentation](../README.md) · Related: [Leases and cancellation](leases-and-cancellation.md), [Limits and admission](limits-and-admission.md), [Jobs that expire](expiring-jobs.md)
+**Next: [Limits](limits-and-admission.md)** · [All documentation](../README.md) · Related: [Leases and cancellation](leases-and-cancellation.md), [Deploys and job kinds](deploys-and-kinds.md), [Jobs that expire](expiring-jobs.md)

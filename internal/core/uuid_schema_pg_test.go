@@ -12,7 +12,7 @@ import (
 // uuidHostSchemaStatements returns what a host's own migration tool might run:
 // the first schema file's tables with every id column declared uuid, but no
 // job_run_logs, which a release before it lacked, and the runtime's indexes but
-// that table's and the two on a column a later file adds. It also returns what a strict
+// that table's and those on a column or a table a later file adds. It also returns what a strict
 // inspection reports once job_run_logs is added with uuid ids too: each id column, as a
 // compatible difference.
 func uuidHostSchemaStatements(t *testing.T) ([]string, []SchemaDrift) {
@@ -43,7 +43,7 @@ func uuidHostSchemaStatements(t *testing.T) ([]string, []SchemaDrift) {
 	set, err := IndexSet(string(DialectPostgres))
 	require.NoError(t, err)
 	for _, idx := range set {
-		if !slices.Contains([]string{"job_run_logs_job", "jobs_source", "jobs_expiring"}, idx.Name) {
+		if !slices.Contains(append([]string{"job_run_logs_job", "jobs_source"}, previousReleaseIndexNames...), idx.Name) {
 			statements = append(statements, idx.DDL)
 		}
 	}

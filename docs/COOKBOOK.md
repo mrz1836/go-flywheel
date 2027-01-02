@@ -6,7 +6,7 @@
 # Enqueue cookbook
 
 Recipes for enqueueing a job once, joining one in flight, making side effects safe to repeat, dropping work that comes too
-late, and recording who enqueued a job. Most name the anti-pattern they replace. For the guarantees underneath them, see
+late, sharing a queue between customers, and recording who enqueued a job. Most name the anti-pattern they replace. For the guarantees underneath them, see
 [`CONTRACT.md`](CONTRACT.md). To check in a test that your code follows one, see
 [Testing your jobs](guides/testing.md).
 
@@ -28,6 +28,8 @@ late, and recording who enqueued a job. Most name the anti-pattern they replace.
 - [10. Undo a job that failed for good](#10-undo-a-job-that-failed-for-good--insertoptsonend)
 - [11. Insert many jobs, and one that runs after them all](#11-insert-many-jobs-and-one-that-runs-after-them-all--insertbatch)
 - [12. Drop work that comes too late](#12-drop-work-that-comes-too-late--insertoptsexpiresat)
+- [13. Two at a time for each customer](#13-two-at-a-time-for-each-customer--insertoptslimit)
+- [14. A rate for each API key](#14-a-rate-for-each-api-key--limitrule)
 
 <br>
 
@@ -87,7 +89,7 @@ in a table of your own under a unique constraint, written in the same transactio
 
 One open order per account, one active investigation per person, one sync in flight per repository.
 `UniqueActiveKey` collides only with a
-*still-live* job carrying the same key (available, running, retryable, scheduled, or paused) and frees
+*still-live* job carrying the same key (available, running, retryable, scheduled, paused, or held) and frees
 once that job reaches a terminal state, so the next request after the current one finishes enqueues
 normally. A job that has [expired](guides/expiring-jobs.md#unique-keys) doesn't hold it either: the insert ends that job and
 lands.
@@ -109,12 +111,15 @@ The unique index makes the check in the insert itself, and the error names the j
 `*flywheel.AlreadyEnqueuedError` and read its `ExistingID`. A caller that needs the result can wait on that job,
 as recipe 3 shows.
 
+**The second request is refused, and not run later.** When each request is work of its own, and only must not run beside
+the others, give the subject a limit of one ([recipe 13](#13-two-at-a-time-for-each-customer--insertoptslimit)).
+
 **The anti-pattern it replaces:** a scan of the kind's live jobs before the insert.
 
 ```go
 // ANTI-PATTERN: reads and decodes every live job of the kind.
 rows, err := db.Query(ctx, `SELECT args FROM jobs WHERE kind = $1 AND deleted_at IS NULL
-    AND state IN ('available', 'running', 'retryable', 'scheduled', 'paused')`, "sync_repo")
+    AND state IN ('available', 'running', 'retryable', 'scheduled', 'paused', 'held')`, "sync_repo")
 if err != nil {
     return err
 }
@@ -442,6 +447,7 @@ before writing, kept only because the write and the job's completion commit apar
 | Commit a write to the runtime's database and the job's completion together | *(not a job key)*: `CompleteTx` on the write's transaction | — | — | the job completes iff your transaction commits |
 | Insert many jobs together, once, and run another after them all | `BatchSpec.UniqueKey`, and any key on the items | any job that bears one of the keys; nothing of the batch is then inserted | the batch's own row is deleted, purged, or removed by retention; per the key type above for an item's | per the key type above |
 | Drop work that comes too late | *(not a key)*: `InsertOpts.ExpiresAt`, or the kind's `ExpiresIn` | — | — | an expired job holds no `UniqueActiveKey`, but still its `UniqueKey` |
+| Run every job, but so many at once, or a second, for each subject | *(not a key)*: `InsertOpts.Limit` | nothing: each job waits for its turn | — | yes, always |
 | Enqueue atomically with your own write | *(any key)* + `InsertOpts.Exec` (pgx, `database/sql`, or the `*sql.Tx` under an ORM's transaction) | per the key | per the key | the job exists iff your transaction commits; a collision leaves the transaction usable |
 
 **`UniqueKey` collides with a finished job on purpose:** that is what "at most once" means. If the key should
@@ -783,3 +789,84 @@ _, err := flywheel.Insert(ctx, client, AnnounceDiscount{ID: discount.ID}, flywhe
 **The anti-pattern it replaces:** a worker that compares the clock with the time in its args and returns `nil` when it is late.
 Each stale job still waits for a slot and writes a run, a paused queue keeps all of them, and the job reads `succeeded` though
 nothing was sent.
+
+<br>
+
+## 13. Two at a time for each customer — `InsertOpts.Limit`
+
+One customer asks for a thousand reports and a full export, and the others must not wait behind them. Declare a rule as your
+program starts:
+
+<!-- snippet:customer-rule -->
+```go
+err := flywheel.DeclareLimits(ctx, db, map[string]flywheel.LimitRule{
+    "customer": {MaxConcurrent: 2}, // for each customer, over every queue and process
+})
+```
+
+Then name it on each job, with the customer as the key. Reports and exports count together, since they give the same name and
+key:
+
+<!-- snippet:customer-limit -->
+```go
+limit := flywheel.LimitKey{Name: "customer", Key: customerID}
+if _, err := flywheel.Insert(ctx, client, BuildStatement{CustomerID: customerID}, flywheel.InsertOpts{
+    Queue: "reports", Limit: limit,
+}); err != nil {
+    return err
+}
+_, err := flywheel.Insert(ctx, client, ExportData{CustomerID: customerID}, flywheel.InsertOpts{
+    Queue: "exports", Limit: limit,
+})
+```
+
+- **A customer who pays for more** gets a rule of its own, with `SetKeyLimit`, or `flywheel limits set customer --key 42
+  --max-concurrent 10`.
+- **With a `MaxConcurrent` of 1** the jobs of a customer never run beside each other, but for
+  [a cancelled one whose worker goes on](guides/limits-and-admission.md#what-a-limit-does-not-promise). They keep no strict
+  order: while one waits for its retry, the next goes first.
+- **Runners must serve every queue that gets such jobs.** One that waits on a queue nobody serves keeps its place.
+
+[Limits](guides/limits-and-admission.md) has the rest, and [`examples/fair-customers`](../examples/fair-customers) is a service
+that does it.
+
+**The anti-patterns it replaces:** a queue and a runner for each customer, which is a deploy for each new one and idle slots
+for most; and a worker that counts the customer's running jobs and snoozes, which claims each waiting job again and again and
+writes a run each time.
+
+<br>
+
+## 14. A rate for each API key — `LimitRule`
+
+An API takes ten calls a second for each account, and another sells 1,000 lookups a month. Both are a rule with a `Rate`:
+
+<!-- snippet:api-rules -->
+```go
+err := flywheel.DeclareLimits(ctx, db, map[string]flywheel.LimitRule{
+    "mail-api": {Rate: 9, Interval: time.Second, MaxConcurrent: 4},
+    "geocoder": {Rate: 500, Interval: 31 * 24 * time.Hour, Burst: 500}, // at most 1,000 in any 31 days
+})
+```
+
+The key is the account whose API key the job uses. Give its id, and not the API key itself, which the database would store:
+
+<!-- snippet:api-limit -->
+```go
+_, err := flywheel.Insert(ctx, client, SendNewsletter{AccountID: accountID}, flywheel.InsertOpts{
+    Limit: flywheel.LimitKey{Name: "mail-api", Key: accountID},
+})
+```
+
+- **Make one call in a job,** or divide the rate by the calls that one makes. The rule counts starts.
+- **Take a rate one below what the API allows, and a cap.** A second can hold one start more than `Rate`, and jobs that had to
+  wait for a slot start together. [How fast they start](guides/limits-and-admission.md#how-fast-they-start) has the numbers.
+- **Snooze when the API refuses you all the same,** for as long as it asks ([recipe
+  8](#8-stop-retrying-snooze-or-cancel-from-deep-inside-a-helper)). The job gives up its place meanwhile, and takes a new start
+  when it comes back.
+- **A monthly budget is half `Rate` and half `Burst`.** In any stretch as long as the `Interval`, at most the two together start.
+  Here an account can use 500 at once, and then one each hour and a half. Such a rule doesn't begin anew on the first of the month.
+- **A retry is a start too,** so leave some room in a budget that must not be passed. The second run of a job whose process
+  died calls the API again, and is not counted.
+
+**The anti-pattern it replaces:** a sleep in the worker, or a rate limiter in each process. The first takes a slot while it
+waits, and the second lets ten processes make ten times the calls.

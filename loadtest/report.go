@@ -431,6 +431,8 @@ type configJSON struct {
 	FailoverCmd    string `json:"failover_cmd,omitempty"`
 	FailoverAt     string `json:"failover_at,omitempty"`
 	RecoverTimeout string `json:"recover_timeout,omitempty"`
+	LimitKeys      int    `json:"limit_keys,omitempty"`
+	LimitCap       int    `json:"limit_cap,omitempty"`
 }
 
 // reportJSON is Report's wire form.
@@ -616,6 +618,8 @@ func configToJSON(c Config) configJSON {
 		FailoverCmd:        redactCommand(c.FailoverCmd, c.DSN),
 		FailoverAt:         c.FailoverAt,
 		RecoverTimeout:     durationOrEmpty(c.RecoverTimeout),
+		LimitKeys:          c.LimitKeys,
+		LimitCap:           c.LimitCap,
 	}
 }
 
@@ -697,6 +701,8 @@ func configFromJSON(c configJSON) Config {
 		FailoverCmd:        c.FailoverCmd,
 		FailoverAt:         c.FailoverAt,
 		RecoverTimeout:     mustParseDuration(c.RecoverTimeout),
+		LimitKeys:          c.LimitKeys,
+		LimitCap:           c.LimitCap,
 	}
 }
 

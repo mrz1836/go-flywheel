@@ -49,6 +49,9 @@ type Attempt struct {
 // Require fails the test unless the attempt left its job in state. The failure
 // says what the attempt did, and why the job is in the state it is in. It checks
 // Job as RunJob or Work returned it, and doesn't read the database again.
+//
+// A job under a limit that is to run again is StateHeld until then. Run.JobState says
+// whether that is for a retry or a snooze.
 func (a Attempt) Require(t testing.TB, state core.JobState) {
 	t.Helper()
 	if a.Job.State != string(state) {

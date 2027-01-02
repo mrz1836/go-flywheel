@@ -64,7 +64,7 @@ type JobDetail struct {
 
 // ContinuationView is one Continuation as a job's row stores it, with what its kind's
 // Defaults filled in then. A field that is absent is decided when the job ends: by the
-// kind's Defaults, then by the job it follows, or for the last four by the runtime's
+// kind's Defaults, then by the job it follows, or for the last five by the runtime's
 // defaults.
 type ContinuationView struct {
 	On   EndCondition `json:"on"`
@@ -78,6 +78,7 @@ type ContinuationView struct {
 	MaxAttempts   int             `json:"max_attempts,omitempty"`
 	TimeoutMs     int             `json:"timeout_ms,omitempty"`
 	ExpiresInMs   int64           `json:"expires_in_ms,omitempty"`
+	Limit         *LimitKey       `json:"limit,omitempty"`
 	Tags          []string        `json:"tags,omitempty"`
 	// FromKind is true for an entry of JobDetail.OnEnd that the job's kind declares
 	// (Defaults), rather than whoever inserted the job.
@@ -236,6 +237,9 @@ func continuationViews(list []storedContinuation) []ContinuationView {
 			On: e.On, Kind: e.Kind, Args: slices.Clone(e.Args), Queue: e.Queue, Priority: e.Priority,
 			ExecutorClass: ExecutorClass(e.ExecutorClass), MaxAttempts: e.MaxAttempts, TimeoutMs: e.TimeoutMs,
 			ExpiresInMs: e.ExpiresInMs, Tags: slices.Clone(e.Tags),
+		}
+		if e.Limit.limited() {
+			views[i].Limit = &e.Limit
 		}
 	}
 	return views

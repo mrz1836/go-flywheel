@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"fmt"
+	"strconv"
 
 	flywheel "github.com/mrz1836/go-flywheel"
 	"github.com/spf13/cobra"
@@ -16,8 +17,8 @@ func newQueuesCmd(configPath *string) *cobra.Command {
 		Use:   "queues",
 		Short: "List queues with their depth and pause; pause, resume, or cap one",
 		Long: "List every queue that holds an unfinished job or was ever paused or capped: its ready,\n" +
-			"scheduled-ahead, running, and paused jobs, and whether the queue itself is paused, by whom, and\n" +
-			"why. --json also reports each queue's concurrency cap, as max_concurrency.",
+			"scheduled-ahead, running, paused, and held jobs, and whether the queue itself is paused, by\n" +
+			"whom, and why. --json also reports each queue's concurrency cap, as max_concurrency.",
 		Args: cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			_, db, err := loadAndOpen(cmd.Context(), *configPath)
@@ -33,7 +34,7 @@ func newQueuesCmd(configPath *string) *cobra.Command {
 			if asJSON {
 				return writeJSON(cmd.OutOrStdout(), queues)
 			}
-			t := newTable(cmd.OutOrStdout(), "QUEUE", "READY", "AHEAD", "RUNNING", "PAUSED-JOBS", "PAUSED", "BY", "REASON")
+			t := newTable(cmd.OutOrStdout(), "QUEUE", "READY", "AHEAD", "RUNNING", "PAUSED-JOBS", "HELD", "PAUSED", "BY", "REASON")
 			for _, q := range queues {
 				paused, by, reason := "-", "-", "-"
 				if q.IsPaused {
@@ -42,7 +43,7 @@ func newQueuesCmd(configPath *string) *cobra.Command {
 						by, reason = actorLabel(*q.PausedBy), orDash(q.PausedBy.Reason)
 					}
 				}
-				t.row(q.Queue, q.Ready, q.ScheduledAhead, q.Running, q.Paused, paused, by, reason)
+				t.row(q.Queue, q.Ready, q.ScheduledAhead, q.Running, q.Paused, q.Held, paused, by, reason)
 			}
 			return t.flush()
 		},
@@ -139,4 +140,28 @@ func mutateQueue(
 	}
 	_, _ = fmt.Fprintf(cmd.OutOrStdout(), "%s %s\n", verb, queue)
 	return nil
+}
+
+// limitNone is the value that clears a queue's cap.
+const limitNone = "none"
+
+// parseLimit reads a queue's cap as the command takes it: a positive integer,
+// or none, which clears it (nil).
+func parseLimit(name, raw string) (*int, error) {
+	if raw == limitNone {
+		return nil, nil //nolint:nilnil // nil is the cleared limit, not a missing one
+	}
+	n, err := strconv.Atoi(raw)
+	if err != nil || n < 1 {
+		return nil, fmt.Errorf("%s: want a positive integer or %s, got %q", name, limitNone, raw)
+	}
+	return &n, nil
+}
+
+// limitCell renders a queue's cap, or unset when it has none.
+func limitCell(n *int, unset string) string {
+	if n == nil {
+		return unset
+	}
+	return strconv.Itoa(*n)
 }

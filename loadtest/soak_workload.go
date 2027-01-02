@@ -32,6 +32,8 @@ type soakArgs struct {
 	// I is the child index: 0 to 2 on a child, continuationIndex on a
 	// continuation, noChildIndex otherwise.
 	I int `json:"i"`
+	// K is the job's key under the soak's limit, empty on a run without one.
+	K string `json:"k,omitempty"`
 	// Pad widens the row toward a realistic payload: row width drives page count,
 	// and page count is what the bloat figures measure.
 	Pad string `json:"pad,omitempty"`
@@ -39,6 +41,14 @@ type soakArgs struct {
 
 // Kind names the job kind.
 func (soakArgs) Kind() string { return soakKind }
+
+// limit is the limit that a job with these args is under.
+func (a soakArgs) limit() flywheel.LimitKey {
+	if a.K == "" {
+		return flywheel.LimitKey{}
+	}
+	return flywheel.LimitKey{Name: soakKind, Key: a.K}
+}
 
 // fastWorkMillis is the work of a child, a continuation and a periodic fire.
 const fastWorkMillis = 100
@@ -79,7 +89,7 @@ func (w soakWorker) Work(ctx context.Context, job *flywheel.Job[soakArgs]) (flyw
 	ledgerCtx := context.WithoutCancel(ctx)
 	w.ledger.begin(ledgerCtx, soakAttempt{
 		RunID: job.RunID, JobID: job.ID, Behavior: job.Args.B, Parent: job.Args.P, ChildIndex: job.Args.I,
-		StartedAt: time.Now(),
+		LimitKey: job.Args.K, StartedAt: time.Now(),
 	}, job.Attempt)
 
 	res, key, err := w.do(ctx, job)
@@ -132,15 +142,16 @@ func (w soakWorker) do(ctx context.Context, job *flywheel.Job[soakArgs]) (flywhe
 }
 
 // soakFollowUps returns a parent's three children, and a group parent's
-// continuation.
+// continuation, all with the parent's key.
 func soakFollowUps(job *flywheel.Job[soakArgs]) flywheel.Result {
 	children := make([]flywheel.FollowUp, soakChildren)
 	for i := range children {
 		children[i] = flywheel.FollowUp{
 			Kind:   soakKind,
-			Args:   soakArgs{B: behaviorChild, W: fastWorkMillis, P: job.ID, I: i},
+			Args:   soakArgs{B: behaviorChild, W: fastWorkMillis, P: job.ID, I: i, K: job.Args.K},
 			Queue:  job.Queue,
 			Parent: true,
+			Limit:  job.Args.limit(),
 		}
 	}
 	res := flywheel.Result{FollowUps: children}
@@ -148,8 +159,9 @@ func soakFollowUps(job *flywheel.Job[soakArgs]) flywheel.Result {
 		res.OnChildrenEnd = []flywheel.Continuation{{
 			On:    flywheel.EndAny,
 			Kind:  soakKind,
-			Args:  soakArgs{B: behaviorContinuation, W: fastWorkMillis, P: job.ID, I: continuationIndex},
+			Args:  soakArgs{B: behaviorContinuation, W: fastWorkMillis, P: job.ID, I: continuationIndex, K: job.Args.K},
 			Queue: job.Queue,
+			Limit: job.Args.limit(),
 		}}
 	}
 	return res
@@ -343,11 +355,17 @@ func (p *soakProducer) next() (soakJob, error) {
 		// 1.2 to 1.7 leases: only renewal keeps such a job claimed.
 		work = int64((1.2 + 0.5*p.rng.Float64()) * float64(p.lease.Milliseconds()))
 	}
-	args, err := json.Marshal(soakArgs{B: behavior, W: work, I: noChildIndex, Pad: soakPadding})
+	a := soakArgs{B: behavior, W: work, I: noChildIndex, Pad: soakPadding}
+	if p.cfg.LimitKeys > 0 {
+		a.K = fmt.Sprintf("k%d", p.rng.IntN(p.cfg.LimitKeys))
+	}
+	args, err := json.Marshal(a)
 	if err != nil {
 		return soakJob{}, fmt.Errorf("loadtest: encode a soak job: %w", err)
 	}
-	opts := flywheel.InsertOpts{Queue: p.cfg.Queue, ExecutorClass: flywheel.ExecutorClass(p.cfg.ExecutorClass)}
+	opts := flywheel.InsertOpts{
+		Queue: p.cfg.Queue, ExecutorClass: flywheel.ExecutorClass(p.cfg.ExecutorClass), Limit: a.limit(),
+	}
 	if behavior == behaviorDoomed {
 		opts.MaxAttempts = 3
 	}

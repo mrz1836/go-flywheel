@@ -317,7 +317,8 @@ fails at depth: it binds one parameter per row, and PostgreSQL rejects a stateme
   statement under both databases' bind limits. A retention pass capped by `RetentionMaxBatches` therefore
   deletes at most 5,000 jobs for each batch it is allowed.
 - **`DriverOpts.FollowUpChunkSize` defaults to 500** and stops at what one insert can bind: 2,978 jobs
-  on PostgreSQL, 1,560 on SQLite. A larger value reads as that maximum.
+  on PostgreSQL, 1,560 on SQLite, and 2,730 and 1,424 when one of them has a `Limit`. A larger value reads as that
+  maximum.
 - **`DriverOpts.FollowUpLimit` caps the follow-ups of one result,** 10,000 by default, because they are inserted in the
   finalize's transaction. It doesn't cap a [group](guides/what-runs-next.md#groups), which may have any number of children.
 
@@ -351,10 +352,32 @@ the claim, whatever you set.
   of its queue until the pass has ended them, 1,000 to a transaction. If you enqueue a large batch with one `ExpiresAt`,
   spread it, or give the batch a queue of its own.
 - **A job without an expiry costs nothing more** ([measured](BENCHMARKS.md#jobs-that-expire)). One with an expiry has an entry
-  in `jobs_expiring` while it waits: one more index write at its insert, and one at each retry.
+  in `jobs_expiry` while it waits: one more index write at its insert, and one at each retry.
 - **Expiries cap the lag, and can hide a shortage of slots.** The lag climbs to about the time the jobs have to start in, and
   stays there: the rest is dropped. When `flywheel_jobs_expired_total` rises day after day, add slots
   ([the runbook](RUNBOOK.md#symptom-jobs-end-without-running)).
+
+<br>
+
+## Limits
+
+What there is to choose is the size of each [limit](guides/limits-and-admission.md), and whether a job needs one.
+
+- **Keep a customer's `MaxConcurrent` well below the slots that serve its jobs.** With four slots and a cap of four, one customer
+  still takes them all. A limit bounds a share and reserves none: when enough customers are busy, the next one waits for a
+  slot all the same, which the queue's lag shows.
+- **Wire a [hub](#wake-ups), and new jobs start at once.** Without one, a job under a limit waits for the scheduler's next pass, each
+  `TickInterval` (1 s). The jobs behind it don't: a runner lets the next one in as soon as one of the key has ended.
+- **A job without a limit costs next to nothing more.** While no job has one, a scheduler makes one small read each second, and a runner
+  one every five. Nor do held jobs slow a claim: a million of them cost it [no more than a million finished
+  ones](BENCHMARKS.md#limits-per-key).
+- **A job under a limit is written once or twice more:** when it is let in, and before that when its time came and there was no
+  room. At the end of one, the runner lets the next in by a short transaction of its own, for all that ended since the last.
+- **Starts of one key take turns.** That shows only where thousands of very short jobs a second share one key: with a cap of 50, one
+  key ran 6,300 jobs a second that did nothing. Keys don't hold each other up. One that is in use has a row of its own, which the sweep removes when it has rested, so a customer without work costs
+  nothing.
+- **Close old transactions.** While one is open anywhere in a PostgreSQL database, a busy key slows down, and the more the longer
+  it stays: that same key fell to 217 jobs a second in five minutes ([how to find it](guides/limits-and-admission.md#old-transactions-slow-a-limit-down)).
 
 <br>
 
@@ -373,8 +396,8 @@ not keep pace (two passes in two minutes).
   count points at the scale factor, and it is the setting with a mechanism that plainly applies here.
 - **`fillfactor` does not enable HOT updates on this table** — the common belief that it does is false
   here. A HOT update needs no index-relevant column to change, but `state` sits in the *predicate* of
-  four partial indexes (`jobs_ready`, `jobs_unique_active_key`, `jobs_running_leased`, `jobs_expiring`) and is a key of
-  four more (`jobs_state`, `jobs_finished`, `jobs_parent_state`, `jobs_source`), so every state transition is non-HOT
+  five partial indexes (`jobs_ready`, `jobs_active_key`, `jobs_running_leased`, `jobs_expiry`, `jobs_limit_used`) and is a
+  key of four more (`jobs_state`, `jobs_finished`, `jobs_parent_state`, `jobs_source`), so every state transition is non-HOT
   whatever the fillfactor is. What fillfactor buys is same-page placement for the new tuple version.
 - **The cost is real: WAL per job rose 54 %** (7.0 → 10.8 KB) under tuning, because vacuuming more often
   writes more WAL and a sub-100 fillfactor puts fewer tuples per page. A deployment paying for
@@ -422,7 +445,7 @@ and autovacuum ran at least three times on `jobs` in the final third.
    `job_run_logs`, so retention drops a whole partition instead of deleting rows. All three already order by
    time: run ids are UUIDv7, and `job_run_finishes` is keyed `(finished_at, run_id)`.
 5. **`jobs` stays unpartitioned either way.** Live and finished jobs share it, and its partial indexes rely
-   on that: `jobs_ready`, `jobs_unique_active_key`, `jobs_running_leased` and `jobs_expiring` select live rows from the
+   on that: `jobs_ready`, `jobs_active_key`, `jobs_running_leased` and `jobs_expiry` select live rows from the
    same table the finished ones sit in, and a unique index on a partitioned table must include the partition
    key, which would split a job's identity across partitions.
 
@@ -434,11 +457,11 @@ them. No longer run, and none against a managed database, is recorded, so measur
 
 ## Explorer indexes and their write cost
 
-`ExplorerIndexSet` holds four optional indexes for `QueryJobs`' common shapes: `jobs_explore_kind`,
-`jobs_explore_queue`, `jobs_explore_state`, and, on PostgreSQL, `jobs_explore_tags`. None is installed by
+`ExplorerIndexSet` holds five optional indexes for `QueryJobs`' common shapes: `jobs_explore_kind`,
+`jobs_explore_queue`, `jobs_explore_state`, `jobs_explore_limit`, and, on PostgreSQL, `jobs_explore_tags`. None is installed by
 default, because an index on `jobs` is paid on every write, not only on the reads it serves.
 
-- **Every transition writes every index.** `state` sits in the predicate or the key of eight runtime
+- **Every transition writes every index.** `state` sits in the predicate or the key of nine runtime
   indexes, so no update of a `jobs` row is HOT (see above): each claim and each finalize writes a new
   tuple version and an entry in every index on the table. A B-tree explorer index adds an entry per
   transition; the GIN tags index adds entries only for the jobs that carry tags.
@@ -446,7 +469,7 @@ default, because an index on `jobs` is paid on every write, not only on the read
   explorer index, each B-tree explorer index added about 280 bytes of WAL per job (+11%), and the tags
   index, with every job tagged, about 400 (+16%); drain throughput showed no difference beyond the runs'
   own ±10% spread. `jobs_explore_state` also grew the most, 21 MB on 100,000 jobs against 7–8 MB for kind
-  and queue: a transition changes its key, so a job's versions cannot be folded together. All four at a
+  and queue: a transition changes its key, so a job's versions cannot be folded together. Those four at a
   million jobs added 42% WAL per job (9.0 → 12.8 KB) and more than doubled the `jobs` index footprint
   (233 → 549 MB), still with no throughput difference.
 - **Install the kind and queue indexes for an explorer.** They make a filtered list fast whatever the
@@ -454,6 +477,8 @@ default, because an index on `jobs` is paid on every write, not only on the read
   ran a month ago took 203 ms without `jobs_explore_kind` and about 1 ms with it.
 - **Install the state index only when one-state lists dominate.** A common state's newest page is a
   short walk of the primary key with or without it; it pays for a rare state read often.
+- **Install the limit index when you list one customer's jobs by its limit.** Its jobs that wait, and those that
+  run or are ready to, are found without it. Its finished jobs are not. Only jobs under a limit enter it.
 - **Install the tags index only when jobs are tagged.** An untagged job never enters it, so it is cheap
   to keep, and a tag filter without it reads `jobs` from the newest job back until it fills the page.
 
@@ -511,13 +536,15 @@ outage or is spent partway through it.
 
 <br>
 
-## Fairness across parents
+## Fair shares of a queue
 
 Equal-priority claims are strict FIFO, so a large batch enqueued first drains entirely before a small
-later batch gets a single claim. Fairness is expressed at *enqueue* time through priority banding, not in
-the claim, because ranking the ready set in the claim is `O(ready)`: a round-robin CTE cost 216 ms per
-claim with 166,667 ready rows in a table of a million (≈3,600× the shipped 0.06 ms claim) and spills its sort to disk. Writing
-each parent's *n*-th child into the same priority band lets the untouched `(priority, scheduled_at)`
-claim interleave parents at no extra cost: the longest single-parent run dropped from 10,000 to 13, and each
-parent held at least 43.8 % of every window instead of 0 %. See
-[Fairness across parents](guides/enqueueing.md#fairness-across-parents) for the how-to.
+later batch gets a single claim. Two things change that, and neither costs the claim anything:
+
+- **A [limit](#limits) for each customer** bounds how many of its jobs are ready at once, so none can fill the queue.
+- **Priority bands** mix batches that may each use every slot. With each parent's *n*-th child in the same band, the longest run of
+  one parent dropped from 10,000 to 13, and each parent held at least 43.8 % of every window instead of 0 %.
+
+The claim itself ranks nobody, because that reads every ready job: a round-robin claim took 216 ms with 166,667 ready rows in a
+table of a million, against 0.06 ms, and spilled its sort to disk. See
+[Fair shares of a queue](guides/enqueueing.md#fair-shares-of-a-queue) for the how-to.

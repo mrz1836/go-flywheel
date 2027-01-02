@@ -176,7 +176,8 @@ db := pgxexec.Wrap(pool)
 ```
 
 `pgxexec` is `github.com/mrz1836/go-flywheel/pgxexec`. On an ORM,
-[wrap the `*sql.DB` under it](docs/DATABASE.md#using-an-orm).
+[wrap the `*sql.DB` under it](docs/DATABASE.md#using-an-orm). [`examples/fair-customers`](examples/fair-customers/main.go) is a
+whole service on PostgreSQL to copy from.
 
 If the database also holds your application's tables, install flywheel's with your own migration tool instead of
 `Migrate`, which is for a database that is the runtime's alone ([Schema setup](docs/guides/schema-setup.md)).
@@ -298,8 +299,8 @@ One job ever, or one live job per customer.
 <td width="33%" valign="top">
 <img src=".github/IMAGES/icon-limits.svg" alt="" width="36" height="36">
 
-**[Rate and concurrency limits](docs/guides/limits-and-admission.md)**<br>
-Per process, or shared by all of them.
+**[Limits per customer](docs/guides/limits-and-admission.md)**<br>
+Two at once each, or ten a second per API key, across the fleet.
 
 </td>
 </tr>
@@ -351,10 +352,11 @@ Prometheus, OpenTelemetry, and stats in SQL.
 - **Retries and timeouts** — exponential backoff with jitter, per-job and per-kind timeouts, and errors that discard, snooze or cancel a job ([What an error does](docs/guides/workers-and-concurrency.md#what-an-error-does-to-a-job))
 - **Crash recovery** — a heartbeat holds each job's lease, and the jobs of a dead process are reclaimed ([Leases and cancellation](docs/guides/leases-and-cancellation.md))
 - **Safe side effects** — `CompleteTx` commits a worker's writes and its job's completion together, and `Job.EffectKey` is an idempotency key that survives retries ([Cookbook](docs/COOKBOOK.md#5a-make-an-external-call-happen-once--jobeffectkey))
-- **Self-describing kinds** — a worker declares its jobs' default queue, retries, timeout and expiry, and what follows them, documents its arguments, and can refuse bad ones at enqueue; a rolling deploy defers a kind the old release lacks ([Deploys and job kinds](docs/guides/deploys-and-kinds.md))
+- **Self-describing kinds** — a worker declares its jobs' default queue, retries, timeout, expiry and limit, and what follows them, documents its arguments, and can refuse bad ones at enqueue; a rolling deploy defers a kind the old release lacks ([Deploys and job kinds](docs/guides/deploys-and-kinds.md))
 - **What runs next** — a job names the one that undoes it when it fails for good, or goes on when it succeeds, and a worker can split its work into child jobs and name what follows them all. It is enqueued in the transaction that ends the job, also when its process was killed ([What runs next](docs/guides/what-runs-next.md))
 - **Schedules** — cron or interval schedules declared in code and changed without a restart, with overlap and catch-up policies; a daily cron runs once a day through clock changes, and any number of schedulers elect one leader ([Periodic jobs](docs/guides/periodic-jobs.md))
-- **Routing and limits** — executor classes route jobs to pools of processes, and rate and concurrency limiters, in process or shared through the database, hold work back before it is claimed ([Executors](docs/guides/executors-and-middleware.md), [Limits](docs/guides/limits-and-admission.md))
+- **Limits** — a rule says how many jobs of one customer, or of one API key, run at once and how fast they start, across every process and queue. Change it while the fleet runs, and see who waits ([Limits](docs/guides/limits-and-admission.md))
+- **Routing** — executor classes route jobs to pools of processes ([Executors](docs/guides/executors-and-middleware.md))
 - **Fast pick-up** — runners poll, and an optional hub wakes them as soon as work commits, across processes with PostgreSQL's `LISTEN`/`NOTIFY` ([Faster pick-up](docs/guides/nodes-and-queues.md#faster-pick-up-with-listennotify))
 - **Ready-made workers** — `ExecWorker`, `ShellWorker`, `PythonWorker`, `MageWorker` and `HTTPWorker` need no job-specific Go ([Ready-made workers](docs/guides/workers-and-concurrency.md#ready-made-workers))
 - **Secrets stay out of the database** — a job names a password or a token, the ready-made workers read it when the job runs, and what a command prints is masked ([Secrets](docs/guides/local-daemon.md#secrets))
@@ -365,7 +367,7 @@ Prometheus, OpenTelemetry, and stats in SQL.
 - **A record of every attempt** — outcome, timing, queue wait, cost, output and error, with optional progress reports and captured log lines ([Run output](docs/guides/run-output-and-logs.md))
 - **Metrics and tracing** — Prometheus and `slog` observers, worker middleware, and an [OpenTelemetry package](flywheelotel/README.md) that traces a job from the request that enqueued it ([Observability](docs/guides/observability.md))
 - **Statistics** — success rates, duration percentiles, error groups and regression alerts from hourly rollups that outlive the jobs ([Building dashboards](docs/INTEGRATING.md))
-- **Controls** — retry, cancel, pause, reschedule, reprioritize, delete, restore and purge one job, or most of these for every job a filter matches; pause or cap a queue; drain a node. Each change records who made it and why ([Job controls](docs/guides/job-controls.md))
+- **Controls** — retry, cancel, pause, reschedule, reprioritize, delete, restore and purge one job, or most of these for every job a filter matches; pause or cap a queue; change a limit; drain a node. Each change records who made it and why ([Job controls](docs/guides/job-controls.md))
 - **Operator API** — the reads and controls as JSON over HTTP, with an OpenAPI document, behind your own sign-in ([Operator API](docs/guides/operator-api.md))
 - **CLI** — `flywheel` runs the daemon, which takes a changed config without a restart, and inspects and controls any flywheel database ([CLI](cmd/flywheel/README.md), [Reloading](docs/guides/local-daemon.md#reloading))
 - **Retention and schema tools** — bounded cleanup with rules per kind and state, and a schema you install with `Migrate` or export to your own migration tool ([Retention](docs/guides/scheduler-and-retention.md#retention), [Schema setup](docs/guides/schema-setup.md))
@@ -452,7 +454,7 @@ From a developer laptop that also ran the database, PostgreSQL 17. The first two
 - [The exactly-once contract](docs/CONTRACT.md)
 - [Database layers and ORMs](docs/DATABASE.md)
 - [The `flywheel` command](cmd/flywheel/README.md)
-- [Six example programs](docs/README.md#examples)
+- [Seven example programs](docs/README.md#examples)
 
 </td>
 <td width="33%" valign="top">
@@ -463,6 +465,7 @@ From a developer laptop that also ran the database, PostgreSQL 17. The first two
 - [Jobs that expire](docs/guides/expiring-jobs.md)
 - [Cookbook](docs/COOKBOOK.md)
 - [Workers and concurrency](docs/guides/workers-and-concurrency.md)
+- [Limits](docs/guides/limits-and-admission.md)
 - [Deploys and job kinds](docs/guides/deploys-and-kinds.md)
 - [Leases and cancellation](docs/guides/leases-and-cancellation.md)
 - [Run output, progress, and logs](docs/guides/run-output-and-logs.md)
@@ -481,7 +484,6 @@ From a developer laptop that also ran the database, PostgreSQL 17. The first two
 - [Finding jobs](docs/guides/finding-jobs.md)
 - [Job controls](docs/guides/job-controls.md)
 - [Replaying work](docs/guides/replay.md)
-- [Limits and admission](docs/guides/limits-and-admission.md)
 - [Nodes and queues](docs/guides/nodes-and-queues.md)
 - <a name="one-leader-however-many-schedulers"></a><a name="everything-is-bounded"></a><a name="retention"></a><a name="the-queue-health-heartbeat"></a>[The scheduler and retention](docs/guides/scheduler-and-retention.md)
 - [Operator API](docs/guides/operator-api.md)

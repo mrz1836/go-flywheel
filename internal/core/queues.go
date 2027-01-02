@@ -91,6 +91,10 @@ func PauseQueue(ctx context.Context, db Executor, queue string) error {
 // also wakes the queue's runners on that hub once it commits, and they read the
 // paused set again at once rather than at their next refresh.
 //
+// Jobs on the queue that wait for their limits (InsertOpts.Limit) are let in within about a second of
+// the commit, as far as those have room. One that came due at that very moment, and was held since
+// the queue was paused, follows about five seconds later.
+//
 // In the same transaction — a savepoint when db is a caller's transaction — it
 // writes one AuditResumed entry for the queue to the control history,
 // attributed to the context's actor, and runs the context's audit hook.
@@ -120,11 +124,16 @@ func ResumeQueue(ctx context.Context, db Executor, queue string) error {
 		if err != nil || changed == 0 {
 			return err
 		}
+		if err := recordAudit(ctx, ex, actor, now,
+			[]auditChange{{target: AuditTargetQueue, targetID: queue, action: AuditResumed}}); err != nil {
+			return err
+		}
 		// The wake also tells each Runner on the hub to read the paused set
 		// again, rather than keep the queue paused until its refresh.
-		noteWake(ctx, wakeupsFrom(ctx), ex, true, []string{queue})
-		return recordAudit(ctx, ex, actor, now,
-			[]auditChange{{target: AuditTargetQueue, targetID: queue, action: AuditResumed}})
+		noteWake(ctx, wakeupsFrom(ctx), ex, wakeKind{resume: true, held: true}, []string{queue})
+		// A key whose jobs wait on this queue alone may have all its places free, and then
+		// nothing ends that would have it looked at.
+		return nudgeJobsOn(ctx, ex, queue)
 	})
 	if err != nil {
 		return fmt.Errorf("flywheel: resume queue %q: %w", queue, err)
@@ -142,9 +151,10 @@ func ResumeQueue(ctx context.Context, db Executor, queue string) error {
 //
 // The cap is per Runner, not fleet-wide: ten Runners serving a queue capped at
 // 2 run up to twenty of its jobs, and a Runner serving several queues runs at
-// most the smallest of their caps, in total. A shared DBLimiter is the
-// fleet-wide gate (see SetLimiterBudget); a queue that needs a cap of its own
-// gets a Runner of its own.
+// most the smallest of their caps, in total; a queue that needs a cap of its
+// own gets a Runner of its own. What the whole fleet must keep to is a limit that
+// the jobs name (InsertOpts.Limit, DeclareLimits). This cap holds for jobs that
+// name none too, as soon as it is set.
 //
 // It writes the cap into the queue's job_queues row, creating it when absent
 // (clearing a queue that has no row writes nothing), and keeps any pause. In

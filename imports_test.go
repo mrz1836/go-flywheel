@@ -82,7 +82,7 @@ func TestCoreImportsNoSQLiteDriver(t *testing.T) {
 func TestCoreImportsNoPostgresDriver(t *testing.T) {
 	t.Parallel()
 	assertOnlyTheseLink(t, []string{"github.com/jackc/pgx/v5", "github.com/lib/pq"},
-		[]string{"./pgxexec", "./flywheeltest", "./cmd/flywheel", "./examples/dashboard-api", "./internal/testkit"})
+		[]string{"./pgxexec", "./flywheeltest", "./cmd/flywheel", "./examples/dashboard-api", "./examples/fair-customers", "./internal/testkit"})
 }
 
 // TestDriverCheckHoldsSubpackages proves a package that may link a driver does

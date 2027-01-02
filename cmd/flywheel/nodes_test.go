@@ -34,6 +34,9 @@ func TestNodesAndQueuesCommands(t *testing.T) {
 	defer db.close()
 	_, err = flywheel.Enqueue(ctx, flywheel.NewClient(db.ex), "report.daily", []byte(`{}`), flywheel.InsertOpts{})
 	require.NoError(t, err)
+	held, err := flywheel.Enqueue(ctx, flywheel.NewClient(db.ex), "report.daily", []byte(`{}`), flywheel.InsertOpts{})
+	require.NoError(t, err)
+	mustExec(t, db.ex, `UPDATE jobs SET state = 'held', hold_reason = 'due', held_at = created_at WHERE id = $1`, held)
 
 	out, err := runRoot(ctx, "--config", cfg, "queues", "pause", "mail", "--reason", "provider outage")
 	require.NoError(t, err)
@@ -42,10 +45,10 @@ func TestNodesAndQueuesCommands(t *testing.T) {
 	require.NoError(t, err)
 	lines := strings.Split(strings.TrimSpace(out), "\n")
 	require.Len(t, lines, 3, out)
-	assert.Equal(t, []string{"QUEUE", "READY", "AHEAD", "RUNNING", "PAUSED-JOBS", "PAUSED", "BY", "REASON"},
+	assert.Equal(t, []string{"QUEUE", "READY", "AHEAD", "RUNNING", "PAUSED-JOBS", "HELD", "PAUSED", "BY", "REASON"},
 		strings.Fields(lines[0]))
-	assert.Equal(t, []string{"default", "1", "0", "0", "0", "-", "-", "-"}, strings.Fields(lines[1]))
-	assert.Equal(t, []string{"mail", "0", "0", "0", "0", "yes", cliActorLabel(), "provider", "outage"},
+	assert.Equal(t, []string{"default", "1", "0", "0", "0", "1", "-", "-", "-"}, strings.Fields(lines[1]))
+	assert.Equal(t, []string{"mail", "0", "0", "0", "0", "0", "yes", cliActorLabel(), "provider", "outage"},
 		strings.Fields(lines[2]))
 
 	page, err := flywheel.ListAudit(ctx, db.ex, flywheel.ListAuditParams{
@@ -73,7 +76,7 @@ func TestNodesAndQueuesCommands(t *testing.T) {
 
 	out, err = runRoot(ctx, "--config", cfg, "nodes")
 	require.NoError(t, err)
-	assert.Equal(t, []string{"ID", "HOST", "VERSION", "STARTED", "HEARTBEAT", "STATE", "RUNNERS"},
+	assert.Equal(t, []string{"ID", "HOST", "VERSION", "RUNTIME", "STARTED", "HEARTBEAT", "STATE", "RUNNERS"},
 		strings.Fields(strings.TrimSpace(out)), "no node registered prints the header alone")
 
 	node, err := flywheel.NewNode(flywheel.NodeConfig{
@@ -102,8 +105,9 @@ func TestNodesAndQueuesCommands(t *testing.T) {
 	assert.Equal(t, id, fields[0])
 	assert.Equal(t, nodes[0].Host, fields[1])
 	assert.Equal(t, "1.4.0", fields[2])
-	assert.Equal(t, "live", fields[7], "the state, after the two time columns")
-	assert.Equal(t, "idle:0/1", fields[8], "each runner's queues, then its jobs in flight of its slots")
+	assert.Equal(t, nodes[0].RuntimeVersion, fields[3], "the release of go-flywheel, which the node says itself")
+	assert.Equal(t, "live", fields[8], "the state, after the two time columns")
+	assert.Equal(t, "idle:0/1", fields[9], "each runner's queues, then its jobs in flight of its slots")
 
 	out, err = runRoot(ctx, "--config", cfg, "nodes", "drain", id, "--reason", "retire host")
 	require.NoError(t, err)
@@ -128,7 +132,7 @@ func TestNodesAndQueuesCommands(t *testing.T) {
 	require.NoError(t, err)
 	lines = strings.Split(strings.TrimSpace(out), "\n")
 	require.Len(t, lines, 2, out)
-	assert.Equal(t, "stopped", strings.Fields(lines[1])[7])
+	assert.Equal(t, "stopped", strings.Fields(lines[1])[8])
 	out, err = runRoot(ctx, "--config", cfg, "nodes", "--stopped-since", "1h", "--json")
 	require.NoError(t, err)
 	require.NoError(t, json.Unmarshal([]byte(out), &nodes))

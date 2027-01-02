@@ -52,6 +52,19 @@ type JobQuery struct {
 	Queues []string
 	// Tags matches a job carrying any of these tags.
 	Tags []string
+	// LimitNames matches a job under any of the limits with these names (InsertOpts.Limit),
+	// whatever its key; at most MaxReadLimit names. This is no limit on how many jobs are listed,
+	// which Limit is.
+	LimitNames []string
+	// LimitKeys matches a job under any of exactly these limits, name and key. An empty Key is
+	// what it is on a job: it matches the jobs that give none, and never those of every key,
+	// which LimitNames does. So a key that a program forgot to fill in selects no customer's
+	// jobs, and not all of them. At most MaxReadLimit.
+	LimitKeys []LimitKey
+	// HoldReasons matches a held job by why the runtime holds it (JobView.Hold), such as
+	// HoldLimit for those that wait for their limit to have room. A job in any state but
+	// StateHeld has no reason, and never matches.
+	HoldReasons []HoldReason
 	// ParentJobID matches the children of this job.
 	ParentJobID string
 	// SourceJobID matches the jobs that follow this job: the continuations its ends
@@ -192,8 +205,10 @@ const maxRunErrorBytes = 256
 // each page, so its cost grows with how many jobs are deleted and not with the
 // live ones; on SQLite its finished sort walks jobs_finished instead. No query needs an
 // explorer index to be correct, only to be fast: without one, the host's
-// statement timeout bounds the read. docs/BENCHMARKS.md measures each shape at
-// a million jobs.
+// statement timeout bounds the read. Beside LimitNames or LimitKeys, the jobs that wait
+// for the limit (HoldReasons of HoldLimit), and those in States that run or are ready
+// to, are found by the limit's own indexes; its other jobs want jobs_explore_limit.
+// docs/BENCHMARKS.md measures each shape at a million jobs.
 //
 // The latest-run filters (ErrorClasses, Fingerprint, ErrorContains) are one
 // EXISTS over each candidate's latest run, a probe of job_runs_job_attempt per
@@ -212,11 +227,12 @@ const maxRunErrorBytes = 256
 // Before any statement runs, it returns a *ValidationError naming its field for
 // an unknown state (states) or sort (sort); a minimum above its maximum
 // (priority, attempt); an empty or inverted window (created, scheduled,
-// finalized); more than MaxReadLimit ids (ids); JobSortFinished unless States is
-// non-empty and terminal only, or JobSortScheduled unless it is non-empty and
-// non-terminal only (states); a containment filter that is not a JSON object, or
-// whose created window is open or wider than MaxContainmentWindow
-// (args_contains, metadata_contains); an unknown error class (error_classes); a
+// finalized); more than MaxReadLimit ids, names or limits (ids, limit_names, limit_keys);
+// a limit's name that is empty or has an "=" in it (limit_names, limit_keys); an unknown
+// reason of a hold (hold_reasons); JobSortFinished unless States is non-empty and terminal
+// only, or JobSortScheduled unless it is non-empty and non-terminal only (states); a
+// containment filter that is not a JSON object, or whose created window is open or wider
+// than MaxContainmentWindow (args_contains, metadata_contains); an unknown error class (error_classes); a
 // fingerprint that is not 16 lowercase hex characters (fingerprint); an
 // ErrorContains whose created window is open or wider than MaxContainmentWindow
 // (error_contains); and a cursor that is malformed or from another sort
@@ -513,6 +529,14 @@ func validateJobFilter(ctx context.Context, q JobQuery, dialect string) error {
 	if len(q.IDs) > MaxReadLimit {
 		return newValidationError("ids", fmt.Sprintf("has more than %d entries", MaxReadLimit))
 	}
+	if err := checkLimitFilter(q); err != nil {
+		return err
+	}
+	for _, r := range q.HoldReasons {
+		if !r.Valid() {
+			return newValidationError("hold_reasons", fmt.Sprintf("%q is not a reason that a job is held for: due or limit", r))
+		}
+	}
 	for _, c := range q.ErrorClasses {
 		if !c.Valid() {
 			return newValidationError("error_classes", fmt.Sprintf("%q is not an error class", c))
@@ -538,6 +562,34 @@ func validateJobFilter(ctx context.Context, q JobQuery, dialect string) error {
 	}
 	if dialect != "postgres" && q.ErrorContains != "" {
 		return fmt.Errorf("flywheel: error_contains needs PostgreSQL: %w", ErrUnsupportedDialect)
+	}
+	return nil
+}
+
+// checkLimitFilter refuses more limits than one statement should name, which SQLite would fail on, and
+// a name that no job has: an empty one, and one that has a key in it.
+func checkLimitFilter(q JobQuery) error {
+	switch {
+	case len(q.LimitNames) > MaxReadLimit:
+		return newValidationError("limit_names", fmt.Sprintf("has more than %d entries", MaxReadLimit))
+	case len(q.LimitKeys) > MaxReadLimit:
+		return newValidationError("limit_keys", fmt.Sprintf("has more than %d entries", MaxReadLimit))
+	}
+	for _, name := range q.LimitNames {
+		switch {
+		case name == "":
+			return newValidationError("limit_names", "has an empty name")
+		case strings.Contains(name, "="):
+			return newValidationError("limit_names", fmt.Sprintf(`has %q, and a name has no "=" in it: limit_keys finds the jobs of one key`, name))
+		}
+	}
+	for _, k := range q.LimitKeys {
+		switch {
+		case !k.limited():
+			return newValidationError("limit_keys", "has an entry without a name")
+		case strings.Contains(k.Name, "="):
+			return newValidationError("limit_keys", fmt.Sprintf(`has %q for a name, which has no "=" in it: give the key apart`, k.Name))
+		}
 	}
 	return nil
 }

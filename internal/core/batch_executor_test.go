@@ -225,17 +225,24 @@ func TestInsertArgsFitTheChunkCeiling(t *testing.T) {
 		ScheduleAt: &later, Parent: &parent, UniqueKey: "uk", UniqueActiveKey: "uak",
 	})
 	for _, d := range supportedDialects {
-		for _, expiry := range []bool{false, true} {
+		for _, with := range []insertWith{{}, {expiry: true}, {limit: true}, {expiry: true, limit: true}} {
 			now := dbClock{postgres: d == string(DialectPostgres)}
-			bound, query := insertArgsOn(&row, now, expiry), insertJobSQLFor(now, expiry)
-			assert.Len(t, bound, insertJobBinds(Dialect(d), expiry), d)
-			assert.Equal(t, strings.Count(query, "$"), len(bound), d)
+			bound, query := insertArgsOn(&row, now, with), insertJobSQLFor(now, with)
+			assert.Len(t, bound, insertJobBinds(Dialect(d), with), d)
 			assert.Contains(t, query, "$"+strconv.Itoa(len(bound)), d)
+			assert.NotContains(t, query, "$"+strconv.Itoa(len(bound)+1), d)
+			if !with.limit || d == string(DialectSQLite) {
+				assert.Equal(t, strings.Count(query, "$"), len(bound), "each placeholder is written once: %s", d)
+			}
 			assert.LessOrEqual(t, len(bound), jobRowColumns, d)
 		}
 	}
-	assert.Equal(t, 2_978, DriverOpts{FollowUpChunkSize: 1 << 20}.followUpChunkSize(DialectPostgres), "as DriverOpts says")
-	assert.Equal(t, 1_560, DriverOpts{FollowUpChunkSize: 1 << 20}.followUpChunkSize(DialectSQLite))
+	// As DriverOpts says.
+	most := DriverOpts{FollowUpChunkSize: 1 << 20}
+	assert.Equal(t, 2_978, most.followUpChunkSize(DialectPostgres, insertWith{expiry: true}))
+	assert.Equal(t, 1_560, most.followUpChunkSize(DialectSQLite, insertWith{expiry: true}))
+	assert.Equal(t, 2_730, most.followUpChunkSize(DialectPostgres, insertWith{expiry: true, limit: true}))
+	assert.Equal(t, 1_424, most.followUpChunkSize(DialectSQLite, insertWith{expiry: true, limit: true}))
 }
 
 // chunkSizeMix builds n rows whose fate does not depend on where the chunk

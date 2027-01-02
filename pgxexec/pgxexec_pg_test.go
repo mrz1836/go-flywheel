@@ -4,6 +4,7 @@ package pgxexec_test
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"testing"
 	"time"
@@ -213,4 +214,106 @@ func TestWrapBeginsOnAPoolOrConnOnlyPostgres(t *testing.T) {
 	assert.False(t, nested, "a transaction the pool began cannot begin another")
 	require.NoError(t, begun.Commit(ctx))
 	assert.Error(t, begun.Rollback(ctx), "a committed transaction cannot be rolled back")
+}
+
+// limitedArgs are the args of the jobs that run under a limit.
+type limitedArgs struct{ Fail int }
+
+func (limitedArgs) Kind() string { return "limited" }
+
+// TestLimitedJobsRunOnAPgxPoolPostgres runs jobs under a limit of one at a time on a pgx pool,
+// which encodes what the gate binds (JSON, NULL times, a list of queues) by the types that
+// PostgreSQL gives them. One job fails first, and one is enqueued in a pgx transaction that ends
+// the expired holder of the slot.
+func TestLimitedJobsRunOnAPgxPoolPostgres(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	pool, err := pgxpool.New(ctx, flywheeltest.NewPostgresIsolatedDSN(t))
+	require.NoError(t, err)
+	t.Cleanup(pool.Close)
+	db := pgxexec.Wrap(pool)
+	require.NoError(t, flywheel.DeclareLimits(ctx, db, map[string]flywheel.LimitRule{"customer": {MaxConcurrent: 1, Rate: 100, Interval: time.Second}}))
+	client, reg := flywheel.NewClient(db), flywheel.NewRegistry()
+	var running, most int
+	flywheel.RegisterFunc(reg, func(_ context.Context, job *flywheel.Job[limitedArgs]) (flywheel.Result, error) {
+		running++
+		defer func() { running-- }()
+		most = max(most, running)
+		if job.Attempt <= job.Args.Fail {
+			return flywheel.Result{}, errors.New("not yet")
+		}
+		return flywheel.Result{}, nil
+	})
+	opts := flywheel.InsertOpts{Limit: flywheel.LimitKey{Name: "customer", Key: "42"}}
+	holder := opts
+	holder.UniqueActiveKey, holder.ExpiresIn = "once", time.Hour
+	first, err := flywheel.Insert(ctx, client, limitedArgs{}, holder)
+	require.NoError(t, err)
+	_, err = flywheel.Sweep(ctx, db)
+	require.NoError(t, err)
+	mustExec(t, db, `UPDATE jobs SET expires_at = now() WHERE id = $1 AND state = 'available'`, first)
+	for fail := range 3 {
+		_, err = flywheel.Insert(ctx, client, limitedArgs{Fail: fail % 2}, opts)
+		require.NoError(t, err)
+	}
+	tx, err := pool.Begin(ctx)
+	require.NoError(t, err)
+	replacement := opts
+	replacement.Exec, replacement.UniqueActiveKey = pgxexec.Wrap(tx), "once"
+	_, err = flywheel.Insert(ctx, client, limitedArgs{}, replacement)
+	require.NoError(t, err)
+	require.NoError(t, tx.Commit(ctx))
+
+	runner, err := flywheel.NewRunner(flywheel.RunnerConfig{
+		DB: db, Driver: flywheel.NewPostgresDriver(db), Registry: reg, Queues: []string{"default", "other"}, ClaimAnyClass: true,
+		PollInterval: 10 * time.Millisecond, RetryBackoffBase: 10 * time.Millisecond,
+	})
+	require.NoError(t, err)
+	bounded, cancel := context.WithTimeout(ctx, time.Minute)
+	defer cancel()
+	require.NoError(t, runner.RunUntilIdle(bounded))
+	assert.EqualValues(t, 4, count(t, db, "jobs", "state = 'succeeded'"))
+	assert.EqualValues(t, 1, count(t, db, "jobs", "state = 'expired'"))
+	assert.Equal(t, 1, most)
+	_, err = flywheel.Sweep(ctx, db)
+	require.NoError(t, err)
+}
+
+// TestLimitsAreListedOnAPgxPoolPostgres sets, changes and lists limits on a pgx pool, which binds and
+// scans every value by the type that PostgreSQL gives it.
+func TestLimitsAreListedOnAPgxPoolPostgres(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	pool, err := pgxpool.New(ctx, flywheeltest.NewPostgresIsolatedDSN(t))
+	require.NoError(t, err)
+	t.Cleanup(pool.Close)
+	db := pgxexec.Wrap(pool)
+	client := flywheel.NewClient(db)
+	slow := flywheel.LimitKey{Name: "slow-api", Key: "7"}
+	require.NoError(t, flywheel.SetLimit(ctx, db, slow.Name, &flywheel.LimitRule{Rate: 1, Interval: time.Hour}))
+	for range 2 {
+		_, err := flywheel.Insert(ctx, client, limitedArgs{}, flywheel.InsertOpts{Queue: "slow", Limit: slow})
+		require.NoError(t, err)
+	}
+	_, err = flywheel.Sweep(ctx, db)
+	require.NoError(t, err)
+	keys, err := flywheel.ListLimitKeys(ctx, db, flywheel.LimitKeysParams{Name: slow.Name})
+	require.NoError(t, err)
+	require.Len(t, keys.Items, 1)
+	assert.Equal(t, flywheel.JobCount{N: 1}, keys.Items[0].InUse)
+	assert.Equal(t, flywheel.JobCount{N: 1}, keys.Items[0].Held)
+	assert.WithinDuration(t, time.Now().Add(time.Hour), *keys.Items[0].NextStart, time.Minute)
+	limits, err := flywheel.ListLimits(ctx, db)
+	require.NoError(t, err)
+	require.Len(t, limits, 1)
+	assert.WithinDuration(t, time.Now(), *limits[0].UpdatedAt, time.Minute)
+	require.NoError(t, flywheel.SetLimit(ctx, db, slow.Name, nil))
+	page, err := flywheel.QueryJobs(ctx, db, flywheel.JobQuery{
+		LimitKeys: []flywheel.LimitKey{slow}, HoldReasons: []flywheel.HoldReason{flywheel.HoldLimit},
+	})
+	require.NoError(t, err)
+	assert.Len(t, page.Items, 1)
+	health, err := flywheel.SampleQueueHealth(ctx, db)
+	require.NoError(t, err)
+	assert.Equal(t, []flywheel.HeldCount{{Queue: "slow", Reason: flywheel.HoldLimit, Count: 1}}, health.Held)
 }

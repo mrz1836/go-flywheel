@@ -28,7 +28,7 @@ transaction, a `database/sql` pool or transaction, the one under an ORM included
 - [Examples](#examples)
 - [What the insert runs](#what-the-insert-runs)
 - [What a runner runs](#what-a-runner-runs)
-- [What the sweep and the limiter run](#what-the-sweep-and-the-limiter-run)
+- [What the sweep and the limits run](#what-the-sweep-and-the-limits-run)
 - [What the scheduler runs](#what-the-scheduler-runs)
 - [What the election runs](#what-the-election-runs)
 - [What maintenance runs](#what-maintenance-runs)
@@ -188,9 +188,9 @@ Either way the rollback runs without the call's cancellation, so a call cancelle
 opened.
 
 **Components that open transactions of their own need a pool.** A runner's claim and finalize, a
-scheduler's fires and sweeps, and each limiter call must commit when they finish, for other processes to see
+scheduler's fires and sweeps, and a pass over the limits must commit when they finish, for other processes to see
 them; built on a transaction, they would commit only when it did. So `NewRunner`, `NewScheduler`,
-`NewDBLimiter`, `NewNode` (through its runners and its scheduler) and
+`NewNode` (through its runners and its scheduler) and
 `NewSQLiteDriver` refuse an executor on a transaction with a `*ValidationError` naming `DB`, and a
 runner and a scheduler also refuse a PostgreSQL driver built on one, naming `Driver`. `NewClient` takes either:
 a client built on your transaction enqueues on it.
@@ -372,17 +372,17 @@ The ids it returns are the rows that landed. A row that collides — with an exi
 earlier in the same statement — is skipped and returns nothing, so a chunk costs one statement. When a row with a
 `UniqueKey` was skipped, and `BatchOpts.SkipDuplicates` is not set, one read names the holders. When a row with an active key
 was skipped, there is the read below, which names its holder too. Each row binds 20 values. When one of them has an
-[expiry](guides/expiring-jobs.md), each binds 22 on PostgreSQL and 21 on SQLite, inside the 24 the chunk maxima (2,730 and
-1,365 rows) are sized for.
+[expiry](guides/expiring-jobs.md), each binds 22 on PostgreSQL and 21 on SQLite, and two more when one of them has a
+`Limit`, inside the 24 the chunk maxima (2,730 and 1,365 rows) are sized for.
 
 <a name="a-unique-active-key-that-is-held"></a>**A `UniqueActiveKey` that is held is looked up,** for a chunk as for a single
 insert, since a job past its expiry holds nothing:
 
-1. The read asks who holds the key, and whether that job still waits past its expiry. `jobs_unique_active_key` serves it. For a
+1. The read asks who holds the key, and whether that job still waits past its expiry. `jobs_active_key` serves it. For a
    row with a `UniqueKey` it asks who holds that as well: nothing is ended for a row that can't land. A holder that may still
    run is named by it, so a single insert that is refused costs two statements, the insert and this read. When the read fails,
    a single insert or an `InsertBatch` fails with it. An `InsertMany`, whose other rows have landed, counts the row as skipped.
-2. When the holder has expired, it is ended as [an expiry pass](#what-the-sweep-and-the-limiter-run) ends it, and the insert is
+2. When the holder has expired, it is ended as [an expiry pass](#what-the-sweep-and-the-limits-run) ends it, and the insert is
    sent once more. A single insert does so up to four times, since another job may take the key in between. In a chunk, several
    rows may want the key. The first of them is sent. If its own expiry has passed too, it is ended in its turn and the next one
    is sent, until one has the key that can still start. A row that lands at once costs none of this.
@@ -474,7 +474,7 @@ send the `UPDATE` of the state twice first ([below](#what-the-end-of-a-job-adds)
 On PostgreSQL the claim compares due times with the database's `now()` and leases from it, and the stub, the renewal and the
 fenced finalize, when the runner makes them, stamp it too and return what they stored (`RETURNING`), so the counts are the
 same whoever's clock decides. `RunUntilIdle` counts the pending jobs after each claim that comes back empty, makes [an expiry
-pass](#what-the-sweep-and-the-limiter-run) when there are any, and every `RunnerConfig.QueueStateRefresh` a runner reads its
+pass](#what-the-sweep-and-the-limits-run) when there are any, and every `RunnerConfig.QueueStateRefresh` a runner reads its
 queues' pauses and caps from `job_queues`, one statement each. `TestHotPathStatementCounts` and
 `TestSweepAndChildrenStatementCounts` pin these counts on both dialects, and `TestCompleteTxStatementCounts` pins
 `CompleteTx`'s and the confirmation.
@@ -574,22 +574,21 @@ claim. `CompleteTx` returns these errors too
 job's completion commit together; it reads no stub start, because the runner's start reading is at hand. When
 its commit has landed the runner skips the finalize: one read in place of five or six statements.
 
-## What the sweep and the limiter run
+## What the sweep and the limits run
 
 The lease sweep (`Scheduler.Sweep`, through the driver's `Sweep`) reclaims the jobs whose lease expired, in
-batches of `DriverOpts.SweepBatchSize`, and `DBLimiter` admits work against budgets every process sharing the
-database sees. Both run plain SQL on the executor they were built on, a pool, each batch and each call in one
+batches of `DriverOpts.SweepBatchSize`. The jobs held under a limit are let in by a pass over them, which a runner makes
+before a claim. Both run plain SQL on a pool, each batch and each pass in one
 transaction the core begins on it, which on SQLite holds the write lock from its `BEGIN`:
 
 | Call | PostgreSQL | SQLite |
 |---|---|---|
 | A sweep batch | `BEGIN`; `WITH expired AS (SELECT … FOR NO KEY UPDATE SKIP LOCKED) UPDATE jobs … RETURNING`, which returns each expired job to available or discards it, counting its earlier crashes when `DriverOpts.MaxCrashes` is set; then, for each state it applied, one `WITH u AS (UPDATE job_runs …) INSERT INTO job_run_finishes …` for the stubs at the jobs' attempts; `COMMIT` | `BEGIN`; the expired leases' `SELECT`; with a crash budget, a grouped count of the jobs' earlier crashes; one `UPDATE jobs` for each state it applied; the stubs' `SELECT`, one `UPDATE job_runs` for each state, and their finish entries' `INSERT`; `COMMIT` |
 | … that discards a job | [what the end of a job adds](#what-the-end-of-a-job-adds), the reads once for up to 100 jobs with a list, the parents' first look once for the batch | the same |
-| An expiry pass with nothing to end | one `SELECT 1 … ORDER BY expires_at LIMIT 1` on `jobs_expiring`, outside a transaction | the same, so it waits for no writer |
+| An expiry pass with nothing to end | one `SELECT 1 … ORDER BY expires_at LIMIT 1` on `jobs_expiry`, outside a transaction | the same, so it waits for no writer |
 | An expiry batch, after that | `BEGIN`; `WITH due AS (SELECT … ORDER BY expires_at LIMIT … FOR NO KEY UPDATE SKIP LOCKED) UPDATE jobs … RETURNING`; what the end of a job adds, as above; `COMMIT` | `BEGIN`; the batch's `SELECT`; one `UPDATE jobs` of its ids; what the end of a job adds; `COMMIT` |
-| `DBLimiter.Acquire` | `BEGIN`; the bucket's `INSERT … ON CONFLICT DO NOTHING` and its `SELECT … FOR UPDATE`; with a concurrency cap, the `DELETE` of the resource's expired holds and the `SUM` of the rest; the bucket's `UPDATE`; for a positive grant under a concurrency cap, the hold's `INSERT`; `COMMIT` | the same, without `FOR UPDATE` |
-| `DBLimiter.Release` | `BEGIN`; `UPDATE limiter_holds SET n = n - $1` by token; the `DELETE` of the hold once it has none; `COMMIT` | the same |
-| `DBLimiter.Sweep`, each batch | `BEGIN`; up to 1,000 tokens of expired or drained holds; their `DELETE`; `COMMIT` | the same |
+| A pass over the held jobs, when a job's hold is up or a key is to be looked at | `BEGIN`; the jobs whose time has come, in order of `hold_until`, `FOR NO KEY UPDATE SKIP LOCKED`; the `DELETE` of `job_key_nudges`; the keys of `job_keys` whose `wake_at` has come; the lock on each key's row, in one `INSERT … ON CONFLICT DO UPDATE`; for each key its rule, its jobs in use and its first held jobs; the `UPDATE`s of the jobs let in and of the keys; `COMMIT` | `BEGIN`; the queues with held jobs, and the due jobs of each; the same `DELETE` and keys; each key's rule and jobs in use, and a read of its held jobs for each of their queues when it has room; one `UPDATE jobs` for each start, and one for the jobs that wait on; the keys' `INSERT … ON CONFLICT DO UPDATE`; `COMMIT` |
+| The end of a job that had a place under a cap, after its own commit | `BEGIN`; the lock on its key, the key's rule and jobs, and the `UPDATE`s, as above; `COMMIT` | `BEGIN`; the key's rule and jobs, its held jobs, and the `UPDATE`, as above; `COMMIT` |
 
 A sweep or an expiry batch that deadlocks or fails to serialize runs again, at most three times.
 
@@ -599,7 +598,7 @@ waiting states alone, on any queue. A job that a claim or a control holds is pas
 statement began is looked at again. It stamps `finalized_at` and `updated_at` with the start of its statement, and writes no
 run and no entry in the control history.
 
-- **`jobs_expiring` serves it:** the waiting jobs that have an expiry, by that. A job without one is never in it. One that has
+- **`jobs_expiry` serves it:** the waiting jobs that have an expiry, by that. A job without one is never in it. One that has
   one leaves the index when it is claimed, and comes back with its next retry.
 - **SQLite has to be told that few jobs are past their expiry,** `likelihood(expires_at <= $1, 0.000001)`. It has no statistics
   unless somebody runs `ANALYZE`, and would read every waiting job through `jobs_state` instead.
@@ -608,9 +607,8 @@ A sweep that finds nothing expired, the one a scheduler pays on every interval, 
 `COMMIT`. Every statement the sweep runs on `jobs` leaves soft-deleted jobs out, and stamps `updated_at` and a
 discard's `finalized_at` with the sweep's own instant; the crashed stubs record that instant, in UTC, as their
 finish. On PostgreSQL, when the `Scheduler` sweeps, that instant is the database's `now()` and the cutoff is
-`now()` less the reclaim grace. `DBLimiter.Acquire`'s bucket `SELECT … FOR UPDATE` also selects `now()` on
-PostgreSQL, which its refill and holds count from, at no extra statement; `DBLimiter.Sweep` and `ListLimiters`
-read `now()` once first (below). `TestSweepAndChildrenStatementCounts` pins these statements on both dialects.
+`now()` less the reclaim grace. The read of a key's rule also selects the time that its rate counts from, at no
+extra statement. `TestSweepAndChildrenStatementCounts` pins these statements on both dialects.
 
 ## What the scheduler runs
 
@@ -704,7 +702,7 @@ the call is handed your transaction:
 | A rollup pass | the progress `SELECT`; on a first pass, the progress row's `INSERT … ON CONFLICT DO NOTHING`; the retention boundary's `UPDATE` when it moved, and the progress `SELECT` after it; for each stretch, an ordered probe of `job_run_finishes` and one of the jobs primary key, then a rolled hour for an hour with activity or the progress `UPDATE` across a quiet stretch; the progress `SELECT`; one `DELETE` per rollup table below the retention | the same |
 | `BackfillRunFinishes` | a `LIMIT 1` probe for a run with no finish entry; when there is one, a walk of `job_runs` 1,000 ids at a time, each batch's unlogged runs, and their entries' `INSERT … ON CONFLICT DO NOTHING`; a guarded re-roll of each covered hour it added runs to | the same, after `NormalizeRunTimestamps` |
 | `NormalizeRunTimestamps`, also in `Migrate` and before a process's first claim, sweep or tick on a handle | nothing | the tables' columns; one `SELECT` that reads each table once, up to the first time not in the stored form; for each table with one, batches of up to 500 rows in primary-key order, each its `SELECT`, `BEGIN`, one `UPDATE` per row, `COMMIT` |
-| A queue sample | `QueueDepths`' reads; `BEGIN`; one `INSERT … ON CONFLICT DO NOTHING` of a row for every queue, more than one only past the rows a statement can bind (9,362 queues; on SQLite 4,680); the `DELETE` of the samples older than `QueueSampleRetention`; `COMMIT` | the same |
+| A queue sample | `QueueDepths`' reads; `BEGIN`; one `INSERT … ON CONFLICT DO NOTHING` of a row for every queue, more than one only past the rows a statement can bind (8,191 queues; on SQLite 4,095); the `DELETE` of the samples older than `QueueSampleRetention`; `COMMIT` | the same |
 
 <a name="a-retention-batch"></a>**A retention batch,** statement by statement:
 
@@ -779,7 +777,7 @@ for instance). None opens a transaction of its own, and none writes:
 | `ProgressMany`, `ProgressByKind`, `ChildOutputs` | the parents' states and the grouped counts; the grouped counts; the children's ids and states, then their runs' attempts and outputs, 5,000 children a statement | 2, 1, 1 + 1 per 5,000 children | the same |
 | `ListRunning` | the running jobs, each `LEFT JOIN`ed to its current attempt's run, starting jobs last | 1 | 1 |
 | `SlowRuns` | a range of `job_run_finishes` joined to `job_runs` | 1 | 1 |
-| `QueueDepths` | the ready and scheduled-ahead counts by queue, the running and paused counts by queue and state, and the oldest ready job of each queue with one | 3 + 1 a ready queue | the same |
+| `QueueDepths` | the ready and scheduled-ahead counts by queue, the running and paused counts by queue and state with the held ones by queue, in one `UNION ALL`, and the oldest ready job of each queue with one | 3 + 1 a ready queue | the same |
 | `Overview`, `CountActiveByKind`, `CountActiveJobs`, `CountRuns` | one grouped count, or one count | 1 | 1 |
 
 Every statement on `jobs` leaves soft-deleted jobs out, but `QueryJobs` and `CountJobs` with `JobQuery.Deleted`, which
@@ -812,7 +810,8 @@ are given, a pool or your transaction, in the same way: none opens a transaction
 | `QueueDepthHistory` | one range of `job_queue_samples`' primary key | 1 | 1 |
 | `ListAudit` | one page of `job_audit` by `(created_at, id)`, one row past the page | 1 | 1 |
 | `ListNodes`, `ListNodeStarts` | one page of `job_nodes`; `ListNodes` with the lease's holder from `job_leaders` as a scalar subquery | 1 | 1 |
-| `ListLimiters` | the buckets; one grouped sum of their live holds; each held resource's soonest expiry, `LIMIT 1` | 2 + 1 a held resource | the same |
+| `ListLimits` | the limits that have a rule, each found by one probe of `job_limits`' primary key, with the declared rule, the one in force and a count of the keys that have one of their own; the names that held jobs give, those of the jobs in use, and those of the keys in use, each name found by one probe of an index; the published kinds that name one | 5 | the same |
+| `ListLimitKeys`, `GetLimitKey` | the page's keys, each found by one probe of an index, or with `Overridden` one range of `job_limits`' primary key, or the one key; of each its counts, the rule in force by three probes of `job_limits` at most, and its next start | 1 | the same |
 
 A stats read whose raw parts would exceed its `MaxRawSpan` first probes for the first activity in them, two statements
 more. The progress read, the raw aggregate and those probes are the rollup's own, and run on the same executor. Every
@@ -822,7 +821,7 @@ still gets its error. A page's limit is bound on PostgreSQL and written into the
 is bound on both. `ListAudit`'s direction is one of two literals, chosen by the `Order` it accepted. The reads name
 their columns, so on a database whose schema is older than the binary they fail naming the column it lacks, and read a
 JSON column (an entry's details, a node's runners and kinds, a line's attributes) as the bytes stored. On PostgreSQL,
-with no clock on the context, `ListRunFinishes`, `SampleQueueHealth`, `ListNodes`, `ListLimiters` and a
+with no clock on the context, `ListRunFinishes`, `SampleQueueHealth`, `ListNodes` and a
 `QueueDepthHistory` with no `To` first read the database's `now()`, one `SELECT now()`; `ListNodeStarts` with no
 `Until` compares with `now()` in its statement. `TestRunStatsReadStatementCounts` pins these statements on both
 dialects.
@@ -846,11 +845,14 @@ leaves that transaction usable on PostgreSQL; a batched control opens one per ba
 | `ReplayByParent`, `Replay` | before the first batch, the running and the untargeted terminal jobs counted; with cancelled or expired jobs targeted, those whose attempt still runs; with `Stagger`, the jobs it can change; then each batch: a read of the next batch past the cursor, cut to the batch in a derived table and read back with whether another live job holds each one's key; the replayable rows locked in id order; the `UPDATE` guarded on the states and the key, `RETURNING id`; for finished jobs that something follows, what a retry runs for them; the entries. A batch that loses a key race, deadlocks or fails to serialize runs again, at most three times | 2 to 4, then 4 a batch |
 | `BulkJobs` | the selection counted up to `MaxJobs + 1`; each batch read in id order past the cursor; in each apply batch's transaction, the batch re-read under a lock, the `UPDATE` and the entries ([below](#a-bulk-run)). A dry run opens no transaction and takes no lock: it sends only `SELECT`s | 1, then 1 a batch read and 3 an apply batch; a cancel and a delete send more |
 | `PauseQueue` | the queue's row `INSERT … ON CONFLICT (queue) DO NOTHING`; the pause's `UPDATE`, guarded on `paused_at IS NULL`; the `INSERT` | 3, or 2 |
-| `ResumeQueue` | the `UPDATE`, guarded on `paused_at IS NOT NULL`; the `INSERT` | 2, or 1 |
+| `ResumeQueue` | the `UPDATE`, guarded on `paused_at IS NOT NULL`; the `INSERT`; the `INSERT` into `job_key_nudges` that has the jobs held on the queue looked at | 3, or 1 |
 | `SetQueueConcurrency` | with a cap, the row's `INSERT … ON CONFLICT (queue) DO NOTHING`; the cap's `SELECT … LIMIT 1` (`FOR UPDATE` on PostgreSQL); the `UPDATE`; the `INSERT` | 4, or 3 to clear |
-| `SetLimiterBudget` | the bucket's `SELECT … LIMIT 1`, as an `Acquire` reads it (`FOR UPDATE` on PostgreSQL); the `UPDATE` of the three overrides and `updated_at`; the `INSERT` | 3, or 1 |
+| `SetLimit`, `SetKeyLimit` | the override's `SELECT` (`FOR UPDATE` on PostgreSQL), where a rule that is set already stops; its `INSERT`, `UPDATE` or `DELETE`; the `INSERT`; one statement that has the runtime look at the keys with held jobs | 4, or 1 |
 | `RequestDrain` | the drain request's `UPDATE`, guarded on a running node with none; the `INSERT`, or, when it changed nothing, the node's `SELECT … LIMIT 1` | 2 |
 | `ListQueues` | `QueueDepths`' four reads, then every `job_queues` row by name, no transaction | 5 |
+
+**A control that moves a held job to another state ends its hold:** the same `UPDATE` sets `hold_reason`, `hold_until` and
+`held_at` to `NULL`, as an expiry pass does.
 
 **A control that sets a due time also clears an expiry that this would leave behind,** in the same `UPDATE`: `RescheduleJob`,
 the retries, the replays, and a bulk retry or reschedule. `expires_at` becomes `NULL` when it is at or before the new
@@ -916,7 +918,7 @@ writes commits and rolls back with the change, and its error rolls the change ba
 
 **Soft delete, limits and stamps.** Every statement on `jobs` leaves soft-deleted jobs out, the `UPDATE`s included,
 with three exceptions: `RestoreJob`'s and `PurgeJob`'s, which act on a deleted job; the reads and the lock of a job
-that something follows; and the check whether another job holds a key, since `jobs_unique_active_key` has no
+that something follows; and the check whether another job holds a key, since `jobs_active_key` has no
 `deleted_at` condition. A batch's limit is bound on PostgreSQL and written into the text on SQLite. Every stamp a
 control writes, its history entries' included, is the database's `now()` on PostgreSQL, in the statement, unless the
 context carries a clock; the entries' `INSERT` returns it, for the entries handed to the `AuditHook`. A bulk action
@@ -1087,13 +1089,13 @@ entry says why it reaches soft-deleted jobs. A new statement fails that test unt
 
 - **On PostgreSQL the database's clock decides.** Every time the runtime writes or compares — a job's
   creation and due time, the claim's check of the due time and the expiry, its lease, a renewal, a finish, a retry's or a
-  snooze's due time, the sweep's cutoff, the periodics, the retention cutoffs, the limiter's refills and holds, a node's
+  snooze's due time, the sweep's cutoff, the periodics, the retention cutoffs, the rate of a limit, a node's
   heartbeat, the control history, and the ages and flags the reads report — is the database's `now()`, the start of the
   transaction the statement runs in. A host whose clock is wrong then neither claims early nor reclaims a live lease. A
   statement writes it as `COALESCE($n::timestamptz, now())`, or for a time a delay away (a lease, a backoff)
   `COALESCE($n::timestamptz, now() + $m::bigint * interval '1 microsecond')`, and binds `$n` as `NULL`. The placeholders are
   cast because pgx cannot type an untyped `NULL`. A pass that needs now as a Go value (a cron's next fire, a retention
-  cutoff, a read's ages) reads it once, `SELECT now()`, or with a statement it already runs (the limiter's bucket lock), and
+  cutoff, a read's ages) reads it once, `SELECT now()`, or with a statement it already runs (the read of a limit's keys), and
   the statement tables above say which.
 - **`CompleteTx` stamps its statement's time.** It runs in the worker's transaction, which may have begun
   long before it is called, so the job's finish is `statement_timestamp()` rather than `now()`, written
@@ -1119,7 +1121,7 @@ entry says why it reaches soft-deleted jobs. A new statement fails that test unt
   the file, which they may have waited for.
 - **Every time is stored in UTC.** On SQLite only a single zone makes text order agree with time order, so the core
   converts each time it binds, whatever zone the clock or the caller gave it in, and a time reads back in UTC. An
-  earlier release stored `jobs`, `job_periodics` and the limiter tables in the clock's zone; `NormalizeRunTimestamps`
+  earlier release stored `jobs` and `job_periodics` in the clock's zone; `NormalizeRunTimestamps`
   rewrites those, and any time a host's SQL wrote in another format, in every runtime table. `Migrate` runs it, and so
   does the first `Runner`, `Scheduler`, `Sweep` or `DeleteFinishedJobs` a process runs on a database handle, so an
   upgrade needs no step of its own: on SQLite nothing is claimed, fired, reclaimed or pruned by them until it has
@@ -1373,14 +1375,16 @@ internal/core/migrations/
 │   ├── 0003_periodic_policies.sql
 │   ├── 0004_continuations.sql
 │   ├── 0005_interrupted_attempts.sql
-│   └── 0006_job_expiry.sql
+│   ├── 0006_job_expiry.sql
+│   └── 0007_keyed_limits.sql
 └── sqlite/
     ├── 0001_baseline.sql
     ├── 0002_leader_election.sql
     ├── 0003_periodic_policies.sql
     ├── 0004_continuations.sql
     ├── 0005_interrupted_attempts.sql
-    └── 0006_job_expiry.sql
+    ├── 0006_job_expiry.sql
+    └── 0007_keyed_limits.sql
 ```
 
 - **`0001_baseline.sql`** creates the fifteen tables the runtime had when the files began.
@@ -1397,7 +1401,28 @@ internal/core/migrations/
   stopped, `NOT NULL` with a default of zero.
 - **`0006_job_expiry.sql`** adds to `jobs` when a job stops being worth starting (`expires_at`), and to `job_kinds` the
   default a kind gives its jobs for it (`expires_in_ms`). Both are nullable, and `NULL` is no expiry. The index
-  `jobs_expiring` holds the waiting jobs that have one, so a database whose jobs have none writes nothing to it.
+  `jobs_expiry` holds the waiting jobs that have one, so a database whose jobs have none writes nothing to it.
+- **`0007_keyed_limits.sql`** adds [limits](guides/limits-and-admission.md):
+  - to `jobs`, the limit a job is under and its key (`limit_name`, `limit_key`), and why, until when and since when a job in the
+    state `held` is held (`hold_reason`, `hold_until`, `held_at`). `limit_key` is `NOT NULL` and empty by default. The others
+    are nullable, and `NULL` for a job that is under no limit and not held;
+  - to `job_kinds`, the limit a kind puts its jobs under (`limit_name`, nullable); to `job_queue_samples`, a count of the held jobs
+    (`held`, zero by default); and to `job_nodes`, the release of go-flywheel that a node runs (`runtime_version`, empty for a
+    node of an older release);
+  - the table `job_limits`, the rules, and `job_keys`, a row for each key in use, which the runtime locks to let the key's
+    jobs in;
+  - the table `job_key_nudges`. A change of a rule, a `ResumeQueue`, and a transaction of yours that has made room under a
+    key each leave a row there. After the commit the runtime looks at the key, or at every key of that limit or queue with jobs
+    held, and deletes the row.
+
+  `job_keys.used_from` and `job_key_nudges.wake_at` are for PostgreSQL alone, and always `NULL` on SQLite. On PostgreSQL a
+  limit's name and key have the collation `C`, the order of their bytes. Four indexes come with it, `jobs_held`,
+  `jobs_limit_held`, `jobs_limit_used` and `job_keys_wake`. A job under no limit is in none of them.
+
+**Two tables of the first file are used by nothing any more,** `limiter_buckets` and `limiter_holds`. v0.53.1 and older releases
+keep a limiter in them, and one of their processes that still runs would hold nothing back without them. So no file drops them yet.
+This release neither reads nor writes them, and no check asks whether they are there or what they look like. Drop both by hand
+once [nothing of such a release runs](UPGRADING.md#replace-a-dblimiter). Otherwise a later release does.
 
 What the files build is held to the expected catalogs generated from them (below).
 
@@ -1444,6 +1469,33 @@ of an index in a schema file would be a second definition to drift from the firs
 set only when they differ, so a `Migrate` doesn't queue behind autovacuum, and they land after the tables
 exist and before they hold rows.
 
+<a name="a-retired-index"></a>**An index that a release replaces is dropped,** by `Migrate` and by `InstallIndexes`, once every
+index that `IndexSet` declares is in place. So the new one is there before the old one goes, and a unique key is never free
+in between. While any index has drifted, or is invalid, the old one stays. Two are retired, since they don't cover the state
+`held`: `jobs_active_key` replaced `jobs_unique_active_key`, and `jobs_expiry` replaced `jobs_expiring`. When a release that
+declares the old two migrates the database after this one, it builds them again, which does no harm, and the next `Migrate`
+of this release drops them. An index of your own is left alone.
+
+<a name="an-invalid-index"></a>**An index whose build was cut short is finished by the next run** of either call. A
+`CREATE INDEX CONCURRENTLY` that ends part-way, by a deadlock, a `statement_timeout` or a killed session, leaves an index that
+PostgreSQL calls invalid: every write maintains it, and no query uses it.
+
+- **A unique index is built again in its place,** by `REINDEX INDEX CONCURRENTLY` when the run has `Concurrently`, which
+  blocks no one. Without it a plain `REINDEX INDEX` holds the table's writers up for as long as it takes, as a plain build
+  does, and the queries that are planned meanwhile too. The invalid index is not dropped for it: it may refuse a duplicate
+  already, and goes on doing so until the new one is complete. An index that it replaces stays until then as well.
+- **A performance index is dropped and built again,** by a run with `Concurrently`. Another run returns an
+  `IndexDriftError` that names the command to use, since nothing but speed is lost until then.
+- **A unique index that also has another definition has drifted,** and only `Reconcile` replaces it.
+
+A concurrent rebuild that is cut short itself leaves a second index, named for the first with `_ccnew` or `_ccold` at the
+end. The next run that rebuilds the first drops it. If the first is complete already, no run does: drop a second one that
+PostgreSQL calls invalid by hand, with `DROP INDEX CONCURRENTLY`, once no `REINDEX` is at work.
+
+**Two installs at the same moment need no lock between them.** Each reads the catalog again when it has done its part, drops a
+replaced index only then, and returns `nil` only when every index is in place. PostgreSQL may fail one of two concurrent
+builds on a table with `deadlock detected`. Run that install again, and it completes what is missing.
+
 **The expected catalogs.** Beside the files, the module embeds what each file leaves in the database's
 catalog, one JSON file per schema file under the same name:
 
@@ -1455,20 +1507,22 @@ internal/core/catalogs/
 │   ├── 0003_periodic_policies.json
 │   ├── 0004_continuations.json
 │   ├── 0005_interrupted_attempts.json
-│   └── 0006_job_expiry.json
+│   ├── 0006_job_expiry.json
+│   └── 0007_keyed_limits.json
 └── sqlite/
     ├── 0001_baseline.json
     ├── 0002_leader_election.json
     ├── 0003_periodic_policies.json
     ├── 0004_continuations.json
     ├── 0005_interrupted_attempts.json
-    └── 0006_job_expiry.json
+    ├── 0006_job_expiry.json
+    └── 0007_keyed_limits.json
 ```
 
 Each lists the runtime's tables as the catalog reads them back once the files up to that one are applied: every column
 in order, with its type as the catalog spells it (`int8`, `timestamptz`, `jsonb` on PostgreSQL; the declared type on
-SQLite), whether it is `NOT NULL`, its default as read back (`'{}'::jsonb`), PostgreSQL's length and time precision,
-and each table's primary key. `InspectSchema`, `Migrate`'s gap check and the runtime's startup check compare a
+SQLite), whether it is `NOT NULL`, its default as read back (`'{}'::jsonb`), PostgreSQL's length, time precision and
+collation, and each table's primary key. `InspectSchema`, `Migrate`'s gap check and the runtime's startup check compare a
 database with the last one's; `SchemaDiff` compares it with the first's, and leaves out a column that a later file
 drops when the table already has a column a later file adds. The catalogs are generated, never written by hand:
 `TestExpectedCatalogsMatchTheSchemaFiles` and its PostgreSQL mirror apply the files to a scratch database, read its
@@ -1522,11 +1576,11 @@ around a third of a second for 100,000 jobs on a busy laptop.
 **Cancelling it.** `Migrate` gives up when its context ends, also while it waits for the migration lock, and keeps the
 steps it committed; the next `Migrate` with the same options carries on from them. On PostgreSQL the statement in
 flight is cancelled, except the concurrent build of a correctness index, which finishes: cut short, it would leave an
-invalid unique index that `Migrate` doesn't replace on its own. That build waits for the transactions already open in
-the database, so a long one delays the stop; a log line names the index, and ending that transaction lets it finish.
-`Migrate` then returns the cancellation, and starts no other build. On SQLite the statement in flight finishes and the
-next one doesn't start, because cancelling a statement can close its connection, and an in-memory database goes with
-it.
+[invalid unique index](#an-invalid-index), which may let a duplicate in until the next `Migrate` has built it again. That
+build waits for the transactions already open in the database, so a long one delays the stop; a log line names the index,
+and ending that transaction lets it finish. `Migrate` then returns the cancellation, and starts no other build. On SQLite the
+statement in flight finishes and the next one doesn't start, because cancelling a statement can close its connection, and an
+in-memory database goes with it.
 
 ## A database without a version table
 
@@ -1570,6 +1624,8 @@ and each difference is compatible, when the runtime's SQL works on it unchanged,
 | Difference | Verdict | Why |
 |---|---|---|
 | `varchar` without a length where the runtime declares `text` (PostgreSQL) | compatible | the same type by another name |
+| another collation than `C` on a limit's name or key (PostgreSQL) | compatible | the runtime puts them in order itself, and compares them only for equality |
+| a nondeterministic collation there, one that ignores case say | incompatible | two keys that it calls equal would share one budget |
 | `uuid`, or `varchar(n)` with n ≥ 36, on an id column (PostgreSQL) | compatible | the runtime writes UUIDv7 strings there and compares them only for equality and order, and a UUIDv7's text order matches its byte order |
 | `uuid` on some of `jobs.id`, `job_runs.id`, `job_runs.job_id`, `job_run_finishes.run_id` but not all | incompatible | the runtime joins these to one another, and PostgreSQL has no operator between `uuid` and `text` |
 | a default on a column the runtime declares `NOT NULL` without one, such as `gen_random_uuid()` on `jobs.id` | compatible | the runtime always writes the column, so the default is never used |
@@ -1587,7 +1643,7 @@ and each difference is compatible, when the runtime's SQL works on it unchanged,
 | on SQLite, any other change of affinity (`TEXT` for `integer`, `REAL`, `BLOB`) | incompatible | SQLite would store the runtime's values in another form |
 
 **The id columns** are `jobs.id`, `jobs.parent_job_id`, `jobs.source_job_id` and `jobs.lease_token`; `job_runs.id` and `job_id`;
-`job_periodics.id`; `job_audit.id`; `job_nodes.id`; `limiter_holds.token`; `job_run_finishes.run_id`;
+`job_periodics.id`; `job_audit.id`; `job_nodes.id`; `job_run_finishes.run_id`;
 `job_run_logs.run_id` and `job_id`; `job_stats_hourly.slowest_run_id`; and
 `job_error_groups_hourly.first_run_id` and `last_run_id`. `job_audit.target_id` is not one: it also holds
 queue names and schedule slugs. Nor is `job_leaders.holder`: it holds a node's id or one a Scheduler mints,
@@ -1608,7 +1664,7 @@ startup check a Runner, a Scheduler and a Node run is the same comparison, over 
 stops with `ErrSchemaOutdated` on a gap or an obsolete column. A Node reads the catalog once as it starts, for its
 runners and its Scheduler too, where they share its first runner's database handle and the database lacks nothing.
 Each reads it for itself where it lacks something, on any other handle, and when `AddRunner` adds a runner to a
-running node. Give every runner, the `DBLimiter` and the Scheduler one executor, or `WrapSQL` over one `*sql.DB`: on
+running node. Give every runner and the Scheduler one executor, or `WrapSQL` over one `*sql.DB`: on
 a small server, a read for each of a dozen runners at once can take every CPU for seconds. `flywheel serve` and
 `flywheel doctor` look for an obsolete column before they migrate, and stop with the same error rather than convert it
 under a release that may still run.

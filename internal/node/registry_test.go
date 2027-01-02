@@ -5,6 +5,7 @@ import (
 	"context"
 	"log/slog"
 	"os"
+	"runtime/debug"
 	"slices"
 	"strconv"
 	"testing"
@@ -139,6 +140,8 @@ func TestANodeHeartbeatsAndStopsCleanly(t *testing.T) {
 	assert.Equal(t, host, node.Host)
 	assert.Equal(t, "1.4.0", node.Version)
 	assert.Equal(t, "abc1234", node.Commit)
+	assert.NotEmpty(t, node.RuntimeVersion, "the release of the runtime, which no host has to give")
+	assert.NotEqual(t, node.Version, node.RuntimeVersion)
 	assert.True(t, node.StartedAt.After(before))
 	assert.True(t, node.Scheduler)
 	assert.False(t, node.Stale)
@@ -443,4 +446,33 @@ func TestNodeRowsArePrunedOnlyPastNodeRetention(t *testing.T) {
 			assert.Equal(t, tc.want, remaining(t, db), "and prunes nothing more")
 		})
 	}
+}
+
+// TestRuntimeVersionIsTheModules reads the release of go-flywheel out of what a program's build says of
+// its modules: as a dependency, as the program itself, or replaced by another copy. Anything that is
+// no release is devel, and never empty, which is how a node of an older release reads.
+func TestRuntimeVersionIsTheModules(t *testing.T) {
+	t.Parallel()
+	const module = "github.com/mrz1836/go-flywheel"
+	dep := func(version string, replace *debug.Module) *debug.BuildInfo {
+		return &debug.BuildInfo{Main: debug.Module{Path: "example.com/shop", Version: "v3.0.0"}, Deps: []*debug.Module{
+			{Path: "example.com/other", Version: "v1.2.3"}, {Path: module, Version: version, Replace: replace},
+		}}
+	}
+	for name, tc := range map[string]struct {
+		info *debug.BuildInfo
+		want string
+	}{
+		"a dependency":              {dep("v0.54.0", nil), "v0.54.0"},
+		"between two releases":      {dep("v0.54.1-0.20270101000000-abcdefabcdef", nil), "v0.54.1-0.20270101000000-abcdefabcdef"},
+		"replaced by a fork":        {dep("v0.54.0", &debug.Module{Path: "example.com/fork", Version: "v0.54.9"}), "v0.54.9"},
+		"replaced by a directory":   {dep("v0.54.0", &debug.Module{Path: "../go-flywheel"}), "devel"},
+		"the program itself":        {&debug.BuildInfo{Main: debug.Module{Path: module, Version: "v0.54.0"}}, "v0.54.0"},
+		"the program, from a clone": {&debug.BuildInfo{Main: debug.Module{Path: module, Version: "(devel)"}}, "devel"},
+		"a program without it":      {&debug.BuildInfo{Main: debug.Module{Path: "example.com/shop"}}, "devel"},
+		"no build info":             {nil, "devel"},
+	} {
+		assert.Equal(t, tc.want, runtimeVersionOf(tc.info), name)
+	}
+	assert.NotEmpty(t, runtimeVersion())
 }

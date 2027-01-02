@@ -241,7 +241,7 @@ func TestEveryObserverMetricHasAnOpenTelemetryName(t *testing.T) {
 	}
 	names := []string{
 		observers.MetricQueueJobs, observers.MetricQueueReady,
-		observers.MetricQueueInFlight, observers.MetricQueueOldestReady,
+		observers.MetricQueueInFlight, observers.MetricQueueOldestReady, observers.MetricJobsHeld,
 	}
 	for name := range counters {
 		names = append(names, name)

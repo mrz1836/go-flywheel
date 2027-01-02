@@ -159,14 +159,12 @@ const (
 	// LimiterTokenBucket wraps each runner in an in-process TokenBucket. Correct
 	// for one process; the harness runs one, so it is the right choice here.
 	LimiterTokenBucket LimiterKind = "token-bucket"
-	// LimiterDB wraps each runner in a shared DBLimiter over the target schema.
-	LimiterDB LimiterKind = "db"
 )
 
 // Valid reports whether k is a recognized LimiterKind.
 func (k LimiterKind) Valid() bool {
 	switch k {
-	case LimiterNone, LimiterTokenBucket, LimiterDB:
+	case LimiterNone, LimiterTokenBucket:
 		return true
 	default:
 		return false
@@ -175,17 +173,7 @@ func (k LimiterKind) Valid() bool {
 
 // gated reports whether the run installs an admission limiter.
 func (k LimiterKind) gated() bool {
-	return k == LimiterTokenBucket || k == LimiterDB
-}
-
-// limiterConnections is the extra connection budget the limiter needs: a shared
-// DBLimiter opens its own pool, one connection per runner's serial Acquire, so it
-// never queues behind the work pool. The in-process gate needs none.
-func (c Config) limiterConnections() int {
-	if c.Limiter == LimiterDB {
-		return c.Runners
-	}
-	return 0
+	return k == LimiterTokenBucket
 }
 
 // Defaults applied by validate to a zero-valued field.
@@ -351,8 +339,7 @@ type Config struct {
 	MetricsAddr string
 
 	// Limiter selects the pre-claim admission gate the runners consult before
-	// claiming: LimiterNone (the default), LimiterTokenBucket (in-process), or
-	// LimiterDB (shared across processes through the target). Rate, Burst, and
+	// claiming: LimiterNone (the default) or LimiterTokenBucket. Rate, Burst, and
 	// MaxConcurrent parameterize it, per second.
 	//
 	// Compare it with WorkerSnooze, its alternative: a gated runner never claims
@@ -375,7 +362,7 @@ type Config struct {
 
 	// ExplorerIndexes names, as a comma list, the opt-in explorer indexes
 	// (flywheel's ExplorerIndexSet) the run installs after the index condition's:
-	// any of kind, queue, state, and tags, each once. Empty installs none. With
+	// any of kind, queue, state, tags, and limit, each once. Empty installs none. With
 	// tags, every seeded job carries two tags, the index's worst case: an
 	// untagged job never enters it. It is the knob that measures what each index
 	// costs the write path. A string rather than a slice keeps Config comparable.
@@ -461,7 +448,7 @@ type Config struct {
 	// injects none, leaving only the failovers FailoverAt schedules.
 	FaultEvery time.Duration
 	// FaultKinds is the comma list of faults FaultEvery rotates through, in order:
-	// any of SoakFaultKinds. Empty selects all three.
+	// any of SoakFaultKinds. Empty selects them all.
 	FaultKinds string
 	// FailoverCmd is a shell command the soak runs, under sh -c, at each offset in
 	// FailoverAt: a managed database's failover command, or a container restart
@@ -475,11 +462,17 @@ type Config struct {
 	// scheduler to recover after a failover before it records the failover as not
 	// recovered. Zero selects ten minutes.
 	RecoverTimeout time.Duration
+	// LimitKeys puts the soak's jobs under a limit, each with one of this many keys, and
+	// LimitCap is how many jobs of a key may run at once. While the soak runs, it also
+	// pauses, resumes, reschedules and cancels some of them, key by key. Zero, which goes
+	// with a zero LimitCap, is no limit.
+	LimitKeys int
+	LimitCap  int
 }
 
 // ExplorerIndexNames lists the names Config.ExplorerIndexes accepts, in the
 // order flywheel's ExplorerIndexSet declares their indexes.
-func ExplorerIndexNames() []string { return []string{"kind", "queue", "state", "tags"} }
+func ExplorerIndexNames() []string { return []string{"kind", "queue", "state", "tags", "limit"} }
 
 // explorerIndexPrefix turns an ExplorerIndexes name into its index's name.
 const explorerIndexPrefix = "jobs_explore_"
@@ -517,10 +510,10 @@ func (c Config) seedsTags() bool { return slices.Contains(c.explorerIndexes(), "
 
 // connections reports the connection budget this configuration plans for: the
 // work pool, sized to Runners × (Workers + 1) so every runner can hold one
-// claim connection plus one per concurrent worker finalize, the fixed overhead
-// of the admin and probe pools, and a shared limiter's own pool.
+// claim connection plus one per concurrent worker finalize, and the fixed overhead
+// of the admin and probe pools.
 func (c Config) connections() int {
-	return c.Runners*(c.Workers+1) + overheadConnections + c.limiterConnections()
+	return c.Runners*(c.Workers+1) + overheadConnections
 }
 
 // validate returns a normalized copy of c with defaults applied, or an error
@@ -770,16 +763,16 @@ func (c Config) validate() (Config, error) {
 	if c.soakFieldsSet() {
 		return Config{}, fmt.Errorf(
 			"loadtest: Processes, ReclaimGrace, SweepInterval, CheckInterval, FaultEvery, FaultKinds, "+
-				"FailoverCmd, FailoverAt and RecoverTimeout apply only to the soak mix, got %q: %w",
+				"FailoverCmd, FailoverAt, RecoverTimeout, LimitKeys and LimitCap apply only to the soak mix, got %q: %w",
 			c.Mix, ErrInvalidConfig,
 		)
 	}
 
 	if n := c.connections(); n > maxConnections {
 		return Config{}, fmt.Errorf(
-			"loadtest: Runners×(Workers+1)+overhead+limiter = %d×%d+%d+%d = %d exceeds the %d-connection "+
+			"loadtest: Runners×(Workers+1)+overhead = %d×%d+%d = %d exceeds the %d-connection "+
 				"budget (postgres defaults to max_connections=100): %w",
-			c.Runners, c.Workers+1, overheadConnections, c.limiterConnections(), n, maxConnections, ErrTooManyConnections,
+			c.Runners, c.Workers+1, overheadConnections, n, maxConnections, ErrTooManyConnections,
 		)
 	}
 	return c, nil

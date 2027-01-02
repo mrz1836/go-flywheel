@@ -148,6 +148,9 @@ type txCompletion struct {
 	// only after it is.
 	finished, finishedOn time.Time
 	took                 time.Duration
+	// freed are the limits of which the completion has freed a place, for the Runner to release
+	// once it has committed. It is written as they are.
+	freed []LimitKey
 
 	// wakes are the follow-ups' wakes waiting for the commit, when the worker's
 	// transaction has no AfterCommitter of its own: the Runner sends them once
@@ -179,7 +182,8 @@ func (c *txCompletion) complete(ctx context.Context, tx Executor, result Result)
 	}
 	c.conflicted.Store(false)
 	finished := processNow(ctx)
-	finishedOn, err := c.write(ctx, tx, result, finished)
+	call := &runtimeCall{releases: true}
+	finishedOn, err := c.write(withRuntimeCall(ctx, call), tx, result, finished)
 	if err != nil {
 		_, changed := errors.AsType[*groupChangedError](err)
 		c.conflicted.Store(changed || isDeadlock(err))
@@ -187,6 +191,7 @@ func (c *txCompletion) complete(ctx context.Context, tx Executor, result Result)
 		return fmt.Errorf("jobs: complete in transaction: %w", err)
 	}
 	c.finished, c.finishedOn, c.took = finished, finishedOn, processNow(ctx).Sub(finished)
+	c.freed = call.freed
 	c.state.Store(completionDone)
 	return nil
 }
@@ -344,9 +349,9 @@ func runCompletedByAttempt(ctx context.Context, ex Executor, runID string) (bool
 //
 // When it did, the job is already succeeded and the run recorded, so there is
 // nothing to finalize and confirmed is true: the wakes the completion deferred
-// are sent, an error the worker returned anyway is logged at warn, and the
-// Observer is told of the success, timed by CompleteTx's own reading so the
-// event and the run row agree. When it did not, the transaction rolled back:
+// are sent, the job's place under a limit is released, an error the worker returned
+// anyway is logged at warn, and the Observer is told of the success, timed by
+// CompleteTx's own reading so the event and the run row agree. When it did not, the transaction rolled back:
 // the deferred wakes are dropped and the caller finalizes what the worker
 // returned. A read that meets a busy database is tried again as a finalize is
 // (writeRetry). One that fails is returned as a failed finalize is, with nothing
@@ -369,6 +374,7 @@ func (r *Runner) confirmCompletedInTx(
 	for _, wake := range wakes {
 		wake()
 	}
+	r.owe(c.freed...)
 	if workErr != nil {
 		r.cfg.Logger.WarnContext(ctx, "jobs: worker returned an error after completing its job in its own "+
 			"transaction; the completion stands",

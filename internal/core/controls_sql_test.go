@@ -19,7 +19,7 @@ import (
 
 // The tests in this file pin what the controls change, record and send: the
 // single-job controls, retry and cancel, the parent-scoped controls, replay,
-// bulk actions, the queue controls, limiter budgets and drain requests, with
+// bulk actions, the queue controls, the overrides of limits and drain requests, with
 // the audit trail each writes and the host's audit hook. Each runs on SQLite
 // here and on PostgreSQL, with text and with uuid ids, in
 // controls_sql_pg_test.go. Every job, node and run id a fixture writes is
@@ -70,7 +70,7 @@ func controlsSQLSuite(t *testing.T, open dbOpener) {
 		{"bulk_dry_runs_bounds_and_resumes", checkBulkControls},
 		{"a_bulk_forced_retry_reruns_a_batch_that_lost_a_key_race", checkBulkKeyRace},
 		{"queue_controls_and_the_listing", checkQueueControls},
-		{"limiter_budgets", checkLimiterBudgetControl},
+		{"limits", checkLimitControl},
 		{"drain_requests", checkDrainControl},
 		{"controls_inside_a_callers_transaction", checkControlsInATransaction},
 		{"an_audit_of_more_than_one_insert", checkLargeAudit},
@@ -212,18 +212,6 @@ func assertCtlEntryRow(t *testing.T, row jobAuditRow, target AuditTarget, action
 // rfc is a time as an entry's details record it.
 func rfc(at time.Time) string { return at.UTC().Format(time.RFC3339Nano) }
 
-// seedCtlBucket writes a limiter bucket for resource, last written an hour
-// before ctlNow.
-func seedCtlBucket(t testing.TB, db Executor, resource string) {
-	t.Helper()
-	old := ctlNow.Add(-time.Hour)
-	row := limiterBucketRow{Resource: resource, Tokens: 5, RefilledAt: old, UpdatedAt: old}
-	mustExec(t, db, `INSERT INTO limiter_buckets (resource, tokens, refilled_at, updated_at,
-		max_concurrent_override, rate_override, burst_override) VALUES ($1, $2, $3, $4, $5, $6, $7)`,
-		row.Resource, row.Tokens, row.RefilledAt, row.UpdatedAt, row.MaxConcurrentOverride, row.RateOverride,
-		row.BurstOverride)
-}
-
 // seedCtlNode writes a registered node, stopped when stopped is set, and
 // returns its id.
 func seedCtlNode(t testing.TB, db Executor, stopped bool) string {
@@ -351,11 +339,10 @@ func checkControlEntries(t *testing.T, db Executor) {
 	require.NoError(t, SetQueueConcurrency(ctx, db, "ctl-capped", &two))
 	assertCtlEntry(t, db, AuditTargetQueue, "ctl-capped", AuditLimitsSet, map[string]any{"from": nil, "to": float64(2)})
 
-	seedCtlBucket(t, db, "ctl-api")
-	three := 3
-	require.NoError(t, SetLimiterBudget(ctx, db, "ctl-api", LimiterBudget{MaxConcurrent: &three}))
-	assertCtlEntry(t, db, AuditTargetLimiter, "ctl-api", AuditLimitsSet,
-		map[string]any{"from": map[string]any{}, "to": map[string]any{"max_concurrent": float64(3)}})
+	require.NoError(t, SetLimit(ctx, db, "ctl-api", &LimitRule{MaxConcurrent: 3}))
+	assertCtlEntry(t, db, AuditTargetLimiter, "ctl-api", AuditLimitsSet, map[string]any{
+		"from": nil, "to": map[string]any{"max_concurrent": float64(3), "rate": float64(0), "interval_ms": float64(0), "burst": float64(0)},
+	})
 
 	node := seedCtlNode(t, db, false)
 	require.NoError(t, RequestDrain(ctx, db, node))
@@ -393,7 +380,6 @@ func hookedControls(t *testing.T, db Executor) []hookedControl {
 	parent, kids := seedCtlChildren(t, db, 3, StateAvailable)
 	replayParent, replayKids := seedCtlChildren(t, db, 2, StateDiscarded)
 	bulk := []string{seedCtl(t, db, ctlJob{}), seedCtl(t, db, ctlJob{})}
-	seedCtlBucket(t, db, "ctl-hooked")
 	node := seedCtlNode(t, db, false)
 	two := 2
 	all := func(ids []string, want JobState) func(t *testing.T) {
@@ -468,11 +454,11 @@ func hookedControls(t *testing.T, db Executor) []hookedControl {
 			t.Helper()
 			assert.Zero(t, countRows(t, db, "job_queues WHERE queue = $1", "ctl-hooked-cap"), "no queue row")
 		}},
-		{"SetLimiterBudget", []string{"ctl-hooked"}, func(ctx context.Context) error {
-			return SetLimiterBudget(ctx, db, "ctl-hooked", LimiterBudget{Rate: &two})
+		{"SetKeyLimit", []string{"ctl-hooked=42"}, func(ctx context.Context) error {
+			return SetKeyLimit(ctx, db, "ctl-hooked", "42", &LimitRule{MaxConcurrent: 2})
 		}, func(t *testing.T) {
 			t.Helper()
-			assert.Zero(t, countRows(t, db, "limiter_buckets WHERE resource = $1 AND rate_override IS NOT NULL", "ctl-hooked"))
+			assert.Zero(t, countRows(t, db, "job_limits WHERE name = $1", "ctl-hooked"))
 		}},
 		{
 			"RequestDrain",
@@ -1031,45 +1017,31 @@ func checkQueueControls(t *testing.T, db Executor) {
 	assert.Empty(t, auditRows(t, db, "ctl-uncapped"))
 }
 
-// checkLimiterBudgetControl pins SetLimiterBudget: the overrides it writes,
-// updated_at stamped from the context's clock, its entry, a no-op, a clear, and
-// an unknown resource.
-func checkLimiterBudgetControl(t *testing.T, db Executor) {
+// checkLimitControl pins SetLimit and SetKeyLimit: what each writes, stamped by the context's clock, its
+// entry, a call that changes nothing, and the end of an override.
+func checkLimitControl(t *testing.T, db Executor) {
 	t.Helper()
 	ctx := ctlCtx()
-	seedCtlBucket(t, db, "ctl-api")
-	readBucket := func() limiterBucketRow {
-		var row limiterBucketRow
-		require.NoError(t, db.QueryRow(context.Background(), lockBucketSQL, "ctl-api").Scan(&row.Resource, &row.Tokens,
-			&row.RefilledAt, &row.UpdatedAt, &row.MaxConcurrentOverride, &row.RateOverride, &row.BurstOverride))
-		return row
+	rule := LimitRule{MaxConcurrent: 3, Rate: 2, Interval: time.Minute, Burst: 4}
+	asJSON := map[string]any{"max_concurrent": float64(3), "rate": float64(2), "interval_ms": float64(60000), "burst": float64(4)}
+	for target, set := range map[string]func(rule *LimitRule) error{
+		"ctl-api":    func(rule *LimitRule) error { return SetLimit(ctx, db, "ctl-api", rule) },
+		"ctl-api=42": func(rule *LimitRule) error { return SetKeyLimit(ctx, db, "ctl-api", "42", rule) },
+	} {
+		require.NoError(t, set(&rule))
+		got := limitsOf(t, db)[target]
+		assert.Equal(t, rule, got.Rule)
+		assert.True(t, got.UpdatedAt.Equal(ctlNow), "updated_at %v is the clock's now", got.UpdatedAt)
+		assertCtlEntry(t, db, AuditTargetLimiter, target, AuditLimitsSet, map[string]any{"from": nil, "to": asJSON})
+
+		require.NoError(t, set(&rule))
+		assert.Len(t, auditRows(t, db, target), 1, "the same rule changes nothing")
+		require.NoError(t, set(nil))
+		assert.NotContains(t, limitsOf(t, db), target)
+		assert.Len(t, auditRows(t, db, target), 2)
+		require.NoError(t, set(nil))
+		assert.Len(t, auditRows(t, db, target), 2, "there is nothing to take away")
 	}
-
-	three, four := 3, 4
-	budget := LimiterBudget{MaxConcurrent: &three, Burst: &four}
-	require.NoError(t, SetLimiterBudget(ctx, db, "ctl-api", budget))
-	row := readBucket()
-	assert.Equal(t, budget, row.overrides())
-	assert.True(t, row.UpdatedAt.Equal(ctlNow), "updated_at %v is the clock's now", row.UpdatedAt)
-	assert.Equal(t, 5, row.Tokens, "the tokens are untouched")
-	assertCtlEntry(t, db, AuditTargetLimiter, "ctl-api", AuditLimitsSet, map[string]any{
-		"from": map[string]any{}, "to": map[string]any{"max_concurrent": float64(3), "burst": float64(4)},
-	})
-
-	require.NoError(t, SetLimiterBudget(ctx, db, "ctl-api", budget))
-	assert.True(t, readBucket().UpdatedAt.Equal(row.UpdatedAt), "the same budget changes nothing")
-	assert.Len(t, auditRows(t, db, "ctl-api"), 1)
-
-	require.NoError(t, SetLimiterBudget(ctx, db, "ctl-api", LimiterBudget{}))
-	assert.Equal(t, LimiterBudget{}, readBucket().overrides(), "the zero budget clears every override")
-	assert.Len(t, auditRows(t, db, "ctl-api"), 2)
-
-	err := SetLimiterBudget(ctx, db, "ctl-none", budget)
-	var verr *ValidationError
-	require.ErrorAs(t, err, &verr)
-	assert.Equal(t, "resource", verr.Field)
-	assert.Zero(t, countRows(t, db, "limiter_buckets WHERE resource = $1", "ctl-none"))
-	assert.Empty(t, auditRows(t, db, "ctl-none"))
 }
 
 // checkDrainControl pins RequestDrain: the stamp and entry, a repeat that
@@ -1232,7 +1204,6 @@ func controlStatementSuite(t *testing.T, open dbOpener) {
 	for _, id := range orderedIDs(5) {
 		seedCtl(t, db, ctlJob{id: id, kind: "ctl.stmt.bulk"})
 	}
-	seedCtlBucket(t, db, "ctl-stmt")
 	node := seedCtlNode(t, db, false)
 	stopped := seedCtlNode(t, db, true)
 	two := 2
@@ -1365,7 +1336,8 @@ func controlStatementSuite(t *testing.T, open dbOpener) {
 		}, []string{"SELECT", "SELECT"}},
 		{"PauseQueue", func() error { return PauseQueue(ctx, db, "ctl-stmt-q") }, tx("INSERT", "UPDATE", "INSERT")},
 		{"PauseQueue, paused", func() error { return PauseQueue(ctx, db, "ctl-stmt-q") }, tx("INSERT", "UPDATE")},
-		{"ResumeQueue", func() error { return ResumeQueue(ctx, db, "ctl-stmt-q") }, tx("UPDATE", "INSERT")},
+		// It asks which limits have held jobs, of which there are none.
+		{"ResumeQueue", func() error { return ResumeQueue(ctx, db, "ctl-stmt-q") }, tx("UPDATE", "INSERT", "INSERT")},
 		{
 			"SetQueueConcurrency", func() error { return SetQueueConcurrency(ctx, db, "ctl-stmt-q", &two) },
 			tx("INSERT", "SELECT", "UPDATE", "INSERT"),
@@ -1379,12 +1351,17 @@ func controlStatementSuite(t *testing.T, open dbOpener) {
 			"ListQueues", func() error { _, err := ListQueues(ctx, db); return err },
 			[]string{"SELECT", "SELECT", "SELECT", "SELECT", "SELECT"},
 		},
-		{"SetLimiterBudget", func() error {
-			return SetLimiterBudget(ctx, db, "ctl-stmt", LimiterBudget{Rate: &two})
-		}, tx("SELECT", "UPDATE", "INSERT")},
-		{"SetLimiterBudget, unchanged", func() error {
-			return SetLimiterBudget(ctx, db, "ctl-stmt", LimiterBudget{Rate: &two})
+		// Each ends with a look for the keys that wait, of which there are none.
+		{"SetLimit", func() error {
+			return SetLimit(ctx, db, "ctl-stmt", &LimitRule{MaxConcurrent: 2})
+		}, tx("SELECT", "INSERT", "INSERT", "INSERT")},
+		{"SetLimit, unchanged", func() error {
+			return SetLimit(ctx, db, "ctl-stmt", &LimitRule{MaxConcurrent: 2})
 		}, tx("SELECT")},
+		{"SetLimit, changed", func() error {
+			return SetLimit(ctx, db, "ctl-stmt", &LimitRule{MaxConcurrent: 3})
+		}, tx("SELECT", "UPDATE", "INSERT", "INSERT")},
+		{"SetLimit, cleared", func() error { return SetLimit(ctx, db, "ctl-stmt", nil) }, tx("SELECT", "DELETE", "INSERT", "INSERT")},
 		{"RequestDrain", func() error { return RequestDrain(ctx, db, node) }, tx("UPDATE", "INSERT")},
 		{"RequestDrain, requested", func() error { return RequestDrain(ctx, db, node) }, tx("UPDATE", "SELECT")},
 		{"RequestDrain, stopped", func() error {

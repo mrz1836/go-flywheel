@@ -102,7 +102,7 @@ default:
 
 **What `RunUntilIdle` guarantees.** It returns `nil` only when no job in the database is in a non-terminal
 state, on any queue and of any class, not merely when this runner found nothing to claim. A job another pool is
-still running, one waiting out a retry backoff, one scheduled for later, and a paused one all keep it looping. One that
+still running, one waiting out a retry backoff, one scheduled for later, and a paused or held one all keep it looping. One that
 has [expired](expiring-jobs.md) doesn't: `RunUntilIdle` ends such jobs itself, on every queue. What follows them is a job like
 any other: this runner runs it on a queue it serves, and is kept waiting by it on any other.
 So in a shared database the deadline is the usual way it ends, and `context.DeadlineExceeded` means the budget
@@ -110,7 +110,7 @@ was spent, not that something failed. A short database failure does not end it: 
 returns the error only once the [poll backoff](workers-and-concurrency.md#poll-and-retry-backoff) reaches its
 ceiling. It returns `flywheel.ErrRunnerStopped` if `Stop` ended it before the queue drained. A job of a kind
 this runner does not register is not an error: it keeps the loop going until `UnknownKindGrace` has passed since
-the job's enqueue, and is then discarded (see
+the job's enqueue, or since its first run when it is under a limit, and is then discarded (see
 [Rolling deploys and new job kinds](deploys-and-kinds.md#rolling-deploys-and-new-job-kinds)).
 
 **The deadline interrupts the jobs in flight, and a cancel of the context does the same.** Their workers' contexts end,
@@ -147,7 +147,9 @@ first-rollout caveat included.
 
 **A `Driver` that you wrote yourself decides what a runner claims.** Nothing after the claim looks at a job's
 [expiry](expiring-jobs.md), so its `Dequeue` has to leave out the jobs whose `expires_at` has come, by the clock it compares
-`scheduled_at` with. One that wraps a built-in driver has that already.
+`scheduled_at` with. For jobs under a [limit](limits-and-admission.md), `Dequeue` fills in `RawJob.Limit`, and `Finalize` stores a
+retry and a snooze as `held`; the doc comment of [`Driver`](https://pkg.go.dev/github.com/mrz1836/go-flywheel#Driver) has the
+columns. One that wraps a built-in driver has all of that already.
 
 A complete, runnable version, on SQLite so that it needs no setup, is
 [`examples/split-executors`](../../examples/split-executors).

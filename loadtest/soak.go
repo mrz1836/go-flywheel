@@ -64,7 +64,10 @@ type soak struct {
 	procs      *soakProcs
 	loop       *faultLoop
 	producer   *soakProducer
+	controls   *soakControls
 	checker    *soakChecker
+	// deadlocksBefore is how many PostgreSQL had counted when the run began.
+	deadlocksBefore int64
 
 	abortCh   chan struct{}
 	abortOnce sync.Once
@@ -196,6 +199,17 @@ func (s *soak) setUp(ctx context.Context) error {
 		gens: map[string]int{},
 	}
 
+	if s.deadlocksBefore, err = s.deadlocks(ctx); err != nil {
+		return fmt.Errorf("loadtest: read the server's count of deadlocks: %w", err)
+	}
+	if s.cfg.LimitKeys > 0 {
+		if err := flywheel.DeclareLimits(ctx, s.h.work.ex, map[string]flywheel.LimitRule{
+			soakKind: {MaxConcurrent: s.cfg.LimitCap},
+		}); err != nil {
+			return fmt.Errorf("loadtest: declare the limit: %w", err)
+		}
+	}
+	s.controls = newSoakControls(s.cfg, s.prodPool)
 	s.checker = newSoakChecker(s)
 	s.producer = newSoakProducer(s.cfg, flywheel.NewClient(flywheel.WrapSQL(s.insertDB)), s.prodPool.pool, s.ledger)
 	s.producer.track = s.checker.track
@@ -277,7 +291,13 @@ func (s *soak) run(ctx context.Context, report *Report) error {
 	prodCtx, stopProd := context.WithCancel(ctx)
 	defer stopProd()
 	prodDone := make(chan struct{})
-	go func() { defer close(prodDone); s.producer.run(prodCtx) }()
+	go func() {
+		defer close(prodDone)
+		var wg sync.WaitGroup
+		wg.Go(func() { s.controls.run(prodCtx) })
+		s.producer.run(prodCtx)
+		wg.Wait()
+	}()
 	bgWG.Go(func() { s.h.runSampler(bg) })
 	bgWG.Go(func() { s.checker.run(bg) })
 	stopFaults := make(chan struct{})
@@ -545,6 +565,7 @@ func (s *soak) deadlines() map[string]time.Duration {
 	return map[string]time.Duration{
 		faultKillWorker:        cycle,
 		faultTerminateBackends: cycle,
+		faultSuspendWorker:     cycle,
 		faultKillScheduler:     soakLeaderTakeover + s.cfg.soakSweepInterval() + soakWindowSlack,
 		faultFailover:          s.cfg.RecoverTimeout,
 	}
@@ -576,6 +597,15 @@ func (s *soak) inject(ctx context.Context, w *SoakWindow) error {
 		s.killNext++
 		s.mu.Unlock()
 		return s.killAndReplace(ctx, w, p)
+	case faultSuspendWorker:
+		s.mu.Lock()
+		p := s.workers[s.killNext%len(s.workers)]
+		s.killNext++
+		s.mu.Unlock()
+		w.Target = p.id
+		err := p.suspend(ctx, s.cfg.soakSuspension())
+		w.JudgedFrom = time.Now()
+		return err
 	case faultKillScheduler:
 		s.mu.Lock()
 		p := s.scheduler
@@ -919,6 +949,7 @@ func (s *soak) conclude(ctx context.Context, report *Report, drainSeconds float6
 		lost, overlap, effects, tx, followUps, faultsRecoveredCheck(windows),
 		unexpectedExitsCheck(sr.Incarnations), plateauCheck(sr.Plateau, sr.Indicative),
 	}
+	sr.Checks = append(sr.Checks, s.limitChecks(ctx, deaths)...)
 	sr.Verdict = overallVerdict(sr.Checks)
 	sr.Windows, sr.ClockSteps = windows, s.clock.all()
 	sr.Workload, sr.Effects, sr.Transactions = wl, s.effects.summary(), s.producer.transactions()
@@ -967,6 +998,10 @@ func (s *soak) noteSoak(report *Report, sr *SoakReport) {
 		last, _ := s.producer.lastErr.Load().(string)
 		s.h.notes.add("The producers saw %d failed enqueues, most during faults; the last was: %s",
 			n, s.redact(last))
+	}
+	if s.cfg.LimitKeys > 0 {
+		s.h.notes.add("The controls of the limit's jobs changed %d of them, and failed %d times; the last error was: %s",
+			s.controls.changed, s.controls.failed, s.redact(fmt.Sprint(s.controls.lastErr)))
 	}
 	if n := s.checker.failures.Load(); n > 0 {
 		s.h.notes.add("%d online checks could not read the database, most during faults; each was retried at "+

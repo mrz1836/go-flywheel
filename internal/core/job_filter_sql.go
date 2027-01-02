@@ -2,6 +2,7 @@ package core
 
 import (
 	"encoding/json"
+	"slices"
 	"strings"
 )
 
@@ -19,17 +20,25 @@ import (
 // States, and the predicates a partial index carries, are written as SQL
 // literals rather than bound: a planner may use a partial index only when it
 // can prove the query's predicate implies the index's, which it cannot through
-// a bound value (see liveStatesSQL). The states are validated JobState values,
-// so inlining them carries no injection risk. Every value a caller supplies
+// a bound value (see liveStatesSQL). With ids, which find the jobs by themselves, the
+// state is an expression no index serves (inStatesSQL), and so it is with a limit or the
+// reason of a hold (limitKeysCond). The states and the reasons are validated
+// values, so inlining them carries no injection risk. Every value a caller supplies
 // otherwise is bound, a list one placeholder per element, and the created
 // window is bound as id values, so a host whose id column is a uuid compares it
 // as one.
 func jobFilterConds(a *sqlArgs, q JobQuery, d Dialect) []string {
 	var conds []string
+	state := "jobs.state"
+	limited := len(q.LimitNames)+len(q.LimitKeys) > 0
+	if len(q.IDs) > 0 || len(q.HoldReasons) > 0 || limited && !hasFinished(q.States) && !onlyPaused(q.States) {
+		// The ids find the jobs, as in inStatesSQL, or the limit does, or the reason.
+		state += " || ''"
+	}
 	if states := distinctStates(q.States); len(states) == 1 {
-		conds = append(conds, "jobs.state = '"+string(states[0])+"'")
+		conds = append(conds, state+" = '"+string(states[0])+"'")
 	} else if len(states) > 1 {
-		conds = append(conds, "jobs.state IN "+statesSQL(stateStrings(states)))
+		conds = append(conds, state+" IN "+statesSQL(stateStrings(states)))
 	}
 	if len(q.IDs) > 0 {
 		conds = append(conds, "jobs.id IN "+a.bindList(q.IDs))
@@ -76,6 +85,16 @@ func jobFilterConds(a *sqlArgs, q JobQuery, d Dialect) []string {
 	if !q.FinalizedTo.IsZero() {
 		conds = append(conds, "jobs.finalized_at < "+a.bind(q.FinalizedTo))
 	}
+	if len(q.LimitNames) > 0 {
+		conds = append(conds, "jobs.limit_name IN "+a.bindList(q.LimitNames))
+	}
+	if len(q.LimitKeys) > 0 {
+		conds = append(conds, limitKeysCond(a, q.LimitKeys))
+	}
+	if limited && len(q.States) > 0 && !slices.ContainsFunc(q.States, func(s JobState) bool { return !hasPlace(s) }) {
+		conds = append(conds, "jobs."+placeStatesSQL) // for jobs_limit_used
+	}
+	conds = append(conds, holdReasonConds(q.HoldReasons)...)
 	if len(q.Tags) > 0 {
 		conds = append(conds, tagFilterConds(a, q.Tags, d)...)
 	}
@@ -89,6 +108,54 @@ func jobFilterConds(a *sqlArgs, q JobQuery, d Dialect) []string {
 		conds = append(conds, latestRunFilter(a, q))
 	}
 	return conds
+}
+
+// hasFinished reports whether states has a terminal one.
+func hasFinished(states []JobState) bool {
+	return slices.ContainsFunc(states, func(s JobState) bool { return isTerminalStateString(string(s)) })
+}
+
+// onlyPaused reports whether states is the paused state and no other. Few jobs are paused, as none is
+// by itself, and no index of the limits has them, so the state finds them.
+func onlyPaused(states []JobState) bool {
+	return len(states) > 0 && !slices.ContainsFunc(states, func(s JobState) bool { return s != StatePaused })
+}
+
+// limitKeysCond matches the jobs under any of keys, each of which is a name and a key.
+//
+// A filter by limit says what it implies in the words of the index that serves it. The jobs that
+// wait for a limit are in jobs_limit_held, and those that have a place in jobs_limit_used, which an
+// index's predicate says with the state as an expression. Nor does it name a bare state, unless
+// that is a finished one, by which jobs_finished orders them: with statistics from before the
+// first hold, PostgreSQL would take jobs_state for it, and read every job that is held. A limit's
+// jobs in any other state are found by jobs_explore_limit (ExplorerIndexSet), or else as those of
+// a kind are, by a walk. So may those of a name alone be, by a plan that PostgreSQL keeps for every
+// name.
+func limitKeysCond(a *sqlArgs, keys []LimitKey) string {
+	ors := make([]string, len(keys))
+	for i, k := range keys {
+		ors[i] = "jobs.limit_name = " + a.bind(k.Name) + " AND jobs.limit_key = " + a.bind(k.Key)
+	}
+	if len(ors) == 1 {
+		return ors[0]
+	}
+	return "(" + strings.Join(ors, " OR ") + ")"
+}
+
+// holdReasonConds matches the jobs that are held for any of reasons, by jobs_limit_held or jobs_held.
+func holdReasonConds(reasons []HoldReason) []string {
+	switch reasons = slices.Compact(slices.Sorted(slices.Values(reasons))); len(reasons) {
+	case 0:
+		return nil
+	case 1:
+		cond := "jobs.hold_reason = '" + string(reasons[0]) + "'"
+		if reasons[0] == HoldLimit {
+			return []string{cond}
+		}
+		return []string{cond, "jobs.held_at IS NOT NULL"}
+	default: // which is all of them
+		return []string{"jobs.held_at IS NOT NULL"}
+	}
 }
 
 // likeEscaper escapes the characters LIKE treats as special, so a text search

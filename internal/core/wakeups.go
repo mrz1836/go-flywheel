@@ -166,19 +166,36 @@ func NewWakeupsWithOptions(opts WakeupsOpts) (*Wakeups, error) {
 // for a delivery guarantee: polling stays the floor. It does no I/O of its own,
 // so a cancelled ctx still wakes. A nil hub does nothing.
 func (w *Wakeups) Wake(ctx context.Context, queues ...string) {
-	w.wake(ctx, false, queues)
+	// One of the jobs may be under a limit. The caller isn't asked.
+	w.wake(ctx, wakeKind{held: true}, queues)
 }
 
-// wake is Wake, with resume set when the queues were resumed (ResumeQueue), so
-// a runner reads the paused set again rather than wait for its refresh.
-func (w *Wakeups) wake(_ context.Context, resume bool, queues []string) {
+// wakeKind is what a wake says beside that its queues have work. A notification to another process
+// says neither, and a runner that it wakes reckons with both (pausedAmong, runnerGate.suspect).
+type wakeKind struct {
+	// resume is set when the queues were resumed (ResumeQueue), so a runner reads the paused set
+	// again rather than wait for its refresh.
+	resume bool
+	// held is set when one of the jobs is held for a time that has come, so a runner sees to what
+	// may come out of its hold rather than wait for its next read of whether any job is held. To
+	// say it of no such job costs the runner one question.
+	held bool
+}
+
+// or returns what either says.
+func (k wakeKind) or(o wakeKind) wakeKind {
+	return wakeKind{resume: k.resume || o.resume, held: k.held || o.held}
+}
+
+// wake is Wake, with what kind says.
+func (w *Wakeups) wake(_ context.Context, kind wakeKind, queues []string) {
 	if w == nil || len(queues) == 0 {
 		return
 	}
 	w.mu.RLock()
 	for _, q := range queues {
 		for sub := range w.subs[q] {
-			sub.fire(resume)
+			sub.fire(kind)
 		}
 	}
 	w.mu.RUnlock()
@@ -309,21 +326,19 @@ type wakeSub struct {
 	ch chan struct{}
 	// fired reports that ch is closed and the next snapshot replaces it.
 	fired bool
-	// resumed reports that a wake since the last takeResumed resumed a queue.
-	resumed bool
+	// kind is what the wakes since the last takeKind said.
+	kind wakeKind
 	// remote holds the queues a wake from another process named since the
 	// last takeRemote.
 	remote map[string]bool
 }
 
 // fire wakes the subscription: it closes the channel the waiters hold, unless
-// a wake already did, and records a resume.
-func (s *wakeSub) fire(resume bool) {
+// a wake already did, and records what kind says.
+func (s *wakeSub) fire(kind wakeKind) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if resume {
-		s.resumed = true
-	}
+	s.kind = s.kind.or(kind)
 	s.closeLocked()
 }
 
@@ -365,17 +380,16 @@ func (s *wakeSub) channel() <-chan struct{} {
 	return s.ch
 }
 
-// takeResumed reports whether a queue was resumed since the last call, and
-// clears it.
-func (s *wakeSub) takeResumed() bool {
+// takeKind returns what the wakes since the last call said, and clears it.
+func (s *wakeSub) takeKind() wakeKind {
 	if s == nil {
-		return false
+		return wakeKind{}
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	resumed := s.resumed
-	s.resumed = false
-	return resumed
+	kind := s.kind
+	s.kind = wakeKind{}
+	return kind
 }
 
 // takeRemote returns the queues a wake from another process named since the
@@ -482,7 +496,7 @@ func afterCommitterOf(ex Executor) AfterCommitter {
 // noteRunnable records that a statement on ex made jobs on queues runnable now,
 // for the hub ctx carries. See noteWake.
 func noteRunnable(ctx context.Context, ex Executor, queues ...string) {
-	noteWake(ctx, wakeupsFrom(ctx), ex, false, queues)
+	noteWake(ctx, wakeupsFrom(ctx), ex, wakeKind{}, queues)
 }
 
 // noteWake arranges for w to wake queues once the statement just run on ex has
@@ -497,30 +511,30 @@ func noteRunnable(ctx context.Context, ex Executor, queues ...string) {
 //     cannot see that commit, and the caller calls Wake after it.
 //
 // A nil w, or no queue, does nothing.
-func noteWake(ctx context.Context, w *Wakeups, ex Executor, resume bool, queues []string) {
+func noteWake(ctx context.Context, w *Wakeups, ex Executor, kind wakeKind, queues []string) {
 	if w == nil || len(queues) == 0 {
 		return
 	}
 	if scope, ok := ex.(*txScope); ok {
-		scope.noteWakes(w, resume, queues)
+		scope.noteWakes(w, kind, queues)
 		return
 	}
 	if _, ok := ex.(Beginner); ok {
-		w.wake(ctx, resume, queues)
+		w.wake(ctx, kind, queues)
 		return
 	}
 	if ac := afterCommitterOf(ex); ac != nil {
 		queues = slices.Clone(queues)
 		detached := context.WithoutCancel(ctx)
-		ac.AfterCommit(func() { w.wake(detached, resume, queues) })
+		ac.AfterCommit(func() { w.wake(detached, kind, queues) })
 	}
 }
 
 // pendingWake is one queue a transaction will wake once it commits.
 type pendingWake struct {
-	hub    *Wakeups
-	queue  string
-	resume bool
+	hub   *Wakeups
+	queue string
+	kind  wakeKind
 }
 
 // pendingWakes is the set of wakes a transaction's statements noted.
@@ -529,9 +543,9 @@ type pendingWakes struct {
 }
 
 // add records queues for hub, once each.
-func (p *pendingWakes) add(hub *Wakeups, resume bool, queues []string) {
+func (p *pendingWakes) add(hub *Wakeups, kind wakeKind, queues []string) {
 	for _, q := range queues {
-		p.addOne(pendingWake{hub: hub, queue: q, resume: resume})
+		p.addOne(pendingWake{hub: hub, queue: q, kind: kind})
 	}
 }
 
@@ -539,7 +553,7 @@ func (p *pendingWakes) add(hub *Wakeups, resume bool, queues []string) {
 func (p *pendingWakes) addOne(n pendingWake) {
 	for i := range p.notes {
 		if p.notes[i].hub == n.hub && p.notes[i].queue == n.queue {
-			p.notes[i].resume = p.notes[i].resume || n.resume
+			p.notes[i].kind = p.notes[i].kind.or(n.kind)
 			return
 		}
 	}
@@ -552,7 +566,7 @@ func (p *pendingWakes) flush(ctx context.Context) {
 		return
 	}
 	for _, n := range p.notes {
-		n.hub.wake(ctx, n.resume, []string{n.queue})
+		n.hub.wake(ctx, n.kind, []string{n.queue})
 	}
 }
 

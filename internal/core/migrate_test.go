@@ -15,9 +15,9 @@ import (
 //nolint:gochecknoglobals // shared expectation fixtures for the migrate tests
 var (
 	migrateTables = []string{
-		"jobs", "job_runs", "job_periodics", "limiter_buckets", "limiter_holds", "job_run_finishes", "job_stats_hourly",
+		"jobs", "job_runs", "job_periodics", "job_run_finishes", "job_stats_hourly",
 		"job_audit", "job_kinds", "job_error_groups_hourly", "job_queue_samples", "job_nodes", "job_queues",
-		"job_run_logs",
+		"job_run_logs", "job_limits", "job_keys", "job_key_nudges",
 	}
 	// migrateJobColumns are jobs columns whose absence is silent rather than
 	// loud: the runtime writes them through a map-valued Updates, which a missing
@@ -27,24 +27,26 @@ var (
 	migrateJobColumns = []string{"lease_token"}
 	migrateIndexes    = []string{
 		"jobs_unique_key",
-		"jobs_unique_active_key",
+		"jobs_active_key",
 		"jobs_ready",
 		"jobs_parent_state",
 		"jobs_source",
 		"jobs_running_leased",
-		"jobs_expiring",
+		"jobs_expiry",
+		"jobs_held",
+		"jobs_limit_held",
+		"jobs_limit_used",
 		"jobs_state",
 		"idx_jobs_deleted_at",
 		"jobs_finished",
 		"job_runs_job_attempt",
 		"idx_job_periodics_slug",
-		"limiter_holds_resource",
-		"limiter_holds_expiry",
 		"job_audit_target",
 		"job_audit_created",
 		"job_error_groups_fingerprint",
 		"job_queue_samples_time",
 		"job_nodes_heartbeat",
+		"job_keys_wake",
 		"job_run_logs_job",
 	}
 )

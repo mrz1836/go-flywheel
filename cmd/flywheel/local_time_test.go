@@ -43,7 +43,7 @@ func TestTimesWithoutAZoneAreLocal(t *testing.T) {
 	}{
 		{[]string{"jobs", "inspect", "job-1"}, `run-1 +started +- +14:30:00\n`},
 		{[]string{"jobs", "inspect", "job-1"}, `enqueued: +2026-01-05 14:30:00\n`},
-		{[]string{"nodes"}, `node-1 +host-1 +- +2026-01-05 14:30:00 +2026-01-05 14:30:00`},
+		{[]string{"nodes"}, `node-1 +host-1 +- +- +2026-01-05 14:30:00 +2026-01-05 14:30:00`},
 		{[]string{"kinds"}, `report\.daily .* 2026-01-05 14:30:00\n`},
 	} {
 		out, err := runRoot(t.Context(), append([]string{"--config", cfg}, tc.args...)...)

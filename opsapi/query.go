@@ -129,6 +129,25 @@ func textsAs[T ~string](c *call, name string) []T {
 	return out
 }
 
+// limitKeys returns name's values as limits, each written as flywheel.LimitKey.String writes it: nil
+// when it is absent. One that ends with its = is refused, as a key that somebody forgot to fill in.
+func (c *call) limitKeys(name string) []flywheel.LimitKey {
+	c.record(name, kindLimitKeys)
+	values := c.values[name]
+	if values == nil {
+		return nil
+	}
+	out := make([]flywheel.LimitKey, len(values))
+	for i, v := range values {
+		limit, key, keyed := strings.Cut(v, "=")
+		if limit == "" || keyed && key == "" {
+			c.fail(invalid(name, fmt.Sprintf("%q is not a limit: write <name>=<key>, or <name> alone for the jobs without a key; limit_names has those of every key", v)))
+		}
+		out[i] = flywheel.LimitKey{Name: limit, Key: key}
+	}
+	return out
+}
+
 // integer returns name as an int, zero when it is absent.
 func (c *call) integer(name string) int {
 	v, ok := c.single(name, kindInt)

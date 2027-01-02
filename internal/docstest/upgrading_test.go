@@ -377,3 +377,42 @@ func upgradedDelete(ctx context.Context, db flywheel.Executor, id string) error 
 	return err
 	// end snippet
 }
+
+// MailWorker is the worker that the guide puts under a limit in place of a limiter.
+type MailWorker struct{ upgradeWorker }
+
+// snippet:name-the-limit
+func (MailWorker) Defaults() flywheel.InsertOpts {
+	return flywheel.InsertOpts{Limit: flywheel.LimitKey{Name: "mail-api"}}
+}
+
+// end snippet
+
+// TestUpgradingLimitSnippetsRun puts a kind under the rule of the guide, and a job that was inserted
+// before, without it: the runner that claims the job puts it under the limit, and then it runs.
+func TestUpgradingLimitSnippetsRun(t *testing.T) {
+	t.Parallel()
+	ctx, db := t.Context(), flywheeltest.NewDB(t)
+	id, err := flywheel.Enqueue(ctx, flywheel.NewClient(db), "send", []byte(`{}`), flywheel.InsertOpts{})
+	require.NoError(t, err)
+
+	require.NoError(t, upgradedDeclareLimit(ctx, db))
+	reg := flywheel.NewRegistry()
+	flywheel.Register(reg, MailWorker{upgradeWorker{kind: "send", work: func(context.Context, *flywheel.Job[struct{}]) (flywheel.Result, error) {
+		return flywheel.Result{}, nil
+	}}})
+	env := flywheeltest.New(t, flywheeltest.Config{Runner: flywheel.RunnerConfig{DB: db, Registry: reg, Queues: []string{"default"}}})
+	got := env.RunJob(id)
+	got.Require(t, flywheel.StateSucceeded)
+	require.NotNil(t, got.Job.Limit)
+	assert.Equal(t, flywheel.LimitKey{Name: "mail-api"}, *got.Job.Limit)
+}
+
+func upgradedDeclareLimit(ctx context.Context, db flywheel.Executor) error {
+	// snippet:declare-the-rule
+	err := flywheel.DeclareLimits(ctx, db, map[string]flywheel.LimitRule{
+		"mail-api": {MaxConcurrent: 5, Rate: 10, Interval: time.Second, Burst: 10},
+	})
+	// end snippet
+	return err
+}

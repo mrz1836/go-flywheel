@@ -202,7 +202,7 @@ func (d *sqliteDriver) reclaimExpired(
 // expiredLeasesSQL reads up to a limit of the oldest leases that expired before
 // $2, of jobs that are not soft-deleted. The running state is bound as $1, and
 // the limit, the runtime's own number, is written into the text (%d).
-const expiredLeasesSQL = `SELECT id, kind, queue, attempt, max_attempts, parent_job_id, leased_until FROM jobs ` +
+const expiredLeasesSQL = `SELECT id, kind, queue, attempt, max_attempts, parent_job_id, leased_until, limit_name, limit_key FROM jobs ` +
 	`WHERE state = $1 AND leased_until < $2 AND deleted_at IS NULL ORDER BY leased_until LIMIT %d`
 
 // reclaimJobsSQL applies one reclaim column set (reclaimUpdate or
@@ -216,7 +216,9 @@ const reclaimJobsSQL = `UPDATE jobs SET %s WHERE id IN %s AND deleted_at IS NULL
 // transaction.
 func selectExpiredLeases(ctx context.Context, ex Executor, cutoff time.Time, limit int) ([]reclaimRow, error) {
 	return queryAll(ctx, ex, func(r *reclaimRow) []any {
-		return []any{&r.ID, &r.Kind, &r.Queue, &r.Attempt, &r.MaxAttempts, &r.ParentJobID, &r.LeasedUntil}
+		return []any{
+			&r.ID, &r.Kind, &r.Queue, &r.Attempt, &r.MaxAttempts, &r.ParentJobID, &r.LeasedUntil, &r.LimitName, &r.LimitKey,
+		}
 	}, fmt.Sprintf(expiredLeasesSQL, limit), string(StateRunning), cutoff)
 }
 

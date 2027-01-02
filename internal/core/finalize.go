@@ -1,6 +1,7 @@
 package core
 
 import (
+	"cmp"
 	"context"
 	"database/sql"
 	"encoding/json"
@@ -74,6 +75,10 @@ type FinalizeOutcome struct {
 	// EnqueuedChildren is the number of follow-ups enqueued; always zero when
 	// Superseded.
 	EnqueuedChildren int
+	// Held is true when the job waits for its next attempt under a limit
+	// (InsertOpts.Limit). It is then stored as held, and has given its place under the
+	// limit back, while State is the verdict all the same, retryable or scheduled.
+	Held bool
 }
 
 // finalizePlan is the state-machine decision for one finalization.
@@ -504,8 +509,8 @@ func (d *baseDriver) Finalize(
 		out.Superseded = !adv.held
 		stamped = adv.finished
 		if out.Superseded {
-			// Nothing was scheduled, because nothing was written to the job at all.
-			out.ScheduledAt = nil
+			// Nothing was scheduled or held, because nothing was written to the job at all.
+			out.ScheduledAt, out.Held = nil, false
 			// Read back the state the superseding claim left, inside the same
 			// transaction. Reporting the plan's state would name a state nothing
 			// wrote, and the real one is what tells a caller *how* the claim was
@@ -590,12 +595,19 @@ type advancedJob struct {
 // On SQLite the finalize's transaction has the file, so no child is ending beside
 // it, and nothing is locked.
 //
+// A job under a limit that is to run again later is held until then (RawJob.heldBy), which gives
+// its slot back.
+//
 // Its times are c's. Finalize and CompleteTx both run it, so the two cannot
 // drift on what a completion writes to the job.
 func advanceAttempt(
 	ctx context.Context, ex Executor, raw RawJob, plan finalizePlan, result Result, c dbClock, out *FinalizeOutcome,
 ) (advancedJob, error) {
 	upd := jobFinalizeUpdate(plan, c)
+	if out.Held = raw.heldBy(plan); out.Held {
+		upd["state"], upd["hold_reason"] = string(StateHeld), string(HoldDue)
+		upd["hold_until"], upd["held_at"] = upd["scheduled_at"], c.value()
+	}
 	if plan.followUps && len(result.OnChildrenEnd) > 0 {
 		list, err := validateChildrenEnd(ctx, result)
 		if err != nil {
@@ -629,6 +641,9 @@ func advanceAttempt(
 // The move is reported for every outcome, a retry's, a snooze's and an interruption's too,
 // whichever way the job ended. A superseded finalize moved nothing: a cancel or a sweep
 // discard that took the claim reported the move itself, in the transaction that made it.
+//
+// The place that the job had under a limit is free with every move but an interruption's, and comes
+// last (freePlaces).
 //
 // Follow-ups whose unique keys other jobs hold are in the job's group only when their
 // holders are. A finalize that asks for something to follow the group therefore stores
@@ -684,7 +699,19 @@ func recordAttempt(
 		}
 		return 0, err
 	}
+	if adv.held && plan.jobState != StateAvailable {
+		if err := freePlaces(ctx, ex, raw.Limit); err != nil {
+			return 0, err
+		}
+	}
 	return enqueued, nil
+}
+
+// heldBy reports whether a finalize by plan holds the job until its next attempt: a job under a
+// limit has no place while it waits for that, so no claim may take it at its time. One that a
+// shutdown handed back keeps its place.
+func (raw *RawJob) heldBy(plan finalizePlan) bool {
+	return raw.Limit.limited() && plan.scheduledAt != nil
 }
 
 // finalizedMove is the move a finalize made by plan, for the step. How the attempt went
@@ -693,6 +720,9 @@ func finalizedMove(raw RawJob, runID string, plan finalizePlan, hasNext bool, wo
 	m := transition{
 		JobID: raw.ID, ParentJobID: raw.ParentJobID, From: StateRunning, To: plan.jobState,
 		HasNext: hasNext, RunID: runID, ByAttempt: true,
+	}
+	if raw.heldBy(plan) {
+		m.To = StateHeld
 	}
 	switch plan.jobState {
 	case StateSucceeded:
@@ -839,10 +869,10 @@ func buildChildRow(
 		return jobRow{}, fmt.Errorf("jobs: build follow-up %q: its args hold %w", fu.Kind, err)
 	}
 	routed := d.applyTo(InsertOpts{
-		Queue: fu.Queue, Priority: fu.Priority, ExecutorClass: fu.ExecutorClass, Tags: fu.Tags,
+		Queue: fu.Queue, Priority: fu.Priority, ExecutorClass: fu.ExecutorClass, Tags: fu.Tags, Limit: fu.Limit,
 	})
 	routed.ScheduleAt, routed.UniqueKey = fu.ScheduleAt, fu.UniqueKey
-	if err := checkExpiry(ctx, routed); err != nil {
+	if err := cmp.Or(checkExpiry(ctx, routed), routed.Limit.check()); err != nil {
 		return jobRow{}, fmt.Errorf("jobs: build follow-up %q: %w", fu.Kind, err)
 	}
 	queue := orString(routed.Queue, defaultQueue)
@@ -950,6 +980,7 @@ func insertFollowUps(
 	inherited := traceContextOf(parentMetadata)
 	now := clockOf(ctx, ex)
 	rows := make([]jobRow, len(followUps))
+	with := insertWith{expiry: true}
 	warned := false
 	for i, fu := range followUps {
 		if err := validateRouting(fu.Kind, fu.Queue, fu.ExecutorClass); err != nil {
@@ -971,9 +1002,10 @@ func insertFollowUps(
 				"holds a NUL or invalid UTF-8, which PostgreSQL cannot store")}
 		}
 		rows[i] = row
+		with.add(&row)
 	}
 
-	chunkSize := opts.followUpChunkSize(dialectOf(ex))
+	chunkSize := opts.followUpChunkSize(dialectOf(ex), with)
 	for start := 0; start < len(rows); start += chunkSize {
 		end := min(start+chunkSize, len(rows))
 		landed, err := conflictInsertChunk(ctx, ex, rows[start:end])

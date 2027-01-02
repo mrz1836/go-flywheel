@@ -37,8 +37,8 @@ for _, job := range page.Items { // each a JobView, its metadata, and its latest
 // page.NextCursor, when set, reads the next page: JobQuery{…, Cursor: page.NextCursor}
 ```
 
-- **Filters:** states, kinds, queues, tags (any of them), ids (at most 200), a parent, the job they follow,
-  priority and attempt ranges, and created, scheduled, and finalized windows. The created window is applied to
+- **Filters:** states, kinds, queues, tags (any of them), [limits](limits-and-admission.md) by name (`LimitNames`) or by name and
+  key (`LimitKeys`), why a job is held (`HoldReasons`), ids (at most 200), a parent, the job they follow, priority and attempt ranges, and created, scheduled, and finalized windows. The created window is applied to
   the UUIDv7 id, so the primary key serves it. On PostgreSQL, `ArgsContains` and `MetadataContains` find jobs
   whose args or metadata contain a JSON object, within a created window of at most seven days.
 - **[Expired jobs](expiring-jobs.md)** have the state `expired`, once a scheduler has ended them. Until then a job past its
@@ -77,15 +77,15 @@ number of matches: show `10,000+`, or the estimate, when it is capped.
 
 **Explorer indexes are optional.** A filter whose matches are common among the newest jobs is
 served by the primary key. One whose matches are rare there walks far without an index, and
-`ExplorerIndexSet` holds four for those shapes: by kind, by queue, and by state, each with the id, and a
-GIN index on tags (PostgreSQL). They are never part of `IndexSet`, `Migrate`, or a plain
+`ExplorerIndexSet` holds five for those shapes: by kind, by queue, by state, and by the key of a limit, each
+with the id, and a GIN index on tags (PostgreSQL). They are never part of `IndexSet`, `Migrate`, or a plain
 `InstallIndexes`, because every index on `jobs` costs a write on every state transition. Install the
 ones your lists need through `MigrateOpts.ExtraIndexes` or `IndexOpts.ExtraIndexes`, or copy their DDL
 into your own migrations, and check them in CI with `InspectIndexesWithOptions`:
 
 <!-- snippet:explorer-indexes -->
 ```go
-set, err := flywheel.ExplorerIndexSet("postgres") // kind, queue, state, tags
+set, err := flywheel.ExplorerIndexSet("postgres") // kind, queue, state, tags, limit
 if err != nil {
     return err
 }
@@ -101,4 +101,4 @@ million jobs, with and without its index, and each index's write cost. `flywheel
 
 ---
 
-**Next: [Job controls](job-controls.md)** · [All documentation](../README.md) · Related: [Job controls](job-controls.md), [Observability](observability.md), [Operator API](operator-api.md)
+**Next: [Job controls](job-controls.md)** · [All documentation](../README.md) · Related: [Observability](observability.md), [Limits](limits-and-admission.md), [Operator API](operator-api.md)

@@ -60,9 +60,9 @@ func readCatalogIndexDefs(t *testing.T, db Executor) map[string]string {
 		rows, err := db.Query(ctx, `
 			SELECT indexname, indexdef FROM pg_indexes
 			WHERE schemaname = current_schema()
-			  AND tablename IN ('jobs', 'job_runs', 'job_periodics', 'limiter_buckets', 'limiter_holds',
+			  AND tablename IN ('jobs', 'job_runs', 'job_periodics',
 			                    'job_run_finishes', 'job_stats_hourly', 'job_audit', 'job_error_groups_hourly',
-			                    'job_queue_samples', 'job_nodes', 'job_run_logs')`)
+			                    'job_queue_samples', 'job_nodes', 'job_run_logs', 'job_keys')`)
 		require.NoError(t, err)
 		defer func() { _ = rows.Close() }()
 		for rows.Next() {

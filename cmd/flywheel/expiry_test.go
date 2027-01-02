@@ -120,7 +120,7 @@ func TestCLIEnqueueHelpSaysWhatAnExpiryIs(t *testing.T) {
 	help := strings.Join(strings.Fields(out), " ")
 	for _, want := range []string{
 		"With --expires-at or --expires-in it is not started at that time or later, and ends as expired instead.",
-		"The command knows nothing of what a kind's worker declares: a job never expires without one of the two flags, " +
+		"The command knows nothing of what a kind's worker declares: a job never expires without --expires-at or --expires-in, " +
 			"and has the runtime's own queue, priority and attempts, whatever the worker's Defaults say.",
 		`flywheel enqueue code.send '{"to":"a@example.com"}' --expires-in 10m`,
 		"--expires-at string don't start the job at or after this RFC3339 time",

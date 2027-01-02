@@ -8,10 +8,10 @@ import (
 // NonTerminalStates returns the job states from which a job may still progress.
 // The terminal states (succeeded, cancelled, discarded, expired) are excluded. A host
 // uses it to scope "still in flight" queries without re-deriving the runtime's
-// state vocabulary. paused is included — a held job is still in flight, waiting
-// on a resume rather than on a runner.
+// state vocabulary. paused and held are included — such a job is still in flight,
+// waiting on a resume, or on the end of its hold, rather than on a runner.
 func NonTerminalStates() []JobState {
-	return []JobState{StateAvailable, StateRunning, StateRetryable, StateScheduled, StatePaused}
+	return []JobState{StateAvailable, StateRunning, StateRetryable, StateScheduled, StatePaused, StateHeld}
 }
 
 // nonTerminalStateStrings returns NonTerminalStates as strings, the values a
@@ -22,10 +22,10 @@ func nonTerminalStateStrings() []string {
 }
 
 // liveStatesSQL returns the live states as a parenthesized list of quoted SQL
-// literals — ('available', 'running', 'retryable', 'scheduled', 'paused') —
+// literals — ('available', 'running', 'retryable', 'scheduled', 'paused', 'held') —
 // built from nonTerminalStateStrings, in its order.
 //
-// A query meant to be served by the partial index jobs_unique_active_key spells
+// A query meant to be served by the partial index jobs_active_key spells
 // its state condition with this list instead of binding nonTerminalStateStrings.
 // A planner may use a partial index only when it can prove the query's WHERE
 // implies the index's, and neither SQLite, which matches the index's terms one by
@@ -63,8 +63,7 @@ func isTerminalStateString(s string) bool {
 	return slices.Contains(TerminalStates(), JobState(s))
 }
 
-// claimableStates are the job states Dequeue may claim from, and PauseByParent and a bulk
-// pause act on.
+// claimableStates are the job states Dequeue may claim from.
 var claimableStates = []string{ //nolint:gochecknoglobals // intentional shared constant slice
 	string(StateAvailable), string(StateRetryable), string(StateScheduled),
 }
@@ -73,7 +72,13 @@ var claimableStates = []string{ //nolint:gochecknoglobals // intentional shared 
 // SetJobPriority, PauseJob, ResumeJob, and CancelByParent act on, and every retry may
 // (retryStateStrings).
 func waitingStates() []JobState {
-	return []JobState{StateAvailable, StateRetryable, StateScheduled, StatePaused}
+	return []JobState{StateAvailable, StateRetryable, StateScheduled, StatePaused, StateHeld}
+}
+
+// pausableStates are the states PauseByParent and a bulk pause take a job from: those it
+// waits in but paused itself.
+func pausableStates() []JobState {
+	return slices.DeleteFunc(waitingStates(), func(s JobState) bool { return s == StatePaused })
 }
 
 // stateStrings converts a JobState slice to strings, the values a state IN list
@@ -110,3 +115,14 @@ func statesSQL(states []string) string {
 // were gathered before the jobs started, an index on state looks as good as the primary key,
 // and the statement would read every running job.
 const runningSQL = `state || '' = 'running'`
+
+// inStatesSQL is the condition that a job is in one of states, each bound on a, in a statement
+// that finds its jobs by their ids or through their parent. The state is an expression for the
+// reason runningSQL is. An upgrade is when it matters most: with statistics from before the first
+// job was held, a statement that names a held job by its id would read every held job.
+//
+// SQLite has no statistics unless someone runs ANALYZE. Without them it takes the index on state
+// for a list of ids as well, unless the state is an expression.
+func inStatesSQL(a *sqlArgs, states []string) string {
+	return "state || '' IN " + a.bindList(states)
+}

@@ -17,7 +17,7 @@ const (
 	// schedule still runs. It is the default; the empty value allows too.
 	OverlapAllow OverlapPolicy = "allow"
 	// OverlapSkip skips a bucket that comes due while an earlier fire of the
-	// schedule is live (available, scheduled, running, retryable, or paused),
+	// schedule is live (available, scheduled, running, retryable, paused, or held),
 	// and moves the schedule on to its next fire. The skipped bucket is never
 	// enqueued later.
 	//

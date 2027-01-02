@@ -389,7 +389,7 @@ func TestExpiryPassReadsItsIndexPostgres(t *testing.T) {
 					lines, err := queryStrings(t.Context(), db, inlineSQL(`EXPLAIN (COSTS OFF) `+read.query, read.args))
 					require.NoError(t, err)
 					plan := strings.Join(lines, "\n")
-					assert.Contains(t, plan, "using jobs_expiring on jobs", plan)
+					assert.Contains(t, plan, "using jobs_expiry on jobs", plan)
 					if when == "after an outage" && !asksForExpired(read.query) {
 						continue // it takes the batch for a thousand jobs, a tenth of the table, and may join them by a scan
 					}

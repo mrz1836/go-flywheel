@@ -10,6 +10,7 @@ import (
 	"io/fs"
 	"path"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -237,7 +238,7 @@ func applySchemaFiles(ctx context.Context, ex Executor,
 	if err != nil {
 		return err
 	}
-	present, err := presentTables(ctx, ex, append(runtimeTables(), schemaVersionTable))
+	present, err := presentTables(ctx, ex, append(createdTables(), schemaVersionTable))
 	if err != nil {
 		return err
 	}
@@ -285,7 +286,7 @@ func applySchemaFiles(ctx context.Context, ex Executor,
 // dropped first.
 func schemaUnversionedError(present map[string]bool) error {
 	var found []string
-	for _, table := range runtimeTables() {
+	for _, table := range createdTables() {
 		if present[table] {
 			found = append(found, table)
 		}
@@ -390,10 +391,9 @@ func appliedSchemaFiles(ctx context.Context, ex Executor) (map[int]string, error
 	return applied, nil
 }
 
-// runtimeTables returns the sixteen tables the runtime owns, in a fixed order:
-// the order the schema files create them in, so the tables of an earlier
-// version are always a prefix of the list.
-func runtimeTables() []string {
+// createdTables returns every table that the schema files create, in the order that they
+// do, so the tables of an earlier version are a prefix of the list.
+func createdTables() []string {
 	return []string{
 		"jobs", "job_runs", "job_periodics",
 		"limiter_buckets", "limiter_holds",
@@ -403,5 +403,21 @@ func runtimeTables() []string {
 		"job_nodes", "job_queues",
 		"job_run_logs",
 		"job_leaders",
+		"job_limits", "job_keys", "job_key_nudges",
 	}
+}
+
+// unusedTables returns those of createdTables that nothing of this release reads, writes or
+// asks for. v0.53.1 and older releases keep a limiter in them, which job_limits and the two
+// tables after it have replaced, and a process of such a release may still run: without the
+// tables it would fail open, and hold nothing back. So no schema file drops them yet.
+//
+// A database may have them or not, since a host may drop them by hand. They can go from the
+// schema files, and from here, in a release that no longer has to run beside v0.53.1.
+func unusedTables() []string { return []string{"limiter_buckets", "limiter_holds"} }
+
+// runtimeTables returns the seventeen tables the runtime owns, in the order of
+// createdTables.
+func runtimeTables() []string {
+	return slices.DeleteFunc(createdTables(), func(table string) bool { return slices.Contains(unusedTables(), table) })
 }

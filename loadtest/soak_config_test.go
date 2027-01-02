@@ -37,7 +37,7 @@ func TestSoakConfigDefaults(t *testing.T) {
 		{"CheckInterval", got.CheckInterval, 30 * time.Second},
 		{"SampleInterval", got.SampleInterval, 30 * time.Second},
 		{"RecoverTimeout", got.RecoverTimeout, 10 * time.Minute},
-		{"FaultKinds", got.FaultKinds, "kill-worker,terminate-backends,kill-scheduler"},
+		{"FaultKinds", got.FaultKinds, "kill-worker,terminate-backends,kill-scheduler,suspend-worker"},
 		{"Runners", got.Runners, 1},
 		{"Workers", got.Workers, 1},
 	}
@@ -94,6 +94,8 @@ func TestSoakConfigRefusals(t *testing.T) {
 		{"a failover time with no command", func(c *Config) { c.FailoverAt = "10m" }, "-failover-cmd"},
 		{"a failover after the run", func(c *Config) { c.FailoverCmd, c.FailoverAt = "true", "2h" }, "-failover-at"},
 		{"a failover time that is not one", func(c *Config) { c.FailoverCmd, c.FailoverAt = "true", "soon" }, "-failover-at"},
+		{"limit keys with no cap", func(c *Config) { c.LimitKeys = 10 }, "-limit-cap"},
+		{"a cap with no limit keys", func(c *Config) { c.LimitCap = 2 }, "-limit-keys"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -124,19 +126,19 @@ func TestSoakSchedulerKillCadence(t *testing.T) {
 
 	cfg := soakConfig() // retention interval 2.5m, sweep 30s: scheduler kills need 5m apart
 	cfg.FaultEvery = time.Minute
-	_, err := cfg.validate() // three kinds: a scheduler kill every 3m
+	_, err := cfg.validate() // four kinds: a scheduler kill every 4m
 	if !errors.Is(err, ErrInvalidConfig) {
-		t.Fatalf("a scheduler kill every 3m against a 2m30s retention interval: %v, want a refusal", err)
+		t.Fatalf("a scheduler kill every 4m against a 2m30s retention interval: %v, want a refusal", err)
 	}
-	for _, want := range []string{"3m0s", "-fault-every 1m0s", "5m0s"} {
+	for _, want := range []string{"4m0s", "-fault-every 1m0s", "5m0s"} {
 		if !strings.Contains(err.Error(), want) {
 			t.Errorf("the refusal must show %q, got: %s", want, err)
 		}
 	}
 
-	cfg.FaultEvery = 2 * time.Minute // a scheduler kill every 6m
+	cfg.FaultEvery = 2 * time.Minute // a scheduler kill every 8m
 	if _, err := cfg.validate(); err != nil {
-		t.Errorf("a scheduler kill every 6m is slow enough: %v", err)
+		t.Errorf("a scheduler kill every 8m is slow enough: %v", err)
 	}
 
 	cfg.FaultEvery, cfg.FaultKinds = time.Minute, "kill-worker,terminate-backends"
@@ -159,7 +161,8 @@ func TestSoakSchedulerKillCadence(t *testing.T) {
 }
 
 // TestSoakEnvelopeArithmetic pins the outage the runtime promises to ride out,
-// lease + grace − heartbeat, and the quiet gap between faults.
+// lease + grace − heartbeat, the quiet gap between faults, and how long a process
+// is suspended: past its leases where the envelope allows that, and inside it.
 func TestSoakEnvelopeArithmetic(t *testing.T) {
 	t.Parallel()
 
@@ -173,6 +176,12 @@ func TestSoakEnvelopeArithmetic(t *testing.T) {
 	defaults := Config{Lease: 30 * time.Second}
 	if got, want := defaults.soakEnvelope(), 30*time.Second+time.Minute-10*time.Second; got != want {
 		t.Errorf("envelope on the runtime's defaults = %s, want %s", got, want)
+	}
+	if got, want := defaults.soakSuspension(), 40*time.Second; got != want {
+		t.Errorf("suspension on the runtime's defaults = %s, want half the envelope, %s", got, want)
+	}
+	if got, want := (Config{Lease: 5 * time.Second}).soakSuspension(), 10*time.Second; got != want {
+		t.Errorf("suspension at a 5 s lease = %s, want two leases, %s", got, want)
 	}
 	if got := (Config{ReclaimGrace: -1}).soakReclaimGrace(); got != 0 {
 		t.Errorf("a negative grace turns it off, got %s", got)

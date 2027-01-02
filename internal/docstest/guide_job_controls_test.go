@@ -173,7 +173,7 @@ func controlsStopUndos(ctx context.Context, db flywheel.Executor, mistake time.T
 	}
 	undos := flywheel.JobQuery{
 		Kinds: []string{"refund"}, CreatedFrom: mistake, Limit: flywheel.MaxReadLimit,
-		States: []flywheel.JobState{flywheel.StateAvailable, flywheel.StateRetryable, flywheel.StateScheduled},
+		States: []flywheel.JobState{flywheel.StateAvailable, flywheel.StateRetryable, flywheel.StateScheduled, flywheel.StateHeld},
 	}
 	page, err := flywheel.QueryJobs(ctx, db, undos) // page.NextCursor, as undos.Cursor, reads the next
 	if err != nil {
