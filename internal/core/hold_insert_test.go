@@ -97,30 +97,31 @@ func limitedInsertSuite(t *testing.T, open dbOpener) {
 	now := time.Now().UTC().Truncate(time.Microsecond)
 	tomorrow, yesterday := now.Add(24*time.Hour), now.Add(-24*time.Hour)
 	for path, insert := range limitedInsertPaths() {
-		for when, due := range map[string]*time.Time{"now": nil, "tomorrow": &tomorrow, "yesterday": &yesterday} {
-			t.Run(path+"/"+when, func(t *testing.T) {
-				t.Parallel()
-				db := open(t)
+		t.Run(path, func(t *testing.T) {
+			t.Parallel()
+			db := open(t)
+			for when, due := range map[string]*time.Time{"now": nil, "tomorrow": &tomorrow, "yesterday": &yesterday} {
 				id, err := insert(t, db, InsertOpts{Queue: "q", ScheduleAt: due, Limit: LimitKey{Name: "customer", Key: "42"}})
-				require.NoError(t, err)
+				require.NoError(t, err, when)
 				row := loadJob(t, db, id)
-				assert.Equal(t, string(StateHeld), row.State)
+				assert.Equal(t, string(StateHeld), row.State, when)
 				assert.Equal(t, LimitKey{Name: "customer", Key: "42"}, *limitOf(row))
 				assert.Equal(t, string(HoldDue), deref(row.HoldReason))
 				assert.True(t, row.CreatedAt.Equal(*row.HeldAt), "held since it was inserted")
 				if due != nil {
-					assert.True(t, due.Equal(row.ScheduledAt))
+					assert.True(t, due.Equal(row.ScheduledAt), when)
 				}
 				if due == &tomorrow {
 					assert.True(t, due.Equal(*row.HoldUntil))
 				} else {
-					assert.WithinDuration(t, time.Now(), *row.HoldUntil, 30*time.Second)
+					assert.WithinDuration(t, time.Now(), *row.HoldUntil, 30*time.Second, when)
 				}
 				claimed, err := driverForTest(t, db).Dequeue(t.Context(), []string{"q"}, AnyClass, true, 5, time.Minute)
 				require.NoError(t, err)
-				assert.Empty(t, claimed)
-			})
-		}
+				assert.Empty(t, claimed, when)
+				mustExec(t, db, `DELETE FROM jobs WHERE id = $1`, id) // for the next one to be alone
+			}
+		})
 	}
 }
 
@@ -137,6 +138,7 @@ func refusedLimitSuite(t *testing.T, open dbOpener) {
 	for path, insert := range limitedInsertPaths() {
 		t.Run(path, func(t *testing.T) {
 			t.Parallel()
+			db := open(t) // one for all: what is refused leaves nothing behind
 			for what, limit := range map[string]LimitKey{
 				"a key and no name":                    {Key: "42"},
 				"whose Registry knows the kind":        {Key: "42"},
@@ -147,7 +149,6 @@ func refusedLimitSuite(t *testing.T, open dbOpener) {
 				"a NUL":                                {Name: "customer", Key: "4\x002"},
 				"invalid UTF-8":                        {Name: "cust\xffomer"},
 			} {
-				db := open(t)
 				_, err := insert(t, db, InsertOpts{Limit: limit})
 				require.ErrorContains(t, err, what)
 				var refused *ValidationError
@@ -155,7 +156,6 @@ func refusedLimitSuite(t *testing.T, open dbOpener) {
 				assert.Equal(t, "limit", refused.Field)
 				assert.Zero(t, countRows(t, db, "jobs WHERE kind = 'limited'"))
 			}
-			db := open(t)
 			most := LimitKey{Name: longest, Key: "a=b" + longest[3:]} // a key may have one
 			id, err := insert(t, db, InsertOpts{Limit: most})
 			require.NoError(t, err)

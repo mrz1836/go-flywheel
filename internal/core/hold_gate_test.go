@@ -211,7 +211,7 @@ func holdChainSuite(t *testing.T, open dbOpener) {
 	assert.Equal(t, StateRetryable, out.State)
 	held := hold(first)
 	assert.Equal(t, HoldDue, held.Reason)
-	assert.True(t, out.ScheduledAt.Equal(*held.Until))
+	assert.WithinDuration(t, *out.ScheduledAt, *held.Until, time.Microsecond, "which is as fine as PostgreSQL stores it")
 	assert.Equal(t, []string{second}, jobsIn(t, db, StateAvailable))
 
 	mustExec(t, db, `UPDATE jobs SET hold_until = $1 WHERE id = $2`, time.Now(), first) // the hour has gone by

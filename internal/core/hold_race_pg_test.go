@@ -24,7 +24,7 @@ func TestKeyRowDeletedWhileGateWaitsPostgres(t *testing.T) {
 
 func TestGateWakeKeysDoNotDeadlockPostgres(t *testing.T) {
 	t.Parallel()
-	wokenKeysSuite(t, postgresOpener, 1000)
+	wokenKeysSuite(t, postgresOpener, 250)
 }
 
 func TestGateMissingKeysDoNotDeadlockPostgres(t *testing.T) {

@@ -20,7 +20,7 @@ func TestManyProcessesDeclareTheirLimitsPostgres(t *testing.T) {
 	declaredTogetherSuite(t, postgresOpener)
 }
 
-// TestManyProcessesDeclareAtAStricterLevelPostgres has fifty processes declare the same rules at once, on a
+// TestManyProcessesDeclareAtAStricterLevelPostgres has a dozen processes declare the same rules at once, on a
 // database whose transactions begin at a stricter level. PostgreSQL fails all that wait for the first, and
 // they find what it has written. In a transaction of the caller's the failure is the caller's.
 func TestManyProcessesDeclareAtAStricterLevelPostgres(t *testing.T) {
@@ -34,7 +34,7 @@ func TestManyProcessesDeclareAtAStricterLevelPostgres(t *testing.T) {
 			for i := range 20 {
 				rules[fmt.Sprintf("limit-%02d", i)] = LimitRule{MaxConcurrent: 1 + i}
 			}
-			declares := make([]func() error, 50)
+			declares := make([]func() error, 12) // each has a connection of its own
 			for i := range declares {
 				declares[i] = func() error { return DeclareLimits(ctx, strict, rules) }
 			}

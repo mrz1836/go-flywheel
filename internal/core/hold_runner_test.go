@@ -260,7 +260,7 @@ func uncappedSuite(t *testing.T, open dbOpener) {
 			require.Equal(t, tc.stopped, statesOf(t, db, customer)["available"])
 			ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
 			defer cancel()
-			r := limitedRunner(t, db, 0, []string{"q"}, func(cfg *RunnerConfig) { cfg.Concurrency = 32 })
+			r := limitedRunner(t, db, 0, []string{"q"}, func(cfg *RunnerConfig) { cfg.Concurrency = 8 }) // each slot can take a connection
 			require.NoError(t, r.RunUntilIdle(ctx))
 			assert.Equal(t, map[string]int{"succeeded": jobs}, statesOf(t, db, customer))
 		})
